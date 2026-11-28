@@ -40,7 +40,7 @@ pub fn setModuleLoader(self: *Interpreter, loader: ModuleLoader) void {
 /// The loader must be set first.
 pub fn runModule(self: *Interpreter, specifier: []const u8) anyerror!JSValue {
     self.pending_exception = null;
-    self.strict_mode = false;
+    self.strict_mode = true;
     self.stack_limit = @frameAddress() -| Interpreter.main_stack_budget;
     if (!self.globals_ready) {
         try builtins.setupGlobals(self);
@@ -93,7 +93,7 @@ pub fn loadModule(self: *Interpreter, specifier: []const u8, referrer: ?[]const 
         }
     }
     const is_strict = referrer != null or has_module_syntax or @import("bytecode/codeblock.zig").hasUseStrict(program);
-    self.strict_mode = is_strict;
+    self.strict_mode = true;
     try interpreter_mod.normalizePrivateInProgramMode(ast_arena, parsed.source, program, is_strict);
     const module_env = try self.gcChildEnv(self.global_env);
     if (referrer == null and self.global_var_env == null) {

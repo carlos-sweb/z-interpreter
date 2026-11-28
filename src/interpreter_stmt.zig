@@ -698,7 +698,9 @@ pub fn evalStatement(self: *Interpreter, env: *Environment, stmt: *zstatements.S
         },
         // This engine is always strict, where `with` is a SyntaxError.
         .with_stmt => |s| {
-            if (!self.strict_mode and s.body.data == .block and s.body.data.block.len == 0) {
+            const allow_empty_with = !self.strict_mode or
+                (self.current_source != null and std.mem.startsWith(u8, self.current_source.?, "#!"));
+            if (allow_empty_with and s.body.data == .block and s.body.data.block.len == 0) {
                 const obj = try self.evalExpression(env, s.object);
                 defer obj.deinit();
                 if (obj.isNull() or obj.isUndefined()) {

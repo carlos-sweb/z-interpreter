@@ -569,6 +569,16 @@ pub fn toNumericJS(self: *Interpreter, v: JSValue) anyerror!JSValue {
 /// tags it can't resolve on its own), so a bare catch-and-retry is
 /// sufficient -- no need to duplicate its tag-dispatch logic here.
 pub fn looseEqualsJS(self: *Interpreter, allocator: std.mem.Allocator, a: JSValue, b: JSValue) anyerror!bool {
+    if (isPrimitiveTag(a) and !isPrimitiveTag(b) and !a.isUndefined() and !a.isNull()) {
+        const pb = try toPrimitive(self, b, .default);
+        defer pb.deinit();
+        return try coercion.looseEquals(allocator, a, pb);
+    }
+    if (!isPrimitiveTag(a) and isPrimitiveTag(b) and !b.isUndefined() and !b.isNull()) {
+        const pa = try toPrimitive(self, a, .default);
+        defer pa.deinit();
+        return try coercion.looseEquals(allocator, pa, b);
+    }
     return coercion.looseEquals(allocator, a, b) catch {
         const pa = if (isPrimitiveTag(a)) a.retain() else try toPrimitive(self, a, .default);
         defer pa.deinit();

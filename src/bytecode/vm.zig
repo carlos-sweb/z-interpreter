@@ -284,10 +284,13 @@ fn getProp(frame: *CallFrame, allocator: Allocator, obj: JSValue, key: []const u
         return JSValue.UNDEFINED;
     } else if (obj.isArray()) {
         const box = obj.asArray();
+        const has_props = if (frame.interp) |it| it.array_props.get(@intFromPtr(box)) != null else false;
         if (std.mem.eql(u8, key, "length")) {
+            if (has_props) {
+                if (frame.interp) |it| return it.getProperty(obj, key);
+            }
             return JSValue.fromNumber(@floatFromInt(box.value.length()));
         }
-        const has_props = if (frame.interp) |it| it.array_props.get(@intFromPtr(box)) != null else false;
         if (box.value.holey == null and !has_props and isCanonicalArrayIndexKey(key)) {
             const idx = std.fmt.parseInt(usize, key, 10) catch return if (frame.interp) |it| it.getProperty(obj, key) else JSValue.UNDEFINED;
             if (idx < box.value.items.items.len) return box.value.items.items[idx].retain();
@@ -403,6 +406,12 @@ pub fn maybeCompactFilledHoleyArray(arr: *zvalue.ZArray(JSValue)) void {
 }
 
 noinline fn getElem(frame: *CallFrame, allocator: Allocator, obj: JSValue, key_val: JSValue) !JSValue {
+    if (obj.isNull() or obj.isUndefined()) {
+        if (frame.interp) |it| {
+            return it.throwError(.type_error, "Cannot read properties of {s}", .{if (obj.isNull()) "null" else "undefined"});
+        }
+        return error.UnsupportedOpcode;
+    }
     if (obj.isArray() and key_val.isNumber()) {
         const box = obj.asArray();
         const has_props = if (frame.interp) |it| it.array_props.get(@intFromPtr(box)) != null else false;
@@ -458,6 +467,12 @@ noinline fn getElem(frame: *CallFrame, allocator: Allocator, obj: JSValue, key_v
 }
 
 noinline fn setElem(frame: *CallFrame, allocator: Allocator, obj: JSValue, key_val: JSValue, val: JSValue) !void {
+    if (obj.isNull() or obj.isUndefined()) {
+        if (frame.interp) |it| {
+            return it.throwError(.type_error, "Cannot set properties of {s}", .{if (obj.isNull()) "null" else "undefined"});
+        }
+        return error.UnsupportedOpcode;
+    }
     if (obj.isArray() and key_val.isNumber()) {
         const arr = &obj.asArray().value;
         const frozen = if (@hasField(@TypeOf(arr.*), "is_frozen")) arr.is_frozen else false;

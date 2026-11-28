@@ -634,8 +634,7 @@ pub fn arraySetLengthDesc(self: *Interpreter, obj: JSValue, d: *const ParsedDesc
     if (d.isAccessor()) return false;
     if (!arr.isLengthWritable()) {
         if (d.has_writable and d.writable) return false;
-        if (d.has_value) return false;
-        return true;
+        return !d.has_value or new_len == arr.length();
     }
     const ok = try arraySetLengthRaw(self, obj, new_len);
     if (d.has_writable and !d.writable) try arr.setLengthWritable(false);

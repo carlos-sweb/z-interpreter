@@ -85,6 +85,24 @@ fn evalOptionalChain(self: *Interpreter, env: *Environment, node: *zparser.Node)
         .call => |c| {
             var callee_node = c.callee;
             while (callee_node.data == .paren) callee_node = callee_node.data.paren;
+            if (callee_node.data == .member and callee_node.data.member.object.data == .super_expr) {
+                const m = callee_node.data.member;
+                const sproto = try resolveSuperBase(self, env);
+                defer sproto.deinit();
+                const pk = try self.memberKeyString(env, m);
+                defer pk.free(self.gc_allocator);
+                const this_v = env.resolveThis();
+                defer this_v.deinit();
+                if (sproto.isNull() or sproto.isUndefined()) {
+                    return self.throwError(.type_error, "Cannot read properties of null (reading '{s}')", .{pk.key});
+                }
+                const method = (try self.getFromProto(this_v, sproto, pk.key)) orelse JSValue.UNDEFINED;
+                defer method.deinit();
+                if (c.optional and (method.isUndefined() or method.isNull())) return null;
+                var call_args = try self.evalArgsInline(env, c.args);
+                defer call_args.deinit(self.gc_allocator);
+                return try self.callValue(method, this_v, call_args.slice(), pk.key);
+            }
             if (callee_node.data == .member and callee_node.data.member.object.data != .super_expr) {
                 const m = callee_node.data.member;
                 const obj = (if (isOptionalChain(m.object)) try evalOptionalChain(self, env, m.object) else try self.evalExpression(env, m.object)) orelse return null;
