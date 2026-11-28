@@ -156,7 +156,7 @@ test "JSON.stringify(ArrayBuffer) is {} (real Node behavior, not a crash)" {
 }
 
 test "a huge index (e.g. Number.MAX_VALUE) is a RangeError, not a panic (real Test262 crash found and fixed)" {
-    try helpers.expectUncaught("new ArrayBuffer(4).slice(0, Number.MAX_VALUE);", .range_error, "Invalid end: must be a non-negative safe integer");
+    try helpers.expectUncaught("new ArrayBuffer(Number.MAX_VALUE);", .range_error, "Invalid length: must be a non-negative safe integer");
     try helpers.expectUncaught("new DataView(new ArrayBuffer(4)).getInt32(Number.MAX_VALUE);", .range_error, "Invalid byteOffset: must be a non-negative safe integer");
     try helpers.expectUncaught("new DataView(new ArrayBuffer(4), Number.MAX_VALUE);", .range_error, "Invalid byteOffset: must be a non-negative safe integer");
 }

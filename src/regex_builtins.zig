@@ -50,25 +50,74 @@ fn regexpConstructor(ctx: *anyopaque, allocator: Allocator, this_value: JSValue,
     _ = this_value;
     const self = interp(ctx);
     const pat_arg = arg(args, 0);
+    const flags_arg = arg(args, 1);
+    const is_construct = self.construct_target == ctx;
+    self.construct_target = null;
+
+    const pattern_is_regexp = try regex_protocol.isRegExp(self, pat_arg);
+    if (!is_construct and pattern_is_regexp and flags_arg.tag() == .undefined) {
+        const pat_ctor = try self.getProperty(pat_arg, "constructor");
+        defer pat_ctor.deinit();
+        if (self.regexp_ctor) |rx_ctor| {
+            if (sameValue(pat_ctor, rx_ctor)) {
+                return pat_arg.retain();
+            }
+        }
+    }
+
     var source: []const u8 = "";
     var flags: []const u8 = "";
     var owned_source: ?[]const u8 = null;
     var owned_flags: ?[]const u8 = null;
     defer if (owned_source) |s| allocator.free(s);
     defer if (owned_flags) |f| allocator.free(f);
+
     if (pat_arg.tag() == .regex) {
         const st = self.regexState(pat_arg);
         source = st.source;
-        flags = st.flags;
-    } else if (pat_arg.tag() != .undefined) {
-        owned_source = try self.toDisplayStringJS(allocator, pat_arg);
-        source = owned_source.?;
+        if (flags_arg.tag() == .undefined) {
+            flags = st.flags;
+        } else {
+            owned_flags = try self.toDisplayStringJS(allocator, flags_arg);
+            flags = owned_flags.?;
+        }
+    } else if (pattern_is_regexp) {
+        const p_val = try self.getProperty(pat_arg, "source");
+        defer p_val.deinit();
+        var f_val: JSValue = JSValue.UNDEFINED;
+        if (flags_arg.tag() == .undefined) {
+            f_val = try self.getProperty(pat_arg, "flags");
+        }
+        defer f_val.deinit();
+        if (p_val.tag() != .undefined) {
+            owned_source = try self.toDisplayStringJS(allocator, p_val);
+            source = owned_source.?;
+        }
+        const eff_flags = if (flags_arg.tag() == .undefined) f_val else flags_arg;
+        if (eff_flags.tag() != .undefined) {
+            owned_flags = try self.toDisplayStringJS(allocator, eff_flags);
+            flags = owned_flags.?;
+        }
+    } else {
+        if (pat_arg.tag() != .undefined) {
+            owned_source = try self.toDisplayStringJS(allocator, pat_arg);
+            source = owned_source.?;
+        }
+        if (flags_arg.tag() != .undefined) {
+            owned_flags = try self.toDisplayStringJS(allocator, flags_arg);
+            flags = owned_flags.?;
+        }
     }
-    if (arg(args, 1).tag() != .undefined) {
-        owned_flags = try self.toDisplayStringJS(allocator, arg(args, 1));
-        flags = owned_flags.?;
+    const rx = try self.makeRegex(source, flags);
+    errdefer rx.deinit();
+    if (is_construct) {
+        if (self.construct_proto) |proto| {
+            if (!zvalue.equality.strictEquals(proto, self.protos.regex)) {
+                try self.setOwnedPrototype(rx, proto);
+            }
+        }
     }
-    return self.makeRegex(source, flags);
+    return rx;
 }
 
 // ===== Matching: z-regex's execAt over the WTF-8 string =====

@@ -1839,8 +1839,9 @@ fn fromAsyncBody(self: *Interpreter, fs: *FiberState) anyerror!JSValue {
     const mapfn = if (fs.args.len > 1) fs.args[1] else JSValue.UNDEFINED;
     const this_arg = if (fs.args.len > 2) fs.args[2] else JSValue.UNDEFINED;
 
+    const property_desc = @import("property_desc.zig");
     const has_map = !mapfn.isUndefined();
-    if (has_map and !mapfn.isFunction()) {
+    if (has_map and !property_desc.isCallableWithInterp(self, mapfn)) {
         return self.throwError(.type_error, "Array.fromAsync mapper is not a function", .{});
     }
     if (items.isUndefined() or items.isNull()) {
@@ -1852,7 +1853,7 @@ fn fromAsyncBody(self: *Interpreter, fs: *FiberState) anyerror!JSValue {
         const key = try self.encodeKey(sym);
         defer arena.free(key);
         using_async = try self.getProperty(items, key);
-        if (!using_async.isUndefined() and !using_async.isNull() and !using_async.isFunction()) {
+        if (!using_async.isUndefined() and !using_async.isNull() and !property_desc.isCallableWithInterp(self, using_async)) {
             using_async.deinit();
             return self.throwError(.type_error, "Symbol.asyncIterator is not a function", .{});
         }
@@ -1865,7 +1866,7 @@ fn fromAsyncBody(self: *Interpreter, fs: *FiberState) anyerror!JSValue {
             const key = try self.encodeKey(sym);
             defer arena.free(key);
             using_sync = try self.getProperty(items, key);
-            if (!using_sync.isUndefined() and !using_sync.isNull() and !using_sync.isFunction()) {
+            if (!using_sync.isUndefined() and !using_sync.isNull() and !property_desc.isCallableWithInterp(self, using_sync)) {
                 using_sync.deinit();
                 return self.throwError(.type_error, "Symbol.iterator is not a function", .{});
             }
@@ -1874,17 +1875,19 @@ fn fromAsyncBody(self: *Interpreter, fs: *FiberState) anyerror!JSValue {
     defer using_sync.deinit();
 
     const coercion = @import("coercion.zig");
-    if (using_async.isFunction() or using_sync.isFunction()) {
-        const is_async_iter = using_async.isFunction();
+    const has_async_iter = !using_async.isUndefined() and !using_async.isNull();
+    const has_sync_iter = !using_sync.isUndefined() and !using_sync.isNull();
+    if (has_async_iter or has_sync_iter) {
+        const is_async_iter = has_async_iter;
         const method = if (is_async_iter) using_async else using_sync;
-        const iter = try method.asFunction().value.call(method.asFunction().value.ctx, arena, items, &.{});
+        const iter = try self.callValue(method, items, &.{}, "[Symbol.asyncIterator]");
         defer iter.deinit();
         if (!builtins.isObjectLike(iter)) {
             return self.throwError(.type_error, "Iterator is not an object", .{});
         }
         const next_fn = try self.getProperty(iter, "next");
         defer next_fn.deinit();
-        if (!next_fn.isFunction()) {
+        if (!property_desc.isCallableWithInterp(self, next_fn)) {
             return self.throwError(.type_error, "iterator.next is not a function", .{});
         }
 
@@ -1901,7 +1904,7 @@ fn fromAsyncBody(self: *Interpreter, fs: *FiberState) anyerror!JSValue {
                 if (is_async_iter) asyncCloseOnError(self, fs, iter) else syncCloseOnError(self, iter);
                 return error.JsThrow;
             }
-            const raw_step = try next_fn.asFunction().value.call(next_fn.asFunction().value.ctx, arena, iter, &.{});
+            const raw_step = try self.callValue(next_fn, iter, &.{}, "next");
             const step = if (is_async_iter) blk: {
                 defer raw_step.deinit();
                 break :blk try self.awaitValue(fs, raw_step);
@@ -1934,7 +1937,7 @@ fn fromAsyncBody(self: *Interpreter, fs: *FiberState) anyerror!JSValue {
             defer next_val.deinit();
 
             const mapped_val = if (has_map) blk: {
-                const m = mapfn.asFunction().value.call(mapfn.asFunction().value.ctx, arena, this_arg, &.{ next_val, JSValue.fromNumber(@floatFromInt(k)) }) catch |err| {
+                const m = self.callValue(mapfn, this_arg, &.{ next_val, JSValue.fromNumber(@floatFromInt(k)) }, "mapfn") catch |err| {
                     if (is_async_iter) asyncCloseOnError(self, fs, iter) else syncCloseOnError(self, iter);
                     return err;
                 };
@@ -1955,7 +1958,7 @@ fn fromAsyncBody(self: *Interpreter, fs: *FiberState) anyerror!JSValue {
 
     const len_val = try self.getProperty(items, "length");
     defer len_val.deinit();
-    const raw_len = try self.toNumberJS(len_val);
+    const raw_len = try @import("builtin_helpers.zig").toNumberStrict(self, len_val);
     const clamped_len_f = if (std.math.isNan(raw_len) or raw_len <= 0)
         0.0
     else
@@ -1987,7 +1990,7 @@ fn fromAsyncBody(self: *Interpreter, fs: *FiberState) anyerror!JSValue {
         defer awaited_k.deinit();
 
         const mapped_val = if (has_map) blk: {
-            const m = try mapfn.asFunction().value.call(mapfn.asFunction().value.ctx, arena, this_arg, &.{ awaited_k, JSValue.fromNumber(@floatFromInt(k)) });
+            const m = try self.callValue(mapfn, this_arg, &.{ awaited_k, JSValue.fromNumber(@floatFromInt(k)) }, "mapfn");
             defer m.deinit();
             break :blk try self.awaitValue(fs, m);
         } else awaited_k.retain();

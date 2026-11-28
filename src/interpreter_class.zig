@@ -117,6 +117,9 @@ pub fn setFunctionName(self: *Interpreter, value: JSValue, key_str: []const u8, 
 pub fn maybeNameAnonymousValue(self: *Interpreter, init_node: *const zparser.Node, value: JSValue, name: []const u8) anyerror!void {
     if (!isAnonFnNode(init_node) and !isAnonClassNode(init_node)) return;
     if (!value.isFunction() or value.asFunction().value.name.len != 0) return;
+    if (value.asFunction().value.statics) |bag| {
+        if (bag.asObject().value.hasOwnProperty("name")) return;
+    }
     try setFunctionName(self, value, name, null);
 }
 
@@ -1310,11 +1313,20 @@ pub fn runInstanceFields(self: *Interpreter, cctx: *ClassCtx, instance: JSValue)
             }
             try target_obj.objectDefine(fd.key, v, field_attrs);
         } else {
-            target_obj.objectDefine(fd.key, v, field_attrs) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.ObjectIsFrozen, error.ObjectNotExtensible, error.PropertyNotWritable, error.PropertyNotConfigurable => return self.throwError(.type_error, "Cannot define property {s}, object is not extensible", .{fd.key}),
-                else => return err,
+            defer v.deinit();
+            var d = @import("property_desc.zig").ParsedDesc{
+                .has_value = true,
+                .value = v,
+                .has_writable = true,
+                .writable = true,
+                .has_enumerable = true,
+                .enumerable = true,
+                .has_configurable = true,
+                .configurable = true,
             };
+            if (!try @import("property_desc.zig").defineOwnProperty(self, instance, fd.key, &d)) {
+                return self.throwError(.type_error, "Cannot define property {s}, object is not extensible", .{fd.key});
+            }
         }
     }
 }
@@ -1384,6 +1396,15 @@ fn installPrivateMethods(self: *Interpreter, cctx: *ClassCtx, instance: JSValue)
 pub fn evalClass(self: *Interpreter, env: *Environment, cnode: *zfunctions.ClassNode) anyerror!JSValue {
     const arena = self.gc_allocator;
 
+    // Named classes can self-reference inside heritage and method bodies
+    // (ECMA-262 ClassDefinitionEvaluation creates classScope and puts
+    // className in TDZ + immutable BEFORE evaluating ClassHeritage).
+    const closure_env = if (cnode.name != null) try self.gcChildEnv(env) else env;
+    if (cnode.name) |n| {
+        try closure_env.markTDZ(arena, n);
+        try closure_env.markConst(arena, n);
+    }
+
     var super_ctor: ?JSValue = null;
     // Owned (evalExpression's): ClassCtx retains its own copy below.
     defer if (super_ctor) |sc| sc.deinit();
@@ -1391,7 +1412,7 @@ pub fn evalClass(self: *Interpreter, env: *Environment, cnode: *zfunctions.Class
     defer if (super_proto) |sp| sp.deinit();
     const is_derived = cnode.superclass != null;
     if (cnode.superclass) |sc_expr| {
-        const sc = try self.evalExpression(env, sc_expr);
+        const sc = try self.evalExpression(closure_env, sc_expr);
         if (sc.isNull()) {
             super_proto = JSValue.NULL;
             if (self.protos.function.isObject()) {
@@ -1413,10 +1434,6 @@ pub fn evalClass(self: *Interpreter, env: *Environment, cnode: *zfunctions.Class
             super_proto = parent_proto;
         }
     }
-
-    // Named classes can self-reference inside method bodies (same
-    // wrapper-env trick as named function expressions).
-    const closure_env = if (cnode.name != null) try self.gcChildEnv(env) else env;
 
     var proto = try self.gcNewObject();
     // The parent's prototype/statics are held by this class's own
@@ -1480,6 +1497,8 @@ pub fn evalClass(self: *Interpreter, env: *Environment, cnode: *zfunctions.Class
     // [[Enumerable]]: false, same as every class method/accessor below.
     try proto.asObject().value.defineProperty("constructor", class_fn.retain(), .{ .writable = true, .enumerable = false, .configurable = true });
     class_fn.asFunction().value.prototype = proto;
+    const class_bag = try self.functionStatics(class_fn);
+    try class_bag.asObject().value.defineProperty("prototype", proto.retain(), .{ .writable = false, .enumerable = false, .configurable = false });
 
     // A derived class chains [[Prototype]] of the constructor to its superclass
     // (or Function.prototype for `extends null`), and chains its statics bag
@@ -1540,19 +1559,29 @@ pub fn evalClass(self: *Interpreter, env: *Environment, cnode: *zfunctions.Class
         }
 
         // Computed/private keys are temporary; property storage copies them.
+        var key_owned = false;
         const key: []const u8 = switch (el.key) {
-            .ident => |n| n,
-            .private => |n| try self.encodePrivateKey(cctx, n),
+            .ident => |n| blk: {
+                if (n.len > 0 and ((n[0] >= '0' and n[0] <= '9') or (n.len > 1 and n[0] == '.' and n[1] >= '0' and n[1] <= '9'))) {
+                    if (std.fmt.parseFloat(f64, n)) |num| {
+                        key_owned = true;
+                        break :blk try @import("znumber").FormattingMethods.toString(num, self.gc_allocator, null);
+                    } else |_| {}
+                }
+                break :blk n;
+            },
+            .private => |n| blk: {
+                key_owned = true;
+                break :blk try self.encodePrivateKey(cctx, n);
+            },
             .computed => |expr| blk: {
                 const kv = try self.evalExpression(closure_env, expr);
                 defer kv.deinit();
+                key_owned = true;
                 break :blk try self.encodeKey(kv);
             },
         };
-        defer switch (el.key) {
-            .ident => {},
-            .private, .computed => self.gc_allocator.free(key),
-        };
+        defer if (key_owned) self.gc_allocator.free(key);
 
         if (el.is_static and std.mem.eql(u8, key, "prototype")) {
             return self.throwError(.type_error, "Classes may not have a static property named 'prototype'", .{});
@@ -1566,12 +1595,27 @@ pub fn evalClass(self: *Interpreter, env: *Environment, cnode: *zfunctions.Class
                 field_env.private_ctx = cctx;
                 field_env.in_field_initializer = true;
                 const v = if (el.value) |vexpr| try self.evalExpression(field_env, vexpr) else JSValue.UNDEFINED;
-                const bag = blk: {
-                    errdefer v.deinit();
-                    if (el.value) |vexpr| try self.maybeNameAnonymousValue(vexpr, v, fieldDisplayName(key));
-                    break :blk try self.functionStatics(class_fn);
-                };
-                try bag.objectDefine(key, v, field_attrs);
+                defer v.deinit();
+                if (el.value) |vexpr| try self.maybeNameAnonymousValue(vexpr, v, fieldDisplayName(key));
+                const is_private = el.key == .private;
+                if (is_private) {
+                    const bag = try self.functionStatics(class_fn);
+                    try bag.objectDefine(key, v.retain(), field_attrs);
+                } else {
+                    var d = @import("property_desc.zig").ParsedDesc{
+                        .has_value = true,
+                        .value = v,
+                        .has_writable = true,
+                        .writable = true,
+                        .has_enumerable = true,
+                        .enumerable = true,
+                        .has_configurable = true,
+                        .configurable = true,
+                    };
+                    if (!try @import("property_desc.zig").defineOwnProperty(self, class_fn, key, &d)) {
+                        return self.throwError(.type_error, "Cannot define property {s}, object is not extensible", .{key});
+                    }
+                }
             } else {
                 try instance_fields.append(arena, .{ .key = try self.arena_state.allocator().dupe(u8, key), .value = el.value });
             }

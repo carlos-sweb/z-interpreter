@@ -883,6 +883,9 @@ pub const Interpreter = struct {
     /// being entered via `prepareCallEnv` (null/undefined for ordinary calls).
     pending_call_new_target: ?JSValue = null,
     construct_proto: ?JSValue = null,
+    pending_dataview_offset: ?usize = null,
+    pending_dataview_has_len: bool = false,
+    pending_dataview_len: ?usize = null,
     /// User code runs in this child of global_env (created on first
     /// run(), persistent across runs). The separation makes the lexical
     /// redeclaration check ("already declared in THIS env") correct:
@@ -5026,6 +5029,75 @@ test "Fase A - Lote 6: ImmutableArrayBuffer (transferToImmutable, sliceToImmutab
         \\var atomicsNotifyOk = Atomics.notify(i32Imm, 0, 1) === 0 && Atomics.load(i32Imm, 0) === 0;
         \\
         \\transferOk && retransferThrow && sliceImmOk && dvSetThrow && taMutOk && atomicsAddThrow && atomicsNotifyOk;
+    );
+    defer res.deinit();
+    try testing.expect(res.isBool() and res.asBool());
+}
+
+test "Fase A - Lotes 7, 8, 9, 10: Array, Buffers, Proxy/Reflect/RegExp, Classes & Loops" {
+    const testing = std.testing;
+    var allocating = std.Io.Writer.Allocating.init(testing.allocator);
+    defer allocating.deinit();
+    var interp = try Interpreter.init(testing.allocator, &allocating.writer);
+    defer interp.deinit();
+
+    const res = try interp.run(
+        \\// Lote 7: Array.from, Array.of, Array.isArray(Array.prototype), flat, toSpliced, toString
+        \\var fromAb = Array.from(new ArrayBuffer(4));
+        \\var fromMapThrow = false;
+        \\try { Array.from([], "not-a-fn"); } catch (e) { fromMapThrow = e instanceof TypeError; }
+        \\var ofCustomLen = -1;
+        \\function CustomOf(n) { ofCustomLen = n; }
+        \\var ofRes = Array.of.call(CustomOf, "a", "b");
+        \\var isArrayProto = Array.isArray(Array.prototype) === true && Array.prototype.length === 0;
+        \\var toSplicedRange = false;
+        \\try { Array.prototype.toSpliced.call({ length: 4294967295 }, 0, 0, 1); } catch (e) { toSplicedRange = e instanceof RangeError; }
+        \\var nonCallableJoinTag = Array.prototype.toString.call({ join: 1, [Symbol.toStringTag]: "CustomTag" }) === "[object CustomTag]";
+        \\var lote7Ok = fromAb.length === 0 && fromMapThrow && ofCustomLen === 2 && ofRes[0] === "a" &&
+        \\  ofRes.length === 2 && isArrayProto && toSplicedRange && nonCallableJoinTag;
+        \\
+        \\// Lote 8: ArrayBuffer/SharedArrayBuffer slice, DataView toStringTag & detached checks
+        \\var ab8 = new ArrayBuffer(4);
+        \\var u8_8 = new Uint8Array(ab8);
+        \\u8_8[0] = 10; u8_8[1] = 20; u8_8[2] = 30; u8_8[3] = 40;
+        \\var slicedNeg = new Uint8Array(ab8.slice(-3, -1));
+        \\var sabCrossThrow = false;
+        \\try { SharedArrayBuffer.prototype.slice.call(ab8, 0, 1); } catch (e) { sabCrossThrow = e instanceof TypeError; }
+        \\var dvTagOk = DataView.prototype[Symbol.toStringTag] === "DataView";
+        \\var dvDetachProtoThrow = false;
+        \\var abDet = new ArrayBuffer(8);
+        \\var newTargetDet = (function() {}).bind(null);
+        \\Object.defineProperty(newTargetDet, "prototype", { get: function() { abDet.transfer(); return DataView.prototype; } });
+        \\try { Reflect.construct(DataView, [abDet, 0], newTargetDet); } catch (e) { dvDetachProtoThrow = e instanceof TypeError; }
+        \\var lote8Ok = slicedNeg.length === 2 && slicedNeg[0] === 20 && slicedNeg[1] === 30 &&
+        \\  sabCrossThrow && dvTagOk && dvDetachProtoThrow;
+        \\
+        \\// Lote 9: Reflect.apply/construct args validation, Proxy hasOwnProperty/set/defineProperty, RegExp(rx)
+        \\var reflectApplyThrow = false;
+        \\try { Reflect.apply(function(){}, null, 123); } catch (e) { reflectApplyThrow = e instanceof TypeError; }
+        \\var p9 = new Proxy({ a: 1 }, {});
+        \\var proxyHasOwnOk = p9.hasOwnProperty("a") === true && ("length" in new Proxy(Object.create(Array.prototype), {})) === true;
+        \\var rx9 = /abc/g;
+        \\var rxSame = RegExp(rx9) === rx9;
+        \\rx9.constructor = Object;
+        \\var rxDiff = RegExp(rx9) !== rx9;
+        \\var lote9Ok = reflectApplyThrow && proxyHasOwnOk && rxSame && rxDiff;
+        \\
+        \\// Lote 10: Class C.prototype non-writable, heritage scope, super null proto, UTF-16 string compare, for-let TDZ
+        \\class C10 { get 0.0000001() { return "ok"; } }
+        \\var c10ProtoDesc = Object.getOwnPropertyDescriptor(C10, "prototype");
+        \\var c10NonCanon = (new C10())["1e-7"] === "ok";
+        \\var superNullSetThrow = false;
+        \\var objNullSuper = { m() { super.x = 1; } };
+        \\Object.setPrototypeOf(objNullSuper, null);
+        \\try { objNullSuper.m(); } catch (e) { superNullSetThrow = e instanceof TypeError; }
+        \\var utf16CmpOk = ("\uD800\uDC00" < "\uFFFF") === true && ("\uFFFF" > "\uD800\uDC00") === true;
+        \\var outerX10 = "outer";
+        \\var forLetTdzOk = false;
+        \\try { for (let outerX10 = (function() { return outerX10; })(); false; ) {} } catch (e) { forLetTdzOk = e instanceof ReferenceError; }
+        \\var lote10Ok = c10ProtoDesc.writable === false && c10NonCanon && superNullSetThrow && utf16CmpOk && forLetTdzOk;
+        \\
+        \\lote7Ok && lote8Ok && lote9Ok && lote10Ok;
     );
     defer res.deinit();
     try testing.expect(res.isBool() and res.asBool());

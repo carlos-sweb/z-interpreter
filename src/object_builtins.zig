@@ -255,6 +255,13 @@ pub fn objHasOwnProperty(ctx: *anyopaque, allocator: Allocator, this_value: JSVa
             .invalid_index => JSValue.fromBool(false),
             .not_numeric => JSValue.fromBool(if (self.extraProps(this_value)) |bag| bag.asObject().value.hasOwnProperty(key) else false),
         },
+        .proxy => blk: {
+            const key_val = try property_desc.keyToValue(self, key);
+            defer key_val.deinit();
+            const desc = try objectGetOwnPropertyDescriptor(ctx, allocator, JSValue.UNDEFINED, &.{ this_value, key_val });
+            defer desc.deinit();
+            break :blk JSValue.fromBool(!desc.isUndefined());
+        },
         else => JSValue.fromBool(if (self.extraProps(this_value)) |bag| bag.asObject().value.hasOwnProperty(key) else false),
     };
 }
@@ -288,6 +295,16 @@ fn objPropertyIsEnumerable(ctx: *anyopaque, allocator: Allocator, this_value: JS
             .invalid_index => return JSValue.fromBool(false),
             .not_numeric => return JSValue.fromBool(if (self.extraProps(this_value)) |bag| bag.asObject().value.propertyIsEnumerable(key) else false),
         },
+        .proxy => {
+            const key_val = try property_desc.keyToValue(self, key);
+            defer key_val.deinit();
+            const desc = try objectGetOwnPropertyDescriptor(ctx, allocator, JSValue.UNDEFINED, &.{ this_value, key_val });
+            defer desc.deinit();
+            if (desc.isUndefined()) return JSValue.fromBool(false);
+            const e = try self.getProperty(desc, "enumerable");
+            defer e.deinit();
+            return JSValue.fromBool(coercion.isTruthy(e));
+        },
         else => return JSValue.fromBool(if (self.extraProps(this_value)) |bag| bag.asObject().value.propertyIsEnumerable(key) else false),
     }
 }
@@ -318,6 +335,7 @@ fn isArrayForToString(self: *Interpreter, v: JSValue) anyerror!bool {
         }
         cur = box.value.target;
     }
+    if (cur.isObject() and zvalue.equality.strictEquals(cur, self.protos.array)) return true;
     if (!cur.isArray()) return false;
     return !self.arguments_arrays.contains(@intFromPtr(cur.asArray()));
 }
@@ -707,12 +725,12 @@ pub fn objectGetOwnPropertyDescriptor(ctx: *anyopaque, allocator: Allocator, thi
                 defer trap_fn.deinit();
                 const key_val = try property_desc.keyToValue(self, key);
                 defer key_val.deinit();
-                const trap_result = try trap_fn.asFunction().value.call(trap_fn.asFunction().value.ctx, allocator, box.value.handler, &.{ box.value.target, key_val });
+                const trap_result = try self.callValue(trap_fn, box.value.handler, &.{ box.value.target, key_val }, "getOwnPropertyDescriptor");
                 errdefer trap_result.deinit();
-                if (!trap_result.isUndefined() and !trap_result.isObject()) {
+                if (!trap_result.isUndefined() and !builtin_helpers.isObjectLike(trap_result)) {
                     return self.throwError(.type_error, "'getOwnPropertyDescriptor' on proxy: trap returned neither object nor undefined", .{});
                 }
-                const target_desc = try objectGetOwnPropertyDescriptor(ctx, allocator, this_value, &.{ box.value.target, arg(args, 1) });
+                const target_desc = try objectGetOwnPropertyDescriptor(ctx, allocator, this_value, &.{ box.value.target, key_val });
                 defer target_desc.deinit();
                 if (trap_result.isUndefined()) {
                     if (target_desc.isObject()) {
@@ -779,7 +797,9 @@ pub fn objectGetOwnPropertyDescriptor(ctx: *anyopaque, allocator: Allocator, thi
                 trap_result.deinit();
                 return property_desc.fromParsedDesc(self, &result_desc);
             }
-            return objectGetOwnPropertyDescriptor(ctx, allocator, this_value, &.{ box.value.target, arg(args, 1) });
+            const key_val = try property_desc.keyToValue(self, key);
+            defer key_val.deinit();
+            return objectGetOwnPropertyDescriptor(ctx, allocator, this_value, &.{ box.value.target, key_val });
         },
         .string => |box| {
             const raw = box.value.data;
@@ -819,6 +839,9 @@ pub fn objectGetOwnPropertyDescriptor(ctx: *anyopaque, allocator: Allocator, thi
 pub fn proxyOwnPropertyKeys(self: *Interpreter, allocator: Allocator, proxy_val: JSValue) anyerror!JSValue {
     const box = proxy_val.asProxy();
     const trap_fn = (try self.proxyTrap(box, "ownKeys")) orelse {
+        if (box.value.target.isProxy()) {
+            return proxyOwnPropertyKeys(self, allocator, box.value.target);
+        }
         const names = try objectGetOwnPropertyNames(self, allocator, JSValue.UNDEFINED, &.{box.value.target});
         const syms = try objectGetOwnPropertySymbols(self, allocator, JSValue.UNDEFINED, &.{box.value.target});
         defer syms.deinit();

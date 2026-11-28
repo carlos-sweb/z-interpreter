@@ -121,7 +121,7 @@ fn getMethod(self: *Interpreter, v: JSValue, comptime name: []const u8) anyerror
 
 /// IsRegExp(v): an object whose @@match is truthy, or (if @@match is
 /// undefined) a real RegExp.
-fn isRegExp(self: *Interpreter, v: JSValue) anyerror!bool {
+pub fn isRegExp(self: *Interpreter, v: JSValue) anyerror!bool {
     if (!isObjectLike(v)) return false;
     const key = try rb.wellKnownKey(self, "match");
     defer self.gc_allocator.free(key);

@@ -289,10 +289,10 @@ pub fn evalExpression(self: *Interpreter, env: *Environment, node: *zparser.Node
             if (m.object.data == .super_expr) {
                 const sproto = try resolveSuperBase(self, env);
                 defer sproto.deinit();
-                const pk = try self.memberKeyString(env, m);
-                defer pk.free(self.gc_allocator);
                 const this_v = env.resolveThis();
                 defer this_v.deinit();
+                const pk = try self.memberKeyString(env, m);
+                defer pk.free(self.gc_allocator);
                 if (sproto.isNull() or sproto.isUndefined()) {
                     return self.throwError(.type_error, "Cannot read properties of null (reading '{s}')", .{pk.key});
                 }
@@ -484,14 +484,25 @@ pub fn evalIn(self: *Interpreter, l: JSValue, r: JSValue) anyerror!JSValue {
     defer arena.free(key);
     return switch (r.unpack()) {
         .object => |box| blk: {
-            if (box.value.has(key)) break :blk JSValue.fromBool(true);
-            var last_obj: *const @TypeOf(box.value) = &box.value;
-            while (last_obj.getPrototype()) |p| last_obj = p;
-            const Box = @TypeOf(r.asObject().*);
-            const last_box: *const Box = @fieldParentPtr("value", last_obj);
-            if (self.proto_refs.get(@intFromPtr(last_box))) |ext_proto| {
-                if (!ext_proto.isObject() and !ext_proto.isNull()) {
-                    break :blk try self.evalIn(l, ext_proto);
+            if (self.global_object) |go| {
+                if (r.asObject() == go.asObject()) {
+                    if (self.global_var_names.contains(key) or self.eval_var_names.contains(key) or self.global_env.declaresLocally(key)) {
+                        break :blk JSValue.fromBool(true);
+                    }
+                }
+            }
+            var current: ?*const @TypeOf(box.value) = &box.value;
+            while (current) |o| : (current = o.getPrototype()) {
+                if (o.hasOwnProperty(key)) break :blk JSValue.fromBool(true);
+                const Box = @TypeOf(r.asObject().*);
+                const cur_box: *const Box = @fieldParentPtr("value", o);
+                if (zvalue.equality.strictEquals(JSValue.fromObject(@constCast(cur_box)), self.protos.array) and std.mem.eql(u8, key, "length")) {
+                    break :blk JSValue.fromBool(true);
+                }
+                if (self.proto_refs.get(@intFromPtr(cur_box))) |ext_proto| {
+                    if (!ext_proto.isObject() and !ext_proto.isNull()) {
+                        break :blk try self.evalIn(l, ext_proto);
+                    }
                 }
             }
             break :blk JSValue.fromBool(false);
@@ -973,6 +984,9 @@ fn rejectSymbolOperands(self: *Interpreter, a: JSValue, b: JSValue) anyerror!voi
 }
 
 fn assignSuperProperty(self: *Interpreter, sproto: JSValue, receiver: JSValue, key: []const u8, value: JSValue) anyerror!void {
+    if (sproto.isNull() or sproto.isUndefined()) {
+        return self.throwError(.type_error, "Cannot set properties of null (setting '{s}')", .{key});
+    }
     const obj_proto: ?JSValue = if (sproto.isObject()) sproto else if (sproto.isFunction()) try self.functionStatics(sproto) else null;
     if (obj_proto) |op| {
         var cur: ?*const @TypeOf(op.asObject().value) = &op.asObject().value;
@@ -1022,26 +1036,7 @@ pub fn assignTo(self: *Interpreter, env: *Environment, target: *zparser.Node, va
                 defer pk.free(self.gc_allocator);
                 const receiver = env.resolveThis();
                 defer receiver.deinit();
-                if (sproto.isObject()) {
-                    var cur: ?*const @TypeOf(sproto.asObject().value) = &sproto.asObject().value;
-                    while (cur) |o| : (cur = o.getPrototype()) {
-                        if (o.getOwnRecord(pk.key)) |rec| {
-                            if (rec.isAccessor()) {
-                                const setter = rec.setter orelse
-                                    return self.throwError(.type_error, "Cannot set property {s} of #<Object> which has only a getter", .{pk.key});
-                                _ = try self.callValue(setter, receiver, &.{value}, pk.key);
-                                return;
-                            }
-                            if (!rec.descriptor.writable) {
-                                return self.throwError(.type_error, "Cannot assign to read only property '{s}'", .{pk.key});
-                            }
-                            break;
-                        }
-                    }
-                } else if (sproto.isNull() or sproto.isUndefined()) {
-                    // Super base is null: ordinary Set falls through to receiver (which throws if receiver is not object).
-                }
-                return self.setPropertyOnValue(receiver, pk.key, value);
+                return assignSuperProperty(self, sproto, receiver, pk.key, value);
             }
             const obj = try self.evalExpression(env, m.object);
             // Owned (evalExpression's); the setters only borrow it.
@@ -1614,6 +1609,7 @@ pub fn constructValueWithNewTarget(self: *Interpreter, target: JSValue, args: []
     }
 
     // Pre-prototype validation for builtins that validate arguments before OrdinaryCreateFromConstructor:
+    var dv_pre: ?arraybuffer_builtins.DataViewPrevalidated = null;
     if (promise_builtins.isPromiseConstructor(target)) {
         const executor = if (args.len > 0) args[0] else JSValue.UNDEFINED;
         if (!executor.isFunction()) {
@@ -1626,6 +1622,8 @@ pub fn constructValueWithNewTarget(self: *Interpreter, target: JSValue, args: []
                 return self.throwError(.type_error, "Cannot convert a {s} value to a number", .{@tagName(first.tag())});
             }
         }
+    } else if (arraybuffer_builtins.isDataViewConstructor(target)) {
+        dv_pre = try arraybuffer_builtins.prevalidateDataViewArgs(self, args);
     }
 
     // GetPrototypeFromConstructor observes newTarget.prototype exactly once.
@@ -1661,15 +1659,30 @@ pub fn constructValueWithNewTarget(self: *Interpreter, target: JSValue, args: []
     const prev_target = self.construct_target;
     const prev_new_target = self.construct_new_target;
     const prev_proto = self.construct_proto;
+    const prev_dv_offset = self.pending_dataview_offset;
+    const prev_dv_has_len = self.pending_dataview_has_len;
+    const prev_dv_len = self.pending_dataview_len;
     self.construct_target = target.asFunction().value.ctx;
     self.construct_new_target = new_target.retain();
     self.construct_proto = if (has_custom_proto) observed_proto.retain() else null;
+    if (dv_pre) |dvp| {
+        self.pending_dataview_offset = dvp.byte_offset;
+        self.pending_dataview_has_len = true;
+        self.pending_dataview_len = dvp.byte_length;
+    } else {
+        self.pending_dataview_offset = null;
+        self.pending_dataview_has_len = false;
+        self.pending_dataview_len = null;
+    }
     defer {
         self.construct_target = prev_target;
         self.construct_new_target.?.deinit();
         self.construct_new_target = prev_new_target;
         if (self.construct_proto) |cp| cp.deinit();
         self.construct_proto = prev_proto;
+        self.pending_dataview_offset = prev_dv_offset;
+        self.pending_dataview_has_len = prev_dv_has_len;
+        self.pending_dataview_len = prev_dv_len;
     }
 
     const result = try target.asFunction().value.call(target.asFunction().value.ctx, self.gc_allocator, instance, args);

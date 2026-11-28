@@ -4,7 +4,25 @@ const zvalue = @import("zvalue");
 const znumber = @import("znumber");
 const zparser = @import("zparser");
 const zbigint = @import("zbigint");
+const zstring = @import("zstring");
 const JSValue = zvalue.JSValue;
+
+fn compareStringsUtf16(a: []const u8, b: []const u8) std.math.Order {
+    const len_a = zstring.utf16.lengthUtf16(a);
+    const len_b = zstring.utf16.lengthUtf16(b);
+    if (len_a == a.len and len_b == b.len) {
+        return std.mem.order(u8, a, b);
+    }
+    const min_len = @min(len_a, len_b);
+    var i: usize = 0;
+    while (i < min_len) : (i += 1) {
+        const ca = zstring.utf16.codeUnitAt(a, i) catch 0;
+        const cb = zstring.utf16.codeUnitAt(b, i) catch 0;
+        if (ca < cb) return .lt;
+        if (ca > cb) return .gt;
+    }
+    return std.math.order(len_a, len_b);
+}
 
 /// ECMA-262 ToBoolean. Arrays/objects/functions are truthy even when
 /// empty -- the real JS quirk, not a bug.
@@ -288,25 +306,25 @@ pub fn binaryOp(allocator: Allocator, op: zparser.BinaryOp, left: JSValue, right
         .lt => if (left.isBigInt() and right.isBigInt())
             JSValue.fromBool(left.asBigInt().value.cmp(right.asBigInt().value) == .lt)
         else if (left.isString() and right.isString())
-            JSValue.fromBool(std.mem.order(u8, left.asString().value.data, right.asString().value.data) == .lt)
+            JSValue.fromBool(compareStringsUtf16(left.asString().value.data, right.asString().value.data) == .lt)
         else
             JSValue.fromBool((try toNumber(left)) < (try toNumber(right))),
         .gt => if (left.isBigInt() and right.isBigInt())
             JSValue.fromBool(left.asBigInt().value.cmp(right.asBigInt().value) == .gt)
         else if (left.isString() and right.isString())
-            JSValue.fromBool(std.mem.order(u8, left.asString().value.data, right.asString().value.data) == .gt)
+            JSValue.fromBool(compareStringsUtf16(left.asString().value.data, right.asString().value.data) == .gt)
         else
             JSValue.fromBool((try toNumber(left)) > (try toNumber(right))),
         .le => if (left.isBigInt() and right.isBigInt())
             JSValue.fromBool(left.asBigInt().value.cmp(right.asBigInt().value) != .gt)
         else if (left.isString() and right.isString())
-            JSValue.fromBool(std.mem.order(u8, left.asString().value.data, right.asString().value.data) != .gt)
+            JSValue.fromBool(compareStringsUtf16(left.asString().value.data, right.asString().value.data) != .gt)
         else
             JSValue.fromBool((try toNumber(left)) <= (try toNumber(right))),
         .ge => if (left.isBigInt() and right.isBigInt())
             JSValue.fromBool(left.asBigInt().value.cmp(right.asBigInt().value) != .lt)
         else if (left.isString() and right.isString())
-            JSValue.fromBool(std.mem.order(u8, left.asString().value.data, right.asString().value.data) != .lt)
+            JSValue.fromBool(compareStringsUtf16(left.asString().value.data, right.asString().value.data) != .lt)
         else
             JSValue.fromBool((try toNumber(left)) >= (try toNumber(right))),
         .eqeqeq => JSValue.fromBool(zvalue.equality.strictEquals(left, right)),

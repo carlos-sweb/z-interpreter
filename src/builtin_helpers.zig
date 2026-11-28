@@ -374,6 +374,8 @@ pub fn typedElemSet(self: *Interpreter, kind: zvalue.TypedKind, buffer: *zbuffer
     // the 8 branches.
     if (value.isSymbol()) return self.throwError(.type_error, "Cannot convert a Symbol value to a {s}", .{if (kind.isBigInt()) "BigInt" else "number"});
     const num_val: JSValue = if (kind.isBigInt()) JSValue.UNDEFINED else JSValue.fromNumber(try toNumberStrict(self, value));
+    const big_val: JSValue = if (kind.isBigInt()) try toBigIntValue(self, self.gc_allocator, value) else JSValue.UNDEFINED;
+    defer big_val.deinit();
     if (buffer.isDetached()) return;
     switch (kind) {
         .i8 => {
@@ -413,15 +415,11 @@ pub fn typedElemSet(self: *Interpreter, kind: zvalue.TypedKind, buffer: *zbuffer
             typedView(f64, buffer, byte_offset, len).set(index, v) catch |e| return oobIsNoop(e);
         },
         .i64 => {
-            const x = try toBigIntValue(self, self.gc_allocator, value);
-            defer x.deinit();
-            const v = try toI64Wrapped(self, x.asBigInt().value);
+            const v = try toI64Wrapped(self, big_val.asBigInt().value);
             typedView(i64, buffer, byte_offset, len).set(index, v) catch |e| return oobIsNoop(e);
         },
         .u64 => {
-            const x = try toBigIntValue(self, self.gc_allocator, value);
-            defer x.deinit();
-            const v = try toU64Wrapped(self, x.asBigInt().value);
+            const v = try toU64Wrapped(self, big_val.asBigInt().value);
             typedView(u64, buffer, byte_offset, len).set(index, v) catch |e| return oobIsNoop(e);
         },
     }

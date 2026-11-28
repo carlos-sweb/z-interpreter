@@ -32,8 +32,6 @@ const callCallback = builtin_helpers.callCallback;
 const callCallbackWithThis = builtin_helpers.callCallbackWithThis;
 const toIntSat = builtin_helpers.toIntSat;
 const toLength = builtin_helpers.toLength;
-const hasIteratorMethod = builtin_helpers.hasIteratorMethod;
-const arrayLikeToList = builtin_helpers.arrayLikeToList;
 const makeArrayIterator = builtin_helpers.makeArrayIterator;
 
 /// See interpreter_expr.zig's twin of this helper: merges a WTF-8
@@ -171,7 +169,9 @@ fn setArrayLikeLength(self: *Interpreter, obj: JSValue, len: usize) anyerror!voi
 /// `.array` keeps the existing fast path; anything else does
 /// Get(obj, "length") + ToLength.
 fn arrayLikeLength(ctx: *anyopaque, this_value: JSValue) anyerror!usize {
-    if (this_value.tag() == .array) return this_value.asArray().value.length();
+    if (this_value.tag() == .array and !interp(ctx).arguments_arrays.contains(@intFromPtr(this_value.asArray()))) {
+        return this_value.asArray().value.length();
+    }
     const self = interp(ctx);
     const len_v = try self.getProperty(this_value, "length");
     defer len_v.deinit();
@@ -200,7 +200,8 @@ fn isArrayValue(self: *Interpreter, v: JSValue) anyerror!bool {
         }
         cur = cur.asProxy().value.target;
     }
-    return cur.isArray();
+    if (cur.isObject() and zvalue.equality.strictEquals(cur, self.protos.array)) return true;
+    return cur.isArray() and !self.arguments_arrays.contains(@intFromPtr(cur.asArray()));
 }
 
 fn createDataPropertyOrThrow(self: *Interpreter, obj: JSValue, idx: usize, val: JSValue) anyerror!void {
@@ -304,15 +305,25 @@ fn isConcatSpreadable(self: *Interpreter, allocator: Allocator, val: JSValue) an
     return isArrayValue(self, cur);
 }
 
+fn protoChainHasIndexProps(self: *Interpreter) bool {
+    var cur: ?*const @TypeOf(self.protos.array.asObject().value) = &self.protos.array.asObject().value;
+    while (cur) |o| : (cur = o.getPrototype()) {
+        for (o.properties.keys()) |k| {
+            if (k.len > 0 and k[0] >= '0' and k[0] <= '9') return true;
+        }
+    }
+    return false;
+}
+
 fn arrayPush(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
     _ = allocator;
-    if (this_value.tag() == .array and this_value.asArray().value.isLengthWritable() and interp(ctx).array_props.get(@intFromPtr(this_value.asArray())) == null and !this_value.asArray().value.isHoley() and !this_value.asArray().value.isSparse() and !this_value.asArray().value.hasElementDescriptors()) {
+    const self = interp(ctx);
+    if (this_value.tag() == .array and this_value.asArray().value.isLengthWritable() and self.array_props.get(@intFromPtr(this_value.asArray())) == null and !this_value.asArray().value.isHoley() and !this_value.asArray().value.isSparse() and !this_value.asArray().value.hasElementDescriptors() and self.proto_refs.get(@intFromPtr(this_value.asArray())) == null and !protoChainHasIndexProps(self)) {
         for (args) |a| _ = try this_value.asArray().value.push(a.retain());
         return JSValue.fromNumber(@floatFromInt(this_value.asArray().value.length()));
     }
     const obj = try toArrayLikeObject(ctx, this_value, "push");
     defer obj.deinit();
-    const self = interp(ctx);
     var len = try arrayLikeLength(ctx, obj);
     if (args.len > MAX_ARRAY_LIKE_LEN or len > MAX_ARRAY_LIKE_LEN - args.len) {
         return self.throwError(.type_error, "Invalid array length", .{});
@@ -376,7 +387,8 @@ fn arrayShift(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: 
 }
 
 fn arrayUnshift(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
-    if (this_value.tag() == .array and this_value.asArray().value.isLengthWritable() and interp(ctx).array_props.get(@intFromPtr(this_value.asArray())) == null and !this_value.asArray().value.isHoley() and !this_value.asArray().value.isSparse() and !this_value.asArray().value.hasElementDescriptors()) {
+    const self = interp(ctx);
+    if (this_value.tag() == .array and this_value.asArray().value.isLengthWritable() and self.array_props.get(@intFromPtr(this_value.asArray())) == null and !this_value.asArray().value.isHoley() and !this_value.asArray().value.isSparse() and !this_value.asArray().value.hasElementDescriptors() and self.proto_refs.get(@intFromPtr(this_value.asArray())) == null and !protoChainHasIndexProps(self)) {
         // Insert in reverse so the args end up in order at the front.
         var i = args.len;
         while (i > 0) {
@@ -387,7 +399,6 @@ fn arrayUnshift(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args
     }
     const obj = try toArrayLikeObject(ctx, this_value, "unshift");
     defer obj.deinit();
-    const self = interp(ctx);
     const len = try arrayLikeLength(ctx, obj);
     const arg_count = args.len;
     if (arg_count > 0) {
@@ -487,11 +498,12 @@ fn arrayJoin(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: [
     const obj = try toArrayLikeObject(ctx, this_value, "join");
     defer obj.deinit();
     const self = interp(ctx);
+    const len = try arrayLikeLength(ctx, obj);
     const sep_arg = arg(args, 0);
     const owned_sep: ?[]const u8 = if (sep_arg.tag() == .undefined) null else try self.toDisplayStringJS(allocator, sep_arg);
     defer if (owned_sep) |s| allocator.free(s);
     const sep = owned_sep orelse ",";
-    if (obj.tag() == .array and !obj.asArray().value.isHoley() and !obj.asArray().value.isSparse()) {
+    if (obj.tag() == .array and !obj.asArray().value.isHoley() and !obj.asArray().value.isSparse() and !obj.asArray().value.hasElementDescriptors() and obj.asArray().value.items.items.len == len) {
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(allocator);
         for (obj.asArray().value.toSlice(), 0..) |item, i| {
@@ -502,7 +514,6 @@ fn arrayJoin(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: [
         }
         return self.gcNewString(buf.items);
     }
-    const len = try arrayLikeLength(ctx, obj);
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(allocator);
     var i: usize = 0;
@@ -862,9 +873,15 @@ fn arrayConstructor(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, 
     _ = this_value;
     const self = interp(ctx);
     var result = try self.gcNewArray();
+    errdefer result.deinit();
+    if (self.construct_proto) |proto| {
+        if (!zvalue.equality.strictEquals(proto, self.protos.array)) {
+            try self.setOwnedPrototype(result, proto);
+        }
+    }
     if (args.len == 1 and args[0].isNumber()) {
         const n = args[0].asNumber();
-        if (n < 0 or n != @trunc(n) or n > 4294967294.0) {
+        if (n < 0 or n != @trunc(n) or n > 4294967295.0) {
             return self.throwError(.range_error, "Invalid array length", .{});
         }
         const len: u32 = @intFromFloat(n);
@@ -877,92 +894,140 @@ fn arrayConstructor(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, 
 
 fn arrayOf(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
     _ = allocator;
-    _ = this_value;
-    var result = try interp(ctx).gcNewArray();
-    for (args) |a| _ = try result.asArray().value.push(a.retain());
+    const self = interp(ctx);
+    const len = args.len;
+    const c_val = this_value;
+    var result = if (self.isConstructor(c_val))
+        try self.constructValue(c_val, &.{JSValue.fromNumber(@floatFromInt(len))}, "Array.of")
+    else
+        try self.gcNewArray();
+    errdefer result.deinit();
+    for (args, 0..) |a, k| {
+        try createDataPropertyOrThrow(self, result, k, a);
+    }
+    try setArrayLikeLength(self, result, len);
     return result;
 }
 
-/// Array.from over arrays, strings (code points), and iterator-protocol
-/// objects (callable `next`), with the optional mapFn.
+/// ECMA-262 23.1.2.1 Array.from ( items [ , mapfn [ , thisArg ] ] ).
 fn arrayFrom(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
-    _ = this_value;
+    _ = allocator;
     const self = interp(ctx);
-    const src = arg(args, 0);
-    const map_fn = arg(args, 1);
-    var result = try interp(ctx).gcNewArray();
-    var index: f64 = 0;
-
-    const push_mapped = struct {
-        fn go(s: *Interpreter, alloc: Allocator, res: *JSValue, mf: JSValue, item: JSValue, i: f64) anyerror!void {
-            var v = item;
-            if (mf.isFunction()) {
-                v = try mf.asFunction().value.call(mf.asFunction().value.ctx, alloc, JSValue.UNDEFINED, &.{ item, JSValue.fromNumber(i) });
-            }
-            _ = s;
-            _ = try res.asArray().value.push(v.retain());
-        }
-    }.go;
-
-    switch (src.unpack()) {
-        .array => |box| for (box.value.toSlice()) |item| {
-            try push_mapped(self, allocator, &result, map_fn, item, index);
-            index += 1;
-        },
-        // Sets/Maps are iterable -- drain via the shared iterable path.
-        .set, .map => {
-            const items = try self.iterableItems(src);
-            defer self.gc_allocator.free(items);
-            for (items) |item| {
-                try push_mapped(self, allocator, &result, map_fn, item, index);
-                index += 1;
-            }
-        },
-        .string => |box| {
-            var it = std.unicode.Utf8Iterator{ .bytes = box.value.data, .i = 0 };
-            while (it.nextCodepointSlice()) |cp| {
-                try push_mapped(self, allocator, &result, map_fn, try interp(ctx).gcNewString(cp), index);
-                index += 1;
-            }
-        },
-        .object, .number, .boolean, .bigint, .symbol, .function, .proxy => {
-            // Real @@iterator-presence-first, array-like fallback --
-            // the array-like helper is shared with the TypedArray
-            // constructor's equivalent overload (also fixes the
-            // previous inline version's two spec inaccuracies: string
-            // `length` now coerces, and a bare `{next(){...}}` object
-            // with no `Symbol.iterator` is now correctly treated as
-            // array-like, matching real Node).
-            if (!(try hasIteratorMethod(self, src))) {
-                const items = try arrayLikeToList(self, allocator, src);
-                defer {
-                    for (items) |it| it.deinit();
-                    allocator.free(items);
-                }
-                for (items) |item| {
-                    try push_mapped(self, allocator, &result, map_fn, item, index);
-                    index += 1;
-                }
-            } else {
-                // Manual per-step drain (NOT `iterableItems`, which
-                // eagerly drains to completion before any caller code
-                // runs) -- `mapFn` must be applied INLINE per `next()`
-                // step so an infinite iterator combined with an
-                // early-throwing `mapFn` still terminates (a real,
-                // tested pattern: Array.from(infiniteIter, fnThatThrows)).
-                const iter = try self.resolveIterator(src);
-                const next_fn = try self.getProperty(iter, "next");
-                while (true) {
-                    const step = try next_fn.asFunction().value.call(next_fn.asFunction().value.ctx, allocator, iter, &.{});
-                    if (!step.isObject()) return self.throwError(.type_error, "Iterator result {s} is not an object", .{step.typeOf()});
-                    if (coercion.isTruthy(try self.getProperty(step, "done"))) break;
-                    try push_mapped(self, allocator, &result, map_fn, try self.getProperty(step, "value"), index);
-                    index += 1;
-                }
-            }
-        },
-        else => return self.throwError(.type_error, "{s} is not iterable", .{src.typeOf()}),
+    const c_val = this_value;
+    const items = arg(args, 0);
+    const mapfn = arg(args, 1);
+    const this_arg = arg(args, 2);
+    const mapping = !mapfn.isUndefined();
+    if (mapping and !property_desc.isCallableWithInterp(self, mapfn)) {
+        return self.throwError(.type_error, "Array.from: when provided, the second argument must be a function", .{});
     }
+    if (items.isUndefined() or items.isNull()) {
+        return self.throwError(.type_error, "Cannot convert undefined or null to object", .{});
+    }
+
+    const binding = @import("interpreter_binding.zig");
+    var using_iter: JSValue = JSValue.UNDEFINED;
+    if (self.symbol_iterator) |sym| {
+        const key = try self.encodeKey(sym);
+        defer self.gc_allocator.free(key);
+        using_iter = try self.getProperty(items, key);
+    }
+    defer using_iter.deinit();
+
+    if (!using_iter.isUndefined() and !using_iter.isNull()) {
+        if (!property_desc.isCallableWithInterp(self, using_iter)) {
+            return self.throwError(.type_error, "Symbol.iterator is not a function", .{});
+        }
+        var result = if (self.isConstructor(c_val))
+            try self.constructValue(c_val, &.{}, "Array.from")
+        else
+            try self.gcNewArray();
+        errdefer result.deinit();
+
+        const iter = try self.callValue(using_iter, items, &.{}, "[Symbol.iterator]");
+        defer iter.deinit();
+        if (!builtin_helpers.isObjectLike(iter)) {
+            return self.throwError(.type_error, "Result of the Symbol.iterator method is not an object", .{});
+        }
+        const next_fn = try self.getProperty(iter, "next");
+        defer next_fn.deinit();
+        if (!property_desc.isCallableWithInterp(self, next_fn)) {
+            return self.throwError(.type_error, "iterator.next is not a function", .{});
+        }
+
+        const is_plain_result = result.tag() == .array and result.asArray().value.isLengthWritable() and self.array_props.get(@intFromPtr(result.asArray())) == null and !result.asArray().value.hasElementDescriptors();
+        var k: usize = 0;
+        while (true) : (k += 1) {
+            if (k >= MAX_ARRAY_LIKE_LEN) {
+                _ = self.throwError(.type_error, "Array length exceeded maximum safe integer", .{}) catch {};
+                binding.closeIteratorOnThrow(self, iter);
+                return error.JsThrow;
+            }
+            const step = try self.callValue(next_fn, iter, &.{}, "next");
+            defer step.deinit();
+            if (!builtin_helpers.isObjectLike(step)) {
+                return self.throwError(.type_error, "Iterator result {s} is not an object", .{step.typeOf()});
+            }
+            const done_v = try self.getProperty(step, "done");
+            const done = coercion.isTruthy(done_v);
+            done_v.deinit();
+            if (done) {
+                try setArrayLikeLength(self, result, k);
+                return result;
+            }
+            const next_val = try self.getProperty(step, "value");
+            defer next_val.deinit();
+
+            const mapped = if (mapping)
+                self.callValue(mapfn, this_arg, &.{ next_val, JSValue.fromNumber(@floatFromInt(k)) }, "mapFn") catch |err| {
+                    binding.closeIteratorOnThrow(self, iter);
+                    return err;
+                }
+            else
+                next_val.retain();
+            defer mapped.deinit();
+
+            if (is_plain_result and k == result.asArray().value.length() and result.asArray().value.isLengthWritable() and self.array_props.get(@intFromPtr(result.asArray())) == null) {
+                _ = try result.asArray().value.push(mapped.retain());
+            } else {
+                createDataPropertyOrThrow(self, result, k, mapped) catch |err| {
+                    binding.closeIteratorOnThrow(self, iter);
+                    return err;
+                };
+            }
+        }
+    }
+
+    const array_like = try property_desc.toObject(self, items);
+    defer array_like.deinit();
+    const len = try arrayLikeLength(ctx, array_like);
+    var result = if (self.isConstructor(c_val))
+        try self.constructValue(c_val, &.{JSValue.fromNumber(@floatFromInt(len))}, "Array.from")
+    else blk: {
+        if (len > 4294967295) return self.throwError(.range_error, "Invalid array length", .{});
+        break :blk try self.gcNewArray();
+    };
+    errdefer result.deinit();
+
+    const is_plain_result = result.tag() == .array and result.asArray().value.isLengthWritable() and self.array_props.get(@intFromPtr(result.asArray())) == null and !result.asArray().value.hasElementDescriptors();
+    var buf: [32]u8 = undefined;
+    var k: usize = 0;
+    while (k < len) : (k += 1) {
+        const pk = std.fmt.bufPrint(&buf, "{d}", .{k}) catch unreachable;
+        const k_val = try self.getProperty(array_like, pk);
+        defer k_val.deinit();
+        const mapped = if (mapping)
+            try self.callValue(mapfn, this_arg, &.{ k_val, JSValue.fromNumber(@floatFromInt(k)) }, "mapFn")
+        else
+            k_val.retain();
+        defer mapped.deinit();
+        if (is_plain_result and k == result.asArray().value.length() and result.asArray().value.isLengthWritable() and self.array_props.get(@intFromPtr(result.asArray())) == null) {
+            _ = try result.asArray().value.push(mapped.retain());
+        } else {
+            try createDataPropertyOrThrow(self, result, k, mapped);
+        }
+    }
+    try setArrayLikeLength(self, result, len);
     return result;
 }
 
@@ -1213,18 +1278,32 @@ fn arrayCopyWithin(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, a
     return obj.retain();
 }
 
-fn flattenInto(result: *JSValue, allocator: Allocator, arr_val: JSValue, depth: i64) anyerror!void {
-    if (arr_val.tag() == .array) {
-        const arr = &arr_val.asArray().value;
-        var i: usize = 0;
-        while (i < arr.length()) : (i += 1) {
-            if (arr.isHole(i)) continue;
-            const item = arr.get(i);
-            if (depth > 0 and item.tag() == .array) {
-                try flattenInto(result, allocator, item, depth - 1);
-            } else {
-                _ = try result.asArray().value.push(item.retain());
+fn flattenInto(ctx: *anyopaque, allocator: Allocator, result: *JSValue, is_default: bool, target_idx: *usize, source: JSValue, source_len: usize, depth: i64) anyerror!void {
+    const self = interp(ctx);
+    var i: usize = 0;
+    while (i < source_len) : (i += 1) {
+        const item = (try arrayLikeElem(ctx, allocator, source, i)) orelse continue;
+        defer item.deinit();
+        var should_flatten = false;
+        if (depth > 0) {
+            should_flatten = try isArrayValue(self, item);
+        }
+        if (should_flatten) {
+            if (target_idx.* >= MAX_ARRAY_LIKE_LEN) {
+                return self.throwError(.type_error, "Invalid array length", .{});
             }
+            const element_len = try arrayLikeLength(ctx, item);
+            try flattenInto(ctx, allocator, result, is_default, target_idx, item, element_len, depth - 1);
+        } else {
+            if (target_idx.* >= MAX_ARRAY_LIKE_LEN) {
+                return self.throwError(.type_error, "Invalid array length", .{});
+            }
+            if (is_default) {
+                _ = try result.asArray().value.push(item.retain());
+            } else {
+                try createDataPropertyOrThrow(self, result.*, target_idx.*, item);
+            }
+            target_idx.* += 1;
         }
     }
 }
@@ -1233,38 +1312,13 @@ fn arrayFlat(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: [
     const obj = try toArrayLikeObject(ctx, this_value, "flat");
     defer obj.deinit();
     const self = interp(ctx);
+    const source_len = try arrayLikeLength(ctx, obj);
     const depth: i64 = if (arg(args, 0).tag() == .undefined) 1 else toIntSat(try self.toNumberJS(arg(args, 0)));
     const sp = try arraySpeciesCreate(self, allocator, obj, 0);
     var result = sp.arr;
     errdefer result.deinit();
-    if (sp.is_default and obj.tag() == .array) {
-        try flattenInto(&result, allocator, obj, depth);
-        return result;
-    }
-    var tmp = try self.gcNewArray();
-    defer tmp.deinit();
-    if (obj.tag() == .array) {
-        try flattenInto(&tmp, allocator, obj, depth);
-    } else {
-        const len = try arrayLikeLength(ctx, obj);
-        var i: usize = 0;
-        while (i < len) : (i += 1) {
-            const item = try arrayLikeElem(ctx, allocator, obj, i) orelse continue;
-            defer item.deinit();
-            if (depth > 0 and item.tag() == .array) {
-                try flattenInto(&tmp, allocator, item, depth - 1);
-            } else {
-                _ = try tmp.asArray().value.push(item.retain());
-            }
-        }
-    }
-    for (tmp.asArray().value.toSlice(), 0..) |it, idx| {
-        if (sp.is_default) {
-            _ = try result.asArray().value.push(it.retain());
-        } else {
-            try createDataPropertyOrThrow(self, result, idx, it);
-        }
-    }
+    var target_idx: usize = 0;
+    try flattenInto(ctx, allocator, &result, sp.is_default, &target_idx, obj, source_len, depth);
     return result;
 }
 
@@ -1338,7 +1392,8 @@ fn arrayToSpliced(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, ar
 
     const raw_inserts = if (args.len > 2) args[2..] else &[_]JSValue{};
     const new_len = len + raw_inserts.len - delete_count;
-    if (new_len > 4294967295) return interp(ctx).throwError(.type_error, "Invalid array length", .{});
+    if (new_len > MAX_ARRAY_LIKE_LEN) return interp(ctx).throwError(.type_error, "Invalid array length", .{});
+    if (new_len > 4294967295) return interp(ctx).throwError(.range_error, "Invalid array length", .{});
 
     var result = try interp(ctx).gcNewArray();
     var i: usize = 0;
@@ -1573,21 +1628,10 @@ fn arrayToStringMethod(ctx: *anyopaque, allocator: Allocator, this_value: JSValu
     const obj = try toArrayLikeObject(ctx, this_value, "toString");
     defer obj.deinit();
     const self = interp(ctx);
-    if (obj.tag() == .array) {
-        var buf: std.ArrayList(u8) = .empty;
-        defer buf.deinit(allocator);
-        for (obj.asArray().value.toSlice(), 0..) |item, i| {
-            if (i > 0) try appendWtf8Merged(&buf, allocator, ",");
-            const piece = try Interpreter.joinElementToStringJS(self, item, allocator);
-            defer allocator.free(piece);
-            try appendWtf8Merged(&buf, allocator, piece);
-        }
-        return self.gcNewString(buf.items);
-    }
     const join_fn = try self.getProperty(obj, "join");
     defer join_fn.deinit();
-    if (join_fn.tag() == .function) {
-        return try join_fn.asFunction().value.call(join_fn.asFunction().value.ctx, allocator, obj, &.{});
+    if (property_desc.isCallableWithInterp(self, join_fn)) {
+        return try self.callValue(join_fn, obj, &.{}, "join");
     }
     return object_builtins.objToString(ctx, allocator, obj, &.{});
 }

@@ -379,9 +379,13 @@ pub fn setArrayProperty(self: *Interpreter, obj: JSValue, key: []const u8, value
         const arr_proto = self.proto_refs.get(@intFromPtr(obj.asArray())) orelse
             if (self.arguments_arrays.contains(@intFromPtr(obj.asArray()))) self.protos.object else self.protos.array;
         if (arr_proto.isObject()) {
+            var last_obj: *const @TypeOf(arr_proto.asObject().value) = &arr_proto.asObject().value;
             var current: ?*const @TypeOf(arr_proto.asObject().value) = &arr_proto.asObject().value;
+            var found = false;
             while (current) |o| : (current = o.getPrototype()) {
+                last_obj = o;
                 const rec = o.getOwnRecord(key) orelse continue;
+                found = true;
                 if (rec.isAccessor()) {
                     const s = rec.setter orelse return self.throwError(.type_error, "Cannot set property {s} of array which has only a getter", .{key});
                     _ = try s.asFunction().value.call(s.asFunction().value.ctx, self.gc_allocator, obj, &.{value});
@@ -392,14 +396,68 @@ pub fn setArrayProperty(self: *Interpreter, obj: JSValue, key: []const u8, value
                 }
                 break;
             }
+            if (!found) {
+                const Box = @TypeOf(arr_proto.asObject().*);
+                const last_box: *const Box = @fieldParentPtr("value", last_obj);
+                if (self.proto_refs.get(@intFromPtr(last_box))) |ext_proto| {
+                    if (!ext_proto.isObject() and !ext_proto.isNull()) {
+                        if (!try self.setPropertyWithReceiver(ext_proto, key, value, obj)) {
+                            return self.throwError(.type_error, "Cannot set property '{s}' of array", .{property_desc.displayKey(key)});
+                        }
+                        return;
+                    }
+                }
+            }
+        } else if (!arr_proto.isNull()) {
+            if (!try self.setPropertyWithReceiver(arr_proto, key, value, obj)) {
+                return self.throwError(.type_error, "Cannot set property '{s}' of array", .{property_desc.displayKey(key)});
+            }
+            return;
         }
         return self.setObjectProperty(try self.arrayPropsObject(obj), key, value);
     };
-    if (idx >= arr.length() or arr.isHole(idx)) {
-        if (self.proto_refs.get(@intFromPtr(obj.asArray()))) |ext_proto| {
-            if (ext_proto.isTypedArray() and idx >= ext_proto.asTypedArray().value.len) {
-                return;
+    const has_own_elem = idx < arr.length() and !arr.isHole(idx);
+    if (!has_own_elem) {
+        const arr_proto = self.proto_refs.get(@intFromPtr(obj.asArray())) orelse
+            if (self.arguments_arrays.contains(@intFromPtr(obj.asArray()))) self.protos.object else self.protos.array;
+        if (arr_proto.isTypedArray() and idx >= arr_proto.asTypedArray().value.len) {
+            return;
+        }
+        if (arr_proto.isObject()) {
+            var last_obj: *const @TypeOf(arr_proto.asObject().value) = &arr_proto.asObject().value;
+            var current: ?*const @TypeOf(arr_proto.asObject().value) = &arr_proto.asObject().value;
+            var found = false;
+            while (current) |o| : (current = o.getPrototype()) {
+                last_obj = o;
+                const rec = o.getOwnRecord(key) orelse continue;
+                found = true;
+                if (rec.isAccessor()) {
+                    const s = rec.setter orelse return self.throwError(.type_error, "Cannot set property {s} of array which has only a getter", .{key});
+                    _ = try s.asFunction().value.call(s.asFunction().value.ctx, self.gc_allocator, obj, &.{value});
+                    return;
+                }
+                if (!rec.descriptor.writable) {
+                    return self.throwError(.type_error, "Cannot assign to read only property '{s}' of array", .{key});
+                }
+                break;
             }
+            if (!found) {
+                const Box = @TypeOf(arr_proto.asObject().*);
+                const last_box: *const Box = @fieldParentPtr("value", last_obj);
+                if (self.proto_refs.get(@intFromPtr(last_box))) |ext_proto| {
+                    if (!ext_proto.isObject() and !ext_proto.isNull()) {
+                        if (!try self.setPropertyWithReceiver(ext_proto, key, value, obj)) {
+                            return self.throwError(.type_error, "Cannot set property '{s}' of array", .{property_desc.displayKey(key)});
+                        }
+                        return;
+                    }
+                }
+            }
+        } else if (!arr_proto.isNull()) {
+            if (!try self.setPropertyWithReceiver(arr_proto, key, value, obj)) {
+                return self.throwError(.type_error, "Cannot set property '{s}' of array", .{property_desc.displayKey(key)});
+            }
+            return;
         }
     }
     if (idx >= arr.length() and !arr.isLengthWritable()) {
@@ -548,6 +606,11 @@ pub fn setObjectProperty(self: *Interpreter, obj: JSValue, key: []const u8, valu
                         }
                     },
                 }
+            } else if (!ext_proto.isObject() and !ext_proto.isNull()) {
+                if (!try self.setPropertyWithReceiver(ext_proto, key, value, obj)) {
+                    return self.throwError(.type_error, "Cannot set property '{s}' of object", .{property_desc.displayKey(key)});
+                }
+                return;
             }
         }
     }
@@ -568,6 +631,15 @@ pub fn setObjectProperty(self: *Interpreter, obj: JSValue, key: []const u8, valu
     // was there -- release the value it displaced (ZObject.set doesn't
     // know about JSValue/refcounting, so this is the interpreter's job).
     if (old) |o| o.deinit();
+    if (zvalue.equality.strictEquals(obj, self.protos.array)) {
+        if (zarray.CanonicalNumericIndexString(key)) |idx| {
+            const cur_len_v = obj.asObject().value.getOwn("length") orelse JSValue.fromNumber(0);
+            const cur_len: usize = if (cur_len_v.isNumber()) @intFromFloat(cur_len_v.asNumber()) else 0;
+            if (idx >= cur_len) {
+                try obj.asObject().value.set("length", JSValue.fromNumber(@floatFromInt(idx + 1)));
+            }
+        }
+    }
 }
 
 /// Deletes `obj`'s own `key`, releasing the displaced value/getter/
@@ -623,7 +695,19 @@ fn setOnReceiver(self: *Interpreter, receiver: JSValue, key: []const u8, value: 
                 },
             }
         },
-        else => {},
+        else => {
+            const key_val = try property_desc.keyToValue(self, key);
+            defer key_val.deinit();
+            const existing = try object_builtins.objectGetOwnPropertyDescriptor(self, self.gc_allocator, JSValue.UNDEFINED, &.{ receiver, key_val });
+            defer existing.deinit();
+            if (existing.isObject()) {
+                const ex_obj = &existing.asObject().value;
+                if (ex_obj.hasOwnProperty("get") or ex_obj.hasOwnProperty("set")) return false;
+                const w = if (ex_obj.get("writable")) |wv| coercion.isTruthy(wv) else false;
+                if (!w) return false;
+                has_existing = true;
+            }
+        },
     }
     if (has_existing) {
         const d: property_desc.ParsedDesc = .{
@@ -705,18 +789,31 @@ pub fn setPropertyWithReceiver(self: *Interpreter, obj: JSValue, key: []const u8
             var last_obj: *const @TypeOf(box.value) = &box.value;
             var current: ?*const @TypeOf(box.value) = &box.value;
             var found = false;
+            var hit_proxy_parent: ?JSValue = null;
             while (current) |o| : (current = o.getPrototype()) {
                 last_obj = o;
-                const rec = o.getOwnRecord(key) orelse continue;
-                found = true;
-                if (rec.isAccessor()) {
-                    const s = rec.setter orelse return false;
-                    const res = try s.asFunction().value.call(s.asFunction().value.ctx, self.gc_allocator, receiver, &.{value});
-                    res.deinit();
-                    return true;
+                if (o.getOwnRecord(key)) |rec| {
+                    found = true;
+                    if (rec.isAccessor()) {
+                        const s = rec.setter orelse return false;
+                        const res = try s.asFunction().value.call(s.asFunction().value.ctx, self.gc_allocator, receiver, &.{value});
+                        res.deinit();
+                        return true;
+                    }
+                    if (!rec.descriptor.writable) return false;
+                    break;
                 }
-                if (!rec.descriptor.writable) return false;
-                break;
+                const Box = @TypeOf(obj.asObject().*);
+                const cur_box: *const Box = @fieldParentPtr("value", o);
+                if (self.proto_refs.get(@intFromPtr(cur_box))) |ext_proto| {
+                    if (!ext_proto.isObject() and !ext_proto.isNull()) {
+                        hit_proxy_parent = ext_proto;
+                        break;
+                    }
+                }
+            }
+            if (hit_proxy_parent) |ext_proto| {
+                return self.setPropertyWithReceiver(ext_proto, key, value, receiver);
             }
             if (!found) {
                 const Box = @TypeOf(obj.asObject().*);
@@ -1423,6 +1520,8 @@ pub fn materializeProtos(self: *Interpreter) !void {
             const fn_meta_attrs = zvalue.PropertyDescriptor{ .writable = false, .enumerable = false, .configurable = true };
             try proto.asObject().value.defineProperty("length", JSValue.fromNumber(0), fn_meta_attrs);
             try proto.asObject().value.defineProperty("name", try self.gcNewString(""), fn_meta_attrs);
+        } else if (comptime std.mem.eql(u8, e[0], "array")) {
+            try proto.asObject().value.defineProperty("length", JSValue.fromNumber(0), .{ .writable = true, .enumerable = false, .configurable = false });
         }
         try self.installProto(proto, e[0], e[2], ctor);
         @field(self.protos, e[0]) = proto;
@@ -1512,6 +1611,7 @@ pub fn materializeProtos(self: *Interpreter) !void {
         // since both now go through the same dynamic-Get case.
         try self.protos.array_buffer.asObject().value.defineProperty(tag_key, try self.gcNewString("ArrayBuffer"), tag_attrs);
         try self.protos.shared_array_buffer.asObject().value.defineProperty(tag_key, try self.gcNewString("SharedArrayBuffer"), tag_attrs);
+        try self.protos.data_view.asObject().value.defineProperty(tag_key, try self.gcNewString("DataView"), tag_attrs);
     }
 
     // Real spec: Array.prototype/Map.prototype/Set.prototype's

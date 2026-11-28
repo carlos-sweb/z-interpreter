@@ -63,7 +63,7 @@ pub const array_buffer_methods = std.StaticStringMap(MethodSpec).initComptime(.{
 });
 
 pub const shared_array_buffer_methods = std.StaticStringMap(MethodSpec).initComptime(.{
-    .{ "slice", MethodSpec{ .call = arrayBufferSlice, .arity = 2 } },
+    .{ "slice", MethodSpec{ .call = sharedArrayBufferSlice, .arity = 2 } },
 });
 
 pub const dataview_methods = std.StaticStringMap(MethodSpec).initComptime(.{
@@ -152,19 +152,18 @@ fn sharedArrayBufferConstructor(ctx: *anyopaque, allocator: Allocator, this_valu
 /// same sharedness as the receiver (`is_shared` propagated onto the
 /// copy since `zbuffer.ArrayBuffer.slice`'s own copy always starts
 /// unshared).
-fn arrayBufferSlice(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
-    _ = allocator;
+fn arrayBufferSliceImpl(ctx: *anyopaque, this_value: JSValue, args: []const JSValue, expected_shared: bool) anyerror!JSValue {
     const self = interp(ctx);
-    if (this_value.tag() != .array_buffer) return self.throwError(.type_error, "ArrayBuffer.prototype.slice called on incompatible receiver", .{});
+    if (this_value.tag() != .array_buffer or this_value.asArrayBuffer().value.is_shared != expected_shared) {
+        return self.throwError(.type_error, "ArrayBuffer.prototype.slice called on incompatible receiver", .{});
+    }
     const src = &this_value.asArrayBuffer().value;
     if (src.isDetached()) return self.throwError(.type_error, "Cannot perform ArrayBuffer.prototype.slice on a detached ArrayBuffer", .{});
     const len = src.byteLength();
     const start_arg = arg(args, 0);
     const end_arg = arg(args, 1);
-    const start: usize = if (start_arg.tag() == .undefined) 0 else try toByteIndexArg(self, start_arg, "start");
-    const end: usize = if (end_arg.tag() == .undefined) len else try toByteIndexArg(self, end_arg, "end");
-    const first = @min(start, len);
-    const final = @min(end, len);
+    const first: usize = if (start_arg.tag() == .undefined) 0 else normIndex(try toNumberStrict(self, start_arg), len);
+    const final: usize = if (end_arg.tag() == .undefined) len else normIndex(try toNumberStrict(self, end_arg), len);
     const new_len = if (final > first) final - first else 0;
     if (try speciesConstructor(self, this_value)) |ctor| {
         defer ctor.deinit();
@@ -193,9 +192,22 @@ fn arrayBufferSlice(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, 
         }
         return new_buf;
     }
+    if (src.isDetached()) {
+        return self.throwError(.type_error, "ArrayBuffer was detached during slice", .{});
+    }
     var copy = src.slice(self.gc_allocator, first, final) catch |e| return self.bufferErr(e);
     copy.is_shared = src.is_shared;
     return self.gcNewArrayBufferFromValue(copy);
+}
+
+fn arrayBufferSlice(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
+    _ = allocator;
+    return arrayBufferSliceImpl(ctx, this_value, args, false);
+}
+
+fn sharedArrayBufferSlice(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
+    _ = allocator;
+    return arrayBufferSliceImpl(ctx, this_value, args, true);
 }
 
 fn arrayBufferSliceToImmutable(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
@@ -289,6 +301,40 @@ fn arrayBufferTransferToImmutable(ctx: *anyopaque, allocator: Allocator, this_va
     return arrayBufferCopyAndDetach(ctx, this_value, args, "transferToImmutable", true);
 }
 
+pub fn isDataViewConstructor(v: JSValue) bool {
+    return v.isFunction() and v.asFunction().value.call == dataViewConstructor;
+}
+
+pub const DataViewPrevalidated = struct {
+    byte_offset: usize,
+    byte_length: ?usize,
+};
+
+pub fn prevalidateDataViewArgs(self: *Interpreter, args: []const JSValue) anyerror!DataViewPrevalidated {
+    const buffer_arg = arg(args, 0);
+    if (buffer_arg.tag() != .array_buffer) {
+        return self.throwError(.type_error, "First argument to DataView constructor must be an ArrayBuffer", .{});
+    }
+    const offset_arg = arg(args, 1);
+    const byte_offset: usize = if (offset_arg.tag() == .undefined) 0 else try toByteIndexArg(self, offset_arg, "byteOffset");
+    const ab = &buffer_arg.asArrayBuffer().value;
+    if (ab.isDetached()) {
+        return self.throwError(.type_error, "Cannot construct DataView on a detached ArrayBuffer", .{});
+    }
+    if (byte_offset > ab.byteLength()) {
+        return self.throwError(.range_error, "Offset is outside the bounds of the buffer", .{});
+    }
+    const length_arg = arg(args, 2);
+    const byte_length: ?usize = if (length_arg.tag() == .undefined) null else blk: {
+        const l = try toByteIndexArg(self, length_arg, "byteLength");
+        if (byte_offset +| l > ab.byteLength()) {
+            return self.throwError(.range_error, "Offset is outside the bounds of the buffer", .{});
+        }
+        break :blk l;
+    };
+    return .{ .byte_offset = byte_offset, .byte_length = byte_length };
+}
+
 fn dataViewConstructor(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
     _ = allocator;
     _ = this_value;
@@ -298,10 +344,15 @@ fn dataViewConstructor(ctx: *anyopaque, allocator: Allocator, this_value: JSValu
     if (buffer_arg.tag() != .array_buffer) {
         return self.throwError(.type_error, "First argument to DataView constructor must be an ArrayBuffer", .{});
     }
-    const offset_arg = arg(args, 1);
-    const byte_offset: usize = if (offset_arg.tag() == .undefined) 0 else try toByteIndexArg(self, offset_arg, "byteOffset");
-    const length_arg = arg(args, 2);
-    const byte_length: ?usize = if (length_arg.tag() == .undefined) null else try toByteIndexArg(self, length_arg, "byteLength");
+    const ab = &buffer_arg.asArrayBuffer().value;
+    if (ab.isDetached()) {
+        return self.throwError(.type_error, "Cannot construct DataView on a detached ArrayBuffer", .{});
+    }
+    const byte_offset: usize = if (self.pending_dataview_offset) |o| o else if (arg(args, 1).tag() == .undefined) 0 else try toByteIndexArg(self, arg(args, 1), "byteOffset");
+    const byte_length: ?usize = if (self.pending_dataview_has_len) self.pending_dataview_len else if (arg(args, 2).tag() == .undefined) null else try toByteIndexArg(self, arg(args, 2), "byteLength");
+    if (ab.isDetached()) {
+        return self.throwError(.type_error, "Cannot construct DataView on a detached ArrayBuffer", .{});
+    }
     const dv = self.gcNewDataView(buffer_arg.retain(), byte_offset, byte_length) catch |e| return self.bufferErr(e);
     errdefer dv.deinit();
     if (self.construct_proto) |proto| {
@@ -621,8 +672,14 @@ fn typedArrayConstructor(ctx: *anyopaque, allocator: Allocator, this_value: JSVa
 
     if (first.tag() == .array_buffer) {
         const byte_offset: usize = if (arg(args, 1).tag() == .undefined) 0 else try toByteIndexArg(self, arg(args, 1), "byteOffset");
+        if (byte_offset % elem_size != 0) {
+            return self.bufferErr(error.Misaligned);
+        }
         const length_arg = arg(args, 2);
         const len: ?usize = if (length_arg.tag() == .undefined) null else try toByteIndexArg(self, length_arg, "length");
+        if (first.asArrayBuffer().value.isDetached()) {
+            return self.throwError(.type_error, "Cannot construct TypedArray on a detached ArrayBuffer", .{});
+        }
         return constructedTypedArray(self, first.retain(), byte_offset, len, kind);
     }
 
@@ -1350,6 +1407,7 @@ fn taSubarray(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: 
         }, "TypedArray");
         errdefer new_ta.deinit();
         if (new_ta.tag() != .typed_array) return self.throwError(.type_error, "Derived TypedArray constructor created a non-TypedArray object", .{});
+        if (isTypedArrayDetached(new_ta)) return self.throwError(.type_error, "Derived TypedArray constructor created a detached TypedArray", .{});
         return new_ta;
     }
     return self.gcNewTypedArray(box.owner.retain(), new_byte_offset, count, box.kind) catch |e| self.bufferErr(e);

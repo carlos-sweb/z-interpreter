@@ -77,8 +77,6 @@ test "spread of arguments into another call, and Array.from" {
     try helpers.expectNumber("function f() { return Array.from(arguments).length; } f(1, 2, 3, 4);", 4);
 }
 
-test "documented narrowing: arguments is a real array here (diverges from Node)" {
-    // Real JS: Array.isArray(arguments) === false. Ours is true -- the
-    // pragmatic array-snapshot representation. Asserted as OUR behavior.
-    try helpers.expectStdout("function f() { console.log(Array.isArray(arguments)); } f();", "true\n");
+test "documented narrowing: arguments is not an Array (Array.isArray(arguments) === false)" {
+    try helpers.expectStdout("function f() { console.log(Array.isArray(arguments)); } f();", "false\n");
 }

@@ -452,9 +452,27 @@ pub fn syncGlobalVirtual(self: *Interpreter, obj: JSValue, key: []const u8) anye
 pub fn defineOwnProperty(self: *Interpreter, obj: JSValue, key: []const u8, d: *const ParsedDesc) anyerror!bool {
     switch (obj.unpack()) {
         .object => {
+            if (zvalue.equality.strictEquals(obj, self.protos.array) and std.mem.eql(u8, key, "length")) {
+                if (d.has_configurable and d.configurable) return false;
+                if (d.has_enumerable and d.enumerable) return false;
+                if (d.isAccessor()) return false;
+            }
             try materializeGlobalVirtual(self, obj, key);
             const ok = try validateAndApply(self, obj, key, d);
-            if (ok) try syncGlobalVirtual(self, obj, key);
+            if (ok) {
+                try syncGlobalVirtual(self, obj, key);
+                if (zvalue.equality.strictEquals(obj, self.protos.array)) {
+                    if (zarray.CanonicalNumericIndexString(key)) |idx| {
+                        const cur_len_v = obj.asObject().value.getOwn("length") orelse JSValue.fromNumber(0);
+                        const cur_len: usize = if (cur_len_v.isNumber()) @intFromFloat(cur_len_v.asNumber()) else 0;
+                        if (idx >= cur_len) {
+                            if (obj.asObject().value.getOwnRecordMut("length")) |lrec| {
+                                lrec.value = JSValue.fromNumber(@floatFromInt(idx + 1));
+                            }
+                        }
+                    }
+                }
+            }
             return ok;
         },
         .function => {
@@ -504,11 +522,41 @@ pub fn defineOwnProperty(self: *Interpreter, obj: JSValue, key: []const u8, d: *
                         return self.throwError(.type_error, "'defineProperty' on proxy: trap returned truish for defining non-configurable property '{s}' which is non-existent in the proxy target", .{displayKey(key)});
                     }
                 } else if (target_desc.isObject()) {
-                    const target_cfg = if (target_desc.asObject().value.get("configurable")) |c| c.isBool() and c.asBool() else false;
-                    if (!target_cfg and d.has_configurable and d.configurable) {
-                        return self.throwError(.type_error, "'defineProperty' on proxy: trap returned truish for defining configurable property '{s}' which is non-configurable in the proxy target", .{displayKey(key)});
-                    }
-                    if (target_cfg and setting_config_false) {
+                    const td_obj = &target_desc.asObject().value;
+                    const target_cfg = if (td_obj.get("configurable")) |c| c.isBool() and c.asBool() else false;
+                    const target_en = if (td_obj.get("enumerable")) |e| e.isBool() and e.asBool() else false;
+                    const target_is_data = td_obj.hasOwnProperty("value") or td_obj.hasOwnProperty("writable");
+                    if (!target_cfg) {
+                        if (d.has_configurable and d.configurable) {
+                            return self.throwError(.type_error, "'defineProperty' on proxy: trap returned truish for defining configurable property '{s}' which is non-configurable in the proxy target", .{displayKey(key)});
+                        }
+                        if (d.has_enumerable and d.enumerable != target_en) {
+                            return self.throwError(.type_error, "'defineProperty' on proxy: trap returned truish for property '{s}' with incompatible enumerable attribute", .{displayKey(key)});
+                        }
+                        if (!d.isGeneric() and d.isAccessor() == target_is_data) {
+                            return self.throwError(.type_error, "'defineProperty' on proxy: trap returned truish for property '{s}' with incompatible descriptor kind", .{displayKey(key)});
+                        }
+                        if (target_is_data) {
+                            const target_w = if (td_obj.get("writable")) |w| w.isBool() and w.asBool() else false;
+                            if (!target_w) {
+                                if (d.has_writable and d.writable) {
+                                    return self.throwError(.type_error, "'defineProperty' on proxy: trap returned truish for non-configurable non-writable property '{s}'", .{displayKey(key)});
+                                }
+                                if (d.has_value and !sameValue(d.value, td_obj.get("value") orelse JSValue.UNDEFINED)) {
+                                    return self.throwError(.type_error, "'defineProperty' on proxy: trap returned truish for non-configurable non-writable property '{s}' with different value", .{displayKey(key)});
+                                }
+                            } else if (d.has_writable and !d.writable) {
+                                return self.throwError(.type_error, "'defineProperty' on proxy: trap returned truish for defining non-writable property '{s}' which is non-configurable and writable in the proxy target", .{displayKey(key)});
+                            }
+                        } else {
+                            if (d.has_get and !sameValue(d.get, td_obj.get("get") orelse JSValue.UNDEFINED)) {
+                                return self.throwError(.type_error, "'defineProperty' on proxy: trap returned truish for non-configurable accessor property '{s}' with different getter", .{displayKey(key)});
+                            }
+                            if (d.has_set and !sameValue(d.set, td_obj.get("set") orelse JSValue.UNDEFINED)) {
+                                return self.throwError(.type_error, "'defineProperty' on proxy: trap returned truish for non-configurable accessor property '{s}' with different setter", .{displayKey(key)});
+                            }
+                        }
+                    } else if (setting_config_false) {
                         return self.throwError(.type_error, "'defineProperty' on proxy: trap returned truish for defining non-configurable property '{s}' which is configurable in the proxy target", .{displayKey(key)});
                     }
                 }

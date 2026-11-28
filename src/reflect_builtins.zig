@@ -135,6 +135,9 @@ fn reflectApply(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args
     }
     const this_arg = arg(args, 1);
     const arg_list = arg(args, 2);
+    if (!isObjectLike(arg_list)) {
+        return self.throwError(.type_error, "CreateListFromArrayLike called on non-object", .{});
+    }
     const call_args = try builtin_helpers.arrayLikeToList(self, allocator, arg_list);
     defer {
         for (call_args) |item| item.deinit();
@@ -156,6 +159,9 @@ fn reflectConstruct(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, 
         return self.throwError(.type_error, "newTarget is not a constructor", .{});
     }
     const arg_list = arg(args, 1);
+    if (!isObjectLike(arg_list)) {
+        return self.throwError(.type_error, "CreateListFromArrayLike called on non-object", .{});
+    }
     const call_args = try builtin_helpers.arrayLikeToList(self, allocator, arg_list);
     defer {
         for (call_args) |item| item.deinit();

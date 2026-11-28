@@ -780,6 +780,12 @@ pub fn evalForStatement(self: *Interpreter, env: *Environment, s: anytype, label
             if (head.init) |init_clause| {
                 switch (init_clause) {
                     .decl => |d| {
+                        if (d.kind != .@"var") {
+                            for (d.declarators) |decl| try self.markPatternTDZ(loop_env, decl.pattern);
+                            if (d.kind == .@"const") {
+                                for (d.declarators) |decl| try self.markPatternConst(loop_env, decl.pattern);
+                            }
+                        }
                         for (d.declarators) |decl| {
                             // Same no-op rule as the .variable arm:
                             // `for (var i; ...)` must not reset a
@@ -787,8 +793,12 @@ pub fn evalForStatement(self: *Interpreter, env: *Environment, s: anytype, label
                             if (d.kind == .@"var" and decl.init == null) continue;
                             const value = if (decl.init) |e| try self.evalExpression(loop_env, e) else JSValue.UNDEFINED;
                             defer value.deinit();
+                            if (decl.init) |init_expr| {
+                                if (decl.pattern.* == .identifier) {
+                                    try self.maybeNameAnonymousValue(init_expr, value, decl.pattern.identifier.name);
+                                }
+                            }
                             try self.bindPattern(loop_env, decl.pattern, value, if (d.kind == .@"var") .assign else .define);
-                            if (d.kind == .@"const") try self.markPatternConst(loop_env, decl.pattern);
                         }
                     },
                     .expr => |e| (try self.evalExpression(loop_env, e)).deinit(),
