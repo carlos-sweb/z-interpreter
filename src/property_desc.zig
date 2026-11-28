@@ -588,7 +588,12 @@ pub fn definePropertyOn(self: *Interpreter, what: []const u8, obj: JSValue, key:
 
 pub fn arrayDefineOwnProperty(self: *Interpreter, obj: JSValue, key: []const u8, d: *const ParsedDesc) anyerror!bool {
     const arr = &obj.asArray().value;
-    if (std.mem.eql(u8, key, "length")) return arraySetLengthDesc(self, obj, d);
+    if (std.mem.eql(u8, key, "length")) {
+        if (self.arguments_arrays.contains(@intFromPtr(obj.asArray()))) {
+            return validateAndApply(self, try self.arrayPropsObject(obj), key, d);
+        }
+        return arraySetLengthDesc(self, obj, d);
+    }
     const idx = zarray.CanonicalNumericIndexString(key) orelse
         return validateAndApply(self, try self.arrayPropsObject(obj), key, d);
     if (idx >= arr.length() and !arr.isLengthWritable()) return false;
@@ -629,7 +634,8 @@ pub fn arraySetLengthDesc(self: *Interpreter, obj: JSValue, d: *const ParsedDesc
     if (d.isAccessor()) return false;
     if (!arr.isLengthWritable()) {
         if (d.has_writable and d.writable) return false;
-        return new_len == arr.length();
+        if (d.has_value) return false;
+        return true;
     }
     const ok = try arraySetLengthRaw(self, obj, new_len);
     if (d.has_writable and !d.writable) try arr.setLengthWritable(false);

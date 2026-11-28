@@ -689,6 +689,9 @@ pub fn objectGetOwnPropertyDescriptor(ctx: *anyopaque, allocator: Allocator, thi
                 if (self.deleted_arguments_length.contains(@intFromPtr(box))) return JSValue.UNDEFINED;
                 const is_frozen = if (bag_opt) |b| b.asObject().value.is_frozen else false;
                 const is_sealed = if (bag_opt) |b| b.asObject().value.is_sealed else false;
+                if (bag_opt) |bag| {
+                    if (bag.asObject().value.getOwnRecord(key)) |rec| return descFromRecord(self, rec);
+                }
                 const configurable = self.arguments_arrays.contains(@intFromPtr(box)) and !(is_frozen or is_sealed);
                 return dataDescObj(self, JSValue.fromNumber(@floatFromInt(box.value.length())), box.value.isLengthWritable() and !is_frozen, false, configurable);
             }

@@ -486,6 +486,7 @@ pub const FiberState = struct {
     has_started: bool = false,
     /// Fiber -> scheduler: the value a `yield` produced, if any.
     yielded: ?JSValue = null,
+    yielded_raw_result: bool = false,
     /// Fiber -> scheduler on completion (any is_generator fiber, sync or
     /// async; a plain async function resolves its promise directly from
     /// fiberEntry instead of going through these).
@@ -562,6 +563,7 @@ pub const ClassCtx = struct {
     name: []const u8,
     super_ctor: ?JSValue,
     super_proto: ?JSValue,
+    class_fn_box: ?*const anyopaque = null,
     is_derived: bool = false,
     /// Instance fields in declaration order, initialized per-instance at
     /// construction time (base classes: at constructor entry; derived
@@ -1056,6 +1058,8 @@ pub const Interpreter = struct {
     raw_json_objects: std.AutoHashMapUnmanaged(usize, void) = .empty,
     /// Active source text being parsed/executed so closures/classes can slice `start..end`.
     current_source: ?[]const u8 = null,
+    /// Inferred class name for anonymous class expressions during NamedEvaluation.
+    pending_class_name: ?[]const u8 = null,
     /// Stack of active Map/Set.prototype.forEach cursors adjusted on delete/clear.
     top_foreach_cursor: ?*anyopaque = null,
     /// The stack-depth guard: recursing below this native stack address
@@ -5098,6 +5102,103 @@ test "Fase A - Lotes 7, 8, 9, 10: Array, Buffers, Proxy/Reflect/RegExp, Classes 
         \\var lote10Ok = c10ProtoDesc.writable === false && c10NonCanon && superNullSetThrow && utf16CmpOk && forLetTdzOk;
         \\
         \\lote7Ok && lote8Ok && lote9Ok && lote10Ok;
+    );
+    defer res.deinit();
+    try testing.expect(res.isBool() and res.asBool());
+}
+
+test "Lotes 11-13: Array arguments/coercion, Proxy RegExp set, Class fields/private/eval, yield*, destructuring, optional-chaining" {
+    const testing = std.testing;
+    var sink: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&sink);
+    var interp = try Interpreter.init(testing.allocator, &w);
+    defer interp.deinit();
+
+    const res = try interp.run(
+        \\// Lote 11: arguments.length decoupling, copyWithin coercion, splice non-writable length, Proxy RegExp set, Symbol ==, String.prototype.length
+        \\function testArgsLen(a, b) {
+        \\  arguments[2] = 99;
+        \\  return arguments.length === 2 && Array.prototype.indexOf.call(arguments, 99) === -1;
+        \\}
+        \\var argsLenOk = testArgsLen(1, 2);
+        \\var cwArr = [0, 1, 2, 3, 4, 5];
+        \\cwArr.copyWithin(0, { valueOf: function() { cwArr.length = 2; return 1; } });
+        \\var cwOk = cwArr.length === 2 && cwArr[0] === 1;
+        \\var rx11 = /(?:)/g;
+        \\var rxProxy = new Proxy(new Proxy(rx11, {}), {});
+        \\var rxSetOk = Reflect.set(rxProxy, "global", true) === false;
+        \\rxProxy.lastIndex = 3;
+        \\var rxLastIdxOk = rx11.lastIndex === 3;
+        \\var symEqOk = (Symbol() == "Symbol()") === false && (Symbol() == 1n) === false;
+        \\var strProtoLenOk = String.prototype.length === 0;
+        \\var fnProtoCtorDesc = Object.getOwnPropertyDescriptor((function(){}).prototype, "constructor");
+        \\var fnProtoCtorOk = fnProtoCtorDesc.enumerable === false && fnProtoCtorDesc.writable === true && fnProtoCtorDesc.configurable === true;
+        \\var lote11Ok = argsLenOk && cwOk && rxSetOk && rxLastIdxOk && symEqOk && strProtoLenOk && fnProtoCtorOk;
+        \\
+        \\// Lote 12: Class fields on Proxy, intercalated computed fields, inferred class name in static field, private in computed key, eval private early error
+        \\var proxyFieldLog = [];
+        \\class ProxyBase12 {
+        \\  constructor() {
+        \\    return new Proxy(this, {
+        \\      defineProperty: function(t, k, d) { proxyFieldLog.push(k); return Reflect.defineProperty(t, k, d); }
+        \\    });
+        \\  }
+        \\}
+        \\class ProxySub12 extends ProxyBase12 {
+        \\  pubField = 42;
+        \\  #privField = 7;
+        \\  getPriv() { return this.#privField; }
+        \\}
+        \\var ps12 = new ProxySub12();
+        \\var proxyClassOk = proxyFieldLog.length === 1 && proxyFieldLog[0] === "pubField" && ps12.getPriv() === 7;
+        \\var order12 = [];
+        \\class Inter12 {
+        \\  static [(order12.push("k1"), "a")] = (order12.push("v1"), 1);
+        \\  [(order12.push("k2"), "b")] = 2;
+        \\  static [(order12.push("k3"), "c")] = (order12.push("v3"), 3);
+        \\}
+        \\var interOk = order12.join(",") === "k1,k2,k3,v1,v3";
+        \\var inferredName12 = "";
+        \\var AnonC12 = class { static f = (inferredName12 = this.name); };
+        \\var evalPrivErr = false;
+        \\try { eval("this.#nope"); } catch (e) { evalPrivErr = e instanceof SyntaxError; }
+        \\var proxyExtendsErr = false;
+        \\try { class P12 extends Proxy {} } catch (e) { proxyExtendsErr = e instanceof TypeError; }
+        \\var lote12Ok = proxyClassOk && interOk && inferredName12 === "AnonC12" && evalPrivErr && proxyExtendsErr;
+        \\
+        \\// Lote 13: yield* raw result & done-no-value, destructuring target eval order, optional call this & eval?.(), computed null ref
+        \\var customRes = { done: false, value: 11 };
+        \\var valueGets = 0;
+        \\var customIter = {
+        \\  [Symbol.iterator]() { return this; },
+        \\  next() {
+        \\    if (valueGets === 0) { valueGets = 1; return customRes; }
+        \\    return { done: true, get value() { valueGets = 99; return "end"; } };
+        \\  }
+        \\};
+        \\function* gen13() { return yield* customIter; }
+        \\var g13 = gen13();
+        \\var r1 = g13.next();
+        \\var r2 = g13.next();
+        \\var yieldStarOk = r1 === customRes && r2.done === true && r2.value === "end" && valueGets === 99;
+        \\var dstrOrder = [];
+        \\var dstrTarget = {};
+        \\var dstrKey = { toString() { dstrOrder.push("toKey"); return "p"; } };
+        \\var dstrSrc = { get p() { dstrOrder.push("getSrc"); return 5; } };
+        \\({ p: dstrTarget[(dstrOrder.push("evalKey"), dstrKey)] } = dstrSrc);
+        \\var dstrOk = dstrOrder.join(",") === "evalKey,getSrc,toKey" && dstrTarget.p === 5;
+        \\var optObj = { x: 10, m() { return this.x; } };
+        \\var optThisOk = (optObj?.m)() === 10 && (optObj?.m)?.() === 10;
+        \\var nullCompOrder = [];
+        \\var nullCompErr = false;
+        \\try {
+        \\  var baseNull = null;
+        \\  baseNull[(nullCompOrder.push("expr"), { toString() { nullCompOrder.push("toStr"); return "a"; } })];
+        \\} catch (e) { nullCompErr = e instanceof TypeError; }
+        \\var nullCompOk = nullCompErr && nullCompOrder.join(",") === "expr";
+        \\var lote13Ok = yieldStarOk && dstrOk && optThisOk && nullCompOk;
+        \\
+        \\lote11Ok && lote12Ok && lote13Ok;
     );
     defer res.deinit();
     try testing.expect(res.isBool() and res.asBool());

@@ -23,6 +23,9 @@ const FiberState = interpreter_mod.FiberState;
 
 pub fn isIntactArrayIterator(self: *Interpreter, value: JSValue) bool {
     if (!value.isArray()) return false;
+    const arr = &value.asArray().value;
+    if (arr.isHoley() or arr.isSparse() or arr.hasElementDescriptors()) return false;
+    if (self.proto_refs.get(@intFromPtr(value.asArray())) != null) return false;
     const sym = self.symbol_iterator orelse return true;
     var key_buf: [64]u8 = undefined;
     const key = std.fmt.bufPrint(&key_buf, "\x00S{x}", .{@intFromPtr(sym.asSymbol())}) catch return false;
@@ -256,10 +259,6 @@ pub fn evalYieldDelegate(self: *Interpreter, env: *Environment, fs: *FiberState,
         return JSValue.UNDEFINED;
     }
 
-    if (!@import("builtin_helpers.zig").isObjectLike(iterable)) {
-        return self.throwError(.type_error, "{s} is not iterable", .{iterable.typeOf()});
-    }
-
     const resolved = if (fs.is_async)
         try resolveAsyncIteratorDetail(self, iterable)
     else
@@ -331,8 +330,8 @@ pub fn evalYieldDelegate(self: *Interpreter, env: *Environment, fs: *FiberState,
             return self.throwError(.type_error, "Iterator result {s} is not an object", .{inner_result.typeOf()});
         }
         const done = try iteratorComplete(self, inner_result);
-        var val = try self.getProperty(inner_result, "value");
         if (done) {
+            var val = try self.getProperty(inner_result, "value");
             if (fs.is_async and !is_async_iter) {
                 val = try awaitValueAndDeinit(self, fs, val);
             }
@@ -343,22 +342,28 @@ pub fn evalYieldDelegate(self: *Interpreter, env: *Environment, fs: *FiberState,
             }
             return val;
         }
-        if (fs.is_async and !is_async_iter) {
-            const aw = self.awaitValue(fs, val) catch |err| {
-                val.deinit();
-                if (close_on_sync_reject) {
-                    if (err == error.JsReturn) {
-                        try closeIteratorOnReturn(self, iter);
-                    } else {
-                        closeIteratorOnThrow(self, iter);
+        if (!fs.is_async) {
+            fs.yielded = inner_result.retain();
+            fs.yielded_raw_result = true;
+        } else {
+            var val = try self.getProperty(inner_result, "value");
+            if (!is_async_iter) {
+                const aw = self.awaitValue(fs, val) catch |err| {
+                    val.deinit();
+                    if (close_on_sync_reject) {
+                        if (err == error.JsReturn) {
+                            try closeIteratorOnReturn(self, iter);
+                        } else {
+                            closeIteratorOnThrow(self, iter);
+                        }
                     }
-                }
-                return err;
-            };
-            val.deinit();
-            val = aw;
+                    return err;
+                };
+                val.deinit();
+                val = aw;
+            }
+            fs.yielded = val;
         }
-        fs.yielded = val;
         fs.fiber.suspendSelf();
         if (fs.resume_is_return) {
             fs.resume_is_return = false;
@@ -460,8 +465,9 @@ fn closeIteratorOnReturn(self: *Interpreter, iterator: JSValue) anyerror!void {
 }
 
 fn stepIteratorValue(self: *Interpreter, arena: std.mem.Allocator, iter: JSValue, next_fn: JSValue, iterator_done: *bool) anyerror!JSValue {
+    _ = arena;
     if (iterator_done.*) return JSValue.UNDEFINED;
-    const step = next_fn.asFunction().value.call(next_fn.asFunction().value.ctx, arena, iter, &.{}) catch |err| {
+    const step = self.callValue(next_fn, iter, &.{}, "iterator.next") catch |err| {
         iterator_done.* = true;
         return err;
     };
@@ -583,7 +589,6 @@ pub fn bindPattern(self: *Interpreter, env: *Environment, pattern: *const zstate
             defer iter.deinit();
             const next_fn = try self.getProperty(iter, "next");
             defer next_fn.deinit();
-            if (!next_fn.isFunction()) return self.throwError(.type_error, "iterator.next is not a function", .{});
             var iterator_done = false;
             errdefer {
                 if (!iterator_done) {
@@ -712,11 +717,13 @@ pub fn bindPattern(self: *Interpreter, env: *Environment, pattern: *const zstate
 const PreEvalMember = struct {
     obj: JSValue,
     pk: ?Interpreter.PropKey = null,
+    prop_val: ?JSValue = null,
     private_name: ?[]const u8 = null,
 
     fn deinit(self: PreEvalMember, allocator: std.mem.Allocator) void {
         self.obj.deinit();
         if (self.pk) |pk| pk.free(allocator);
+        if (self.prop_val) |pv| pv.deinit();
     }
 };
 
@@ -738,6 +745,10 @@ fn preEvaluateMemberTarget(self: *Interpreter, env: *Environment, target_node: *
             return .{ .obj = obj, .private_name = id_name };
         }
     }
+    if (m.computed) {
+        const pv = try self.evalExpression(env, m.property);
+        return .{ .obj = obj, .prop_val = pv };
+    }
     const pk = try self.memberKeyString(env, m);
     return .{ .obj = obj, .pk = pk };
 }
@@ -745,6 +756,14 @@ fn preEvaluateMemberTarget(self: *Interpreter, env: *Environment, target_node: *
 fn assignToPreEvalMember(self: *Interpreter, env: *Environment, pre: PreEvalMember, value: JSValue) anyerror!void {
     if (pre.private_name) |pn| {
         return self.privateSet(env, pre.obj, pn, value);
+    }
+    if (pre.prop_val) |pv| {
+        if (pre.obj.isNull() or pre.obj.isUndefined()) {
+            return self.throwError(.type_error, "Cannot set properties of {s}", .{if (pre.obj.isNull()) "null" else "undefined"});
+        }
+        const key = try self.encodeKey(pv);
+        defer self.gc_allocator.free(key);
+        return self.setPropertyOnValue(pre.obj, key, value);
     }
     return self.setPropertyOnValue(pre.obj, pre.pk.?.key, value);
 }
@@ -809,7 +828,6 @@ pub fn destructuringAssign(self: *Interpreter, env: *Environment, target: *zpars
             defer iter.deinit();
             const next_fn = try self.getProperty(iter, "next");
             defer next_fn.deinit();
-            if (!next_fn.isFunction()) return self.throwError(.type_error, "iterator.next is not a function", .{});
             var iterator_done = false;
             for (elements) |maybe_el| {
                 if (maybe_el == null) {
@@ -923,33 +941,45 @@ pub fn destructuringAssign(self: *Interpreter, env: *Environment, target: *zpars
                         const pk = try self.propertyKeyString(env, prop.computed, prop.key);
                         const key = pk.key;
                         try consumed.append(arena, pk);
-                        var v = try self.getProperty(value, key);
                         var el_target = prop.value;
-                        // Owned either way (getProperty's, or the
-                        // default's) and assignTo retains what it stores:
-                        // always released here.
-                        defer v.deinit();
+                        var default_node: ?*zparser.Node = null;
                         if (el_target.data == .assignment and el_target.data.assignment.op == .assign) {
-                            const def = el_target.data.assignment.value;
+                            default_node = el_target.data.assignment.value;
                             el_target = el_target.data.assignment.target;
-                            if (v.isUndefined()) {
+                        }
+                        const pre_member = try preEvaluateMemberTarget(self, env, el_target);
+                        defer if (pre_member) |pm| pm.deinit(arena);
+                        var v = try self.getProperty(value, key);
+                        defer v.deinit();
+                        if (v.isUndefined()) {
+                            if (default_node) |def| {
                                 v = try self.evalExpression(env, def);
                                 if (el_target.data == .identifier) {
                                     try self.maybeNameAnonymousValue(def, v, el_target.data.identifier);
                                 }
                             }
                         }
-                        try self.destructuringAssignTarget(env, el_target, v);
+                        if (pre_member) |pm| {
+                            try assignToPreEvalMember(self, env, pm, v);
+                        } else {
+                            try self.destructuringAssignTarget(env, el_target, v);
+                        }
                     },
                     .spread => |sp| {
                         const arg = sp.data.spread;
+                        const pre_member = try preEvaluateMemberTarget(self, env, arg);
+                        defer if (pre_member) |pm| pm.deinit(arena);
                         var rest_obj = try self.ordinaryObject();
                         defer rest_obj.deinit();
                         var excl = try arena.alloc([]const u8, consumed.items.len);
                         defer arena.free(excl);
                         for (consumed.items, 0..) |c, ci| excl[ci] = c.key;
                         try copyDataProperties(self, arena, rest_obj, value, excl);
-                        try self.destructuringAssignTarget(env, arg, rest_obj);
+                        if (pre_member) |pm| {
+                            try assignToPreEvalMember(self, env, pm, rest_obj);
+                        } else {
+                            try self.destructuringAssignTarget(env, arg, rest_obj);
+                        }
                     },
                 }
             }
@@ -991,7 +1021,17 @@ pub fn bindForIteration(self: *Interpreter, env: *Environment, binding: zstateme
             // env.assign takes ownership -- retain, matching bindPattern's
             // convention (the caller keeps its own reference to `value`).
             env.assign(name.name, value.retain()) catch |err| return switch (err) {
-                error.ReferenceError => self.throwError(.reference_error, "{s} is not defined", .{name.name}),
+                error.ReferenceError => blk: {
+                    if (!self.strict_mode) {
+                        if (self.global_object) |go| {
+                            try self.setPropertyOnValue(go, name.name, value);
+                        } else {
+                            try self.global_env.define(self.gc_allocator, name.name, value.retain());
+                        }
+                        break :blk env;
+                    }
+                    break :blk self.throwError(.reference_error, "{s} is not defined", .{name.name});
+                },
                 error.BeforeInitialization => self.throwError(.reference_error, "Cannot access '{s}' before initialization", .{name.name}),
                 error.ImmutableBinding => self.throwError(.type_error, "Assignment to constant variable.", .{}),
             };

@@ -68,7 +68,7 @@ fn isAnonFnNode(node: *const zparser.Node) bool {
 
 /// Same idea as `isAnonFnNode`, for `ClassExpression` with no
 /// `BindingIdentifier`.
-fn isAnonClassNode(node: *const zparser.Node) bool {
+pub fn isAnonClassNode(node: *const zparser.Node) bool {
     const n = unwrapParen(node);
     if (n.data != .class_like) return false;
     return zfunctions.asClassNode(n.data.class_like).name == null;
@@ -724,7 +724,7 @@ fn validatePrivateInClass(allocator: Allocator, cnode: *const zfunctions.ClassNo
     return true;
 }
 
-fn validatePrivateInStatement(allocator: Allocator, stmt: *const zstatements.Statement, declared: *const std.StringHashMapUnmanaged(void)) anyerror!bool {
+pub fn validatePrivateInStatement(allocator: Allocator, stmt: *const zstatements.Statement, declared: *const std.StringHashMapUnmanaged(void)) anyerror!bool {
     switch (stmt.data) {
         .empty, .continue_stmt, .break_stmt, .debugger, .import_decl => return true,
         .expr_stmt, .throw_stmt => |e| return validatePrivateInNode(allocator, e, declared),
@@ -1144,7 +1144,10 @@ pub fn privateHolder(self: *Interpreter, obj: JSValue) !?JSValue {
     return switch (obj.unpack()) {
         .object => obj,
         .function => try self.functionStatics(obj),
-        .typed_array, .array_buffer, .data_view => try self.extraPropsObject(obj),
+        .array => try self.arrayPropsObject(obj),
+        .temporal => try self.temporalPropsObject(obj),
+        .regex => try self.regexPropsObject(obj),
+        .typed_array, .array_buffer, .data_view, .proxy, .date, .promise, .map, .set, .@"error" => try self.extraPropsObject(obj),
         else => null,
     };
 }
@@ -1173,11 +1176,7 @@ pub fn privateGet(self: *Interpreter, env: *Environment, obj: JSValue, name: []c
     defer self.gc_allocator.free(key);
     const holder = (try self.privateHolder(obj)) orelse
         return self.throwError(.type_error, "Cannot read private member {s} from an object whose class did not declare it", .{name});
-    // Own->chain record walk with accessor dispatch (instance fields
-    // are own props; private methods/accessors live on the prototype).
-    var current: ?*const @TypeOf(holder.asObject().value) = &holder.asObject().value;
-    while (current) |o| : (current = o.getPrototype()) {
-        const rec = o.getOwnRecord(key) orelse continue;
+    if (holder.asObject().value.getOwnRecord(key)) |rec| {
         if (rec.isAccessor()) {
             const g = rec.getter orelse
                 return self.throwError(.type_error, "'{s}' was defined without a getter", .{name});
@@ -1203,33 +1202,22 @@ pub fn privateSet(self: *Interpreter, env: *Environment, obj: JSValue, name: []c
             _ = try s.asFunction().value.call(s.asFunction().value.ctx, self.gc_allocator, obj, &.{value});
             return;
         }
-        // Private METHODS (instance methods copied onto the object, or
-        // static ones on the statics bag) are not writable: a write is
-        // the spec TypeError (PrivateSet step 5). Decided by the class's
-        // declared method keys, not the descriptor (Object.freeze also
-        // clears `writable` on private FIELD records).
         if (isPrivateMethodKey(ctx, key)) {
             return self.throwError(.type_error, "Cannot assign to private method {s}", .{name});
         }
-        // A brand-checked private FIELD write updates in place.
+        const saved_frozen = hv.is_frozen;
+        const saved_ext = hv.is_extensible;
+        hv.is_frozen = false;
+        hv.is_extensible = true;
+        defer {
+            hv.is_frozen = saved_frozen;
+            hv.is_extensible = saved_ext;
+        }
         hv.set(key, value.retain()) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
-            else => unreachable, // reserved keys are never frozen/sealed
+            else => unreachable,
         };
         return;
-    }
-    // Chain walk: a prototype hit is an accessor (setter dispatch) or a
-    // private METHOD (not writable, spec TypeError).
-    var current = hv.getPrototype();
-    while (current) |o| : (current = o.getPrototype()) {
-        const rec = o.getOwnRecord(key) orelse continue;
-        if (rec.isAccessor()) {
-            const s = rec.setter orelse
-                return self.throwError(.type_error, "'{s}' was defined without a setter", .{name});
-            _ = try s.asFunction().value.call(s.asFunction().value.ctx, self.gc_allocator, obj, &.{value});
-            return;
-        }
-        return self.throwError(.type_error, "Cannot assign to private method {s}", .{name});
     }
     return self.throwError(.type_error, "Cannot write private member {s} to an object whose class did not declare it", .{name});
 }
@@ -1253,22 +1241,12 @@ pub fn privateHas(self: *Interpreter, env: *Environment, obj: JSValue, name: []c
     const key = try self.encodePrivateKey(ctx, name);
     defer self.gc_allocator.free(key);
     const holder = (try self.privateHolder(obj)) orelse return false;
-    var current: ?*const @TypeOf(holder.asObject().value) = &holder.asObject().value;
-    while (current) |o| : (current = o.getPrototype()) {
-        if (o.getOwnRecord(key) != null) return true;
-    }
-    return false;
+    return holder.asObject().value.getOwnRecord(key) != null;
 }
 
-/// Runs a class's instance-field initializers against a fresh instance
-/// (this = the instance, private names resolvable, `super.x` usable).
-/// Called at constructor entry for base classes and right after
-/// `super()` returns for derived ones.
 pub fn runInstanceFields(self: *Interpreter, cctx: *ClassCtx, instance: JSValue) anyerror!void {
     if (cctx.instance_fields.len == 0 and cctx.private_method_keys.len == 0) return;
-    if (!instance.isObject() and !instance.isTypedArray() and !instance.isArrayBuffer() and !instance.isDataView() and !instance.isArray()) return; // exotic `this` -- nothing to define on
-    // ECMA-262 7.3.34 InitializeInstanceElements: private methods and
-    // accessors are added to the instance FIRST, then fields run.
+    if (!@import("builtin_helpers.zig").isObjectLike(instance)) return;
     try installPrivateMethods(self, cctx, instance);
     if (cctx.instance_fields.len == 0) return;
     const field_env = try self.gcChildEnv(cctx.closure_env);
@@ -1288,16 +1266,11 @@ pub fn runInstanceFields(self: *Interpreter, cctx: *ClassCtx, instance: JSValue)
             if (fd.value) |vexpr| try self.maybeNameAnonymousValue(vexpr, v, fieldDisplayName(fd.key));
         }
         const is_private = fd.key.len >= 2 and fd.key[0] == 0 and fd.key[1] == 'P';
-        const target_obj = blk: {
-            errdefer v.deinit();
-            break :blk if (instance.isObject())
-                instance
-            else if (instance.isArray())
-                try self.arrayPropsObject(instance)
-            else
-                try self.extraPropsObject(instance);
-        };
         if (is_private) {
+            const target_obj = blk: {
+                errdefer v.deinit();
+                break :blk (try self.privateHolder(instance)).?;
+            };
             const target = &target_obj.asObject().value;
             if (target.getOwnRecord(fd.key) != null) {
                 v.deinit();
@@ -1331,20 +1304,10 @@ pub fn runInstanceFields(self: *Interpreter, cctx: *ClassCtx, instance: JSValue)
     }
 }
 
-/// ECMA-262 7.3.31 PrivateMethodOrAccessorAdd for every instance private
-/// method/accessor of `cctx`: copied from the class's private-methods
-/// bag onto the instance itself (never reachable through the prototype,
-/// so `Object.create(C.prototype)` carries no brand). A second
-/// initialization of the same object is the spec TypeError.
 fn installPrivateMethods(self: *Interpreter, cctx: *ClassCtx, instance: JSValue) anyerror!void {
     const bag_v = cctx.private_methods orelse return;
     if (cctx.private_method_keys.len == 0) return;
-    const target_obj = if (instance.isObject())
-        instance
-    else if (instance.isArray())
-        try self.arrayPropsObject(instance)
-    else
-        try self.extraPropsObject(instance);
+    const target_obj = (try self.privateHolder(instance)) orelse return;
     const target = &target_obj.asObject().value;
     for (cctx.private_method_keys) |key| {
         if (target.getOwnRecord(key) != null) {
@@ -1395,11 +1358,13 @@ fn installPrivateMethods(self: *Interpreter, cctx: *ClassCtx, instance: JSValue)
 /// still no new.target/decorators -- see README.
 pub fn evalClass(self: *Interpreter, env: *Environment, cnode: *zfunctions.ClassNode) anyerror!JSValue {
     const arena = self.gc_allocator;
+    const inferred_name = self.pending_class_name;
+    self.pending_class_name = null;
 
-    // Named classes can self-reference inside heritage and method bodies
-    // (ECMA-262 ClassDefinitionEvaluation creates classScope and puts
-    // className in TDZ + immutable BEFORE evaluating ClassHeritage).
-    const closure_env = if (cnode.name != null) try self.gcChildEnv(env) else env;
+    // Named classes (or classes with private elements) get a classScope child
+    // environment so className is in TDZ + immutable and private_ctx is visible
+    // inside computed property keys and method bodies.
+    const closure_env = try self.gcChildEnv(env);
     if (cnode.name) |n| {
         try closure_env.markTDZ(arena, n);
         try closure_env.markConst(arena, n);
@@ -1477,7 +1442,7 @@ pub fn evalClass(self: *Interpreter, env: *Environment, cnode: *zfunctions.Class
         .interp = self,
         .ctor_fnode = ctor_fnode,
         .closure_env = closure_env,
-        .name = cnode.name orelse "",
+        .name = cnode.name orelse (inferred_name orelse ""),
         .super_ctor = if (super_ctor) |sc| sc.retain() else null,
         .super_proto = if (super_proto) |sp| sp.retain() else null,
         .is_derived = is_derived,
@@ -1485,14 +1450,16 @@ pub fn evalClass(self: *Interpreter, env: *Environment, cnode: *zfunctions.Class
         .outer_private_ctx = outer_private_ctx,
         .source_text = class_src_text,
     };
+    closure_env.private_ctx = cctx;
     try self.gcTrackClassCtx(cctx);
     const class_fn = try self.gcNewFunction(.{
         .ctx = cctx,
-        .name = cnode.name orelse "",
+        .name = cnode.name orelse (inferred_name orelse ""),
         .arity = if (ctor_fnode) |f| expectedArgumentCount(f.params) else 0,
         .call = classConstructorCall,
         .constructable = true,
     });
+    cctx.class_fn_box = class_fn.asFunction();
     // Real spec (MakeConstructor): `constructor` is installed with
     // [[Enumerable]]: false, same as every class method/accessor below.
     try proto.asObject().value.defineProperty("constructor", class_fn.retain(), .{ .writable = true, .enumerable = false, .configurable = true });
@@ -1533,28 +1500,22 @@ pub fn evalClass(self: *Interpreter, env: *Environment, cnode: *zfunctions.Class
     const static_super_proto: ?JSValue = if (super_ctor) |sc| sc else if (self.protos.function.isObject()) self.protos.function else null;
     const field_attrs = zvalue.PropertyDescriptor{ .writable = true, .enumerable = true, .configurable = true };
 
+    const StaticInit = union(enum) {
+        field: struct {
+            key: []const u8,
+            is_private: bool,
+            value: ?*zparser.Node,
+        },
+        block: *zfunctions.FunctionNode,
+    };
     var instance_fields: std.ArrayList(FieldDef) = .empty;
+    var static_inits: std.ArrayList(StaticInit) = .empty;
+    defer static_inits.deinit(arena);
     var private_method_keys: std.ArrayList([]const u8) = .empty;
     var private_static_method_keys: std.ArrayList([]const u8) = .empty;
     for (cnode.elements) |el| {
         if (el.kind == .static_block) {
-            const sb_env = try self.gcChildEnv(closure_env);
-            sb_env.this_value = class_fn.retain();
-            if (static_super_proto) |sp| sb_env.super_proto = sp.retain();
-            sb_env.private_ctx = cctx;
-            sb_env.in_field_initializer = true;
-            sb_env.new_target = JSValue.UNDEFINED;
-            const fn_node = el.function.?;
-            switch (fn_node.body) {
-                .block => |b| {
-                    const comp = try self.evalBody(sb_env, b.data.block);
-                    comp.value.deinit();
-                },
-                .expression => |e| {
-                    const v = try self.evalExpression(sb_env, e);
-                    v.deinit();
-                },
-            }
+            try static_inits.append(arena, .{ .block = el.function.? });
             continue;
         }
 
@@ -1588,36 +1549,15 @@ pub fn evalClass(self: *Interpreter, env: *Environment, cnode: *zfunctions.Class
         }
 
         if (el.kind == .field) {
+            const dup_key = try self.arena_state.allocator().dupe(u8, key);
             if (el.is_static) {
-                const field_env = try self.gcChildEnv(closure_env);
-                field_env.this_value = class_fn.retain();
-                if (static_super_proto) |sp| field_env.super_proto = sp.retain();
-                field_env.private_ctx = cctx;
-                field_env.in_field_initializer = true;
-                const v = if (el.value) |vexpr| try self.evalExpression(field_env, vexpr) else JSValue.UNDEFINED;
-                defer v.deinit();
-                if (el.value) |vexpr| try self.maybeNameAnonymousValue(vexpr, v, fieldDisplayName(key));
-                const is_private = el.key == .private;
-                if (is_private) {
-                    const bag = try self.functionStatics(class_fn);
-                    try bag.objectDefine(key, v.retain(), field_attrs);
-                } else {
-                    var d = @import("property_desc.zig").ParsedDesc{
-                        .has_value = true,
-                        .value = v,
-                        .has_writable = true,
-                        .writable = true,
-                        .has_enumerable = true,
-                        .enumerable = true,
-                        .has_configurable = true,
-                        .configurable = true,
-                    };
-                    if (!try @import("property_desc.zig").defineOwnProperty(self, class_fn, key, &d)) {
-                        return self.throwError(.type_error, "Cannot define property {s}, object is not extensible", .{key});
-                    }
-                }
+                try static_inits.append(arena, .{ .field = .{
+                    .key = dup_key,
+                    .is_private = el.key == .private,
+                    .value = el.value,
+                } });
             } else {
-                try instance_fields.append(arena, .{ .key = try self.arena_state.allocator().dupe(u8, key), .value = el.value });
+                try instance_fields.append(arena, .{ .key = dup_key, .value = el.value });
             }
             continue;
         }
@@ -1632,9 +1572,6 @@ pub fn evalClass(self: *Interpreter, env: *Environment, cnode: *zfunctions.Class
             errdefer m.deinit();
             try private_static_method_keys.append(self.arena_state.allocator(), try self.arena_state.allocator().dupe(u8, key));
         }
-        // Instance private methods/accessors live in the class's own
-        // private-methods bag (copied onto each instance by
-        // runInstanceFields), never on the shared prototype.
         const target = if (el.is_static)
             try self.functionStatics(class_fn)
         else if (is_private) blk: {
@@ -1650,18 +1587,6 @@ pub fn evalClass(self: *Interpreter, env: *Environment, cnode: *zfunctions.Class
             if (!seen) try private_method_keys.append(self.arena_state.allocator(), try self.arena_state.allocator().dupe(u8, key));
             break :blk cctx.private_methods.?;
         } else proto;
-        // Real spec (ClassDefinitionEvaluation/PropertyDefinitionEvaluation
-        // for MethodDefinition): every class method/accessor is installed
-        // via DefinePropertyOrThrow with [[Enumerable]]: false --
-        // `target.object.value.set`/`defineAccessor`'s own defaults
-        // (Property.init: enumerable true, matching a plain object
-        // literal) are wrong here. Regular methods get an explicit
-        // descriptor directly; accessors go through defineAccessor
-        // first (so a separate `get x(){}`/`set x(v){}` pair still
-        // merges into ONE property, its own documented behavior) then
-        // have their descriptor corrected the same way
-        // definePropertyFromJs already does for JS-level accessors.
-        // Private methods are not writable (PrivateSet throws on them).
         const method_attrs = zvalue.PropertyDescriptor{ .writable = !is_private, .enumerable = false, .configurable = true };
         switch (el.kind) {
             .method => {
@@ -1688,6 +1613,58 @@ pub fn evalClass(self: *Interpreter, env: *Environment, cnode: *zfunctions.Class
     cctx.instance_fields = try instance_fields.toOwnedSlice(arena);
     cctx.private_method_keys = private_method_keys.items;
     cctx.private_static_method_keys = private_static_method_keys.items;
+
+    for (static_inits.items) |si| {
+        switch (si) {
+            .block => |fn_node| {
+                const sb_env = try self.gcChildEnv(closure_env);
+                sb_env.this_value = class_fn.retain();
+                if (static_super_proto) |sp| sb_env.super_proto = sp.retain();
+                sb_env.private_ctx = cctx;
+                sb_env.in_field_initializer = true;
+                sb_env.new_target = JSValue.UNDEFINED;
+                switch (fn_node.body) {
+                    .block => |b| {
+                        const comp = try self.evalBody(sb_env, b.data.block);
+                        comp.value.deinit();
+                    },
+                    .expression => |e| {
+                        const v = try self.evalExpression(sb_env, e);
+                        v.deinit();
+                    },
+                }
+            },
+            .field => |sf| {
+                const field_env = try self.gcChildEnv(closure_env);
+                field_env.this_value = class_fn.retain();
+                if (static_super_proto) |sp| field_env.super_proto = sp.retain();
+                field_env.private_ctx = cctx;
+                field_env.in_field_initializer = true;
+                field_env.new_target = JSValue.UNDEFINED;
+                const v = if (sf.value) |vexpr| try self.evalExpression(field_env, vexpr) else JSValue.UNDEFINED;
+                defer v.deinit();
+                if (sf.value) |vexpr| try self.maybeNameAnonymousValue(vexpr, v, fieldDisplayName(sf.key));
+                if (sf.is_private) {
+                    const bag = try self.functionStatics(class_fn);
+                    try bag.objectDefine(sf.key, v.retain(), field_attrs);
+                } else {
+                    var d = @import("property_desc.zig").ParsedDesc{
+                        .has_value = true,
+                        .value = v,
+                        .has_writable = true,
+                        .writable = true,
+                        .has_enumerable = true,
+                        .enumerable = true,
+                        .has_configurable = true,
+                        .configurable = true,
+                    };
+                    if (!try @import("property_desc.zig").defineOwnProperty(self, class_fn, sf.key, &d)) {
+                        return self.throwError(.type_error, "Cannot define property {s}, object is not extensible", .{sf.key});
+                    }
+                }
+            },
+        }
+    }
     return class_fn;
 }
 
@@ -1751,12 +1728,17 @@ pub fn prepareCallEnv(
         var arguments = try self.gcNewArray();
         for (args) |a| _ = try arguments.asArray().value.push(a.retain());
         try self.arguments_arrays.put(self.gc_allocator, @intFromPtr(arguments.asArray()), {});
+        const bag = self.array_props.get(@intFromPtr(arguments.asArray())) orelse blk: {
+            const b = try self.gcNewObject();
+            try self.array_props.put(self.gc_allocator, @intFromPtr(arguments.asArray()), b);
+            break :blk b;
+        };
+        try bag.asObject().value.defineProperty("length", JSValue.fromNumber(@floatFromInt(args.len)), .{
+            .writable = true,
+            .enumerable = false,
+            .configurable = true,
+        });
         if (self.throw_type_error) |tte| {
-            const bag = self.array_props.get(@intFromPtr(arguments.asArray())) orelse blk: {
-                const b = try self.gcNewObject();
-                try self.array_props.put(self.gc_allocator, @intFromPtr(arguments.asArray()), b);
-                break :blk b;
-            };
             try bag.asObject().value.defineAccessor("callee", tte.retain(), tte.retain(), JSValue.UNDEFINED);
             if (bag.asObject().value.getOwnRecordMut("callee")) |rec| {
                 rec.descriptor.enumerable = false;
@@ -1972,6 +1954,10 @@ pub fn classConstructorCall(ctx: *anyopaque, allocator: Allocator, this_value: J
 
     if (cctx.ctor_fnode) |fnode| {
         if (cctx.is_derived) {
+            const dyn_super: ?JSValue = if (cctx.class_fn_box) |cfb|
+                if (self.proto_refs.get(@intFromPtr(cfb))) |p| p else cctx.super_ctor
+            else
+                cctx.super_ctor;
             const prev_pending = self.pending_field_init;
             const prev_adopted = self.adopted_super_this;
             self.pending_field_init = cctx;
@@ -1981,7 +1967,7 @@ pub fn classConstructorCall(ctx: *anyopaque, allocator: Allocator, this_value: J
                 if (self.adopted_super_this) |value| value.deinit();
                 self.adopted_super_this = prev_adopted;
             }
-            const call_env = try prepareCallEnv(self, fnode, cctx.closure_env, allocator, this_value, cctx.super_proto, cctx.super_ctor, cctx, args, null, false);
+            const call_env = try prepareCallEnv(self, fnode, cctx.closure_env, allocator, this_value, cctx.super_proto, dyn_super, cctx, args, null, false);
             call_env.this_initialized = false;
             defer if (!call_env.escaping) {
                 call_env.destroy(self.gc_allocator);
@@ -2005,7 +1991,11 @@ pub fn classConstructorCall(ctx: *anyopaque, allocator: Allocator, this_value: J
     // parent (`constructor(...args) { super(...args) }`) and then runs its
     // own field initializers; a base class is a no-op.
     if (cctx.is_derived) {
-        const parent = cctx.super_ctor orelse return self.throwError(.type_error, "Super constructor is not a constructor", .{});
+        const dyn_parent: ?JSValue = if (cctx.class_fn_box) |cfb|
+            if (self.proto_refs.get(@intFromPtr(cfb))) |p| p else cctx.super_ctor
+        else
+            cctx.super_ctor;
+        const parent = dyn_parent orelse return self.throwError(.type_error, "Super constructor is not a constructor", .{});
         if (!self.isConstructor(parent)) {
             return self.throwError(.type_error, "Super constructor is not a constructor", .{});
         }

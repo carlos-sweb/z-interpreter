@@ -68,19 +68,40 @@ fn evalOptionalChain(self: *Interpreter, env: *Environment, node: *zparser.Node)
             defer obj.deinit();
             if (m.optional and (obj.isUndefined() or obj.isNull())) return null;
             if (privateMemberName(m)) |pn| return try self.privateGet(env, obj, pn);
+            if (m.computed) {
+                const pv = try self.evalExpression(env, m.property);
+                defer pv.deinit();
+                if (obj.isNull() or obj.isUndefined()) {
+                    return self.throwError(.type_error, "Cannot read properties of {s}", .{if (obj.isNull()) "null" else "undefined"});
+                }
+                const key = try self.encodeKey(pv);
+                defer self.gc_allocator.free(key);
+                return try self.getProperty(obj, key);
+            }
             const pk = try self.memberKeyString(env, m);
             defer pk.free(self.gc_allocator);
             return try self.getProperty(obj, pk.key);
         },
         .call => |c| {
-            if (c.callee.data == .member and c.callee.data.member.object.data != .super_expr) {
-                const m = c.callee.data.member;
+            var callee_node = c.callee;
+            while (callee_node.data == .paren) callee_node = callee_node.data.paren;
+            if (callee_node.data == .member and callee_node.data.member.object.data != .super_expr) {
+                const m = callee_node.data.member;
                 const obj = (if (isOptionalChain(m.object)) try evalOptionalChain(self, env, m.object) else try self.evalExpression(env, m.object)) orelse return null;
                 defer obj.deinit();
                 if (m.optional and (obj.isUndefined() or obj.isNull())) return null;
                 const callee_val = if (privateMemberName(m)) |pn|
                     try self.privateGet(env, obj, pn)
-                else blk: {
+                else if (m.computed) blk_c: {
+                    const pv = try self.evalExpression(env, m.property);
+                    defer pv.deinit();
+                    if (obj.isNull() or obj.isUndefined()) {
+                        return self.throwError(.type_error, "Cannot read properties of {s}", .{if (obj.isNull()) "null" else "undefined"});
+                    }
+                    const key = try self.encodeKey(pv);
+                    defer self.gc_allocator.free(key);
+                    break :blk_c try self.getProperty(obj, key);
+                } else blk: {
                     const pk = try self.memberKeyString(env, m);
                     defer pk.free(self.gc_allocator);
                     break :blk try self.getProperty(obj, pk.key);
@@ -91,13 +112,14 @@ fn evalOptionalChain(self: *Interpreter, env: *Environment, node: *zparser.Node)
                 defer call_args.deinit(self.gc_allocator);
                 return try self.callValue(callee_val, obj, call_args.slice(), "(optional)");
             }
-            const callee_val = (if (isOptionalChain(c.callee)) try evalOptionalChain(self, env, c.callee) else try self.evalExpression(env, c.callee)) orelse return null;
+            const callee_val = (if (isOptionalChain(callee_node)) try evalOptionalChain(self, env, callee_node) else try self.evalExpression(env, callee_node)) orelse return null;
             defer callee_val.deinit();
             if (c.optional and (callee_val.isUndefined() or callee_val.isNull())) return null;
             var call_args = try self.evalArgsInline(env, c.args);
             defer call_args.deinit(self.gc_allocator);
             return try self.callValue(callee_val, JSValue.UNDEFINED, call_args.slice(), "(optional)");
         },
+        .paren => |inner| return evalOptionalChain(self, env, inner),
         else => return try self.evalExpression(env, node),
     }
 }
@@ -122,7 +144,14 @@ pub fn evalExpression(self: *Interpreter, env: *Environment, node: *zparser.Node
             // caja cruda del binding, sin retener (referencia PRESTADA).
             .value => |v| return v.retain(),
             .tdz => return self.throwError(.reference_error, "Cannot access '{s}' before initialization", .{name}),
-            .not_found => return self.throwError(.reference_error, "{s} is not defined", .{name}),
+            .not_found => {
+                if (self.global_object) |go| {
+                    if (go.asObject().value.has(name)) {
+                        return self.getProperty(go, name);
+                    }
+                }
+                return self.throwError(.reference_error, "{s} is not defined", .{name});
+            },
         },
         .this_expr => {
             if (env.resolveThisEnv()) |te| {
@@ -280,7 +309,10 @@ pub fn evalExpression(self: *Interpreter, env: *Environment, node: *zparser.Node
             if (truthy) return self.evalExpression(env, c.consequent);
             return self.evalExpression(env, c.alternate);
         },
-        .call => |c| return self.evalCall(env, c),
+        .call => |c| {
+            if (isOptionalChain(node)) return (try evalOptionalChain(self, env, node)) orelse JSValue.UNDEFINED;
+            return self.evalCall(env, c);
+        },
         .member => |m| {
             // `super.x` as a plain value: lookup on the parent
             // prototype (accessor getters get the current `this` --
@@ -303,6 +335,16 @@ pub fn evalExpression(self: *Interpreter, env: *Environment, node: *zparser.Node
             defer obj.deinit();
             if (m.optional and (obj.isUndefined() or obj.isNull())) return JSValue.UNDEFINED;
             if (privateMemberName(m)) |pn| return self.privateGet(env, obj, pn);
+            if (m.computed) {
+                const pv = try self.evalExpression(env, m.property);
+                defer pv.deinit();
+                if (obj.isNull() or obj.isUndefined()) {
+                    return self.throwError(.type_error, "Cannot read properties of {s}", .{if (obj.isNull()) "null" else "undefined"});
+                }
+                const key = try self.encodeKey(pv);
+                defer self.gc_allocator.free(key);
+                return try self.getProperty(obj, key);
+            }
             const pk = try self.memberKeyString(env, m);
             defer pk.free(self.gc_allocator);
             return try self.getProperty(obj, pk.key);
@@ -651,7 +693,16 @@ pub fn evalUnary(self: *Interpreter, env: *Environment, u: anytype) anyerror!JSV
                 switch (env.lookup(name)) {
                     .value => |v| return try self.gcNewString(if (zvalue.equality.strictEquals(v, self.protos.function)) "function" else v.typeOf()),
                     .tdz => return self.throwError(.reference_error, "Cannot access '{s}' before initialization", .{name}),
-                    .not_found => return try self.gcNewString("undefined"),
+                    .not_found => {
+                        if (self.global_object) |go| {
+                            if (go.asObject().value.has(name)) {
+                                const v = try self.getProperty(go, name);
+                                defer v.deinit();
+                                return try self.gcNewString(if (zvalue.equality.strictEquals(v, self.protos.function)) "function" else v.typeOf());
+                            }
+                        }
+                        return try self.gcNewString("undefined");
+                    },
                 }
             }
             const v = try self.evalExpression(env, u.operand);
@@ -797,8 +848,16 @@ pub fn evalAssignment(self: *Interpreter, env: *Environment, a: anytype) anyerro
         while (target_unwrapped.data == .paren) target_unwrapped = target_unwrapped.data.paren;
         const unresolvable_ident: ?[]const u8 = if (target_unwrapped.data == .identifier) blk: {
             const name = target_unwrapped.data.identifier;
-            break :blk if (env.lookup(name) == .not_found) name else null;
+            if (env.lookup(name) != .not_found) break :blk null;
+            if (self.global_object) |go| {
+                if (go.asObject().value.has(name)) break :blk null;
+            }
+            break :blk name;
         } else null;
+        if (a.target.data == .identifier and @import("interpreter_class.zig").isAnonClassNode(a.value)) {
+            self.pending_class_name = a.target.data.identifier;
+        }
+        defer self.pending_class_name = null;
         const value = try self.evalExpression(env, a.value);
         errdefer value.deinit();
         if (unresolvable_ident) |name| {
@@ -1014,12 +1073,13 @@ pub fn assignTo(self: *Interpreter, env: *Environment, target: *zparser.Node, va
         // convention (the caller keeps its own reference to `value`).
         .identifier => |name| env.assign(name, value.retain()) catch |err| return switch (err) {
             error.ReferenceError => blk: {
-                if (self.in_sloppy_eval and !self.strict_mode) {
-                    if (self.global_object) |go| {
+                if (self.global_object) |go| {
+                    if (go.asObject().value.has(name) or (self.in_sloppy_eval and !self.strict_mode)) {
                         try self.setPropertyOnValue(go, name, value);
-                    } else {
-                        try self.global_env.define(self.gc_allocator, name, value.retain());
+                        break :blk;
                     }
+                } else if (self.in_sloppy_eval and !self.strict_mode) {
+                    try self.global_env.define(self.gc_allocator, name, value.retain());
                     break :blk;
                 }
                 break :blk self.throwError(.reference_error, "{s} is not defined", .{name});
@@ -1042,6 +1102,16 @@ pub fn assignTo(self: *Interpreter, env: *Environment, target: *zparser.Node, va
             // Owned (evalExpression's); the setters only borrow it.
             defer obj.deinit();
             if (privateMemberName(m)) |pn| return self.privateSet(env, obj, pn, value);
+            if (m.computed) {
+                const pv = try self.evalExpression(env, m.property);
+                defer pv.deinit();
+                if (obj.isNull() or obj.isUndefined()) {
+                    return self.throwError(.type_error, "Cannot set properties of {s}", .{if (obj.isNull()) "null" else "undefined"});
+                }
+                const key = try self.encodeKey(pv);
+                defer self.gc_allocator.free(key);
+                return self.setPropertyOnValue(obj, key, value);
+            }
             const pk = try self.memberKeyString(env, m);
             defer pk.free(self.gc_allocator);
             return self.setPropertyOnValue(obj, pk.key, value);
@@ -1162,8 +1232,18 @@ pub fn evalCall(self: *Interpreter, env: *Environment, c: anytype) anyerror!JSVa
     // `this` (the instance under construction), armed as a
     // construction so the parent's without-new check passes.
     if (c.callee.data == .super_expr) {
-        const sctor = env.resolveSuperCtor() orelse
-            return self.throwError(.syntax_error, "'super' keyword unexpected here", .{});
+        const sctor: JSValue = blk_sctor: {
+            if (env.resolvePrivateCtx()) |p| {
+                const cctx = interpreter_mod.classCtxFromOpaque(p);
+                if (cctx.class_fn_box) |cfb| {
+                    if (self.proto_refs.get(@intFromPtr(cfb))) |dyn| {
+                        break :blk_sctor dyn.retain();
+                    }
+                }
+            }
+            break :blk_sctor env.resolveSuperCtor() orelse
+                return self.throwError(.syntax_error, "'super' keyword unexpected here", .{});
+        };
         defer sctor.deinit();
         const args = try self.evalArgs(env, c.args);
         defer freeArgs(self, args);
@@ -1259,9 +1339,12 @@ pub fn evalCall(self: *Interpreter, env: *Environment, c: anytype) anyerror!JSVa
     var this_value: JSValue = JSValue.UNDEFINED;
     defer this_value.deinit();
     var callee_val: JSValue = undefined;
-    if (c.callee.data == .member) {
-        const m = c.callee.data.member;
-        const obj = try self.evalExpression(env, m.object);
+    var callee_unwrapped = c.callee;
+    while (callee_unwrapped.data == .paren) callee_unwrapped = callee_unwrapped.data.paren;
+    if (callee_unwrapped.data == .member) {
+        const m = callee_unwrapped.data.member;
+        const obj_opt = if (isOptionalChain(m.object)) try evalOptionalChain(self, env, m.object) else try self.evalExpression(env, m.object);
+        const obj = obj_opt orelse return JSValue.UNDEFINED;
         if (m.optional and (obj.isUndefined() or obj.isNull())) {
             obj.deinit();
             return JSValue.UNDEFINED;
@@ -1271,21 +1354,35 @@ pub fn evalCall(self: *Interpreter, env: *Environment, c: anytype) anyerror!JSVa
             // `this.#m(args)` -- private method/field call, `this`
             // preserved like any member call.
             callee_val = try self.privateGet(env, obj, pn);
+        } else if (m.computed) {
+            const pv = try self.evalExpression(env, m.property);
+            defer pv.deinit();
+            if (obj.isNull() or obj.isUndefined()) {
+                return self.throwError(.type_error, "Cannot read properties of {s}", .{if (obj.isNull()) "null" else "undefined"});
+            }
+            const key = try self.encodeKey(pv);
+            defer self.gc_allocator.free(key);
+            callee_val = try self.getProperty(obj, key);
         } else {
             const pk = try self.memberKeyString(env, m);
             defer pk.free(self.gc_allocator);
             callee_val = try self.getProperty(obj, pk.key);
         }
     } else {
-        callee_val = try self.evalExpression(env, c.callee);
+        callee_val = (if (isOptionalChain(c.callee)) try evalOptionalChain(self, env, c.callee) else try self.evalExpression(env, c.callee)) orelse return JSValue.UNDEFINED;
     }
     defer callee_val.deinit();
     if (c.optional and (callee_val.isUndefined() or callee_val.isNull())) return JSValue.UNDEFINED;
+
+    var call_args = try self.evalArgsInline(env, c.args);
+    defer call_args.deinit(self.gc_allocator);
+    const args = call_args.slice();
+
     // Best-effort callee name for the "is not a function" message --
     // no expression printer, just the two cheap cases. Needed both
     // for the immediate check below AND (a no-trap proxy chain whose
     // target still isn't callable) inside callValue's own recursion.
-    const callee_name: []const u8 = switch (c.callee.data) {
+    const callee_name: []const u8 = switch (callee_unwrapped.data) {
         .identifier => |name| name,
         .member => |m| if (!m.computed and m.property.data == .identifier) m.property.data.identifier else "expression",
         else => "expression",
@@ -1294,19 +1391,14 @@ pub fn evalCall(self: *Interpreter, env: *Environment, c: anytype) anyerror!JSVa
         return self.throwError(.type_error, "{s} is not a function", .{callee_name});
     }
 
-    var call_args = try self.evalArgsInline(env, c.args);
-    defer call_args.deinit(self.gc_allocator);
-    const args = call_args.slice();
     // Direct eval: a call written literally as `eval(...)` where `eval`
     // still refers to the intrinsic runs its string argument in the
     // CURRENT scope (always-strict -> a child of it). Any other reference
-    // to eval (aliased, member access) is indirect and runs the global
-    // native below. Guarded on .function first -- callee_val.function
-    // is a union field access, unsafe to touch when callee_val is
-    // actually .proxy (a proxy is never literally the eval intrinsic).
-    if (callee_val.isFunction()) {
+    // to eval (aliased, member access, optional call `eval?.(...)`) is
+    // indirect and runs the global native below.
+    if (!c.optional and callee_val.isFunction()) {
         if (self.eval_fn) |ev| {
-            if (c.callee.data == .identifier and std.mem.eql(u8, c.callee.data.identifier, "eval") and callee_val.asFunction() == ev.asFunction()) {
+            if (callee_unwrapped.data == .identifier and std.mem.eql(u8, callee_unwrapped.data.identifier, "eval") and callee_val.asFunction() == ev.asFunction()) {
                 if (args.len == 0) return JSValue.UNDEFINED;
                 if (!args[0].isString()) return args[0].retain();
                 return self.evalSource(env, args[0].asString().value.data);

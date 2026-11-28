@@ -193,11 +193,7 @@ pub fn hoistVarPattern(self: *Interpreter, env: *Environment, pattern: *const zs
     switch (pattern.*) {
         .identifier => |id| {
             if (self.global_var_env == env) {
-                if (self.global_object) |go| {
-                    if (go.asObject().value.getOwnRecordMut(id.name)) |rec| {
-                        rec.descriptor.configurable = false;
-                    }
-                }
+                const had_own = if (self.global_object) |go| go.asObject().value.getOwnRecord(id.name) != null else false;
                 _ = self.eval_var_names.remove(id.name);
                 if (!env.containsBinding(id.name)) {
                     const init_v: JSValue = if (self.global_object) |go|
@@ -211,7 +207,9 @@ pub fn hoistVarPattern(self: *Interpreter, env: *Environment, pattern: *const zs
                         JSValue.UNDEFINED;
                     try env.define(arena, id.name, init_v);
                 }
-                try markGlobalVarName(self, env, id.name);
+                if (!had_own) {
+                    try markGlobalVarName(self, env, id.name);
+                }
             } else if (!env.containsBinding(id.name)) {
                 try env.define(arena, id.name, JSValue.UNDEFINED);
             }
@@ -477,7 +475,13 @@ pub fn evalStatement(self: *Interpreter, env: *Environment, stmt: *zstatements.S
                 // value (`function h(a) { var a; return a; }` keeps
                 // the argument).
                 if (v.kind == .@"var" and decl.init == null) continue;
-                const value = if (decl.init) |init_expr| try self.evalExpression(env, init_expr) else JSValue.UNDEFINED;
+                const value = if (decl.init) |init_expr| blk_init: {
+                    if (decl.pattern.* == .identifier and @import("interpreter_class.zig").isAnonClassNode(init_expr)) {
+                        self.pending_class_name = decl.pattern.identifier.name;
+                    }
+                    defer self.pending_class_name = null;
+                    break :blk_init try self.evalExpression(env, init_expr);
+                } else JSValue.UNDEFINED;
                 // The initializer's result is owned here; bindPattern
                 // retains what it binds.
                 defer value.deinit();

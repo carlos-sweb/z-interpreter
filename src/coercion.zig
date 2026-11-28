@@ -134,6 +134,8 @@ pub fn toNumber(v: JSValue) !f64 {
         .string => |box| blk: {
             const trimmed = trimJsWhitespace(box.value.data);
             if (trimmed.len == 0) break :blk 0;
+            if (std.mem.eql(u8, trimmed, "Infinity") or std.mem.eql(u8, trimmed, "+Infinity")) break :blk std.math.inf(f64);
+            if (std.mem.eql(u8, trimmed, "-Infinity")) break :blk -std.math.inf(f64);
             if (trimmed.len >= 3 and (trimmed[0] == '+' or trimmed[0] == '-') and trimmed[1] == '0') {
                 const p = trimmed[2];
                 if (p == 'x' or p == 'X' or p == 'b' or p == 'B' or p == 'o' or p == 'O') {
@@ -146,7 +148,7 @@ pub fn toNumber(v: JSValue) !f64 {
                 if (trimmed[1] == 'o' or trimmed[1] == 'O') break :blk parseRadixLiteral(trimmed[2..], 8);
             }
             if (!isValidStrDecimalLiteral(trimmed)) break :blk std.math.nan(f64);
-            break :blk znumber.ParsingMethods.parseFloat(trimmed);
+            break :blk std.fmt.parseFloat(f64, trimmed) catch std.math.nan(f64);
         },
         // Number(date) is its millisecond timestamp (real ToPrimitive
         // "number" hint behavior for Dates).
@@ -232,6 +234,7 @@ pub fn looseEquals(allocator: Allocator, a: JSValue, b: JSValue) !bool {
     }
     if ((a.isUndefined() or a.isNull()) and (b.isUndefined() or b.isNull())) return true;
     if (a.isUndefined() or a.isNull() or b.isUndefined() or b.isNull()) return false;
+    if (a.isSymbol() or b.isSymbol()) return false;
     if (a.isBool()) return looseEquals(allocator, JSValue.fromNumber(try toNumber(a)), b);
     if (b.isBool()) return looseEquals(allocator, a, JSValue.fromNumber(try toNumber(b)));
     if (a.isNumber() and b.isString()) return a.asNumber() == try toNumber(b);

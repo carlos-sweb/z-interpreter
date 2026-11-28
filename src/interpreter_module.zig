@@ -40,7 +40,7 @@ pub fn setModuleLoader(self: *Interpreter, loader: ModuleLoader) void {
 /// The loader must be set first.
 pub fn runModule(self: *Interpreter, specifier: []const u8) anyerror!JSValue {
     self.pending_exception = null;
-    self.strict_mode = true;
+    self.strict_mode = false;
     self.stack_limit = @frameAddress() -| Interpreter.main_stack_budget;
     if (!self.globals_ready) {
         try builtins.setupGlobals(self);
@@ -65,7 +65,6 @@ pub fn runModule(self: *Interpreter, specifier: []const u8) anyerror!JSValue {
 /// the end of a module's evaluation instead of staying live, so a
 /// dependency cycle can't be linked -- catchable error instead.
 pub fn loadModule(self: *Interpreter, specifier: []const u8, referrer: ?[]const u8) anyerror!*ModuleRecord {
-    self.strict_mode = true;
     // AST nodes stay on the arena; the module record/env/exports and
     // everything else this function creates are GC-tracked.
     const ast_arena = self.arena_state.allocator();
@@ -86,38 +85,19 @@ pub fn loadModule(self: *Interpreter, specifier: []const u8, referrer: ?[]const 
 
     const parsed = try @import("interpreter_class.zig").parseProgramWithAsi(ast_arena, loaded.source, self.stack_limit, null);
     const program = parsed.program;
-    try interpreter_mod.normalizePrivateInProgram(ast_arena, parsed.source, program);
+    var has_module_syntax = false;
+    for (program) |stmt| {
+        if (stmt.data == .import_decl or stmt.data == .export_decl) {
+            has_module_syntax = true;
+            break;
+        }
+    }
+    const is_strict = referrer != null or has_module_syntax or @import("bytecode/codeblock.zig").hasUseStrict(program);
+    self.strict_mode = is_strict;
+    try interpreter_mod.normalizePrivateInProgramMode(ast_arena, parsed.source, program, is_strict);
     const module_env = try self.gcChildEnv(self.global_env);
-    // The entry file (no referrer -- never a dependency reached via
-    // `import`) still gets classic-script globalThis semantics: z-run
-    // treats every script as a "module" for import/export support, but
-    // test262 (and real-world entry scripts) expect top-level `var`/
-    // function declarations to reify onto globalThis, exactly like
-    // run()'s script_env does. A real dependency module's own top-level
-    // `var`s must NOT do this (spec: only classic scripts populate the
-    // global object), so this only fires for the untouched initial call.
     if (referrer == null and self.global_var_env == null) {
         self.global_var_env = module_env;
-        // Real spec: a Script's top-level `this` is globalThis, but a
-        // Module's is always `undefined` (confirmed against real
-        // Node's actual .mjs execution -- this engine's prior
-        // `this === undefined` for every entry file was only
-        // ACCIDENTALLY correct for genuine modules, and wrong for the
-        // vast majority of entry files/test262 tests, which are
-        // Script-shaped and never use import/export at all).
-        // `import`/`export` are reserved words, so their presence as a
-        // top-level declaration is the exact, spec-sound signal that a
-        // file is a real module (dynamic `import()` is a distinct
-        // expression node, not a declaration, and stays legal in a
-        // Script either way) -- absence means it should behave like a
-        // classic Script instead.
-        var has_module_syntax = false;
-        for (program) |stmt| {
-            if (stmt.data == .import_decl or stmt.data == .export_decl) {
-                has_module_syntax = true;
-                break;
-            }
-        }
         if (!has_module_syntax) {
             if (self.global_object) |go| module_env.this_value = go.retain();
         }
@@ -188,7 +168,12 @@ pub fn evalModuleBody(self: *Interpreter, env: *Environment, stmts: []const *zst
                 .default => |expr| {
                     // `v` is owned (evalExpression's contract since
                     // Etapa 1): it moves into the export.
+                    if (@import("interpreter_class.zig").isAnonClassNode(expr)) {
+                        self.pending_class_name = "default";
+                    }
+                    defer self.pending_class_name = null;
                     const v = try self.evalExpression(env, expr);
+                    try self.maybeNameAnonymousValue(expr, v, "default");
                     try rec.exports.objectSet("default", v);
                 },
                 .named => |n| {

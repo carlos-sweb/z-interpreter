@@ -124,6 +124,10 @@ fn generatorNext(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, arg
 
     if (fs.yielded) |y| {
         fs.yielded = null;
+        if (fs.yielded_raw_result) {
+            fs.yielded_raw_result = false;
+            return y;
+        }
         return iterResult(self, y, false);
     }
     if (fs.completed_throw) |ex| {
@@ -154,6 +158,10 @@ fn generatorReturn(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, a
 
     if (fs.yielded) |y| {
         fs.yielded = null;
+        if (fs.yielded_raw_result) {
+            fs.yielded_raw_result = false;
+            return y;
+        }
         return iterResult(self, y, false);
     }
     if (fs.completed_throw) |ex| {
@@ -184,6 +192,10 @@ fn generatorThrow(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, ar
 
     if (fs.yielded) |y| {
         fs.yielded = null;
+        if (fs.yielded_raw_result) {
+            fs.yielded_raw_result = false;
+            return y;
+        }
         return iterResult(self, y, false);
     }
     if (fs.completed_throw) |ex| {
@@ -771,6 +783,24 @@ fn evalSourceImpl(self: *Interpreter, scope: *Environment, src: []const u8, is_d
         error.InvalidStrictAssignment => return self.throwError(.syntax_error, "Unexpected eval or arguments in strict mode", .{}),
         else => return err,
     };
+    {
+        var declared_privates: std.StringHashMapUnmanaged(void) = .empty;
+        defer declared_privates.deinit(ast_arena);
+        if (is_direct) {
+            var cur: ?*interpreter_mod.ClassCtx = if (scope.resolvePrivateCtx()) |p| interpreter_mod.classCtxFromOpaque(p) else null;
+            while (cur) |cctx| : (cur = cctx.outer_private_ctx) {
+                for (cctx.private_names) |pn| {
+                    const with_hash = if (pn.len > 0 and pn[0] == '#') pn else try std.fmt.allocPrint(ast_arena, "#{s}", .{pn});
+                    try declared_privates.put(ast_arena, with_hash, {});
+                }
+            }
+        }
+        for (program) |stmt| {
+            if (!try @import("interpreter_class.zig").validatePrivateInStatement(ast_arena, stmt, &declared_privates)) {
+                return self.throwError(.syntax_error, "Private field must be declared in an enclosing class", .{});
+            }
+        }
+    }
     const flags = EvalValidFlags{
         .allow_arguments = !is_direct or !scope.isInFieldInitializer(),
         .allow_super_call = is_direct and scope.allowsSuperCall(),

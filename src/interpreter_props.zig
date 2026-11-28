@@ -200,6 +200,7 @@ pub fn getPropertyWithReceiver(self: *Interpreter, obj: JSValue, key: []const u8
         },
         .function => |box| blk: {
             if (std.mem.eql(u8, key, "prototype")) {
+                if (property_desc.isProxyConstructor(self, obj)) break :blk JSValue.UNDEFINED;
                 if (box.value.statics) |bag| {
                     if (bag.asObject().value.hasOwnProperty(key)) {
                         if (try self.getFromProto(receiver, bag, key)) |v| break :blk v;
@@ -350,11 +351,13 @@ pub fn setArrayProperty(self: *Interpreter, obj: JSValue, key: []const u8, value
         if (self.arguments_arrays.contains(@intFromPtr(obj.asArray()))) {
             return self.setObjectProperty(try self.arrayPropsObject(obj), key, value);
         }
-        if (!arr.isLengthWritable()) return self.throwError(.type_error, "Cannot assign to read only property 'length' of array", .{});
         const n = try self.toUint32JS(value);
         const num = try self.toNumberJS(value);
         if (@as(f64, @floatFromInt(n)) != num) return self.throwError(.range_error, "Invalid array length", .{});
-        _ = try property_desc.arraySetLengthRaw(self, obj, n);
+        if (!arr.isLengthWritable()) return self.throwError(.type_error, "Cannot assign to read only property 'length' of array", .{});
+        if (!try property_desc.arraySetLengthRaw(self, obj, n)) {
+            return self.throwError(.type_error, "Cannot delete non-configurable array element", .{});
+        }
         return;
     }
     const idx = zarray.CanonicalNumericIndexString(key) orelse {
@@ -840,6 +843,61 @@ pub fn setPropertyWithReceiver(self: *Interpreter, obj: JSValue, key: []const u8
             }
             return self.setPropertyWithReceiver(box.value.target, key, value, receiver);
         },
+        .array => |box| {
+            if (std.mem.eql(u8, key, "length") and !self.arguments_arrays.contains(@intFromPtr(box))) {
+                if (property_desc.sameValue(obj, receiver)) {
+                    var d = property_desc.ParsedDesc{ .has_value = true, .value = value };
+                    return property_desc.arraySetLengthDesc(self, obj, &d);
+                }
+                if (!box.value.isLengthWritable()) return false;
+                return setOnReceiver(self, receiver, key, value);
+            }
+            if (property_desc.sameValue(obj, receiver)) {
+                try self.setPropertyOnValue(obj, key, value);
+                return true;
+            }
+            return setOnReceiver(self, receiver, key, value);
+        },
+        .regex => |box| {
+            if (std.mem.eql(u8, key, "lastIndex")) {
+                if (!self.regexState(obj).last_index_writable) return false;
+                if (property_desc.sameValue(obj, receiver)) {
+                    try @import("regex_builtins.zig").setLastIndex(self, obj, value.retain());
+                    return true;
+                }
+                return setOnReceiver(self, receiver, key, value);
+            }
+            if (self.regexProps(obj)) |bag| {
+                if (bag.asObject().value.getOwnRecord(key)) |rec| {
+                    if (rec.isAccessor()) {
+                        const s = rec.setter orelse return false;
+                        const res = try s.asFunction().value.call(s.asFunction().value.ctx, self.gc_allocator, receiver, &.{value});
+                        res.deinit();
+                        return true;
+                    }
+                    if (!rec.descriptor.writable) return false;
+                    return setOnReceiver(self, receiver, key, value);
+                }
+            }
+            const rx_proto = self.proto_refs.get(@intFromPtr(box)) orelse self.protos.regex;
+            if (rx_proto.isObject()) {
+                var current: ?*const @TypeOf(rx_proto.asObject().value) = &rx_proto.asObject().value;
+                while (current) |o| : (current = o.getPrototype()) {
+                    const rec = o.getOwnRecord(key) orelse continue;
+                    if (rec.isAccessor()) {
+                        const s = rec.setter orelse return false;
+                        const res = try s.asFunction().value.call(s.asFunction().value.ctx, self.gc_allocator, receiver, &.{value});
+                        res.deinit();
+                        return true;
+                    }
+                    if (!rec.descriptor.writable) return false;
+                    break;
+                }
+            } else if (!rx_proto.isNull()) {
+                return self.setPropertyWithReceiver(rx_proto, key, value, receiver);
+            }
+            return setOnReceiver(self, receiver, key, value);
+        },
         else => {
             if (property_desc.sameValue(obj, receiver)) {
                 try self.setPropertyOnValue(obj, key, value);
@@ -1286,6 +1344,9 @@ pub fn deletePropertyOnValue(self: *Interpreter, obj: JSValue, key: []const u8) 
     if (obj.isArray()) {
         if (std.mem.eql(u8, key, "length")) {
             if (self.arguments_arrays.contains(@intFromPtr(obj.asArray()))) {
+                if (self.array_props.get(@intFromPtr(obj.asArray()))) |bag| {
+                    if (!try self.deleteObjectProperty(bag, "length")) return false;
+                }
                 try self.deleted_arguments_length.put(self.gc_allocator, @intFromPtr(obj.asArray()), {});
                 return true;
             }
@@ -1366,7 +1427,7 @@ pub fn functionPrototype(self: *Interpreter, fn_val: JSValue) anyerror!JSValue {
         }
     }
     if (self.protos.object.isObject()) try proto.asObject().value.setPrototype(&self.protos.object.asObject().value);
-    try proto.asObject().value.set("constructor", fn_val.retain());
+    try proto.asObject().value.defineProperty("constructor", fn_val.retain(), .{ .writable = true, .enumerable = false, .configurable = true });
     fn_val.asFunction().value.prototype = proto;
     return proto;
 }
@@ -1522,6 +1583,8 @@ pub fn materializeProtos(self: *Interpreter) !void {
             try proto.asObject().value.defineProperty("name", try self.gcNewString(""), fn_meta_attrs);
         } else if (comptime std.mem.eql(u8, e[0], "array")) {
             try proto.asObject().value.defineProperty("length", JSValue.fromNumber(0), .{ .writable = true, .enumerable = false, .configurable = false });
+        } else if (comptime std.mem.eql(u8, e[0], "string")) {
+            try proto.asObject().value.defineProperty("length", JSValue.fromNumber(0), .{ .writable = false, .enumerable = false, .configurable = false });
         }
         try self.installProto(proto, e[0], e[2], ctor);
         @field(self.protos, e[0]) = proto;

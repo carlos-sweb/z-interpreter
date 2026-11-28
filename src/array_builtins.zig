@@ -440,10 +440,11 @@ fn arrayIndexOf(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args
         const kf = @as(f64, @floatFromInt(len)) + n;
         break :blk if (kf < 0) 0 else @intFromFloat(kf);
     };
-    if (obj.tag() == .array and !obj.asArray().value.isHoley() and !obj.asArray().value.isSparse() and !obj.asArray().value.hasElementDescriptors()) {
+    if (obj.tag() == .array and !self.arguments_arrays.contains(@intFromPtr(obj.asArray())) and !obj.asArray().value.isHoley() and !obj.asArray().value.isSparse() and !obj.asArray().value.hasElementDescriptors()) {
         const slice = obj.asArray().value.toSlice();
+        const limit = @min(len, slice.len);
         var i = k;
-        while (i < slice.len) : (i += 1) {
+        while (i < limit) : (i += 1) {
             if (zvalue.equality.strictEquals(slice[i], target)) return JSValue.fromNumber(@floatFromInt(i));
         }
         return JSValue.fromNumber(-1);
@@ -1177,9 +1178,9 @@ fn arrayLastIndexOf(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, 
         if (kf < 0) return JSValue.fromNumber(-1);
         break :blk @intFromFloat(kf);
     };
-    if (obj.tag() == .array and !obj.asArray().value.isHoley() and !obj.asArray().value.isSparse() and !obj.asArray().value.hasElementDescriptors()) {
+    if (obj.tag() == .array and !self.arguments_arrays.contains(@intFromPtr(obj.asArray())) and !obj.asArray().value.isHoley() and !obj.asArray().value.isSparse() and !obj.asArray().value.hasElementDescriptors()) {
         const slice = obj.asArray().value.toSlice();
-        var i = @min(k + 1, slice.len);
+        var i = @min(k + 1, @min(len, slice.len));
         while (i > 0) {
             i -= 1;
             if (zvalue.equality.strictEquals(slice[i], target)) return JSValue.fromNumber(@floatFromInt(i));
@@ -1225,20 +1226,6 @@ fn arrayFill(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: [
 }
 
 fn arrayCopyWithin(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
-    if (this_value.tag() == .array and !this_value.asArray().value.isHoley() and !this_value.asArray().value.isSparse() and !this_value.asArray().value.hasElementDescriptors()) {
-        const arr = &this_value.asArray().value;
-        const len = arr.length();
-        const target = normIndex(try interp(ctx).toNumberJS(arg(args, 0)), len);
-        const start = if (arg(args, 1).tag() == .undefined) 0 else normIndex(try interp(ctx).toNumberJS(arg(args, 1)), len);
-        const end = if (arg(args, 2).tag() == .undefined) len else normIndex(try interp(ctx).toNumberJS(arg(args, 2)), len);
-        if (start >= end or start == target) return this_value.retain();
-        const count = @min(end - start, len - target);
-        if (count == 0) return this_value.retain();
-        for (arr.toSlice()[start..][0..count]) |v| _ = v.retain();
-        for (arr.toSlice()[target..][0..count]) |v| v.deinit();
-        arr.copyWithin(@intCast(target), @intCast(start), @intCast(end));
-        return this_value.retain();
-    }
     const obj = try toArrayLikeObject(ctx, this_value, "copyWithin");
     defer obj.deinit();
     const self = interp(ctx);
@@ -1249,6 +1236,13 @@ fn arrayCopyWithin(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, a
     if (from >= final or to >= len) return obj.retain();
     const count = @min(final - from, len - to);
     if (count == 0) return obj.retain();
+    if (obj.tag() == .array and !self.arguments_arrays.contains(@intFromPtr(obj.asArray())) and obj.asArray().value.length() == len and !obj.asArray().value.isHoley() and !obj.asArray().value.isSparse() and !obj.asArray().value.hasElementDescriptors() and self.proto_refs.get(@intFromPtr(obj.asArray())) == null and !protoChainHasIndexProps(self)) {
+        const arr = &obj.asArray().value;
+        for (arr.toSlice()[from..][0..count]) |v| _ = v.retain();
+        for (arr.toSlice()[to..][0..count]) |v| v.deinit();
+        arr.copyWithin(@intCast(to), @intCast(from), @intCast(from + count));
+        return obj.retain();
+    }
     if (from < to and to < from + count) {
         var rem = count;
         while (rem > 0) {
@@ -1440,7 +1434,7 @@ fn arrayWith(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: [
 }
 
 fn arraySplice(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
-    if (this_value.tag() == .array and !this_value.asArray().value.isHoley() and !this_value.asArray().value.isSparse() and !this_value.asArray().value.hasElementDescriptors()) {
+    if (this_value.tag() == .array and this_value.asArray().value.isLengthWritable() and interp(ctx).array_props.get(@intFromPtr(this_value.asArray())) == null and !this_value.asArray().value.isHoley() and !this_value.asArray().value.isSparse() and !this_value.asArray().value.hasElementDescriptors()) {
         const arr = &this_value.asArray().value;
         const start: isize = if (args.len == 0) 0 else toIntSat(try interp(ctx).toNumberJS(arg(args, 0)));
         const delete_count: ?usize = if (args.len == 0)
