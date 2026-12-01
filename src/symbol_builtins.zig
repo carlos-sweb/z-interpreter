@@ -107,7 +107,7 @@ pub fn install(self: *Interpreter) !void {
     // Symbol: callable but NOT constructable (`new Symbol()` throws).
     // The well-known symbols and the for()/keyFor() registry are JSValue
     // symbols owned by the interpreter (identity = Rc box).
-    const symbol_ctor = try self.gcNewFunction(.{ .ctx = self, .name = "Symbol", .arity = 0, .call = symbolConstructor });
+    const symbol_ctor = try self.gcNewFunction(.{ .ctx = self, .name = "Symbol", .arity = 0, .call = symbolConstructor, .constructable = true });
     const symbol_statics = try self.functionStatics(symbol_ctor);
     inline for (.{ "iterator", "asyncIterator", "hasInstance", "toPrimitive", "toStringTag", "species", "isConcatSpreadable", "match", "matchAll", "replace", "search", "split", "unscopables", "dispose", "asyncDispose" }) |wk| {
         const sym = try self.gcNewSymbol("Symbol." ++ wk);

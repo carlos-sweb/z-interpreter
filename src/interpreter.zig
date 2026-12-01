@@ -5204,3 +5204,74 @@ test "Lotes 11-13: Array arguments/coercion, Proxy RegExp set, Class fields/priv
     try testing.expect(res.isBool() and res.asBool());
 }
 
+test "Lote 14: for-let per-iter env, BigInt relational/extremes, pow +-Inf, Symbol ctor, Promise executor, base super.prop, nonextensible private, VM Infinity concat" {
+    const testing = std.testing;
+    var sink: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&sink);
+    var interp = try Interpreter.init(testing.allocator, &w);
+    defer interp.deinit();
+
+    const res = try interp.run(
+        \\// 1. for (let ...) CreatePerIterationEnvironment (init/cond/next/body closures)
+        \\var f14_init = [], f14_cond = [], f14_next = [], f14_body = [];
+        \\for (let i = 0, fn0 = () => i; i < 3; ++i) { f14_init.push(fn0); }
+        \\for (let i = 0; f14_cond.push(() => i), i < 3; ++i) {}
+        \\for (let i = 0; i < 3; f14_next.push(() => i), ++i) {}
+        \\for (let i = 0, j = 10; i < 3; ++i, ++j) { f14_body.push(() => i + j); }
+        \\var forLetOk = f14_init[0]() === 0 && f14_init[2]() === 0 &&
+        \\  f14_cond[0]() === 0 && f14_cond[2]() === 2 &&
+        \\  f14_next[0]() === 1 && f14_next[2]() === 3 &&
+        \\  f14_body[0]() === 10 && f14_body[2]() === 14;
+        \\
+        \\// 2. BigInt vs String & BigInt vs Number extremes (exact comparison)
+        \\var biStrOk = (1n > "0.") === false && (1n >= "0.") === false && ("0." < 1n) === false && ("0." <= 1n) === false &&
+        \\  (9007199254740993n > "9007199254740992") === true && (9007199254740993n <= "9007199254740992") === false &&
+        \\  ("0x10" > 15n) === true && (1n > "") === true;
+        \\var biMaxExact  = ((1n << 53n) - 1n) << 971n;
+        \\var biMaxMinus1 = biMaxExact - 1n;
+        \\var biNumExtOk = (biMaxMinus1 == Number.MAX_VALUE) === false && (biMaxMinus1 < Number.MAX_VALUE) === true &&
+        \\  (Number.MAX_VALUE > biMaxMinus1) === true && (biMaxExact == Number.MAX_VALUE) === true &&
+        \\  (1n < 1.5) === true && (-1n > -1.5) === true && (0n < 0.5) === true && (0n > -0.5) === true;
+        \\
+        \\// 3. (-1) ** +-Infinity === NaN
+        \\var bases14 = [-1, 1];
+        \\var powInfOk = Number.isNaN(bases14[0] ** Infinity) && Number.isNaN(bases14[0] ** -Infinity) && Number.isNaN(bases14[1] ** Infinity);
+        \\
+        \\// 4. Symbol isConstructor + extends Symbol + new S() throws TypeError
+        \\var symReflectOk = Object.getPrototypeOf(Reflect.construct(function(){}, [], Symbol)) === Symbol.prototype;
+        \\class SubSym14 extends Symbol {}
+        \\var symSubThrow = false;
+        \\try { new SubSym14(); } catch (e) { symSubThrow = e instanceof TypeError; }
+        \\var symNewThrow = false;
+        \\try { new Symbol(); } catch (e) { symNewThrow = e instanceof TypeError; }
+        \\var symCtorOk = symReflectOk && symSubThrow && symNewThrow;
+        \\
+        \\// 5. Calling Symbol() inside new Promise(executor) does not throw synchronously
+        \\var symInPromiseOk = false;
+        \\new Promise(function(resolve) {
+        \\  symInPromiseOk = typeof Symbol() === "symbol";
+        \\  resolve();
+        \\});
+        \\
+        \\// 6. Base class constructor super.toString() & non-extensible private field TypeError
+        \\class BaseSuper14 {
+        \\  constructor() { this.str = super.toString(); }
+        \\}
+        \\var baseSuperOk = (new BaseSuper14()).str === "[object Object]";
+        \\class NonExt14 {
+        \\  #g = (Object.preventExtensions(this), 1);
+        \\}
+        \\var nonExtPrivThrow = false;
+        \\try { new NonExt14(); } catch (e) { nonExtPrivThrow = e instanceof TypeError; }
+        \\
+        \\// 7. VM string concatenation with Infinity / -Infinity / NaN / -0
+        \\function padInf14(v) { return " " + v + " "; }
+        \\var vmInfConcatOk = padInf14(Infinity) === " Infinity " && padInf14(-Infinity) === " -Infinity " &&
+        \\  padInf14(NaN) === " NaN " && padInf14(-0) === " 0 ";
+        \\
+        \\forLetOk && biStrOk && biNumExtOk && powInfOk && symCtorOk && symInPromiseOk && baseSuperOk && nonExtPrivThrow && vmInfConcatOk;
+    );
+    defer res.deinit();
+    try testing.expect(res.isBool() and res.asBool());
+}
+

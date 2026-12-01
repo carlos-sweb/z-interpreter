@@ -779,13 +779,183 @@ pub fn evalDoWhile(self: *Interpreter, env: *Environment, s: anytype, labels: []
     return .{ .type = .normal, .value = v };
 }
 
+fn nodeHasClosureOrEval(node: *const zparser.Node) bool {
+    return switch (node.data) {
+        .function_like, .class_like, .yield_expr, .await_expr => true,
+        .identifier => |name| std.mem.eql(u8, name, "eval"),
+        .template_literal => |t| blk: {
+            for (t.expressions) |e| if (nodeHasClosureOrEval(e)) break :blk true;
+            break :blk false;
+        },
+        .tagged_template => |t| blk: {
+            if (nodeHasClosureOrEval(t.tag)) break :blk true;
+            for (t.expressions) |e| if (nodeHasClosureOrEval(e)) break :blk true;
+            break :blk false;
+        },
+        .array_literal => |items| blk: {
+            for (items) |maybe_e| if (maybe_e) |e| if (nodeHasClosureOrEval(e)) break :blk true;
+            break :blk false;
+        },
+        .object_literal => |items| blk: {
+            for (items) |item| switch (item) {
+                .spread => |e| if (nodeHasClosureOrEval(e)) break :blk true,
+                .property => |p| {
+                    if (p.computed and nodeHasClosureOrEval(p.key)) break :blk true;
+                    if (nodeHasClosureOrEval(p.value)) break :blk true;
+                },
+            };
+            break :blk false;
+        },
+        .spread, .paren => |op| nodeHasClosureOrEval(op),
+        .unary => |u| nodeHasClosureOrEval(u.operand),
+        .binary => |b| nodeHasClosureOrEval(b.left) or nodeHasClosureOrEval(b.right),
+        .logical => |l| nodeHasClosureOrEval(l.left) or nodeHasClosureOrEval(l.right),
+        .assignment => |a| nodeHasClosureOrEval(a.target) or nodeHasClosureOrEval(a.value),
+        .conditional => |c| nodeHasClosureOrEval(c.test_expr) or nodeHasClosureOrEval(c.consequent) or nodeHasClosureOrEval(c.alternate),
+        .sequence => |items| blk: {
+            for (items) |e| if (nodeHasClosureOrEval(e)) break :blk true;
+            break :blk false;
+        },
+        .call => |c| blk: {
+            if (nodeHasClosureOrEval(c.callee)) break :blk true;
+            for (c.args) |a| if (nodeHasClosureOrEval(a)) break :blk true;
+            break :blk false;
+        },
+        .new_expr => |n| blk: {
+            if (nodeHasClosureOrEval(n.callee)) break :blk true;
+            if (n.args) |args| for (args) |a| if (nodeHasClosureOrEval(a)) break :blk true;
+            break :blk false;
+        },
+        .member => |m| nodeHasClosureOrEval(m.object) or (m.computed and nodeHasClosureOrEval(m.property)),
+        else => false,
+    };
+}
+
+fn patternHasClosureOrEval(pattern: *const zstatements.BindingPattern) bool {
+    return switch (pattern.*) {
+        .identifier => false,
+        .array => |arr| blk: {
+            for (arr.elements) |maybe_el| if (maybe_el) |el| {
+                if (patternHasClosureOrEval(el.pattern)) break :blk true;
+                if (el.default) |d| if (nodeHasClosureOrEval(d)) break :blk true;
+            };
+            if (arr.rest) |r| if (patternHasClosureOrEval(r)) break :blk true;
+            break :blk false;
+        },
+        .object => |obj| blk: {
+            for (obj.properties) |p| {
+                if (p.computed_key) |ck| if (nodeHasClosureOrEval(ck)) break :blk true;
+                if (patternHasClosureOrEval(p.value)) break :blk true;
+                if (p.default) |d| if (nodeHasClosureOrEval(d)) break :blk true;
+            }
+            break :blk false;
+        },
+    };
+}
+
+fn stmtHasClosureOrEval(stmt: *const zstatements.Statement) bool {
+    return switch (stmt.data) {
+        .function_declaration, .class_declaration => true,
+        .empty, .continue_stmt, .break_stmt, .debugger, .import_decl => false,
+        .expr_stmt, .throw_stmt => |e| nodeHasClosureOrEval(e),
+        .return_stmt => |maybe_e| if (maybe_e) |e| nodeHasClosureOrEval(e) else false,
+        .block => |stmts| blk: {
+            for (stmts) |s| if (stmtHasClosureOrEval(s)) break :blk true;
+            break :blk false;
+        },
+        .variable => |v| blk: {
+            for (v.declarators) |decl| {
+                if (patternHasClosureOrEval(decl.pattern)) break :blk true;
+                if (decl.init) |e| if (nodeHasClosureOrEval(e)) break :blk true;
+            }
+            break :blk false;
+        },
+        .if_stmt => |s| nodeHasClosureOrEval(s.test_expr) or stmtHasClosureOrEval(s.consequent) or (s.alternate != null and stmtHasClosureOrEval(s.alternate.?)),
+        .while_stmt => |s| nodeHasClosureOrEval(s.test_expr) or stmtHasClosureOrEval(s.body),
+        .do_while => |s| stmtHasClosureOrEval(s.body) or nodeHasClosureOrEval(s.test_expr),
+        .for_stmt => |s| blk: {
+            switch (s.head) {
+                .c_style => |h| {
+                    if (h.init) |ic| switch (ic) {
+                        .decl => |d| for (d.declarators) |decl| {
+                            if (patternHasClosureOrEval(decl.pattern)) break :blk true;
+                            if (decl.init) |e| if (nodeHasClosureOrEval(e)) break :blk true;
+                        },
+                        .expr => |e| if (nodeHasClosureOrEval(e)) break :blk true,
+                    };
+                    if (h.test_expr) |t| if (nodeHasClosureOrEval(t)) break :blk true;
+                    if (h.update) |u| if (nodeHasClosureOrEval(u)) break :blk true;
+                },
+                .for_in => |h| {
+                    if (h.binding == .declared and patternHasClosureOrEval(h.binding.declared.pattern)) break :blk true;
+                    if (h.binding == .existing_pattern and nodeHasClosureOrEval(h.binding.existing_pattern)) break :blk true;
+                    if (nodeHasClosureOrEval(h.object)) break :blk true;
+                },
+                .for_of => |h| {
+                    if (h.binding == .declared and patternHasClosureOrEval(h.binding.declared.pattern)) break :blk true;
+                    if (h.binding == .existing_pattern and nodeHasClosureOrEval(h.binding.existing_pattern)) break :blk true;
+                    if (nodeHasClosureOrEval(h.iterable)) break :blk true;
+                },
+            }
+            break :blk stmtHasClosureOrEval(s.body);
+        },
+        .labelled => |s| stmtHasClosureOrEval(s.body),
+        .try_stmt => |s| blk: {
+            if (stmtHasClosureOrEval(s.block)) break :blk true;
+            if (s.handler) |h| {
+                if (h.param) |p| if (patternHasClosureOrEval(p)) break :blk true;
+                if (stmtHasClosureOrEval(h.body)) break :blk true;
+            }
+            if (s.finalizer) |fin| if (stmtHasClosureOrEval(fin)) break :blk true;
+            break :blk false;
+        },
+        .switch_stmt => |s| blk: {
+            if (nodeHasClosureOrEval(s.discriminant)) break :blk true;
+            for (s.cases) |c| {
+                if (c.test_expr) |t| if (nodeHasClosureOrEval(t)) break :blk true;
+                for (c.consequent) |cs| if (stmtHasClosureOrEval(cs)) break :blk true;
+            }
+            break :blk false;
+        },
+        .with_stmt => |s| nodeHasClosureOrEval(s.object) or stmtHasClosureOrEval(s.body),
+        .export_decl => |e| switch (e) {
+            .declaration => |inner| stmtHasClosureOrEval(inner),
+            .default => |expr| nodeHasClosureOrEval(expr),
+            .named, .all => false,
+        },
+    };
+}
+
+fn forLetNeedsPerIterationEnv(head: anytype, body: *const zstatements.Statement) bool {
+    if (head.init) |ic| switch (ic) {
+        .decl => |d| for (d.declarators) |decl| {
+            if (patternHasClosureOrEval(decl.pattern)) return true;
+            if (decl.init) |e| if (nodeHasClosureOrEval(e)) return true;
+        },
+        .expr => |e| if (nodeHasClosureOrEval(e)) return true,
+    };
+    if (head.test_expr) |t| if (nodeHasClosureOrEval(t)) return true;
+    if (head.update) |u| if (nodeHasClosureOrEval(u)) return true;
+    return stmtHasClosureOrEval(body);
+}
+
+fn createPerIterationEnv(self: *Interpreter, outer_env: *Environment, last_env: *Environment) anyerror!*Environment {
+    const next_env = try self.gcChildEnv(outer_env);
+    for (last_env.bindings.items) |binding| {
+        try next_env.define(self.gc_allocator, binding.name, binding.value.retain());
+    }
+    return next_env;
+}
+
 pub fn evalForStatement(self: *Interpreter, env: *Environment, s: anytype, labels: []const []const u8) anyerror!Completion {
     switch (s.head) {
         .c_style => |head| {
             const loop_env = try self.gcChildEnv(env);
+            var is_let_init = false;
             if (head.init) |init_clause| {
                 switch (init_clause) {
                     .decl => |d| {
+                        is_let_init = d.kind == .let;
                         if (d.kind != .@"var") {
                             for (d.declarators) |decl| try self.markPatternTDZ(loop_env, decl.pattern);
                             if (d.kind == .@"const") {
@@ -810,15 +980,18 @@ pub fn evalForStatement(self: *Interpreter, env: *Environment, s: anytype, label
                     .expr => |e| (try self.evalExpression(loop_env, e)).deinit(),
                 }
             }
+            const needs_per_iter = is_let_init and forLetNeedsPerIterationEnv(head, s.body);
+            var cur_env = if (needs_per_iter) try createPerIterationEnv(self, env, loop_env) else loop_env;
             var v: JSValue = JSValue.UNDEFINED;
             errdefer v.deinit();
             while (true) {
                 if (head.test_expr) |t| {
-                    if (!try evalTruthy(self, loop_env, t)) break;
+                    if (!try evalTruthy(self, cur_env, t)) break;
                 }
-                const c = try self.evalStatement(loop_env, s.body);
+                const c = try self.evalStatement(cur_env, s.body);
                 if (loopStep(c, labels, &v)) |out| return out;
-                if (head.update) |u| (try self.evalExpression(loop_env, u)).deinit();
+                if (needs_per_iter) cur_env = try createPerIterationEnv(self, env, cur_env);
+                if (head.update) |u| (try self.evalExpression(cur_env, u)).deinit();
             }
             return .{ .type = .normal, .value = v };
         },

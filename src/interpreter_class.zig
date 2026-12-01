@@ -1276,6 +1276,10 @@ pub fn runInstanceFields(self: *Interpreter, cctx: *ClassCtx, instance: JSValue)
                 v.deinit();
                 return self.throwError(.type_error, "Cannot initialize private field twice on the same object", .{});
             }
+            if (!target.is_extensible) {
+                v.deinit();
+                return self.throwError(.type_error, "Cannot add private field to a non-extensible object", .{});
+            }
             const saved_frozen = target.is_frozen;
             const saved_ext = target.is_extensible;
             target.is_frozen = false;
@@ -1314,8 +1318,9 @@ fn installPrivateMethods(self: *Interpreter, cctx: *ClassCtx, instance: JSValue)
             return self.throwError(.type_error, "Cannot initialize private methods of class {s} twice on the same object", .{cctx.name});
         }
     }
-    // Private elements ignore frozen/non-extensible state (same rule as
-    // private fields in runInstanceFields).
+    if (!target.is_extensible) {
+        return self.throwError(.type_error, "Cannot add private method to a non-extensible object", .{});
+    }
     const saved_frozen = target.is_frozen;
     const saved_ext = target.is_extensible;
     target.is_frozen = false;
@@ -1386,9 +1391,12 @@ pub fn evalClass(self: *Interpreter, env: *Environment, cnode: *zfunctions.Class
         } else {
             if (!self.isConstructor(sc)) {
                 defer sc.deinit();
-                const shown = try coercion.toDisplayString(arena, sc);
-                defer arena.free(shown);
-                return self.throwError(.type_error, "Class extends value {s} is not a constructor or null", .{shown});
+                if (coercion.toDisplayString(arena, sc)) |shown| {
+                    defer arena.free(shown);
+                    return self.throwError(.type_error, "Class extends value {s} is not a constructor or null", .{shown});
+                } else |_| {
+                    return self.throwError(.type_error, "Class extends value {s} is not a constructor or null", .{sc.typeOf()});
+                }
             }
             super_ctor = sc;
             const parent_proto = try self.getProperty(sc, "prototype");
@@ -1646,6 +1654,9 @@ pub fn evalClass(self: *Interpreter, env: *Environment, cnode: *zfunctions.Class
                 if (sf.value) |vexpr| try self.maybeNameAnonymousValue(vexpr, v, fieldDisplayName(sf.key));
                 if (sf.is_private) {
                     const bag = try self.functionStatics(class_fn);
+                    if (!bag.asObject().value.is_extensible) {
+                        return self.throwError(.type_error, "Cannot add private field to a non-extensible object", .{});
+                    }
                     try bag.objectDefine(sf.key, v.retain(), field_attrs);
                 } else {
                     var d = @import("property_desc.zig").ParsedDesc{
@@ -1985,7 +1996,9 @@ pub fn classConstructorCall(ctx: *anyopaque, allocator: Allocator, this_value: J
             }
             return result;
         }
-        return invokeFunctionNode(self, fnode, cctx.closure_env, allocator, this_value, cctx.super_proto, cctx.super_ctor, cctx, args, null);
+        const base_super: ?JSValue = cctx.super_proto orelse if (self.protos.object.isObject()) self.protos.object else null;
+        const base_home: ?JSValue = if (cctx.class_fn_box) |cfb| JSValue.fromFunction(@ptrCast(@alignCast(@constCast(cfb)))).asFunction().value.prototype else null;
+        return invokeFunctionNode(self, fnode, cctx.closure_env, allocator, this_value, base_super, cctx.super_ctor, cctx, args, base_home);
     }
     // Implicit constructor: a derived class forwards this + args to its
     // parent (`constructor(...args) { super(...args) }`) and then runs its

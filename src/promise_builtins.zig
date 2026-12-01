@@ -78,6 +78,7 @@ fn promiseConstructor(ctx: *anyopaque, allocator: Allocator, this_value: JSValue
     if (self.construct_target == null) {
         return self.throwError(.type_error, "Promise constructor cannot be invoked without 'new'", .{});
     }
+    self.construct_target = null;
     const executor = arg(args, 0);
     if (!executor.isFunction()) {
         return self.throwError(.type_error, "Promise resolver {s} is not a function", .{executor.typeOf()});

@@ -3573,7 +3573,19 @@ noinline fn addLocalConst(frame: *CallFrame, registers: []JSValue, allocator: Al
 
 fn stringSlice(v: JSValue, buf: *[32]u8) ?[]const u8 {
     if (v.isString()) return v.asString().value.data;
-    if (v.isNumber()) return std.fmt.bufPrint(buf, "{d}", .{v.asNumber()}) catch null;
+    if (v.isNumber()) {
+        const n = v.asNumber();
+        if (std.math.isNan(n)) return "NaN";
+        if (std.math.isInf(n)) return if (n < 0) "-Infinity" else "Infinity";
+        if (n == 0) return "0";
+        if (n >= -9007199254740991.0 and n <= 9007199254740991.0) {
+            const i: i64 = @intFromFloat(n);
+            if (@as(f64, @floatFromInt(i)) == n) {
+                return std.fmt.bufPrint(buf, "{d}", .{i}) catch null;
+            }
+        }
+        return null;
+    }
     if (v.isBool()) return if (v.asBool()) "true" else "false";
     if (v.isNull()) return "null";
     if (v.isUndefined()) return "undefined";

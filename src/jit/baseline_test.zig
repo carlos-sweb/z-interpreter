@@ -1285,7 +1285,7 @@ test "baseline JIT Phase J2.2A: let and const OSR loops, lexical shadowing, cons
     );
     defer res.deinit();
     try std.testing.expect(res.isNumber());
-    try std.testing.expectEqual(@as(f64, 5555), res.asNumber()); // parity with tree-walker evalForStatement fallback
+    try std.testing.expectEqual(@as(f64, 124), res.asNumber()); // per-iteration lexical binding: 0*1000 + 1*100 + 2*10 + 4
 }
 
 test "baseline JIT Phase J2.2A: TypedArray OSR fast-path (Float64Array, Int32Array, Uint8Array, length, NaN/-0, wrap-around, and OOB)" {
