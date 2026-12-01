@@ -376,6 +376,22 @@ pub fn evalYieldDelegate(self: *Interpreter, env: *Environment, fs: *FiberState,
         }
         resume_val.deinit();
         resume_val = fs.takeResumeValue();
+        // ECMA-262 27.6.3.7 AsyncGeneratorUnwrapYieldResumption:
+        // When an async generator resumes from AsyncGeneratorYield with a
+        // return completion, Await(resumptionValue.[[Value]]) before
+        // returning control to yield*'s `GetMethod(iterator, "return")`.
+        if (fs.is_async and resume_kind == .@"return") {
+            resume_val = awaitValueAndDeinit(self, fs, resume_val) catch |err0| blk: {
+                const err = self.throwIfGap(err0);
+                if (err == error.JsThrow) {
+                    const ex = self.pending_exception.?;
+                    self.pending_exception = null;
+                    resume_kind = .throw;
+                    break :blk ex;
+                }
+                return err;
+            };
+        }
     }
 }
 
@@ -1106,6 +1122,128 @@ fn closeAsyncIteratorOnReturn(self: *Interpreter, fs: *FiberState, iterator: JSV
     self.pending_return = saved_ret;
 }
 
+fn asyncFromSyncFulfillFalse(ctx: *anyopaque, allocator: std.mem.Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
+    _ = allocator;
+    _ = this_value;
+    const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    const v = if (args.len > 0) args[0] else JSValue.UNDEFINED;
+    return @import("interpreter_runtime.zig").iterResult(self, v, false);
+}
+
+fn asyncFromSyncFulfillTrue(ctx: *anyopaque, allocator: std.mem.Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
+    _ = allocator;
+    _ = this_value;
+    const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    const v = if (args.len > 0) args[0] else JSValue.UNDEFINED;
+    return @import("interpreter_runtime.zig").iterResult(self, v, true);
+}
+
+/// ECMA-262 27.1.4.2.1 %AsyncFromSyncIteratorPrototype%.next +
+/// 27.1.4.4 AsyncFromSyncIteratorContinuation:
+/// Runs sync `next_fn`, reads `done`/`value`, runs `PromiseResolve(%Promise%, value)`
+/// (performing the spec's `value.constructor` lookup and converting abrupt completions
+/// into a rejected promise after closing the sync iterator when `!done`), and returns
+/// the step Promise settling to `{ value: awaited, done }`.
+fn asyncFromSyncNextPromise(self: *Interpreter, iter: JSValue, next_fn: JSValue, close_on_reject_out: *bool) anyerror!JSValue {
+    close_on_reject_out.* = false;
+    const step_result = self.callValue(next_fn, iter, &.{}, "next") catch |err0| {
+        const err = self.throwIfGap(err0);
+        if (err == error.JsThrow) {
+            const ex = self.pending_exception.?;
+            self.pending_exception = null;
+            defer ex.deinit();
+            const p = try self.gcNewPromise();
+            try self.rejectPromiseValue(p, ex);
+            return p;
+        }
+        return err;
+    };
+    defer step_result.deinit();
+    if (!@import("builtin_helpers.zig").isObjectLike(step_result)) {
+        const msg = try std.fmt.allocPrint(self.gc_allocator, "Iterator result {s} is not an object", .{step_result.typeOf()});
+        defer self.gc_allocator.free(msg);
+        const ex = try self.gcNewError(.type_error, msg);
+        defer ex.deinit();
+        const p = try self.gcNewPromise();
+        try self.rejectPromiseValue(p, ex);
+        return p;
+    }
+    const done_val = self.getProperty(step_result, "done") catch |err0| {
+        const err = self.throwIfGap(err0);
+        if (err == error.JsThrow) {
+            const ex = self.pending_exception.?;
+            self.pending_exception = null;
+            defer ex.deinit();
+            const p = try self.gcNewPromise();
+            try self.rejectPromiseValue(p, ex);
+            return p;
+        }
+        return err;
+    };
+    const done = coercion.isTruthy(done_val);
+    done_val.deinit();
+
+    const value = self.getProperty(step_result, "value") catch |err0| {
+        const err = self.throwIfGap(err0);
+        if (err == error.JsThrow) {
+            const ex = self.pending_exception.?;
+            self.pending_exception = null;
+            defer ex.deinit();
+            const p = try self.gcNewPromise();
+            try self.rejectPromiseValue(p, ex);
+            return p;
+        }
+        return err;
+    };
+    defer value.deinit();
+
+    const is_native_promise = if (value.isPromise()) blk: {
+        const ctor_prop = self.getProperty(value, "constructor") catch |err0| {
+            const err = self.throwIfGap(err0);
+            if (err == error.JsThrow) {
+                const ex = self.pending_exception.?;
+                self.pending_exception = null;
+                defer ex.deinit();
+                if (!done) closeIteratorOnThrow(self, iter);
+                const p = try self.gcNewPromise();
+                try self.rejectPromiseValue(p, ex);
+                return p;
+            }
+            return err;
+        };
+        defer ctor_prop.deinit();
+        break :blk builtins.isPromiseConstructor(ctor_prop);
+    } else false;
+
+    const value_wrapper = if (is_native_promise)
+        value
+    else blk: {
+        const fresh = try self.gcNewPromise();
+        self.resolvePromise(fresh, value) catch |err0| {
+            const err = self.throwIfGap(err0);
+            if (err == error.JsThrow) {
+                const ex = self.pending_exception.?;
+                self.pending_exception = null;
+                defer ex.deinit();
+                if (!done) closeIteratorOnThrow(self, iter);
+                const p = try self.gcNewPromise();
+                try self.rejectPromiseValue(p, ex);
+                return p;
+            }
+            return err;
+        };
+        break :blk fresh;
+    };
+
+    close_on_reject_out.* = !done;
+    const on_f = try self.gcNewFunction(.{
+        .ctx = self,
+        .name = "",
+        .call = if (done) asyncFromSyncFulfillTrue else asyncFromSyncFulfillFalse,
+    });
+    return self.promiseThen(value_wrapper, on_f, null);
+}
+
 fn evalForOfIterator(
     self: *Interpreter,
     env: *Environment,
@@ -1132,14 +1270,31 @@ fn evalForOfIterator(
     var last_value: JSValue = JSValue.UNDEFINED;
     errdefer last_value.deinit();
     while (true) {
-        var step_result = try self.callValue(next_fn, iter, &.{}, "next");
-        if (is_await and resolved.is_async) {
-            const awaited = self.awaitValue(fs.?, step_result) catch |err| {
-                step_result.deinit();
+        var close_on_await_reject = false;
+        var step_result: JSValue = undefined;
+        if (is_await and !resolved.is_async) {
+            const step_promise = try asyncFromSyncNextPromise(self, iter, next_fn, &close_on_await_reject);
+            defer step_promise.deinit();
+            step_result = self.awaitValue(fs.?, step_promise) catch |err| {
+                if (close_on_await_reject) {
+                    if (err == error.JsReturn) {
+                        try closeIteratorOnReturn(self, iter);
+                    } else {
+                        closeIteratorOnThrow(self, iter);
+                    }
+                }
                 return err;
             };
-            step_result.deinit();
-            step_result = awaited;
+        } else {
+            step_result = try self.callValue(next_fn, iter, &.{}, "next");
+            if (is_await and resolved.is_async) {
+                const awaited = self.awaitValue(fs.?, step_result) catch |err| {
+                    step_result.deinit();
+                    return err;
+                };
+                step_result.deinit();
+                step_result = awaited;
+            }
         }
         defer step_result.deinit();
         if (!@import("builtin_helpers.zig").isObjectLike(step_result)) {
@@ -1148,20 +1303,7 @@ fn evalForOfIterator(
         const done = try self.getProperty(step_result, "done");
         defer done.deinit();
         if (coercion.isTruthy(done)) break;
-        var value = try self.getProperty(step_result, "value");
-        if (is_await and !resolved.is_async) {
-            const awaited = self.awaitValue(fs.?, value) catch |err| {
-                value.deinit();
-                if (err == error.JsReturn) {
-                    try closeIteratorOnReturn(self, iter);
-                } else {
-                    closeIteratorOnThrow(self, iter);
-                }
-                return err;
-            };
-            value.deinit();
-            value = awaited;
-        }
+        const value = try self.getProperty(step_result, "value");
         const step = self.forIterationStep(env, binding, value, body, labels, &last_value) catch |err| {
             value.deinit();
             if (err == error.JsReturn) {
@@ -1221,6 +1363,12 @@ pub fn evalForOf(self: *Interpreter, env: *Environment, head: anytype, body: *zs
     // `forIterationStep` moves it into any completion it returns.
     var last_value: JSValue = JSValue.UNDEFINED;
     errdefer last_value.deinit();
+    // All `for await` loops go through the full async / async-from-sync iterator
+    // protocol (preserving @@asyncIterator checks, AsyncFromSyncIteratorContinuation
+    // PromiseResolve constructor lookups, and microtask tick counts).
+    if (is_await) {
+        return evalForOfIterator(self, env, fs, true, iterable, head.binding, body, labels);
+    }
     switch (iterable.unpack()) {
         .array => |box| {
             if (isIntactArrayIterator(self, iterable)) {

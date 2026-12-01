@@ -240,26 +240,21 @@ fn asyncGenReturnOnRejected(ctx: *anyopaque, allocator: Allocator, this_value: J
 fn awaitReturnForClosedAsyncGen(self: *Interpreter, fs: *FiberState, req_promise: JSValue, val: JSValue) anyerror!void {
     fs.pending_result_promise = req_promise;
     const is_native_promise = if (val.isPromise()) blk: {
-        if (self.extraProps(val)) |bag| {
-            if (bag.asObject().value.getOwnRecord("constructor") != null) {
-                const ctor_prop = self.getProperty(val, "constructor") catch |err0| {
-                    const err = self.throwIfGap(err0);
-                    if (err == error.JsThrow) {
-                        const ex = self.pending_exception.?;
-                        self.pending_exception = null;
-                        fs.pending_result_promise = null;
-                        try self.rejectPromiseValue(req_promise, ex);
-                        req_promise.deinit();
-                        try drainAsyncGenQueue(self, fs);
-                        return;
-                    }
-                    return err;
-                };
-                defer ctor_prop.deinit();
-                break :blk builtins.isPromiseConstructor(ctor_prop);
+        const ctor_prop = self.getProperty(val, "constructor") catch |err0| {
+            const err = self.throwIfGap(err0);
+            if (err == error.JsThrow) {
+                const ex = self.pending_exception.?;
+                self.pending_exception = null;
+                fs.pending_result_promise = null;
+                try self.rejectPromiseValue(req_promise, ex);
+                req_promise.deinit();
+                try drainAsyncGenQueue(self, fs);
+                return;
             }
-        }
-        break :blk true;
+            return err;
+        };
+        defer ctor_prop.deinit();
+        break :blk builtins.isPromiseConstructor(ctor_prop);
     } else false;
     const awaited_p = if (is_native_promise)
         val
@@ -377,7 +372,7 @@ fn asyncGeneratorNext(ctx: *anyopaque, allocator: Allocator, this_value: JSValue
 /// A `{ value, done }` iterator-result object, chained to Object.prototype
 /// like any ordinary object -- confirmed against real Node that
 /// `Object.getPrototypeOf(gen().next())` is Object.prototype, not null.
-fn iterResult(self: *Interpreter, value: JSValue, done: bool) anyerror!JSValue {
+pub fn iterResult(self: *Interpreter, value: JSValue, done: bool) anyerror!JSValue {
     var obj = try self.ordinaryObject();
     try obj.asObject().value.set("value", value.retain());
     try obj.asObject().value.set("done", JSValue.fromBool(done));
@@ -1515,11 +1510,14 @@ pub fn rejectedPromise(self: *Interpreter, reason: JSValue) anyerror!JSValue {
 pub fn resumeFiber(self: *Interpreter, fs: *FiberState) anyerror!void {
     const prev = self.current_fiber;
     const prev_limit = self.stack_limit;
+    const prev_in_async_gen = self.in_async_gen_fn;
     self.current_fiber = fs;
     self.stack_limit = fs.fiber.stack_floor + Interpreter.fiber_stack_margin;
+    self.in_async_gen_fn = fs.is_generator and fs.is_async;
     fs.fiber.switchTo();
     self.current_fiber = prev;
     self.stack_limit = prev_limit;
+    self.in_async_gen_fn = prev_in_async_gen;
     if (fs.is_generator and fs.is_async) {
         if (fs.pending_result_promise) |p| {
             if (fs.yielded) |y| {
@@ -1560,14 +1558,9 @@ pub fn resumeFiber(self: *Interpreter, fs: *FiberState) anyerror!void {
 /// and `for await`'s per-value Await.
 pub fn awaitValue(self: *Interpreter, fs: *FiberState, operand: JSValue) anyerror!JSValue {
     const is_native_promise = if (operand.isPromise()) blk: {
-        if (self.extraProps(operand)) |bag| {
-            if (bag.asObject().value.getOwnRecord("constructor") != null) {
-                const ctor_prop = try self.getProperty(operand, "constructor");
-                defer ctor_prop.deinit();
-                break :blk builtins.isPromiseConstructor(ctor_prop);
-            }
-        }
-        break :blk true;
+        const ctor_prop = try self.getProperty(operand, "constructor");
+        defer ctor_prop.deinit();
+        break :blk builtins.isPromiseConstructor(ctor_prop);
     } else false;
     const p = if (is_native_promise)
         operand

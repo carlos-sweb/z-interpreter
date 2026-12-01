@@ -908,6 +908,9 @@ pub const Interpreter = struct {
     /// resumeFiber save/restores it (nesting: a generator driven from
     /// inside an async function, etc.).
     current_fiber: ?*FiberState = null,
+    /// True only while executing directly inside an async generator function
+    /// body (reset to false across nested sync function calls).
+    in_async_gen_fn: bool = false,
     /// Host-provided module loader (QuickJS's JS_SetModuleLoaderFunc
     /// shape) -- the engine never reads files. Null = `import` is a
     /// catchable SyntaxError.
@@ -5273,5 +5276,103 @@ test "Lote 14: for-let per-iter env, BigInt relational/extremes, pow +-Inf, Symb
     );
     defer res.deinit();
     try testing.expect(res.isBool() and res.asBool());
+}
+
+test "Lote 15: Atomics.store/notify detached, async-generator return/yield* ticks, for-await-of AsyncFromSync ticks" {
+    const testing = std.testing;
+    var allocating: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer allocating.deinit();
+    var interp = try gcTestInterp(&allocating);
+    defer interp.deinit();
+    const r1 = try interp.run(
+        \\// 1. Atomics.store returns ToIntegerOrInfinity / ToBigInt (un-narrowed)
+        \\var i16 = new Int16Array(4);
+        \\var storeIntOk = Atomics.store(i16, 0, 123456789) === 123456789 &&
+        \\  Object.is(Atomics.store(i16, 1, -0.5), 0) &&
+        \\  Atomics.store(i16, 2, Infinity) === Infinity &&
+        \\  i16[2] === 0;
+        \\var u64 = new BigUint64Array(2);
+        \\var storeBigOk = Atomics.store(u64, 0, -5n) === -5n && u64[0] === 18446744073709551611n;
+        \\
+        \\// 2. Atomics.notify on detached ArrayBuffer throws TypeError before index coercion
+        \\var i32d = new Int32Array(new ArrayBuffer(16));
+        \\i32d.buffer.transfer();
+        \\var poisoned15 = { valueOf() { throw new Error("should not coerce"); } };
+        \\var notifyDetachedOk = false;
+        \\try { Atomics.notify(i32d, poisoned15, poisoned15); } catch (e) { notifyDetachedOk = e instanceof TypeError; }
+        \\var i64d = new BigInt64Array(new ArrayBuffer(16));
+        \\i64d.buffer.transfer();
+        \\var notifyBigDetachedOk = false;
+        \\try { Atomics.notify(i64d, poisoned15, poisoned15); } catch (e) { notifyBigDetachedOk = e instanceof TypeError; }
+        \\
+        \\// 3. async function* implicit vs explicit return undefined ticks
+        \\async function* g1_15() {}
+        \\async function* g2_15() { return; }
+        \\async function* g3_15() { return undefined; }
+        \\async function* g4_15() { return void 0; }
+        \\var retTicks15 = [];
+        \\Promise.resolve(0).then(() => retTicks15.push("t1")).then(() => retTicks15.push("t2"));
+        \\g1_15().next().then(() => retTicks15.push("g1"));
+        \\g2_15().next().then(() => retTicks15.push("g2"));
+        \\g3_15().next().then(() => retTicks15.push("g3"));
+        \\g4_15().next().then(() => retTicks15.push("g4"));
+        \\
+        \\// 4. async function* yield* return thenable getter ticks
+        \\var ysTicks15 = [];
+        \\var ysIter15 = {
+        \\  [Symbol.asyncIterator]() { return this; },
+        \\  next() { return { done: false }; },
+        \\  get return() { ysTicks15.push("get return"); }
+        \\};
+        \\async function* ysGen15() { ysTicks15.push("start"); yield* ysIter15; }
+        \\Promise.resolve(0).then(() => ysTicks15.push("t1")).then(() => ysTicks15.push("t2")).then(() => ysTicks15.push("t3"));
+        \\var ysIt15 = ysGen15();
+        \\ysIt15.next();
+        \\ysIt15.return({ get then() { ysTicks15.push("get then"); } });
+        \\
+        \\// 5. for-await-of AsyncFromSyncIterator abrupt constructor getter ticks
+        \\var abruptTicks15 = [];
+        \\async function fAbrupt15() {
+        \\  var p = Promise.resolve(0);
+        \\  Object.defineProperty(p, "constructor", { get() { throw new Error("boom"); } });
+        \\  abruptTicks15.push("start");
+        \\  for await (var x of [p]);
+        \\}
+        \\Promise.resolve(0).then(() => abruptTicks15.push("t1")).then(() => abruptTicks15.push("t2"));
+        \\fAbrupt15().catch(() => abruptTicks15.push("catch"));
+        \\true;
+    );
+    defer r1.deinit();
+    const r2 = try interp.run(
+        \\// 6. for-await-of sync iterator constructor lookup & 4 ticks
+        \\var syncTicks15 = [];
+        \\async function fSync15() {
+        \\  var p = Promise.resolve(0);
+        \\  syncTicks15.push("pre");
+        \\  for await (var x of [p]) { syncTicks15.push("loop"); }
+        \\  syncTicks15.push("post");
+        \\}
+        \\Promise.resolve(0)
+        \\  .then(() => syncTicks15.push("t1"))
+        \\  .then(() => syncTicks15.push("t2"))
+        \\  .then(() => syncTicks15.push("t3"))
+        \\  .then(() => syncTicks15.push("t4"));
+        \\Object.defineProperty(Promise.prototype, "constructor", {
+        \\  get() { syncTicks15.push("ctor"); return Promise; },
+        \\  configurable: true
+        \\});
+        \\fSync15();
+        \\true;
+    );
+    defer r2.deinit();
+    const r3 = try interp.run(
+        \\storeIntOk && storeBigOk && notifyDetachedOk && notifyBigDetachedOk &&
+        \\  retTicks15.join(",") === "t1,g1,g2,t2,g3,g4" &&
+        \\  ysTicks15.join(",") === "start,t1,get then,t2,get return,get then,t3" &&
+        \\  abruptTicks15.join(",") === "start,t1,t2,catch" &&
+        \\  syncTicks15.join(",") === "pre,ctor,ctor,t1,t2,loop,ctor,t3,t4,post";
+    );
+    defer r3.deinit();
+    try testing.expect(r3.isBool() and r3.asBool());
 }
 

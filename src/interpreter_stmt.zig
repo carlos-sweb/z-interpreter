@@ -518,7 +518,19 @@ pub fn evalStatement(self: *Interpreter, env: *Environment, stmt: *zstatements.S
         .do_while => |s| return self.evalDoWhile(env, s, &.{}),
         .for_stmt => |s| return self.evalForStatement(env, s, &.{}),
         .return_stmt => |arg| {
-            const v = if (arg) |e| try self.evalExpression(env, e) else JSValue.UNDEFINED;
+            var v = if (arg) |e| try self.evalExpression(env, e) else JSValue.UNDEFINED;
+            // ECMA-262 14.10.1 ReturnStatement : return Expression ;
+            // Step 3: If GetGeneratorKind() is async, set exprValue to ? Await(exprValue).
+            if (arg != null and self.in_async_gen_fn) {
+                if (self.current_fiber) |fs| {
+                    const awaited = self.awaitValue(fs, v) catch |err| {
+                        v.deinit();
+                        return err;
+                    };
+                    v.deinit();
+                    v = awaited;
+                }
+            }
             return .{ .type = .return_completion, .value = v };
         },
         // Label validity (label exists, continue targets a loop) was

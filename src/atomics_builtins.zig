@@ -84,6 +84,7 @@ fn requireIntegerTypedArray(self: *Interpreter, v: JSValue, comptime waitable: b
         return self.throwError(.type_error, "Cannot perform Atomics write on an immutable ArrayBuffer", .{});
     }
     const buffer = &box.owner.asArrayBuffer().value;
+    if (buffer.isDetached()) return self.throwError(.type_error, "Cannot perform Atomics operation on a detached ArrayBuffer", .{});
     return .{ .buffer = buffer, .byte_offset = box.byte_offset, .len = box.len, .kind = box.kind, .is_shared = buffer.is_shared };
 }
 
@@ -327,13 +328,27 @@ fn atomicsStore(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args
     const self = interp(ctx);
     const ta = try requireIntegerTypedArray(self, arg(args, 0), false, true);
     const index = try requireIndex(self, ta, arg(args, 1));
-    try typedElemSet(self, ta.kind, ta.buffer, ta.byte_offset, ta.len, index, arg(args, 2));
-    // Real spec returns the coerced-but-not-width-narrowed operand;
-    // narrowed simplification here (read back what was actually
-    // stored) instead -- only observably differs for a value outside
-    // the element's range, an edge case not chased further (see the
-    // plan's cost estimate).
-    return typedElemGet(self, ta.kind, ta.buffer, ta.byte_offset, ta.len, index);
+    const val_arg = arg(args, 2);
+    if (ta.kind.isBigInt()) {
+        if (val_arg.isSymbol()) return self.throwError(.type_error, "Cannot convert a Symbol value to a BigInt", .{});
+        const v = try toBigIntValue(self, self.gc_allocator, val_arg);
+        errdefer v.deinit();
+        try typedElemSet(self, ta.kind, ta.buffer, ta.byte_offset, ta.len, index, v);
+        return v;
+    }
+    if (val_arg.isSymbol()) return self.throwError(.type_error, "Cannot convert a Symbol value to a number", .{});
+    const n = try builtin_helpers.toNumberStrict(self, val_arg);
+    const int_v: f64 = if (std.math.isNan(n) or n == 0.0)
+        0.0
+    else if (std.math.isInf(n))
+        n
+    else blk: {
+        const t = @trunc(n);
+        break :blk if (t == 0.0) 0.0 else t;
+    };
+    const v = JSValue.fromNumber(int_v);
+    try typedElemSet(self, ta.kind, ta.buffer, ta.byte_offset, ta.len, index, v);
+    return v;
 }
 fn atomicsIsLockFree(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
     _ = allocator;
