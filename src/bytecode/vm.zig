@@ -1124,7 +1124,11 @@ noinline fn tryInvokeJitTopLevel(
     }
     const limit_idx = @min(MAX_REGISTERS, MAX_FRAMES * @as(usize, mut_cb.register_count));
     var jit_out: JSValue = JSValue.UNDEFINED;
-    const status = jfn(registers.ptr, &jit_out, registers.ptr + limit_idx, cenv);
+    const jit_rt = codeblock.JitRuntimeContext{
+        .global_version_ptr = &global_version,
+        .env_struct_version_ptr = &environment_mod.env_struct_version,
+    };
+    const status = jfn(registers.ptr, &jit_out, registers.ptr + limit_idx, cenv, &jit_rt);
     if (str_mask != 0) {
         @memset(registers[0..mut_cb.param_count], JSValue.UNDEFINED);
     }
@@ -1169,7 +1173,11 @@ noinline fn tryInvokeJit(
     const remaining_frames = MAX_FRAMES - frame_count;
     const limit_idx = @min(MAX_REGISTERS, callee_reg_base + remaining_frames * @as(usize, mut_cb.register_count));
     var jit_out: JSValue = JSValue.UNDEFINED;
-    if (jfn(registers.ptr + callee_reg_base, &jit_out, registers.ptr + limit_idx, cenv) == 0) {
+    const jit_rt = codeblock.JitRuntimeContext{
+        .global_version_ptr = &global_version,
+        .env_struct_version_ptr = &environment_mod.env_struct_version,
+    };
+    if (jfn(registers.ptr + callee_reg_base, &jit_out, registers.ptr + limit_idx, cenv, &jit_rt) == 0) {
         if (callee_has_rc) {
             for (0..param_count) |i| {
                 deinitSlot(&registers[callee_reg_base + i]);
@@ -1189,7 +1197,7 @@ noinline fn tryInvokeJit(
         @memset(registers[callee_reg_base + param_count .. callee_reg_base + mut_cb.local_count], JSValue.UNDEFINED);
     }
     if (frame_count > 64) {
-        mut_cb.jit_fn = null;
+        mut_cb.freeJitFnCode(allocator);
         mut_cb.jit_failed = true;
     }
     return false;
@@ -2002,12 +2010,15 @@ noinline fn tryEnterOsr(
         .frame_ptr = frame,
         .prop_ic_ptr = prop_ic,
         .regs_limit = regs_limit,
-        .global_version_ptr = &global_version,
+        .jit_rt = .{
+            .global_version_ptr = &global_version,
+            .env_struct_version_ptr = &environment_mod.env_struct_version,
+        },
         .global_obj_box_ptr = global_obj_box_ptr,
     };
     const next_ip: usize = ofn(frame_regs.ptr, &ctx);
     if (next_ip >= start_ip and next_ip <= end_ip) {
-        entry.fn_ptr = null;
+        entry.freeCode(allocator.*);
         entry.failed = true;
     }
     return next_ip;
@@ -3762,6 +3773,7 @@ test "vm executes arithmetic and retains its result" {
 }
 
 test {
+    _ = @import("../jit/code_memory.zig");
     _ = @import("../jit/x64_asm.zig");
     _ = @import("../jit/baseline.zig");
 }

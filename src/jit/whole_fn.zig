@@ -5,6 +5,7 @@ const Allocator = @import("jit_common.zig").Allocator;
 const JSValue = @import("jit_common.zig").JSValue;
 const environment_mod = @import("jit_common.zig").environment_mod;
 const codeblock = @import("jit_common.zig").codeblock;
+const CodeAllocation = @import("jit_common.zig").CodeAllocation;
 const vm = @import("jit_common.zig").vm;
 const string_builtins = @import("jit_common.zig").string_builtins;
 const x64_asm = @import("jit_common.zig").x64_asm;
@@ -12,6 +13,7 @@ const Assembler = @import("jit_common.zig").Assembler;
 const Label = @import("jit_common.zig").Label;
 const Xmm = @import("jit_common.zig").Xmm;
 const JitGlobalSlot = @import("jit_common.zig").JitGlobalSlot;
+const jit_rt_global_ver_ptr_off = @import("jit_common.zig").jit_rt_global_ver_ptr_off;
 const constantName = @import("jit_common.zig").constantName;
 const emitGlobalSlotLookup = @import("jit_common.zig").emitGlobalSlotLookup;
 const emitCondJump = @import("jit_common.zig").emitCondJump;
@@ -580,7 +582,7 @@ pub fn findPreloadXmm(val: f64, const_vals: []const f64) ?Xmm {
 pub noinline fn compileFastSelfRec(
     allocator: Allocator,
     block: *const codeblock.CodeBlock,
-) ![]align(std.heap.page_size_min) u8 {
+) !CodeAllocation {
     var a = Assembler.init(allocator);
     defer a.deinit();
 
@@ -597,8 +599,8 @@ pub noinline fn compileFastSelfRec(
     const ext_done = try a.createLabel();
 
     // System V ABI Entry:
-    // fn(regs: [*]JSValue, out: *JSValue, regs_limit: [*]JSValue, env: ?*anyopaque) callconv(.c) u8
-    // %rdi = regs, %rsi = out, %rdx = regs_limit, %rcx = env
+    // fn(regs: [*]JSValue, out: *JSValue, regs_limit: [*]JSValue, env: ?*anyopaque, rt: *const JitRuntimeContext) callconv(.c) u8
+    // %rdi = regs, %rsi = out, %rdx = regs_limit, %rcx = env, %r8 = rt
     try a.pushReg(.rbx);
     try a.pushReg(.r12);
     try a.pushReg(.r13);
@@ -614,8 +616,7 @@ pub noinline fn compileFastSelfRec(
     try a.cmpRegReg(.rax, .r15);
     try a.jcc(.ae, wrapper_bailout);
 
-    // 2. Validate global_version == cache.global_version once per distinct call_target_cache index
-    const gver_addr: u64 = @intFromPtr(&vm.global_version);
+    // 2. Validate *rt.global_version_ptr == cache.global_version once per distinct call_target_cache index
     var checked_cs: [64]bool = @splat(false);
     for (block.ops) |op| {
         if (op.opcode == .call_global) {
@@ -623,7 +624,7 @@ pub noinline fn compileFastSelfRec(
                 checked_cs[op.c] = true;
                 const cs = &block.call_target_cache[op.c];
                 const cs_gver_addr: u64 = @intFromPtr(&cs.global_version);
-                try a.movRegImm64(.rax, gver_addr);
+                try a.movRegMem(.rax, .r8, jit_rt_global_ver_ptr_off);
                 try a.movRegMem(.rax, .rax, 0);
                 try a.movRegImm64(.rcx, cs_gver_addr);
                 try a.movRegMem(.rcx, .rcx, 0);
@@ -930,7 +931,7 @@ pub noinline fn compileImpl(
     allocator: Allocator,
     block: *const codeblock.CodeBlock,
     slots_opt: ?[]JitGlobalSlot,
-) ![]align(std.heap.page_size_min) u8 {
+) !CodeAllocation {
     const str_analysis = analyzeWholeFnStrings(block) orelse return error.CannotCompile;
     var a = Assembler.init(allocator);
     defer a.deinit();
@@ -958,12 +959,13 @@ pub noinline fn compileImpl(
     const bailout_label = try a.createLabel();
     const ext_done = try a.createLabel();
 
-    // External entry: fn(regs: [*]JSValue, out: *JSValue, regs_limit: [*]JSValue, env: ?*anyopaque) callconv(.c) u8
-    // %rdi = regs, %rsi = out, %rdx = regs_limit, %rcx = env
+    // External entry: fn(regs: [*]JSValue, out: *JSValue, regs_limit: [*]JSValue, env: ?*anyopaque, rt: *const JitRuntimeContext) callconv(.c) u8
+    // %rdi = regs, %rsi = out, %rdx = regs_limit, %rcx = env, %r8 = rt
     // Callee-saved register assignment inside JIT:
-    // %r12 = regs, %r13 = regs_limit, %r14 = env, %r15 = JSValue.BASE_TAG, %rbx = scratch rsp
+    // %rbp = rt, %r12 = regs, %r13 = regs_limit, %r14 = env, %r15 = JSValue.BASE_TAG, %rbx = scratch rsp
     a.bindLabel(general_entry_lbl);
     try a.pushReg(.rbx);
+    try a.pushReg(.rbp);
     try a.pushReg(.r12);
     try a.pushReg(.r13);
     try a.pushReg(.r14);
@@ -977,6 +979,7 @@ pub noinline fn compileImpl(
     }
     try a.pushReg(.rsi);
 
+    try a.movRegReg(.rbp, .r8);
     try a.movRegReg(.r12, .rdi);
     try a.movRegReg(.r13, .rdx);
     try a.movRegReg(.r14, .rcx);
@@ -1003,6 +1006,7 @@ pub noinline fn compileImpl(
     try a.popReg(.r14);
     try a.popReg(.r13);
     try a.popReg(.r12);
+    try a.popReg(.rbp);
     try a.popReg(.rbx);
     try a.ret();
 
@@ -1049,8 +1053,6 @@ pub noinline fn compileImpl(
         try a.jcc(.ne, bailout_label);
     }
 
-    const ver_addr: u64 = @intFromPtr(&environment_mod.env_struct_version);
-    const global_ver_addr: u64 = @intFromPtr(&vm.global_version);
     var next_slot_idx: usize = 0;
 
     const is_jump_target = try allocator.alloc(bool, block.ops.len);
@@ -1387,7 +1389,7 @@ pub noinline fn compileImpl(
                 const slot_addr = @intFromPtr(&slots[next_slot_idx]);
                 next_slot_idx += 1;
                 const name = constantName(block, op.b).?;
-                try emitGlobalSlotLookup(&a, slot_addr, ver_addr, name, bailout_label);
+                try emitGlobalSlotLookup(&a, slot_addr, name, bailout_label);
                 // %r10 = slot; load *slot.value_ptr (offset 8)
                 try a.movRegMem(.rax, .r10, 8);
                 try a.movRegMem(.rax, .rax, 0);
@@ -1409,7 +1411,7 @@ pub noinline fn compileImpl(
                     markNum(op.b, &known_num, &known_non_heap);
                 }
 
-                try emitGlobalSlotLookup(&a, slot_addr, ver_addr, name, bailout_label);
+                try emitGlobalSlotLookup(&a, slot_addr, name, bailout_label);
                 // Validate slot.is_mutable != 0 (offset 24)
                 try a.movRegMem(.rcx, .r10, 24);
                 try a.testRegReg(.rcx, .rcx);
@@ -1420,10 +1422,10 @@ pub noinline fn compileImpl(
                 try a.movRegImm64(.r11, JSValue.HEAP_BASE);
                 try a.cmpRegReg(.rdx, .r11);
                 try a.jcc(.ae, bailout_label);
-                // Store new number into *slot.value_ptr and bump global_version
+                // Store new number into *slot.value_ptr and bump *rt.global_version_ptr
                 try a.movRegMem(.rax, .r12, @intCast(@as(usize, op.b) * 8));
                 try a.movMemReg(.rcx, 0, .rax);
-                try a.movRegImm64(.r11, global_ver_addr);
+                try a.movRegMem(.r11, .rbp, jit_rt_global_ver_ptr_off);
                 try a.incMem64(.r11, 0);
                 if (can_mutate_globals) {
                     global_ver_checked = false;

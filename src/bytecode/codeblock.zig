@@ -138,6 +138,13 @@ pub const CallSiteCache = struct {
     global_version: u64 = 0,
 };
 
+pub const CodeAllocation = @import("../jit/code_memory.zig").CodeAllocation;
+
+pub const JitRuntimeContext = extern struct {
+    global_version_ptr: *u64,
+    env_struct_version_ptr: *const u64,
+};
+
 pub const JitGlobalSlot = extern struct {
     env: ?*anyopaque = null,
     value_ptr: ?*JSValue = null,
@@ -150,7 +157,7 @@ pub const OsrContext = extern struct {
     frame_ptr: *anyopaque,
     prop_ic_ptr: *anyopaque,
     regs_limit: [*]JSValue,
-    global_version_ptr: *const u64,
+    jit_rt: JitRuntimeContext,
     global_obj_box_ptr: usize = 0,
 };
 
@@ -162,7 +169,13 @@ pub const OsrPropIC = extern struct {
     cached_shape_id: u32 = 0,
 };
 
-pub const JitFn = *const fn (regs: [*]JSValue, out: *JSValue, regs_limit: [*]JSValue, env: ?*anyopaque) callconv(.c) u8;
+pub const JitFn = *const fn (
+    regs: [*]JSValue,
+    out: *JSValue,
+    regs_limit: [*]JSValue,
+    env: ?*anyopaque,
+    rt: *const JitRuntimeContext,
+) callconv(.c) u8;
 pub const OsrFn = *const fn (regs: [*]JSValue, ctx: *OsrContext) callconv(.c) u32;
 
 pub const MAX_OSR_LOOPS: usize = 12;
@@ -172,10 +185,26 @@ pub const OsrEntry = struct {
     end_ip: u32 = 0,
     count: u32 = 0,
     failed: bool = false,
-    code: ?[]align(std.heap.page_size_min) u8 = null,
+    code: ?CodeAllocation = null,
     fn_ptr: ?OsrFn = null,
     prop_ics: ?[]OsrPropIC = null,
     global_slots: ?[]JitGlobalSlot = null,
+
+    pub fn freeCode(self: *OsrEntry, allocator: Allocator) void {
+        if (self.code) |oc| {
+            @import("../jit/code_memory.zig").freeExecutable(oc);
+            self.code = null;
+        }
+        self.fn_ptr = null;
+        if (self.prop_ics) |pics| {
+            allocator.free(pics);
+            self.prop_ics = null;
+        }
+        if (self.global_slots) |gslots| {
+            allocator.free(gslots);
+            self.global_slots = null;
+        }
+    }
 };
 
 /// Immutable representation emitted by a later compiler pass.
@@ -197,35 +226,27 @@ pub const CodeBlock = struct {
     jit_pure_leaf: bool = false,
     jit_string_param_mask: u32 = 0,
     jit_interp: ?*anyopaque = null,
-    jit_code: ?[]align(std.heap.page_size_min) u8 = null,
+    jit_code: ?CodeAllocation = null,
     jit_fn: ?JitFn = null,
     jit_global_slots: ?[]JitGlobalSlot = null,
     osr_entries: [MAX_OSR_LOOPS]OsrEntry = @splat(.{}),
 
-    pub fn deinitJit(self: *CodeBlock, allocator: Allocator) void {
+    pub fn freeJitFnCode(self: *CodeBlock, allocator: Allocator) void {
         if (self.jit_code) |jc| {
-            @import("../jit/x64_asm.zig").freeExecutable(jc);
+            @import("../jit/code_memory.zig").freeExecutable(jc);
             self.jit_code = null;
-            self.jit_fn = null;
         }
-        for (&self.osr_entries) |*entry| {
-            if (entry.code) |oc| {
-                @import("../jit/x64_asm.zig").freeExecutable(oc);
-                entry.code = null;
-                entry.fn_ptr = null;
-            }
-            if (entry.prop_ics) |pics| {
-                allocator.free(pics);
-                entry.prop_ics = null;
-            }
-            if (entry.global_slots) |gslots| {
-                allocator.free(gslots);
-                entry.global_slots = null;
-            }
-        }
+        self.jit_fn = null;
         if (self.jit_global_slots) |slots| {
             allocator.free(slots);
             self.jit_global_slots = null;
+        }
+    }
+
+    pub fn deinitJit(self: *CodeBlock, allocator: Allocator) void {
+        self.freeJitFnCode(allocator);
+        for (&self.osr_entries) |*entry| {
+            entry.freeCode(allocator);
         }
     }
 };

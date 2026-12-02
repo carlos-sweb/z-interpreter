@@ -5,6 +5,7 @@ const std = @import("jit_common.zig").std;
 const Allocator = @import("jit_common.zig").Allocator;
 const JSValue = @import("jit_common.zig").JSValue;
 const codeblock = @import("jit_common.zig").codeblock;
+const CodeAllocation = @import("jit_common.zig").CodeAllocation;
 const x64_asm = @import("jit_common.zig").x64_asm;
 const Assembler = @import("jit_common.zig").Assembler;
 const Label = @import("jit_common.zig").Label;
@@ -280,7 +281,7 @@ pub noinline fn compileOsrImpl(
     frame_regs_opt: ?[]const JSValue,
     out_osr_prop_ics: *?[]codeblock.OsrPropIC,
     out_osr_global_slots: *?[]JitGlobalSlot,
-) ![]align(std.heap.page_size_min) u8 {
+) !CodeAllocation {
     const prop_ic: ?*const [256]PropIC = if (prop_ic_ptr) |p| @ptrCast(@alignCast(p)) else null;
 
     var prepass = try OsrPrePass.init(allocator, block, start_ip, end_ip);

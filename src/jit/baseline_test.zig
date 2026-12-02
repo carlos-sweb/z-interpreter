@@ -2322,6 +2322,112 @@ test "baseline JIT Phase J3.3: OSR inlining of small leaf functions and prototyp
     try std.testing.expectEqual(@as(f64, 66568), res.asNumber());
 }
 
+test "baseline JIT J-Port 0: SSE4.1 fallback, slab cleanup on bailout, and TLS-free JitRuntimeContext" {
+    if (!comptime x64_asm.is_supported_host) return;
+    const Interpreter = @import("../interpreter.zig").Interpreter;
+    const code_memory = x64_asm.code_memory;
+
+    // 1. SSE2-only fallback for Math.floor/ceil/trunc (no roundsd emitted)
+    {
+        x64_asm.test_disable_sse41 = true;
+        defer x64_asm.test_disable_sse41 = false;
+
+        var allocating = std.Io.Writer.Allocating.init(std.testing.allocator);
+        defer allocating.deinit();
+        var interp = try Interpreter.init(std.testing.allocator, &allocating.writer);
+        defer interp.deinit();
+        interp.compile_options.use_bytecode_vm = true;
+
+        const res = try interp.run(
+            \\function roundBench() {
+            \\    var acc = 0;
+            \\    for (var i = 0; i < 200; i++) {
+            \\        var x = (i & 1) ? (i + 0.7) : -(i + 0.3);
+            \\        acc += Math.floor(x) + Math.ceil(x) + Math.trunc(x);
+            \\    }
+            \\    var negZeroOk = (1 / Math.trunc(-0.5) === -Infinity) && (1 / Math.ceil(-0.5) === -Infinity);
+            \\    var nanOk = Number.isNaN(Math.floor(NaN)) && Math.ceil(Infinity) === Infinity;
+            \\    return (negZeroOk && nanOk) ? acc : -999999;
+            \\}
+            \\roundBench();
+        );
+        defer res.deinit();
+        try std.testing.expect(res.isNumber());
+        // Verify exact reference sum in Zig:
+        var expected: f64 = 0;
+        for (0..200) |i| {
+            const fi: f64 = @floatFromInt(i);
+            const x: f64 = if ((i & 1) != 0) (fi + 0.7) else -(fi + 0.3);
+            expected += @floor(x) + @ceil(x) + @trunc(x);
+        }
+        try std.testing.expectEqual(expected, res.asNumber());
+
+        const s_env = interp.script_env.?;
+        const rb_val = switch (s_env.lookup("roundBench")) {
+            .value => |v| v,
+            else => unreachable,
+        };
+        const rb_cb = vm.getBytecodeTarget(rb_val).?.block;
+        var has_compiled_osr = false;
+        for (rb_cb.osr_entries) |oe| {
+            if (oe.fn_ptr != null and !oe.failed and oe.code != null) has_compiled_osr = true;
+        }
+        try std.testing.expect(has_compiled_osr);
+    }
+
+    // 2. Permanent OSR bailout immediately frees entry.code, and deinit unmaps all slabs
+    {
+        const before_slabs = code_memory.activeSlabCount();
+        const before_live = code_memory.activeSlabLiveAllocations();
+        {
+            var allocating = std.Io.Writer.Allocating.init(std.testing.allocator);
+            defer allocating.deinit();
+            var interp = try Interpreter.init(std.testing.allocator, &allocating.writer);
+            defer interp.deinit();
+            interp.compile_options.use_bytecode_vm = true;
+
+            const res = try interp.run(
+                \\var g = 1;
+                \\function bump() { g = g + 1; return g; }
+                \\function runBail(suffix) {
+                \\    var s = 0;
+                \\    for (var i = 0; i < 200; i++) {
+                \\        if (i === 150) {
+                \\            s = s + suffix;
+                \\        } else {
+                \\            s = s + bump() + g;
+                \\        }
+                \\    }
+                \\    return typeof s === "string" && g === 200;
+                \\}
+                \\runBail("!");
+            );
+            defer res.deinit();
+            try std.testing.expect(res.isBool());
+            try std.testing.expect(res.asBool());
+
+            const s_env = interp.script_env.?;
+            const run_bail_val = switch (s_env.lookup("runBail")) {
+                .value => |v| v,
+                else => unreachable,
+            };
+            const cb = vm.getBytecodeTarget(run_bail_val).?.block;
+            var saw_failed_and_freed = false;
+            for (cb.osr_entries) |oe| {
+                if (oe.failed) {
+                    try std.testing.expect(oe.code == null);
+                    try std.testing.expect(oe.fn_ptr == null);
+                    saw_failed_and_freed = true;
+                }
+            }
+            try std.testing.expect(saw_failed_and_freed);
+        }
+        try std.testing.expectEqual(before_slabs, code_memory.activeSlabCount());
+        try std.testing.expectEqual(before_live, code_memory.activeSlabLiveAllocations());
+    }
+}
+
+
 
 
 

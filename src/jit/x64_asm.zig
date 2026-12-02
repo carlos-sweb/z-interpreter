@@ -1,8 +1,37 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
+pub const code_memory = @import("code_memory.zig");
+pub const CodeAllocation = code_memory.CodeAllocation;
 
-pub const is_supported_host = (builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux);
+pub const is_supported_host = (builtin.cpu.arch == .x86_64 and (builtin.os.tag == .linux or builtin.os.tag == .macos));
+
+/// Test-only hook to exercise the SSE2-only fallback path on SSE4.1 hosts.
+pub var test_disable_sse41: bool = false;
+var cached_sse41_state: std.atomic.Value(u8) = .init(0); // 0=unknown, 1=false, 2=true
+
+pub fn hasSse41() bool {
+    if (test_disable_sse41) return false;
+    if (comptime builtin.cpu.arch != .x86_64) return false;
+    if (comptime std.Target.x86.featureSetHas(builtin.cpu.features, .sse4_1)) return true;
+    const cached = cached_sse41_state.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    var eax: u32 = undefined;
+    var ebx: u32 = undefined;
+    var ecx: u32 = undefined;
+    var edx: u32 = undefined;
+    asm volatile ("cpuid"
+        : [_] "={eax}" (eax),
+          [_] "={ebx}" (ebx),
+          [_] "={ecx}" (ecx),
+          [_] "={edx}" (edx),
+        : [_] "{eax}" (@as(u32, 1)),
+          [_] "{ecx}" (@as(u32, 0)),
+    );
+    const supported = ((ecx >> 19) & 1) != 0;
+    cached_sse41_state.store(if (supported) 2 else 1, .monotonic);
+    return supported;
+}
 
 pub const Reg = enum(u4) {
     rax = 0,
@@ -978,33 +1007,16 @@ pub const Assembler = struct {
         }
     }
 
-    pub noinline fn finalizeExecutable(self: *Assembler) ![]align(std.heap.page_size_min) u8 {
+    pub noinline fn finalizeExecutable(self: *Assembler) !CodeAllocation {
         if (!comptime is_supported_host) return error.UnsupportedPlatform;
         try self.finalizeFixups();
         if (self.code.items.len == 0) return error.EmptyCode;
-        const page_size = std.heap.page_size_min;
-        const alloc_len = std.mem.alignForward(usize, self.code.items.len, page_size);
-        const mem = try std.posix.mmap(
-            null,
-            alloc_len,
-            .{ .READ = true, .WRITE = true },
-            .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
-            -1,
-            0,
-        );
-        errdefer std.posix.munmap(mem);
-        @memcpy(mem[0..self.code.items.len], self.code.items);
-        if (std.os.linux.mprotect(mem.ptr, mem.len, .{ .READ = true, .EXEC = true }) != 0) {
-            return error.MProtectFailed;
-        }
-        return mem;
+        return code_memory.allocExecutable(self.code.items);
     }
 };
 
-pub fn freeExecutable(mem: []align(std.heap.page_size_min) u8) void {
-    if (comptime is_supported_host) {
-        std.posix.munmap(mem);
-    }
+pub fn freeExecutable(alloc: CodeAllocation) void {
+    code_memory.freeExecutable(alloc);
 }
 
 test "x64_asm emits and executes double addition with W^X mmap" {

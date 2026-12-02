@@ -14,6 +14,8 @@ pub const codeblock = @import("../bytecode/codeblock.zig");
 pub const vm = @import("../bytecode/vm.zig");
 pub const math_builtins = @import("../math_builtins.zig");
 pub const string_builtins = @import("../string_builtins.zig");
+pub const code_memory = @import("code_memory.zig");
+pub const CodeAllocation = code_memory.CodeAllocation;
 pub const x64_asm = @import("x64_asm.zig");
 pub const Assembler = x64_asm.Assembler;
 pub const Label = x64_asm.Label;
@@ -22,6 +24,7 @@ pub const Xmm = x64_asm.Xmm;
 pub const JitFn = codeblock.JitFn;
 pub const OsrFn = codeblock.OsrFn;
 pub const JitGlobalSlot = codeblock.JitGlobalSlot;
+pub const JitRuntimeContext = codeblock.JitRuntimeContext;
 pub const HOT_THRESHOLD: u32 = 32;
 pub const OSR_THRESHOLD: u32 = 64;
 pub const HEADER_FUNCTION: u32 = blk: {
@@ -127,11 +130,27 @@ pub const ic_next_shape_offset: i32 = @offsetOf(PropIC, "next_shape");
 pub const ic_cached_shape_id_offset: i32 = @offsetOf(PropIC, "cached_shape_id");
 pub const ic_slot_idx_offset: i32 = @offsetOf(PropIC, "slot_idx");
 
+pub const jit_rt_global_ver_ptr_off: i32 = @offsetOf(codeblock.JitRuntimeContext, "global_version_ptr");
+pub const jit_rt_env_struct_ver_ptr_off: i32 = @offsetOf(codeblock.JitRuntimeContext, "env_struct_version_ptr");
 pub const ctx_frame_ptr_offset: i32 = @offsetOf(codeblock.OsrContext, "frame_ptr");
 pub const ctx_prop_ic_ptr_offset: i32 = @offsetOf(codeblock.OsrContext, "prop_ic_ptr");
+pub const ctx_jit_rt_off: i32 = @offsetOf(codeblock.OsrContext, "jit_rt");
+pub const ctx_global_ver_ptr_off: i32 = ctx_jit_rt_off + jit_rt_global_ver_ptr_off;
+pub const ctx_env_struct_ver_ptr_off: i32 = ctx_jit_rt_off + jit_rt_env_struct_ver_ptr_off;
 pub const ctx_global_obj_offset: i32 = @offsetOf(codeblock.OsrContext, "global_obj_box_ptr");
 pub const frame_closure_env_offset: i32 = @offsetOf(vm.CallFrame, "closure_env");
 pub const frame_has_rc_offset: i32 = @offsetOf(vm.CallFrame, "has_rc");
+
+pub noinline fn jitMathRound(bits: u64, mode: u32) callconv(.c) u64 {
+    const val: f64 = @bitCast(bits);
+    const res: f64 = switch (mode) {
+        0 => @floor(val),
+        1 => @ceil(val),
+        2 => @trunc(val),
+        else => val,
+    };
+    return JSValue.fromNumber(res).bits;
+}
 
 pub const MathIntrinsicGuard = struct {
     prop_name: []const u8 = "",
@@ -275,7 +294,6 @@ pub fn jitResolveGlobalSlot(
 pub noinline fn emitGlobalSlotLookup(
     a: *Assembler,
     slot_addr: u64,
-    ver_addr: u64,
     name: []const u8,
     bailout_label: Label,
 ) !void {
@@ -283,12 +301,12 @@ pub noinline fn emitGlobalSlotLookup(
     const hit_label = try a.createLabel();
 
     try a.movRegImm64(.r10, slot_addr);
-    try a.movRegImm64(.r11, ver_addr);
+    try a.movRegMem(.r11, .rbp, jit_rt_env_struct_ver_ptr_off);
     // slot.env == %r14 (offset 0)
     try a.movRegMem(.rax, .r10, 0);
     try a.cmpRegReg(.rax, .r14);
     try a.jcc(.ne, resolve_label);
-    // slot.struct_version == env_struct_version (offset 16)
+    // slot.struct_version == *env_struct_version_ptr (offset 16)
     try a.movRegMem(.rax, .r11, 0);
     try a.movRegMem(.rcx, .r10, 16);
     try a.cmpRegReg(.rax, .rcx);

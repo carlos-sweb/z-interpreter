@@ -32,9 +32,12 @@ const prop_val_offset = @import("jit_common.zig").prop_val_offset;
 const prop_desc_offset = @import("jit_common.zig").prop_desc_offset;
 const prop_size = @import("jit_common.zig").prop_size;
 const ctx_frame_ptr_offset = @import("jit_common.zig").ctx_frame_ptr_offset;
+const ctx_jit_rt_off = @import("jit_common.zig").ctx_jit_rt_off;
+const ctx_global_ver_ptr_off = @import("jit_common.zig").ctx_global_ver_ptr_off;
+const ctx_env_struct_ver_ptr_off = @import("jit_common.zig").ctx_env_struct_ver_ptr_off;
 const ctx_global_obj_offset = @import("jit_common.zig").ctx_global_obj_offset;
 const frame_closure_env_offset = @import("jit_common.zig").frame_closure_env_offset;
-const environment_mod = @import("jit_common.zig").environment_mod;
+const jitMathRound = @import("jit_common.zig").jitMathRound;
 const jitResolveGlobalSlot = @import("jit_common.zig").jitResolveGlobalSlot;
 const osr_ic_shape_off = @import("jit_common.zig").osr_ic_shape_off;
 const osr_ic_slot_off = @import("jit_common.zig").osr_ic_slot_off;
@@ -627,14 +630,13 @@ pub noinline fn emitGetPropOrGlobal(
         const hit_lbl = try a.createLabel();
         const slow_global_lbl = try a.createLabel();
         const done_global_lbl = try a.createLabel();
-        const ver_addr: u64 = @intFromPtr(&environment_mod.env_struct_version);
 
         try a.movRegMem(.rax, .r13, ctx_frame_ptr_offset);
         try a.movRegMem(.rdx, .rax, frame_closure_env_offset);
         try a.movRegImm64(.rsi, slot_addr);
         try a.cmpRegMem(.rdx, .rsi, 0);
         try a.jcc(.ne, resolve_lbl);
-        try a.movRegImm64(.rcx, ver_addr);
+        try a.movRegMem(.rcx, .r13, ctx_env_struct_ver_ptr_off);
         try a.movRegMem(.rax, .rcx, 0);
         try a.cmpRegMem(.rax, .rsi, 16);
         try a.jcc(.e, hit_lbl);
@@ -1203,12 +1205,38 @@ pub noinline fn emitCallOp(
                         .trunc => 0x0B,
                         else => unreachable,
                     };
+                    const arg_is_i32 = (arg_reg < 64 and self.reg_is_int32[arg_reg]);
                     try self.loadNumToXmm(arg_reg, .xmm0, bail_lbl);
-                    if (!(arg_reg < 64 and self.reg_is_int32[arg_reg])) {
-                        try a.roundsd(.xmm0, .xmm0, round_mode);
+                    var called_helper = false;
+                    if (!arg_is_i32) {
+                        if (x64_asm.hasSse41()) {
+                            try a.roundsd(.xmm0, .xmm0, round_mode);
+                        } else {
+                            const mode_u32: u32 = switch (mk) {
+                                .floor => 0,
+                                .ceil => 1,
+                                .trunc => 2,
+                                else => unreachable,
+                            };
+                            const cached_regs = &self.analysis.cached_regs;
+                            const cached_count = self.analysis.cached_count;
+                            const promoted = &self.analysis.promoted;
+                            try a.movqRegXmm(.rdi, .xmm0);
+                            try a.movRegImm32(.rsi, mode_u32);
+                            if (cached_count > 0) try emitFlushCached(a, cached_regs, cached_count);
+                            if (promoted.count > 0) try emitFlushPromoted(a, promoted);
+                            try a.movRegImm64(.rax, @intFromPtr(&jitMathRound));
+                            try a.callReg(.rax);
+                            if (cached_count > 0) try emitReloadCached(a, cached_regs, cached_count);
+                            if (promoted.count > 0) try emitReloadPromoted(a, promoted);
+                            if (self.cached_obj_ptrs[0] != null) try a.xorReg32Reg32(.r10, .r10);
+                            if (self.cached_obj_ptrs[1] != null) try a.xorReg32Reg32(.r11, .r11);
+                            try a.movqXmmReg(.xmm0, .rax);
+                            called_helper = true;
+                        }
                     }
                     try self.storeXmmToNum(op.a, .xmm0, bail_lbl);
-                    if (self.live_r8_i32 != null and self.live_r8_i32.? != op.a) next_live_r8_i32.* = self.live_r8_i32;
+                    if (!called_helper and self.live_r8_i32 != null and self.live_r8_i32.? != op.a) next_live_r8_i32.* = self.live_r8_i32;
                     return;
                 },
                 .min2, .max2 => {
@@ -1331,7 +1359,7 @@ pub noinline fn emitCallOp(
     const total_bytes: i32 = @intCast(@as(usize, total_regs) * 8);
 
     const regs_limit_off: i32 = @intCast(@offsetOf(codeblock.OsrContext, "regs_limit"));
-    const global_ver_ptr_off: i32 = @intCast(@offsetOf(codeblock.OsrContext, "global_version_ptr"));
+    const global_ver_ptr_off: i32 = ctx_global_ver_ptr_off;
     const jit_fn_off: i32 = @intCast(@offsetOf(codeblock.CodeBlock, "jit_fn"));
     const closure_env_off: i32 = @intCast(@offsetOf(codeblock.CallSiteCache, "closure_env"));
 
@@ -1413,6 +1441,7 @@ pub noinline fn emitCallOp(
     try a.movRegMem(.rdx, .r13, regs_limit_off);
     try a.movRegImm64(.rcx, cache_addr);
     try a.movRegMem(.rcx, .rcx, closure_env_off);
+    try a.lea(.r8, .r13, ctx_jit_rt_off);
 
     try a.subRegImm32(.rsp, 16);
     try a.movRegReg(.rsi, .rsp);
@@ -1509,7 +1538,7 @@ pub noinline fn emitInlinedCall(
     const total_bytes: i32 = @intCast(total_regs * 8);
 
     const regs_limit_off: i32 = @intCast(@offsetOf(codeblock.OsrContext, "regs_limit"));
-    const global_ver_ptr_off: i32 = @intCast(@offsetOf(codeblock.OsrContext, "global_version_ptr"));
+    const global_ver_ptr_off: i32 = ctx_global_ver_ptr_off;
 
     try a.lea(.rax, .r12, total_bytes);
     try a.movRegMem(.rcx, .r13, regs_limit_off);
