@@ -5590,7 +5590,22 @@ test "Fase B1.3: TypedArray.prototype methods, constructors, from, and of on RAB
         \\  3);
         \\var ofOk = ta7.length === 4 && ta7[0] === 0 && ta7[1] === 2 && ta7[2] === 3 && ta7[3] === 0;
         \\
-        \\subOk && sliceTrackOk && sliceFixedThrow && fillOk && cwOk && withThrow && sortOk && incUndefOk && filterSpecThrow && ofOk;
+        \\// 8. data-allocation-after-object-creation, reduce/reduceRight with [] on 0-length RAB, copyWithin grow clamp
+        \\var allocOrderOk = false;
+        \\try {
+        \\  Reflect.construct(ArrayBuffer, [9007199254740991], Object.defineProperty(function(){}.bind(null), "prototype", { get() { throw new Error("protoFirst"); } }));
+        \\} catch (e) { allocOrderOk = e.message === "protoFirst"; }
+        \\var rab8 = new ArrayBuffer(0, { maxByteLength: 8 });
+        \\var ta8 = new Int32Array(rab8);
+        \\var initArr = [];
+        \\var redOk = ta8.reduce((a, b) => a, initArr) === initArr && ta8.reduceRight((a, b) => a, initArr) === initArr;
+        \\var rab9 = new ArrayBuffer(16, { maxByteLength: 24 });
+        \\var ta9 = new Int32Array(rab9);
+        \\ta9[0] = 0; ta9[1] = 1; ta9[2] = 2; ta9[3] = 3;
+        \\ta9.copyWithin(2, { valueOf() { rab9.resize(24); ta9[4] = 4; ta9[5] = 5; return 0; } });
+        \\var cwGrowOk = ta9.length === 6 && ta9[0] === 0 && ta9[1] === 1 && ta9[2] === 0 && ta9[3] === 1 && ta9[4] === 4 && ta9[5] === 5;
+        \\
+        \\subOk && sliceTrackOk && sliceFixedThrow && fillOk && cwOk && withThrow && sortOk && incUndefOk && filterSpecThrow && ofOk && allocOrderOk && redOk && cwGrowOk;
     );
     defer res.deinit();
     try testing.expect(res.isBool() and res.asBool());

@@ -132,11 +132,6 @@ pub fn prevalidateArrayBufferArgs(self: *Interpreter, args: []const JSValue) any
         if (byte_length > max_len) {
             return self.throwError(.range_error, "ArrayBuffer byteLength cannot exceed maxByteLength", .{});
         }
-        if (max_len > MAX_ARRAY_BUFFER_BYTES) {
-            return self.throwError(.range_error, "Array buffer allocation failed", .{});
-        }
-    } else if (byte_length > MAX_ARRAY_BUFFER_BYTES) {
-        return self.throwError(.range_error, "Array buffer allocation failed", .{});
     }
     return .{ .byte_length = byte_length, .max_byte_length = requested_max };
 }
@@ -150,6 +145,10 @@ fn arrayBufferConstructor(ctx: *anyopaque, allocator: Allocator, this_value: JSV
         ArrayBufferPrevalidated{ .byte_length = self.pending_ab_len, .max_byte_length = self.pending_ab_max }
     else
         try prevalidateArrayBufferArgs(self, args);
+    const alloc_check = pre.max_byte_length orelse pre.byte_length;
+    if (alloc_check > MAX_ARRAY_BUFFER_BYTES) {
+        return self.throwError(.range_error, "Array buffer allocation failed", .{});
+    }
     const ab = (if (pre.max_byte_length) |max_len|
         self.gcNewResizableArrayBuffer(pre.byte_length, max_len)
     else
@@ -178,6 +177,10 @@ fn sharedArrayBufferConstructor(ctx: *anyopaque, allocator: Allocator, this_valu
         ArrayBufferPrevalidated{ .byte_length = self.pending_ab_len, .max_byte_length = self.pending_ab_max }
     else
         try prevalidateArrayBufferArgs(self, args);
+    const alloc_check = pre.max_byte_length orelse pre.byte_length;
+    if (alloc_check > MAX_ARRAY_BUFFER_BYTES) {
+        return self.throwError(.range_error, "Array buffer allocation failed", .{});
+    }
     const sab = (if (pre.max_byte_length) |max_len|
         self.gcNewGrowableSharedArrayBuffer(pre.byte_length, max_len)
     else
@@ -1080,17 +1083,21 @@ fn taReduce(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []
     const self = interp(ctx);
     const len = taLen(this_value);
     var i: usize = 0;
-    var acc: JSValue = undefined;
+    var acc: JSValue = JSValue.UNDEFINED;
     if (args.len > 1) {
-        acc = args[1];
+        acc = args[1].retain();
     } else {
         if (len == 0) return self.throwError(.type_error, "Reduce of empty array with no initial value", .{});
         acc = try taGet(self, this_value, 0);
         i = 1;
     }
+    errdefer acc.deinit();
     while (i < len) : (i += 1) {
         const item = try taGet(self, this_value, i);
-        acc = try cb.asFunction().value.call(cb.asFunction().value.ctx, allocator, JSValue.UNDEFINED, &.{ acc, item, JSValue.fromNumber(@floatFromInt(i)), this_value });
+        defer item.deinit();
+        const next_acc = try cb.asFunction().value.call(cb.asFunction().value.ctx, allocator, JSValue.UNDEFINED, &.{ acc, item, JSValue.fromNumber(@floatFromInt(i)), this_value });
+        acc.deinit();
+        acc = next_acc;
     }
     return acc;
 }
@@ -1100,9 +1107,10 @@ fn taReduceRight(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, arg
     const cb = try requireCallback(ctx, args);
     const self = interp(ctx);
     var i = taLen(this_value);
-    var acc: JSValue = undefined;
+    var acc: JSValue = JSValue.UNDEFINED;
     var have = args.len > 1;
-    if (have) acc = args[1];
+    if (have) acc = args[1].retain();
+    errdefer if (have) acc.deinit();
     while (i > 0) {
         i -= 1;
         const item = try taGet(self, this_value, i);
@@ -1111,7 +1119,10 @@ fn taReduceRight(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, arg
             have = true;
             continue;
         }
-        acc = try cb.asFunction().value.call(cb.asFunction().value.ctx, allocator, JSValue.UNDEFINED, &.{ acc, item, JSValue.fromNumber(@floatFromInt(i)), this_value });
+        defer item.deinit();
+        const next_acc = try cb.asFunction().value.call(cb.asFunction().value.ctx, allocator, JSValue.UNDEFINED, &.{ acc, item, JSValue.fromNumber(@floatFromInt(i)), this_value });
+        acc.deinit();
+        acc = next_acc;
     }
     if (!have) return self.throwError(.type_error, "Reduce of empty array with no initial value", .{});
     return acc;
@@ -1275,10 +1286,10 @@ fn taCopyWithin(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args
     const start = if (arg(args, 1).tag() == .undefined) 0 else normIndex(try toNumberStrict(self, arg(args, 1)), len);
     const end = if (arg(args, 2).tag() == .undefined) len else normIndex(try toNumberStrict(self, arg(args, 2)), len);
     if (isTypedArrayDetached(this_value)) return self.throwError(.type_error, "Cannot perform TypedArray.prototype.copyWithin on a detached or out-of-bounds ArrayBuffer", .{});
-    const cur_len = taLen(this_value);
-    const clamped_end = @min(end, cur_len);
-    if (start >= clamped_end or target >= cur_len) return this_value.retain();
-    const count = @min(clamped_end - start, cur_len - target);
+    const eff_len = @min(len, taLen(this_value));
+    const clamped_end = @min(end, eff_len);
+    if (start >= clamped_end or target >= eff_len) return this_value.retain();
+    const count = @min(clamped_end - start, eff_len - target);
     // Snapshot first so overlapping source/destination ranges are always
     // correct regardless of copy direction (same trick `arrayCopyWithin`
     // already uses).
