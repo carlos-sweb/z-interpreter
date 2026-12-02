@@ -3774,6 +3774,7 @@ test "vm executes arithmetic and retains its result" {
 
 test {
     _ = @import("../jit/abi.zig");
+    _ = @import("../jit/a64_asm.zig");
     _ = @import("../jit/code_memory.zig");
     _ = @import("../jit/masm.zig");
     _ = @import("../jit/x64_asm.zig");
