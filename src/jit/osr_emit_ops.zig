@@ -5,6 +5,7 @@ const zvalue = @import("jit_common.zig").zvalue;
 const JSValue = @import("jit_common.zig").JSValue;
 const codeblock = @import("jit_common.zig").codeblock;
 const vm = @import("jit_common.zig").vm;
+const abi = @import("abi.zig");
 const x64_asm = @import("jit_common.zig").x64_asm;
 const Label = @import("jit_common.zig").Label;
 const Xmm = @import("jit_common.zig").Xmm;
@@ -84,7 +85,7 @@ pub noinline fn emitComparisonOrBranch(
     bail_lbl: Label,
 ) !void {
     const a = self.a;
-    const reg_to_xmm = &self.analysis.reg_to_xmm;
+    const reg_to_fp = &self.analysis.reg_to_fp;
     switch (op.opcode) {
         .jump_if_false, .jump_if_true => {
             const target_pc = (@as(usize, op.b) << 8) | op.c;
@@ -101,8 +102,8 @@ pub noinline fn emitComparisonOrBranch(
             const target_pc = ip + @as(usize, op.c);
             const target_lbl = try self.resolveJumpTarget(target_pc);
 
-            const xmm_src: Xmm = if (op.a < 64 and reg_to_xmm[op.a] != null)
-                reg_to_xmm[op.a].?
+            const xmm_src: Xmm = if (op.a < 64 and reg_to_fp[op.a] != null)
+                abi.toX64Xmm(reg_to_fp[op.a].?)
             else blk: {
                 try self.loadNumToXmm(op.a, .xmm0, bail_lbl);
                 break :blk .xmm0;
@@ -188,7 +189,7 @@ pub noinline fn emitSetObjectProp(
 ) !void {
     const a = self.a;
     const block = self.block;
-    const reg_to_xmm = &self.analysis.reg_to_xmm;
+    const reg_to_fp = &self.analysis.reg_to_fp;
     const cached_regs = &self.analysis.cached_regs;
     const cached_count = self.analysis.cached_count;
     const promoted = &self.analysis.promoted;
@@ -310,9 +311,9 @@ pub noinline fn emitSetObjectProp(
     if (promoted.count > 0 and op.opcode == .set_prop) {
         const slot_idx = self.prop_ic.?[ic_idx].slot_idx;
         const p_idx = promoted.findSlot(slot_idx).?;
-        const xmm_prop = promoted.xmms[p_idx];
-        if (op.c < 64 and reg_to_xmm[op.c] != null) {
-            const xmm_src = reg_to_xmm[op.c].?;
+        const xmm_prop = abi.toX64Xmm(promoted.fp_regs[p_idx]);
+        if (op.c < 64 and reg_to_fp[op.c] != null) {
+            const xmm_src = abi.toX64Xmm(reg_to_fp[op.c].?);
             if (xmm_prop != xmm_src) {
                 try a.movsdXmmXmm(xmm_prop, xmm_src);
             }
@@ -358,8 +359,8 @@ pub noinline fn emitSetObjectProp(
         self.cached_obj_ptrs = .{ null, null };
     }
 
-    if (op.c < 64 and reg_to_xmm[op.c] != null) {
-        const xmm_val = reg_to_xmm[op.c].?;
+    if (op.c < 64 and reg_to_fp[op.c] != null) {
+        const xmm_val = abi.toX64Xmm(reg_to_fp[op.c].?);
         try a.movqRegXmm(.r8, xmm_val);
         try a.ucomisd(xmm_val, xmm_val);
         try a.movRegImm64(.rcx, JSValue.CANONICAL_NAN);
@@ -612,7 +613,7 @@ pub noinline fn emitGetPropOrGlobal(
 ) !void {
     const a = self.a;
     const block = self.block;
-    const reg_to_xmm = &self.analysis.reg_to_xmm;
+    const reg_to_fp = &self.analysis.reg_to_fp;
     const cached_regs = &self.analysis.cached_regs;
     const cached_count = self.analysis.cached_count;
     const promoted = &self.analysis.promoted;
@@ -622,8 +623,8 @@ pub noinline fn emitGetPropOrGlobal(
         const idx = ip - self.start_ip;
         const name = constantName(block, op.b).?;
         const slot_addr = self.global_slot_addrs[idx];
-        const dst_cached = (op.a < 64 and reg_to_xmm[op.a] != null);
-        const forward_xmm3 = !dst_cached and isNextOpNumericConsumer(block, self.start_ip, ip, self.end_ip, self.prepass.is_jump_target, reg_to_xmm, op.a);
+        const dst_cached = (op.a < 64 and reg_to_fp[op.a] != null);
+        const forward_xmm3 = !dst_cached and isNextOpNumericConsumer(block, self.start_ip, ip, self.end_ip, self.prepass.is_jump_target, reg_to_fp, op.a);
         const keep_prev_xmm3 = dst_cached and (self.live_xmm3_reg != null and self.live_xmm3_reg.? != op.a);
 
         const resolve_lbl = try a.createLabel();
@@ -671,7 +672,7 @@ pub noinline fn emitGetPropOrGlobal(
         try a.movRegMem(.rax, .rsi, 8);
         try a.movRegMem(.rax, .rax, 0);
         if (dst_cached) {
-            const xmm_dst = reg_to_xmm[op.a].?;
+            const xmm_dst = abi.toX64Xmm(reg_to_fp[op.a].?);
             try a.cmpRegReg(.rax, .r15);
             try a.jcc(.ae, bail_lbl);
             try a.movqXmmReg(xmm_dst, .rax);
@@ -731,9 +732,9 @@ pub noinline fn emitGetPropOrGlobal(
     if (promoted.count > 0) {
         const slot_idx = self.prop_ic.?[ic_idx].slot_idx;
         const p_idx = promoted.findSlot(slot_idx).?;
-        const xmm_prop = promoted.xmms[p_idx];
-        if (op.a < 64 and reg_to_xmm[op.a] != null) {
-            const xmm_dst = reg_to_xmm[op.a].?;
+        const xmm_prop = abi.toX64Xmm(promoted.fp_regs[p_idx]);
+        if (op.a < 64 and reg_to_fp[op.a] != null) {
+            const xmm_dst = abi.toX64Xmm(reg_to_fp[op.a].?);
             if (xmm_dst != xmm_prop) {
                 try a.movsdXmmXmm(xmm_dst, xmm_prop);
             }
@@ -749,14 +750,14 @@ pub noinline fn emitGetPropOrGlobal(
     if (std.mem.eql(u8, key, "length")) {
         if (hoisted_arrs.find(eff_obj)) |h_slot| {
             if (hoisted_arrs.kinds[h_slot].isPtrLen()) {
-                const dst_xmm: Xmm = if (op.a < 64 and reg_to_xmm[op.a] != null) reg_to_xmm[op.a].? else .xmm0;
+                const dst_xmm: Xmm = if (op.a < 64 and reg_to_fp[op.a] != null) abi.toX64Xmm(reg_to_fp[op.a].?) else .xmm0;
                 if (h_slot == 0 and hoisted_arrs.primary_in_regs) {
                     try a.cvtsi2sdqXmmReg64(dst_xmm, .rbp);
                 } else {
                     try a.movRegMem(.rax, .rsp, @intCast(h_slot * 16 + 8));
                     try a.cvtsi2sdqXmmReg64(dst_xmm, .rax);
                 }
-                if (!(op.a < 64 and reg_to_xmm[op.a] != null)) {
+                if (!(op.a < 64 and reg_to_fp[op.a] != null)) {
                     try self.storeXmmToNum(op.a, .xmm0, bail_lbl);
                 }
                 if (self.live_r8_i32 != null and self.live_r8_i32.? != op.a) next_live_r8_i32.* = self.live_r8_i32;
@@ -782,9 +783,9 @@ pub noinline fn emitGetPropOrGlobal(
                     try a.movReg32Mem(.rax, .rdx, h_log_len_off);
                 }
                 a.bindLabel(store_len_lbl);
-                const dst_xmm: Xmm = if (op.a < 64 and reg_to_xmm[op.a] != null) reg_to_xmm[op.a].? else .xmm0;
+                const dst_xmm: Xmm = if (op.a < 64 and reg_to_fp[op.a] != null) abi.toX64Xmm(reg_to_fp[op.a].?) else .xmm0;
                 try a.cvtsi2sdqXmmReg64(dst_xmm, .rax);
-                if (!(op.a < 64 and reg_to_xmm[op.a] != null)) {
+                if (!(op.a < 64 and reg_to_fp[op.a] != null)) {
                     try self.storeXmmToNum(op.a, .xmm0, bail_lbl);
                 }
                 if (self.live_r8_i32 != null and self.live_r8_i32.? != op.a) next_live_r8_i32.* = self.live_r8_i32;
@@ -795,8 +796,8 @@ pub noinline fn emitGetPropOrGlobal(
 
     const site_ic_addr = self.prop_ic_addrs[idx];
     const compile_ic = self.prop_ics_init[idx];
-    const dst_cached = (op.a < 64 and reg_to_xmm[op.a] != null);
-    const forward_xmm3 = !dst_cached and isNextOpNumericConsumer(block, self.start_ip, ip, self.end_ip, self.prepass.is_jump_target, reg_to_xmm, op.a);
+    const dst_cached = (op.a < 64 and reg_to_fp[op.a] != null);
+    const forward_xmm3 = !dst_cached and isNextOpNumericConsumer(block, self.start_ip, ip, self.end_ip, self.prepass.is_jump_target, reg_to_fp, op.a);
     const keep_prev_xmm3 = dst_cached and (self.live_xmm3_reg != null and self.live_xmm3_reg.? != op.a);
     const allow_non_num_flag: u64 = if (!dst_cached and !forward_xmm3) (@as(u64, 1) << 24) else 0;
     const packed_info: u64 = allow_non_num_flag | (@as(u64, op.c) << 16) | (@as(u64, eff_obj) << 8) | @as(u64, op.a);
@@ -817,10 +818,10 @@ pub noinline fn emitGetPropOrGlobal(
         try a.testRegReg(.rcx, .rcx);
         try a.jcc(.ne, bail_lbl);
         try a.movRegMem(.rax, .rax, arr_items_len_off);
-        const dst_xmm: Xmm = if (dst_cached) reg_to_xmm[op.a].? else .xmm0;
+        const dst_xmm: Xmm = if (dst_cached) abi.toX64Xmm(reg_to_fp[op.a].?) else .xmm0;
         try a.cvtsi2sdqXmmReg64(dst_xmm, .rax);
         if (!dst_cached) {
-            try emitStoreXmmToNum(a, reg_to_xmm, op.a, .xmm0, bail_lbl);
+            try emitStoreXmmToNum(a, reg_to_fp, op.a, .xmm0, bail_lbl);
             if (forward_xmm3) {
                 try a.movsdXmmXmm(.xmm3, .xmm0);
             }
@@ -861,7 +862,7 @@ pub noinline fn emitGetPropOrGlobal(
         a.bindLabel(str_done_lbl);
         try a.cvtsi2sdqXmmReg64(dst_xmm, .rax);
         if (!dst_cached) {
-            try emitStoreXmmToNum(a, reg_to_xmm, op.a, .xmm0, bail_lbl);
+            try emitStoreXmmToNum(a, reg_to_fp, op.a, .xmm0, bail_lbl);
             if (forward_xmm3) {
                 try a.movsdXmmXmm(.xmm3, .xmm0);
             }
@@ -885,7 +886,7 @@ pub noinline fn emitGetPropOrGlobal(
 
         try a.movRegMem(.rax, ptr_reg, slot_off + prop_val_offset);
         if (dst_cached) {
-            const xmm_dst = reg_to_xmm[op.a].?;
+            const xmm_dst = abi.toX64Xmm(reg_to_fp[op.a].?);
             try a.cmpRegReg(.rax, .r15);
             try a.jcc(.ae, slow_path);
             try a.movqXmmReg(xmm_dst, .rax);
@@ -950,7 +951,7 @@ pub noinline fn emitGetPropOrGlobal(
 
         try a.movRegMem(.rax, .rdx, slot_off + prop_val_offset);
         if (dst_cached) {
-            const xmm_dst = reg_to_xmm[op.a].?;
+            const xmm_dst = abi.toX64Xmm(reg_to_fp[op.a].?);
             try a.cmpRegReg(.rax, .r15);
             try a.jcc(.ae, slow_path);
             try a.movqXmmReg(xmm_dst, .rax);
@@ -1014,7 +1015,7 @@ pub noinline fn emitGetPropOrGlobal(
 
         try a.movRegMem(.rax, .rdx, prop_val_offset);
         if (dst_cached) {
-            const xmm_dst = reg_to_xmm[op.a].?;
+            const xmm_dst = abi.toX64Xmm(reg_to_fp[op.a].?);
             try a.cmpRegReg(.rax, .r15);
             try a.jcc(.ae, slow_path);
             try a.movqXmmReg(xmm_dst, .rax);
@@ -1058,7 +1059,7 @@ pub noinline fn emitGetPropOrGlobal(
         try a.cvttsd2siReg32Xmm(.r8, .xmm0);
     }
     if (dst_cached) {
-        const xmm_dst = reg_to_xmm[op.a].?;
+        const xmm_dst = abi.toX64Xmm(reg_to_fp[op.a].?);
         try a.movRegMem(.rax, .r12, @intCast(@as(usize, op.a) * 8));
         try a.cmpRegReg(.rax, .r15);
         try a.jcc(.ae, bail_lbl);
@@ -1154,7 +1155,7 @@ pub noinline fn emitCallOp(
 ) !void {
     const a = self.a;
     const block = self.block;
-    const reg_to_xmm = &self.analysis.reg_to_xmm;
+    const reg_to_fp = &self.analysis.reg_to_fp;
     const cs = &block.call_target_cache[op.c];
 
     if (op.opcode == .call and self.prepass.char_code_at_str_reg[idx] != null) {
@@ -1397,7 +1398,7 @@ pub noinline fn emitCallOp(
     } else {
         for (0..arg_count) |i_arg| {
             const ar = arg_start + i_arg;
-            if (ar < 64 and reg_to_xmm[ar] != null) continue;
+            if (ar < 64 and reg_to_fp[ar] != null) continue;
             try a.movRegMem(.rax, .r12, @intCast(ar * 8));
             if (i_arg < 32 and (str_mask & (@as(u32, 1) << @intCast(i_arg))) != 0) {
                 const arg_ok_lbl = try a.createLabel();
@@ -1423,8 +1424,8 @@ pub noinline fn emitCallOp(
     if (!has_borrowed_arg0) {
         for (0..arg_count) |i_arg| {
             const ar = arg_start + i_arg;
-            if (ar < 64 and reg_to_xmm[ar] != null) {
-                const xmm_a = reg_to_xmm[ar].?;
+            if (ar < 64 and reg_to_fp[ar] != null) {
+                const xmm_a = abi.toX64Xmm(reg_to_fp[ar].?);
                 try a.movqRegXmm(.rax, xmm_a);
                 try a.ucomisd(xmm_a, xmm_a);
                 try a.movRegImm64(.rcx, JSValue.CANONICAL_NAN);
@@ -1469,8 +1470,8 @@ pub noinline fn emitCallOp(
     }
 
     a.bindLabel(call_ok_lbl);
-    if (op.a < 64 and reg_to_xmm[op.a] != null) {
-        const xmm_dst = reg_to_xmm[op.a].?;
+    if (op.a < 64 and reg_to_fp[op.a] != null) {
+        const xmm_dst = abi.toX64Xmm(reg_to_fp[op.a].?);
         try a.movsdXmmMem(xmm_dst, .rsp, 0);
         try a.addRegImm32(.rsp, 16);
         if (self.live_xmm3_reg != null and self.live_xmm3_reg.? != op.a) {
@@ -1526,7 +1527,7 @@ pub noinline fn emitInlinedCall(
 ) !void {
     const a = self.a;
     const block = self.block;
-    const reg_to_xmm = &self.analysis.reg_to_xmm;
+    const reg_to_fp = &self.analysis.reg_to_fp;
     const cached_regs = &self.analysis.cached_regs;
     const cached_count = self.analysis.cached_count;
     const promoted = &self.analysis.promoted;
@@ -1561,7 +1562,7 @@ pub noinline fn emitInlinedCall(
         try a.jcc(.ne, bail_lbl);
     } else if (self.prepass.inlined_method_elision[idx]) |ime| {
         const eff_tr = this_caller_reg.?;
-        if (eff_tr < 64 and reg_to_xmm[eff_tr] != null) return error.CannotCompile;
+        if (eff_tr < 64 and reg_to_fp[eff_tr] != null) return error.CannotCompile;
         try a.movRegMem(.rax, .r12, @intCast(@as(usize, eff_tr) * 8));
         try a.movRegReg(.rcx, .rax);
         try a.shrRegImm8(.rcx, 47);
@@ -1639,7 +1640,7 @@ pub noinline fn emitInlinedCall(
         try a.jcc(.ne, bail_lbl);
 
         if (this_caller_reg) |eff_tr| {
-            if (eff_tr < 64 and reg_to_xmm[eff_tr] != null) return error.CannotCompile;
+            if (eff_tr < 64 and reg_to_fp[eff_tr] != null) return error.CannotCompile;
             try a.movRegMem(.rax, .r12, @intCast(@as(usize, eff_tr) * 8));
             try a.movRegReg(.rcx, .rax);
             try a.shrRegImm8(.rcx, 47);
@@ -1787,8 +1788,8 @@ pub noinline fn emitInlinedCall(
                     reg_alias[c_op.a] = reg_alias[c_op.b];
                 } else {
                     if (reg_alias[c_op.b]) |cr| {
-                        if (cr < 64 and reg_to_xmm[cr] != null) {
-                            const x = reg_to_xmm[cr].?;
+                        if (cr < 64 and reg_to_fp[cr] != null) {
+                            const x = abi.toX64Xmm(reg_to_fp[cr].?);
                             try a.movqRegXmm(.rax, x);
                             try a.ucomisd(x, x);
                             try a.movRegImm64(.rcx, JSValue.CANONICAL_NAN);
@@ -1811,7 +1812,7 @@ pub noinline fn emitInlinedCall(
             .get_prop => {
                 const key = constantName(tb, c_op.c).?;
                 const maybe_cr = reg_alias[c_op.b];
-                if (maybe_cr != null and maybe_cr.? < 64 and reg_to_xmm[maybe_cr.?] != null) {
+                if (maybe_cr != null and maybe_cr.? < 64 and reg_to_fp[maybe_cr.?] != null) {
                     try a.jmp(bail_lbl);
                     continue;
                 }
@@ -1945,7 +1946,7 @@ pub noinline fn emitInlinedCall(
             },
             .get_elem_const, .get_elem => {
                 const maybe_arr_cr = reg_alias[c_op.b];
-                if (maybe_arr_cr != null and maybe_arr_cr.? < 64 and reg_to_xmm[maybe_arr_cr.?] != null) {
+                if (maybe_arr_cr != null and maybe_arr_cr.? < 64 and reg_to_fp[maybe_arr_cr.?] != null) {
                     try a.jmp(bail_lbl);
                     continue;
                 }
@@ -2225,7 +2226,7 @@ pub noinline fn emitInlinedCall(
             },
             .not => {
                 if (reg_alias[c_op.b]) |cr| {
-                    if (cr < 64 and reg_to_xmm[cr] != null) return error.CannotCompile;
+                    if (cr < 64 and reg_to_fp[cr] != null) return error.CannotCompile;
                     _ = try emitSharedOp(a, tb, .{ .opcode = .not, .a = @intCast(caller_regs + c_op.a), .b = cr }, true, bail_lbl);
                 } else {
                     _ = try emitSharedOp(a, tb, .{ .opcode = .not, .a = @intCast(caller_regs + c_op.a), .b = @intCast(caller_regs + c_op.b) }, true, bail_lbl);
@@ -2235,7 +2236,7 @@ pub noinline fn emitInlinedCall(
             .jump_if_false, .jump_if_true => {
                 const t_pc = (@as(usize, c_op.b) << 8) | c_op.c;
                 const cond_slot: u8 = if (reg_alias[c_op.a]) |cr| blk: {
-                    if (cr < 64 and reg_to_xmm[cr] != null) return error.CannotCompile;
+                    if (cr < 64 and reg_to_fp[cr] != null) return error.CannotCompile;
                     break :blk cr;
                 } else @intCast(caller_regs + c_op.a);
                 try emitCondJump(a, c_op.opcode == .jump_if_true, cond_slot, c_labels[t_pc], bail_lbl);

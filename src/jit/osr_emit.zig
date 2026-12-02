@@ -5,6 +5,8 @@ const Allocator = @import("jit_common.zig").Allocator;
 const JSValue = @import("jit_common.zig").JSValue;
 const codeblock = @import("jit_common.zig").codeblock;
 const vm = @import("jit_common.zig").vm;
+const abi = @import("abi.zig");
+const Fpr = abi.Fpr;
 const x64_asm = @import("jit_common.zig").x64_asm;
 const Assembler = @import("jit_common.zig").Assembler;
 const Label = @import("jit_common.zig").Label;
@@ -49,7 +51,7 @@ pub noinline fn emitFlushPromoted(a: *Assembler, promoted: *const PromotedPropsA
     for (0..promoted.count) |p| {
         if (!promoted.written[p]) continue;
         const slot_byte_off: i32 = @intCast(@as(usize, promoted.slots[p]) * @as(usize, @intCast(prop_size)));
-        const xmm_p = promoted.xmms[p];
+        const xmm_p = abi.toX64Xmm(promoted.fp_regs[p]);
         try a.movqRegXmm(.rcx, xmm_p);
         try a.ucomisd(xmm_p, xmm_p);
         try a.movRegImm64(.rdx, JSValue.CANONICAL_NAN);
@@ -61,7 +63,7 @@ pub noinline fn emitFlushPromoted(a: *Assembler, promoted: *const PromotedPropsA
 pub noinline fn emitReloadPromoted(a: *Assembler, promoted: *const PromotedPropsAnalysis) !void {
     for (0..promoted.count) |p| {
         const slot_byte_off: i32 = @intCast(@as(usize, promoted.slots[p]) * @as(usize, @intCast(prop_size)));
-        const xmm_p = promoted.xmms[p];
+        const xmm_p = abi.toX64Xmm(promoted.fp_regs[p]);
         try a.movsdXmmMem(xmm_p, .rbx, slot_byte_off + prop_val_offset);
     }
 }
@@ -354,7 +356,7 @@ pub fn isNextOpNumericConsumer(
     ip: usize,
     end_ip: usize,
     is_jump_target: []const bool,
-    reg_to_xmm: *const [64]?Xmm,
+    reg_to_fp: *const [64]?Fpr,
     reg: u8,
 ) bool {
     if (reg < block.local_count or reg >= 64 or ip >= end_ip) return false;
@@ -368,14 +370,14 @@ pub fn isNextOpNumericConsumer(
         switch (scan_op.opcode) {
             .add, .add_num, .sub_num, .mul_num, .div_num, .mod_num, .lt_num, .gt_num, .le_num, .ge_num => {
                 if (scan_op.b == reg or scan_op.c == reg) return true;
-                if (scan_op.a == reg or scan_op.a >= 64 or reg_to_xmm[scan_op.a] == null) return false;
+                if (scan_op.a == reg or scan_op.a >= 64 or reg_to_fp[scan_op.a] == null) return false;
             },
             .neg, .add_local_const, .sub_local_const, .lt_local_const, .gt_local_const, .le_local_const, .ge_local_const => {
                 if (scan_op.b == reg) return true;
-                if (scan_op.a == reg or scan_op.a >= 64 or reg_to_xmm[scan_op.a] == null) return false;
+                if (scan_op.a == reg or scan_op.a >= 64 or reg_to_fp[scan_op.a] == null) return false;
             },
             .get_prop, .load_const, .load_global => {
-                if (scan_op.a == reg or scan_op.a >= 64 or reg_to_xmm[scan_op.a] == null) return false;
+                if (scan_op.a == reg or scan_op.a >= 64 or reg_to_fp[scan_op.a] == null) return false;
             },
             else => return false,
         }
@@ -385,13 +387,13 @@ pub fn isNextOpNumericConsumer(
 
 pub noinline fn emitLoadNumToXmm(
     a: *Assembler,
-    reg_to_xmm: *const [64]?Xmm,
+    reg_to_fp: *const [64]?Fpr,
     r: u8,
     target_xmm: Xmm,
     bail_lbl: Label,
 ) !void {
-    if (r < 64 and reg_to_xmm[r] != null) {
-        const xmm_k = reg_to_xmm[r].?;
+    if (r < 64 and reg_to_fp[r] != null) {
+        const xmm_k = abi.toX64Xmm(reg_to_fp[r].?);
         if (xmm_k != target_xmm) {
             try a.movsdXmmXmm(target_xmm, xmm_k);
         }
@@ -405,13 +407,13 @@ pub noinline fn emitLoadNumToXmm(
 
 pub noinline fn emitStoreXmmToNum(
     a: *Assembler,
-    reg_to_xmm: *const [64]?Xmm,
+    reg_to_fp: *const [64]?Fpr,
     r: u8,
     src_xmm: Xmm,
     bail_lbl: Label,
 ) !void {
-    if (r < 64 and reg_to_xmm[r] != null) {
-        const xmm_k = reg_to_xmm[r].?;
+    if (r < 64 and reg_to_fp[r] != null) {
+        const xmm_k = abi.toX64Xmm(reg_to_fp[r].?);
         if (xmm_k != src_xmm) {
             try a.movsdXmmXmm(xmm_k, src_xmm);
         }
@@ -730,12 +732,12 @@ pub const OsrCompiler = struct {
             }
             return;
         }
-        try emitLoadNumToXmm(self.a, &self.analysis.reg_to_xmm, r, target_xmm, bail_lbl);
+        try emitLoadNumToXmm(self.a, &self.analysis.reg_to_fp, r, target_xmm, bail_lbl);
     }
 
     pub noinline fn storeXmmToNum(self: *OsrCompiler, r: u8, src_xmm: Xmm, bail_lbl: Label) !void {
-        try emitStoreXmmToNum(self.a, &self.analysis.reg_to_xmm, r, src_xmm, bail_lbl);
-        if (r < 64 and self.analysis.reg_to_xmm[r] == null) {
+        try emitStoreXmmToNum(self.a, &self.analysis.reg_to_fp, r, src_xmm, bail_lbl);
+        if (r < 64 and self.analysis.reg_to_fp[r] == null) {
             if (src_xmm != .xmm3) {
                 try self.a.movsdXmmXmm(.xmm3, src_xmm);
             }
@@ -852,7 +854,7 @@ pub const OsrCompiler = struct {
                 try a.movRegMem(.rax, .rbx, slot_byte_off + prop_val_offset);
                 try a.cmpRegReg(.rax, .r15); // %r15 = BASE_TAG (numeric guard)
                 try a.jcc(.ae, preheader_bailout);
-                try a.movqXmmReg(promoted.xmms[p], .rax);
+                try a.movqXmmReg(abi.toX64Xmm(promoted.fp_regs[p]), .rax);
             }
         } else if (hoisted_arrs.count > 0) {
             for (0..hoisted_arrs.count) |h_idx| {
@@ -978,7 +980,7 @@ pub const OsrCompiler = struct {
         if (self.prepass.is_back_target[idx]) {
             for (0..64) |r_i| {
                 const r_bit = @as(u64, 1) << @intCast(r_i);
-                const is_cached = (self.analysis.reg_to_xmm[r_i] != null);
+                const is_cached = (self.analysis.reg_to_fp[r_i] != null);
                 const safe_i32 = is_cached and ((self.prepass.loop_safe_i32_mask & r_bit) != 0);
                 const safe_u31 = safe_i32 and ((self.prepass.loop_safe_u31_mask & r_bit) != 0);
                 self.reg_is_int32[r_i] = safe_i32;
@@ -1211,7 +1213,7 @@ pub const OsrCompiler = struct {
                     else
                         false;
                     const a_bit = @as(u64, 1) << @intCast(op.a);
-                    const safe_i32 = (self.analysis.reg_to_xmm[op.a] != null) and ((self.prepass.loop_safe_i32_mask & a_bit) != 0);
+                    const safe_i32 = (self.analysis.reg_to_fp[op.a] != null) and ((self.prepass.loop_safe_i32_mask & a_bit) != 0);
                     const safe_u31 = safe_i32 and ((self.prepass.loop_safe_u31_mask & a_bit) != 0);
                     self.known_f64[op.a] = null;
                     self.reg_is_int32[op.a] = safe_i32;
@@ -1323,7 +1325,7 @@ pub const OsrCompiler = struct {
         next_live_r8_i32: *?u8,
     ) !void {
         const a = self.a;
-        const reg_to_xmm = &self.analysis.reg_to_xmm;
+        const reg_to_fp = &self.analysis.reg_to_fp;
         switch (op.opcode) {
             .load_undefined => {
                 try emitReleaseHeapIfRefGt1(a, op.a, bail_lbl);
@@ -1342,8 +1344,8 @@ pub const OsrCompiler = struct {
                     if (self.live_r8_i32 != null and self.live_r8_i32.? != op.a) next_live_r8_i32.* = self.live_r8_i32;
                     return;
                 }
-                if (op.a < 64 and reg_to_xmm[op.a] != null) {
-                    const xmm_k = reg_to_xmm[op.a].?;
+                if (op.a < 64 and reg_to_fp[op.a] != null) {
+                    const xmm_k = abi.toX64Xmm(reg_to_fp[op.a].?);
                     try a.movRegImm64(.rax, bits);
                     try a.movqXmmReg(xmm_k, .rax);
                 } else {
@@ -1355,14 +1357,14 @@ pub const OsrCompiler = struct {
             },
             .move, .load_local, .store_local => {
                 if (op.a != op.b) {
-                    const a_cached = (op.a < 64 and reg_to_xmm[op.a] != null);
-                    const b_cached = (op.b < 64 and reg_to_xmm[op.b] != null);
+                    const a_cached = (op.a < 64 and reg_to_fp[op.a] != null);
+                    const b_cached = (op.b < 64 and reg_to_fp[op.b] != null);
                     if (a_cached and b_cached) {
-                        try a.movsdXmmXmm(reg_to_xmm[op.a].?, reg_to_xmm[op.b].?);
+                        try a.movsdXmmXmm(abi.toX64Xmm(reg_to_fp[op.a].?), abi.toX64Xmm(reg_to_fp[op.b].?));
                     } else if (a_cached and !b_cached) {
-                        try emitLoadNumToXmm(a, reg_to_xmm, op.b, reg_to_xmm[op.a].?, bail_lbl);
+                        try emitLoadNumToXmm(a, reg_to_fp, op.b, abi.toX64Xmm(reg_to_fp[op.a].?), bail_lbl);
                     } else if (!a_cached and b_cached) {
-                        const xmm_src = reg_to_xmm[op.b].?;
+                        const xmm_src = abi.toX64Xmm(reg_to_fp[op.b].?);
                         try emitReleaseHeapIfRefGt1(a, op.a, bail_lbl);
                         try a.movqRegXmm(.rax, xmm_src);
                         try a.ucomisd(xmm_src, xmm_src);
@@ -1425,7 +1427,7 @@ pub const OsrCompiler = struct {
                     try a.cmpRegReg(.rax, .rcx);
                     try a.jcc(.e, bail_lbl);
                 }
-                if (!(op.a < 64 and reg_to_xmm[op.a] != null)) {
+                if (!(op.a < 64 and reg_to_fp[op.a] != null)) {
                     try a.movRegMem(.rax, .r12, @intCast(@as(usize, op.a) * 8));
                     try a.cmpRegReg(.rax, .r15);
                     try a.jcc(.ae, bail_lbl);
@@ -1445,15 +1447,15 @@ pub const OsrCompiler = struct {
         idx_reg_opt: ?u8,
     ) !void {
         const a = self.a;
-        const reg_to_xmm = &self.analysis.reg_to_xmm;
-        const dst_cached = (dst_reg < 64 and reg_to_xmm[dst_reg] != null);
-        const dst_xmm: Xmm = if (dst_cached) reg_to_xmm[dst_reg].? else .xmm0;
+        const reg_to_fp = &self.analysis.reg_to_fp;
+        const dst_cached = (dst_reg < 64 and reg_to_fp[dst_reg] != null);
+        const dst_xmm: Xmm = if (dst_cached) abi.toX64Xmm(reg_to_fp[dst_reg].?) else .xmm0;
 
         switch (kind) {
             .ta_f64 => {
                 try a.movsdXmmMemIndexed8(dst_xmm, ptr_reg, .rcx, 0);
                 if (!dst_cached) {
-                    try emitStoreXmmToNum(a, reg_to_xmm, dst_reg, .xmm0, bail_lbl);
+                    try emitStoreXmmToNum(a, reg_to_fp, dst_reg, .xmm0, bail_lbl);
                 }
                 if (idx_reg_opt) |ir| {
                     if (ir < 64 and ir != dst_reg) next_live_r8_i32.* = ir;
@@ -1466,7 +1468,7 @@ pub const OsrCompiler = struct {
                 try a.cvtsi2sdXmmReg32(dst_xmm, .rax);
                 try a.movReg32Reg32(.r8, .rax);
                 if (!dst_cached) {
-                    try emitStoreXmmToNum(a, reg_to_xmm, dst_reg, .xmm0, bail_lbl);
+                    try emitStoreXmmToNum(a, reg_to_fp, dst_reg, .xmm0, bail_lbl);
                 }
                 if (dst_reg < 64) next_live_r8_i32.* = dst_reg;
             },
@@ -1475,7 +1477,7 @@ pub const OsrCompiler = struct {
                 try a.cvtsi2sdXmmReg32(dst_xmm, .rax);
                 try a.movReg32Reg32(.r8, .rax);
                 if (!dst_cached) {
-                    try emitStoreXmmToNum(a, reg_to_xmm, dst_reg, .xmm0, bail_lbl);
+                    try emitStoreXmmToNum(a, reg_to_fp, dst_reg, .xmm0, bail_lbl);
                 }
                 if (dst_reg < 64) next_live_r8_i32.* = dst_reg;
             },
@@ -1491,7 +1493,7 @@ pub const OsrCompiler = struct {
         next_live_r8_i32: *?u8,
     ) !void {
         const a = self.a;
-        const reg_to_xmm = &self.analysis.reg_to_xmm;
+        const reg_to_fp = &self.analysis.reg_to_fp;
         const hoisted_arrs = &self.analysis.hoisted_arrs;
         const kind = hoisted_arrs.kinds[h_slot];
 
@@ -1515,7 +1517,7 @@ pub const OsrCompiler = struct {
         if (self.live_r8_i32 != null and self.live_r8_i32.? == op.c) {
             try a.movReg32Reg32(.rcx, .r8);
         } else {
-            try emitLoadNumToXmm(a, reg_to_xmm, op.c, .xmm0, bail_lbl);
+            try emitLoadNumToXmm(a, reg_to_fp, op.c, .xmm0, bail_lbl);
             try a.cvttsd2siReg32Xmm(.rcx, .xmm0);
             if (!(op.c < 64 and (self.reg_is_int32[op.c] or self.reg_is_exact_idx[op.c]))) {
                 try a.cvtsi2sdXmmReg32(.xmm1, .rcx);
@@ -1559,18 +1561,18 @@ pub const OsrCompiler = struct {
         next_live_r8_i32: *?u8,
     ) !void {
         const a = self.a;
-        const reg_to_xmm = &self.analysis.reg_to_xmm;
+        const reg_to_fp = &self.analysis.reg_to_fp;
         const cached_regs = &self.analysis.cached_regs;
         const cached_count = self.analysis.cached_count;
         const hoisted_arrs = &self.analysis.hoisted_arrs;
         const kind = hoisted_arrs.kinds[h_slot];
 
         const val_in_r8 = (kind != .ta_f64 and self.live_r8_i32 != null and self.live_r8_i32.? == op.c);
-        const val_xmm: Xmm = if (op.c < 64 and reg_to_xmm[op.c] != null) reg_to_xmm[op.c].? else .xmm2;
+        const val_xmm: Xmm = if (op.c < 64 and reg_to_fp[op.c] != null) abi.toX64Xmm(reg_to_fp[op.c].?) else .xmm2;
 
         if (val_in_r8) {
             try a.movReg32Reg32(.r10, .r8);
-        } else if (!(op.c < 64 and reg_to_xmm[op.c] != null)) {
+        } else if (!(op.c < 64 and reg_to_fp[op.c] != null)) {
             try a.movRegMem(.r10, .r12, @intCast(@as(usize, op.c) * 8));
             try a.cmpRegReg(.r10, .r15);
             try a.jcc(.ae, bail_lbl);
@@ -1580,7 +1582,7 @@ pub const OsrCompiler = struct {
         if (self.live_r8_i32 != null and self.live_r8_i32.? == op.b) {
             try a.movReg32Reg32(.rcx, .r8);
         } else {
-            try emitLoadNumToXmm(a, reg_to_xmm, op.b, .xmm0, bail_lbl);
+            try emitLoadNumToXmm(a, reg_to_fp, op.b, .xmm0, bail_lbl);
             try a.cvttsd2siReg32Xmm(.rcx, .xmm0);
             if (!(op.b < 64 and (self.reg_is_int32[op.b] or self.reg_is_exact_idx[op.b]))) {
                 try a.cvtsi2sdXmmReg32(.xmm1, .rcx);

@@ -1,0 +1,201 @@
+//! Calling conventions and architecture-independent logical register roles
+//! shared across all JIT tiers (`whole_fn`, `fast_int_ascii`, `osr_analysis`,
+//! `osr_emit*`) and target backends (`x86_64`, future `aarch64` / `riscv64`).
+
+const std = @import("std");
+const builtin = @import("builtin");
+const x64_asm = @import("x64_asm.zig");
+
+pub const TargetAbi = enum {
+    sysv_x64,
+    win64_x64,
+    aapcs64,
+    apple_arm64,
+    riscv64_lp64d,
+    unsupported,
+};
+
+pub const host_abi: TargetAbi = switch (builtin.cpu.arch) {
+    .x86_64 => switch (builtin.os.tag) {
+        .linux, .macos, .freebsd, .openbsd, .netbsd => .sysv_x64,
+        .windows => .win64_x64,
+        else => .unsupported,
+    },
+    .aarch64 => switch (builtin.os.tag) {
+        .macos => .apple_arm64,
+        .linux, .windows, .freebsd, .openbsd, .netbsd => .aapcs64,
+        else => .unsupported,
+    },
+    .riscv64 => switch (builtin.os.tag) {
+        .linux => .riscv64_lp64d,
+        else => .unsupported,
+    },
+    else => .unsupported,
+};
+
+pub const AbiInfo = struct {
+    stack_align: u8,
+    shadow_space: u8,
+    max_int_arg_regs: u8,
+    callee_saved_fp_start: ?u8,
+};
+
+pub fn abiInfo(abi: TargetAbi) AbiInfo {
+    return switch (abi) {
+        .sysv_x64 => .{
+            .stack_align = 16,
+            .shadow_space = 0,
+            .max_int_arg_regs = 6,
+            .callee_saved_fp_start = null,
+        },
+        .win64_x64 => .{
+            .stack_align = 16,
+            .shadow_space = 32,
+            .max_int_arg_regs = 4,
+            .callee_saved_fp_start = 6, // xmm6..xmm15
+        },
+        .aapcs64, .apple_arm64 => .{
+            .stack_align = 16,
+            .shadow_space = 0,
+            .max_int_arg_regs = 8,
+            .callee_saved_fp_start = 8, // d8..d15
+        },
+        .riscv64_lp64d => .{
+            .stack_align = 16,
+            .shadow_space = 0,
+            .max_int_arg_regs = 8,
+            .callee_saved_fp_start = 8, // fs0..fs11
+        },
+        .unsupported => .{
+            .stack_align = 16,
+            .shadow_space = 0,
+            .max_int_arg_regs = 0,
+            .callee_saved_fp_start = null,
+        },
+    };
+}
+
+/// Logical general-purpose registers used by the portable MacroAssembler.
+/// Each backend maps these onto physical registers matching its ISA & ABI.
+pub const Gpr = enum(u4) {
+    // Caller-saved scratch / accumulator / shift-count registers
+    r0 = 0, // primary return & scratch (x64: rax, arm64: x0)
+    r1 = 1, // secondary scratch & shift count (x64: rcx, arm64: x1)
+    r2 = 2, // third scratch & div-high (x64: rdx, arm64: x2)
+    r3 = 3, // scratch (x64: rsi, arm64: x3)
+    r4 = 4, // scratch (x64: rdi, arm64: x4)
+    r5 = 5, // scratch / OSR hot i32 cache (x64: r8, arm64: x5)
+    r6 = 6, // scratch (x64: r9, arm64: x6)
+    r7 = 7, // scratch / obj-cache-0 (x64: r10, arm64: x9)
+    r8 = 8, // scratch / obj-cache-1 (x64: r11, arm64: x10)
+
+    // Callee-saved VM/JIT state registers (preserved across C helper calls)
+    s0 = 9, // saved sp / hoisted ptr / promoted props base (x64: rbx, arm64: x19)
+    s1 = 10, // JitRuntimeContext* / hoisted len (x64: rbp, arm64: x20)
+    s2 = 11, // regs base pointer (x64: r12, arm64: x21)
+    s3 = 12, // OsrContext* / regs_limit (x64: r13, arm64: x22)
+    s4 = 13, // env / HEAP_BASE (x64: r14, arm64: x23)
+    s5 = 14, // JSValue.BASE_TAG (x64: r15, arm64: x24)
+    sp = 15, // native stack pointer (x64: rsp, arm64: sp)
+};
+
+// Semantic register aliases shared by WholeFn and OSR emitters.
+pub const REG_RET = Gpr.r0;
+pub const REG_SAVED_SP = Gpr.s0;
+pub const REG_RT_CTX = Gpr.s1;
+pub const REG_REGS = Gpr.s2;
+pub const REG_CTX = Gpr.s3;
+pub const REG_HEAP_BASE = Gpr.s4;
+pub const REG_ENV = Gpr.s4;
+pub const REG_BASE_TAG = Gpr.s5;
+
+/// Logical 64-bit IEEE-754 floating-point register / slot.
+/// - `fp0..fp3`: scratch/temporary FP registers (`xmm0..xmm3` on x64, `d0..d3` on arm64).
+/// - `fp4..fp15`: 12 cached/promoted loop numeric slots (`xmm4..xmm15` on x64, `d8..d15` + `d16..d19` on arm64).
+pub const Fpr = enum(u4) {
+    fp0 = 0,
+    fp1 = 1,
+    fp2 = 2,
+    fp3 = 3,
+    fp4 = 4,
+    fp5 = 5,
+    fp6 = 6,
+    fp7 = 7,
+    fp8 = 8,
+    fp9 = 9,
+    fp10 = 10,
+    fp11 = 11,
+    fp12 = 12,
+    fp13 = 13,
+    fp14 = 14,
+    fp15 = 15,
+
+    pub const MAX_CACHED_SLOTS: usize = 12;
+
+    pub inline fn cached(idx: usize) Fpr {
+        std.debug.assert(idx < MAX_CACHED_SLOTS);
+        return @enumFromInt(@as(u4, @intCast(4 + idx)));
+    }
+};
+
+pub inline fn toX64Reg(r: Gpr) x64_asm.Reg {
+    return switch (r) {
+        .r0 => .rax,
+        .r1 => .rcx,
+        .r2 => .rdx,
+        .r3 => .rsi,
+        .r4 => .rdi,
+        .r5 => .r8,
+        .r6 => .r9,
+        .r7 => .r10,
+        .r8 => .r11,
+        .s0 => .rbx,
+        .s1 => .rbp,
+        .s2 => .r12,
+        .s3 => .r13,
+        .s4 => .r14,
+        .s5 => .r15,
+        .sp => .rsp,
+    };
+}
+
+pub inline fn toX64Xmm(f: Fpr) x64_asm.Xmm {
+    return @enumFromInt(@intFromEnum(f));
+}
+
+pub inline fn fromX64Xmm(x: x64_asm.Xmm) Fpr {
+    return @enumFromInt(@intFromEnum(x));
+}
+
+pub fn x64ArgReg(abi: TargetAbi, index: usize) ?x64_asm.Reg {
+    return switch (abi) {
+        .sysv_x64 => switch (index) {
+            0 => .rdi,
+            1 => .rsi,
+            2 => .rdx,
+            3 => .rcx,
+            4 => .r8,
+            5 => .r9,
+            else => null,
+        },
+        .win64_x64 => switch (index) {
+            0 => .rcx,
+            1 => .rdx,
+            2 => .r8,
+            3 => .r9,
+            else => null,
+        },
+        else => null,
+    };
+}
+
+test "abi logical register mapping preserves x64 identities and ABI metadata" {
+    try std.testing.expectEqual(x64_asm.Reg.rax, toX64Reg(.r0));
+    try std.testing.expectEqual(x64_asm.Reg.r12, toX64Reg(REG_REGS));
+    try std.testing.expectEqual(x64_asm.Reg.r15, toX64Reg(REG_BASE_TAG));
+    try std.testing.expectEqual(x64_asm.Xmm.xmm4, toX64Xmm(Fpr.cached(0)));
+    try std.testing.expectEqual(x64_asm.Xmm.xmm15, toX64Xmm(Fpr.cached(11)));
+    try std.testing.expectEqual(@as(u8, 0), abiInfo(.sysv_x64).shadow_space);
+    try std.testing.expectEqual(@as(u8, 32), abiInfo(.win64_x64).shadow_space);
+    try std.testing.expectEqual(@as(u8, 8), abiInfo(.apple_arm64).max_int_arg_regs);
+}

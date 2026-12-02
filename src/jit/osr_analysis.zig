@@ -1,4 +1,4 @@
-//! OSR loop analysis: pre-pass, XMM promotion, elisions, hoisting.
+//! OSR loop analysis: pre-pass, FP register promotion, elisions, hoisting.
 
 const std = @import("jit_common.zig").std;
 const Allocator = @import("jit_common.zig").Allocator;
@@ -7,7 +7,7 @@ const JSValue = @import("jit_common.zig").JSValue;
 const codeblock = @import("jit_common.zig").codeblock;
 const vm = @import("jit_common.zig").vm;
 const math_builtins = @import("jit_common.zig").math_builtins;
-const Xmm = @import("jit_common.zig").Xmm;
+const Fpr = @import("abi.zig").Fpr;
 const PropIC = @import("jit_common.zig").PropIC;
 const constantName = @import("jit_common.zig").constantName;
 const Prop = @import("jit_common.zig").Prop;
@@ -251,7 +251,7 @@ pub const PromotedPropsAnalysis = struct {
     shape_id: u32 = 0,
     max_slot: u32 = 0,
     slots: [6]u32 = @splat(0),
-    xmms: [6]Xmm = @splat(.xmm0),
+    fp_regs: [6]Fpr = @splat(.fp0),
     written: [6]bool = @splat(false),
 
     pub fn findSlot(self: *const PromotedPropsAnalysis, slot_idx: u32) ?usize {
@@ -2054,7 +2054,7 @@ pub noinline fn analyzeHoistedArrays(
 pub const OsrCachedAnalysis = struct {
     cached_regs: [12]u8 = @splat(0),
     cached_count: usize = 0,
-    reg_to_xmm: [64]?Xmm = @splat(null),
+    reg_to_fp: [64]?Fpr = @splat(null),
     read_before_written: [64]bool = @splat(false),
     promoted: PromotedPropsAnalysis = .{},
     hoisted_arrs: HoistedArrays = .{},
@@ -2555,14 +2555,14 @@ pub noinline fn analyzeOsrLoop(
         }
     }
 
-    const max_cached = @min(num_candidates, 12 - promoted.count);
+    const max_cached = @min(num_candidates, Fpr.MAX_CACHED_SLOTS - promoted.count);
     for (0..max_cached) |k| {
         const reg = candidates[k].reg;
         result.cached_regs[k] = reg;
-        result.reg_to_xmm[reg] = @enumFromInt(4 + k);
+        result.reg_to_fp[reg] = Fpr.cached(k);
     }
     for (0..promoted.count) |p| {
-        promoted.xmms[p] = @enumFromInt(4 + max_cached + p);
+        promoted.fp_regs[p] = Fpr.cached(max_cached + p);
     }
     result.cached_count = max_cached;
     result.read_before_written = read_before_written;

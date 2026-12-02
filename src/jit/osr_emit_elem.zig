@@ -4,6 +4,7 @@ const std = @import("jit_common.zig").std;
 const JSValue = @import("jit_common.zig").JSValue;
 const codeblock = @import("jit_common.zig").codeblock;
 const vm = @import("jit_common.zig").vm;
+const abi = @import("abi.zig");
 const x64_asm = @import("jit_common.zig").x64_asm;
 const Label = @import("jit_common.zig").Label;
 const HEADER_ARRAY = @import("jit_common.zig").HEADER_ARRAY;
@@ -40,7 +41,7 @@ pub noinline fn emitGetElem(
     next_live_r8_i32: *?u8,
 ) !void {
     const a = self.a;
-    const reg_to_xmm = &self.analysis.reg_to_xmm;
+    const reg_to_fp = &self.analysis.reg_to_fp;
     const cached_regs = &self.analysis.cached_regs;
     const cached_count = self.analysis.cached_count;
     const promoted = &self.analysis.promoted;
@@ -66,10 +67,10 @@ pub noinline fn emitGetElem(
                     try a.movRegMem(.r9, .rsp, @intCast(h_slot * 16));
                     try a.movRegMem(.rax, .r9, @intCast(@as(usize, elem_idx) * 8));
                 }
-                if (op.a < 64 and reg_to_xmm[op.a] != null) {
+                if (op.a < 64 and reg_to_fp[op.a] != null) {
                     try a.cmpRegReg(.rax, .r15);
                     try a.jcc(.ae, bail_lbl);
-                    try a.movqXmmReg(reg_to_xmm[op.a].?, .rax);
+                    try a.movqXmmReg(abi.toX64Xmm(reg_to_fp[op.a].?), .rax);
                 } else if (self.prepass.borrowed_str_arg_call[idx]) {
                     try a.movRegReg(.r10, .rax);
                     try emitReleaseHeapIfRefGt1(a, op.a, bail_lbl);
@@ -111,8 +112,8 @@ pub noinline fn emitGetElem(
         try a.cmpRegReg(.rax, .r15);
         try a.jcc(.ae, slow_lbl);
 
-        if (op.a < 64 and reg_to_xmm[op.a] != null) {
-            const xmm_k = reg_to_xmm[op.a].?;
+        if (op.a < 64 and reg_to_fp[op.a] != null) {
+            const xmm_k = abi.toX64Xmm(reg_to_fp[op.a].?);
             try a.movqXmmReg(xmm_k, .rax);
         } else {
             try a.movRegReg(.rdx, .rax);
@@ -147,8 +148,8 @@ pub noinline fn emitGetElem(
     if (self.single_hoisted_arr != null and self.single_hoisted_arr.? == eff_arr) {
         if (self.last_elem_store) |les| {
             if (les.idx_reg == op.c) {
-                try emitLoadNumToXmm(a, reg_to_xmm, les.val_reg, .xmm0, bail_lbl);
-                try emitStoreXmmToNum(a, reg_to_xmm, op.a, .xmm0, bail_lbl);
+                try emitLoadNumToXmm(a, reg_to_fp, les.val_reg, .xmm0, bail_lbl);
+                try emitStoreXmmToNum(a, reg_to_fp, op.a, .xmm0, bail_lbl);
                 if (self.live_r8_i32 != null and self.live_r8_i32.? != op.a) next_live_r8_i32.* = self.live_r8_i32;
                 return;
             }
@@ -176,7 +177,7 @@ pub noinline fn emitGetElem(
         if (self.live_r8_i32 != null and self.live_r8_i32.? == op.c) {
             try a.movReg32Reg32(.rcx, .r8);
         } else {
-            try emitLoadNumToXmm(a, reg_to_xmm, op.c, .xmm0, bail_lbl);
+            try emitLoadNumToXmm(a, reg_to_fp, op.c, .xmm0, bail_lbl);
             try a.cvttsd2siReg32Xmm(.rcx, .xmm0);
             if (!(op.c < 64 and (self.reg_is_int32[op.c] or self.reg_is_exact_idx[op.c]))) {
                 try a.cvtsi2sdXmmReg32(.xmm1, .rcx);
@@ -206,10 +207,10 @@ pub noinline fn emitGetElem(
             try a.movRegMemIndexed8(.rax, .r9, .rcx, 0);
         }
 
-        if (op.a < 64 and reg_to_xmm[op.a] != null) {
+        if (op.a < 64 and reg_to_fp[op.a] != null) {
             try a.cmpRegReg(.rax, .r15);
             try a.jcc(.ae, bail_lbl);
-            const xmm_k = reg_to_xmm[op.a].?;
+            const xmm_k = abi.toX64Xmm(reg_to_fp[op.a].?);
             try a.movqXmmReg(xmm_k, .rax);
         } else if (self.prepass.borrowed_str_arg_call[idx]) {
             try a.movRegReg(.r10, .rax);
@@ -256,7 +257,7 @@ pub noinline fn emitGetElem(
     if (self.live_r8_i32 != null and self.live_r8_i32.? == op.c) {
         try a.movReg32Reg32(.rcx, .r8);
     } else {
-        try emitLoadNumToXmm(a, reg_to_xmm, op.c, .xmm0, bail_lbl);
+        try emitLoadNumToXmm(a, reg_to_fp, op.c, .xmm0, bail_lbl);
         try a.cvttsd2siReg32Xmm(.rcx, .xmm0);
         if (!(op.c < 64 and (self.reg_is_int32[op.c] or self.reg_is_exact_idx[op.c]))) {
             try a.cvtsi2sdXmmReg32(.xmm1, .rcx);
@@ -322,10 +323,10 @@ pub noinline fn emitGetElem(
     try a.movRegMem(.rax, box_reg, arr_items_ptr_off);
     try a.movRegMemIndexed8(.rax, .rax, .rcx, 0);
 
-    if (op.a < 64 and reg_to_xmm[op.a] != null) {
+    if (op.a < 64 and reg_to_fp[op.a] != null) {
         try a.cmpRegReg(.rax, .r15);
         try a.jcc(.ae, bail_lbl);
-        const xmm_k = reg_to_xmm[op.a].?;
+        const xmm_k = abi.toX64Xmm(reg_to_fp[op.a].?);
         try a.movqXmmReg(xmm_k, .rax);
     } else {
         try emitStoreBoxedValToUncached(a, op.a, bail_lbl);
@@ -340,7 +341,7 @@ pub noinline fn emitSetElem(
     next_live_r8_i32: *?u8,
 ) !void {
     const a = self.a;
-    const reg_to_xmm = &self.analysis.reg_to_xmm;
+    const reg_to_fp = &self.analysis.reg_to_fp;
     const cached_regs = &self.analysis.cached_regs;
     const cached_count = self.analysis.cached_count;
     const promoted = &self.analysis.promoted;
@@ -419,8 +420,8 @@ pub noinline fn emitSetElem(
         const done_lbl = try a.createLabel();
 
         // val = regs[op.c]; guard val < BASE_TAG (%r15)
-        if (op.c < 64 and reg_to_xmm[op.c] != null) {
-            const xmm_val = reg_to_xmm[op.c].?;
+        if (op.c < 64 and reg_to_fp[op.c] != null) {
+            const xmm_val = abi.toX64Xmm(reg_to_fp[op.c].?);
             try a.movqRegXmm(.rdx, xmm_val);
             try a.ucomisd(xmm_val, xmm_val);
             try a.movRegImm64(.rcx, JSValue.CANONICAL_NAN);
@@ -491,8 +492,8 @@ pub noinline fn emitSetElem(
     }
 
     // val = regs[op.c]; guard val < BASE_TAG
-    if (op.c < 64 and reg_to_xmm[op.c] != null) {
-        const xmm_val = reg_to_xmm[op.c].?;
+    if (op.c < 64 and reg_to_fp[op.c] != null) {
+        const xmm_val = abi.toX64Xmm(reg_to_fp[op.c].?);
         try a.movqRegXmm(.r10, xmm_val);
         try a.ucomisd(xmm_val, xmm_val);
         try a.movRegImm64(.rdx, JSValue.CANONICAL_NAN);
@@ -508,7 +509,7 @@ pub noinline fn emitSetElem(
         if (self.live_r8_i32 != null and self.live_r8_i32.? == op.b) {
             try a.movReg32Reg32(.rcx, .r8);
         } else {
-            try emitLoadNumToXmm(a, reg_to_xmm, op.b, .xmm0, bail_lbl);
+            try emitLoadNumToXmm(a, reg_to_fp, op.b, .xmm0, bail_lbl);
             try a.cvttsd2siReg32Xmm(.rcx, .xmm0);
             if (!(op.b < 64 and (self.reg_is_int32[op.b] or self.reg_is_exact_idx[op.b]))) {
                 try a.cvtsi2sdXmmReg32(.xmm1, .rcx);
@@ -595,7 +596,7 @@ pub noinline fn emitSetElem(
             try a.testRegReg(.rax, .rax);
             try a.jcc(.ne, bail_lbl);
             try emitRefreshDenseHoisted(a, hoisted_arrs);
-            try emitLoadNumToXmm(a, reg_to_xmm, op.b, .xmm0, bail_lbl);
+            try emitLoadNumToXmm(a, reg_to_fp, op.b, .xmm0, bail_lbl);
             try a.cvttsd2siReg32Xmm(.r8, .xmm0);
         }
 
@@ -614,7 +615,7 @@ pub noinline fn emitSetElem(
         if (self.live_r8_i32 != null and self.live_r8_i32.? == op.b) {
             try a.movReg32Reg32(.rcx, .r8);
         } else {
-            try emitLoadNumToXmm(a, reg_to_xmm, op.b, .xmm0, bail_lbl);
+            try emitLoadNumToXmm(a, reg_to_fp, op.b, .xmm0, bail_lbl);
             try a.cvttsd2siReg32Xmm(.rcx, .xmm0);
         }
         try a.movRegMem(.r11, .rbx, arr_items_ptr_off);
@@ -659,7 +660,7 @@ pub noinline fn emitSetElem(
     if (self.live_r8_i32 != null and self.live_r8_i32.? == op.b) {
         try a.movReg32Reg32(.rcx, .r8);
     } else {
-        try emitLoadNumToXmm(a, reg_to_xmm, op.b, .xmm0, bail_lbl);
+        try emitLoadNumToXmm(a, reg_to_fp, op.b, .xmm0, bail_lbl);
         try a.cvttsd2siReg32Xmm(.rcx, .xmm0);
         if (!(op.b < 64 and (self.reg_is_int32[op.b] or self.reg_is_exact_idx[op.b]))) {
             try a.cvtsi2sdXmmReg32(.xmm1, .rcx);
@@ -766,7 +767,7 @@ pub noinline fn emitFusedIdxDeltaGetElem(
     next_live_r8_i32: *?u8,
 ) !void {
     const a = self.a;
-    const reg_to_xmm = &self.analysis.reg_to_xmm;
+    const reg_to_fp = &self.analysis.reg_to_fp;
     const hoisted_arrs = &self.analysis.hoisted_arrs;
     const get_op = self.block.ops[ip + 1];
     const h_slot = hoisted_arrs.find(get_op.b).?;
@@ -774,7 +775,7 @@ pub noinline fn emitFusedIdxDeltaGetElem(
     if (self.live_r8_i32 != null and self.live_r8_i32.? == op.b) {
         // %r8d already holds validated exact i32 of op.b
     } else {
-        try emitLoadNumToXmm(a, reg_to_xmm, op.b, .xmm0, bail_lbl);
+        try emitLoadNumToXmm(a, reg_to_fp, op.b, .xmm0, bail_lbl);
         try a.cvttsd2siReg32Xmm(.rcx, .xmm0);
         if (!(op.b < 64 and self.reg_is_int32[op.b])) {
             try a.cvtsi2sdXmmReg32(.xmm1, .rcx);
@@ -828,8 +829,8 @@ pub noinline fn emitFusedIdxDeltaGetElem(
 
     try a.cmpRegReg(.rax, .r15);
     try a.jcc(.ae, bail_lbl);
-    if (get_op.a < 64 and reg_to_xmm[get_op.a] != null) {
-        try a.movqXmmReg(reg_to_xmm[get_op.a].?, .rax);
+    if (get_op.a < 64 and reg_to_fp[get_op.a] != null) {
+        try a.movqXmmReg(abi.toX64Xmm(reg_to_fp[get_op.a].?), .rax);
     } else {
         try a.movRegReg(.rdx, .rax);
         try emitReleaseHeapIfRefGt1(a, get_op.a, bail_lbl);
@@ -853,7 +854,7 @@ pub noinline fn emitArithAndMod(
     next_live_r8_i32: *?u8,
 ) !void {
     const a = self.a;
-    const reg_to_xmm = &self.analysis.reg_to_xmm;
+    const reg_to_fp = &self.analysis.reg_to_fp;
     switch (op.opcode) {
         .add, .add_num, .sub_num, .mul_num => {
             if (op.opcode == .mul_num and self.prepass.exact_int_mul_at[idx]) {
@@ -891,8 +892,8 @@ pub noinline fn emitArithAndMod(
                     return;
                 }
             }
-            if (op.a < 64 and reg_to_xmm[op.a] != null and op.a == op.b) {
-                const xmm_a = reg_to_xmm[op.a].?;
+            if (op.a < 64 and reg_to_fp[op.a] != null and op.a == op.b) {
+                const xmm_a = abi.toX64Xmm(reg_to_fp[op.a].?);
                 try self.loadNumToXmm(op.c, .xmm1, bail_lbl);
                 switch (op.opcode) {
                     .add, .add_num => try a.addsd(xmm_a, .xmm1),
@@ -921,8 +922,8 @@ pub noinline fn emitArithAndMod(
             }
 
             const c_bits = JSValue.fromNumber(self.block.constants[op.c].number).bits;
-            if (op.a < 64 and reg_to_xmm[op.a] != null and op.a == op.b) {
-                const xmm_k = reg_to_xmm[op.a].?;
+            if (op.a < 64 and reg_to_fp[op.a] != null and op.a == op.b) {
+                const xmm_k = abi.toX64Xmm(reg_to_fp[op.a].?);
                 try a.movRegImm64(.rcx, c_bits);
                 try a.movqXmmReg(.xmm0, .rcx);
                 if (op.opcode == .add_local_const) {
@@ -1041,7 +1042,7 @@ pub noinline fn emitBitwiseOp(
     next_live_r8_i32: *?u8,
 ) !void {
     const a = self.a;
-    const reg_to_xmm = &self.analysis.reg_to_xmm;
+    const reg_to_fp = &self.analysis.reg_to_fp;
     const cached_regs = &self.analysis.cached_regs;
     const cached_count = self.analysis.cached_count;
     const promoted = &self.analysis.promoted;
@@ -1052,10 +1053,10 @@ pub noinline fn emitBitwiseOp(
         if (self.live_r8_i32 != null and self.live_r8_i32.? == op.b) {
             try a.movReg32Reg32(.rax, .r8);
         } else if (op.b < 64 and self.reg_is_int32[op.b]) {
-            try emitLoadNumToXmm(a, reg_to_xmm, op.b, .xmm0, bail_lbl);
+            try emitLoadNumToXmm(a, reg_to_fp, op.b, .xmm0, bail_lbl);
             try a.cvttsd2siReg32Xmm(.rax, .xmm0);
         } else {
-            try emitLoadNumToXmm(a, reg_to_xmm, op.b, .xmm0, bail_lbl);
+            try emitLoadNumToXmm(a, reg_to_fp, op.b, .xmm0, bail_lbl);
             try a.cvttsd2siqReg64Xmm(.rax, .xmm0);
             try a.movRegImm64(.rdx, 0x8000_0000_0000_0000);
             try a.cmpRegReg(.rax, .rdx);
@@ -1064,7 +1065,7 @@ pub noinline fn emitBitwiseOp(
         try a.notReg32(.rax);
         try a.movReg32Reg32(.r8, .rax);
         try a.cvtsi2sdXmmReg32(.xmm0, .rax);
-        try emitStoreXmmToNum(a, reg_to_xmm, op.a, .xmm0, bail_lbl);
+        try emitStoreXmmToNum(a, reg_to_fp, op.a, .xmm0, bail_lbl);
         try a.jmp(done_lbl);
 
         a.bindLabel(slow_lbl);
@@ -1092,7 +1093,7 @@ pub noinline fn emitBitwiseOp(
         try a.movzxReg64Reg8(.rax, .rax);
         try a.testRegReg(.rax, .rax);
         try a.jcc(.ne, bail_lbl);
-        try emitLoadNumToXmm(a, reg_to_xmm, op.a, .xmm0, bail_lbl);
+        try emitLoadNumToXmm(a, reg_to_fp, op.a, .xmm0, bail_lbl);
         try a.cvttsd2siReg32Xmm(.r8, .xmm0);
         a.bindLabel(done_lbl);
         if (op.a < 64) next_live_r8_i32.* = op.a;
@@ -1110,10 +1111,10 @@ pub noinline fn emitBitwiseOp(
     const rhs_in_r8 = (maybe_rhs_i32 == null and self.live_r8_i32 != null and self.live_r8_i32.? == op.c);
 
     if (!lhs_in_r8) {
-        try emitLoadNumToXmm(a, reg_to_xmm, op.b, .xmm0, bail_lbl);
+        try emitLoadNumToXmm(a, reg_to_fp, op.b, .xmm0, bail_lbl);
     }
     if (maybe_rhs_i32 == null and !rhs_in_r8) {
-        try emitLoadNumToXmm(a, reg_to_xmm, op.c, .xmm1, bail_lbl);
+        try emitLoadNumToXmm(a, reg_to_fp, op.c, .xmm1, bail_lbl);
     }
 
     if (lhs_in_r8) {
@@ -1219,14 +1220,14 @@ pub noinline fn emitBitwiseOp(
             else => unreachable,
         }
     }
-    try emitStoreXmmToNum(a, reg_to_xmm, op.a, .xmm0, bail_lbl);
+    try emitStoreXmmToNum(a, reg_to_fp, op.a, .xmm0, bail_lbl);
     try a.jmp(done_lbl);
 
     a.bindLabel(slow_lbl);
     if (self.elided_consts[idx]) |ec| {
         try a.movRegImm64(.rax, ec.bits);
-        if (ec.reg < 64 and reg_to_xmm[ec.reg] != null) {
-            try a.movqXmmReg(reg_to_xmm[ec.reg].?, .rax);
+        if (ec.reg < 64 and reg_to_fp[ec.reg] != null) {
+            try a.movqXmmReg(abi.toX64Xmm(reg_to_fp[ec.reg].?), .rax);
         } else {
             try a.movMemReg(.r12, @intCast(@as(usize, ec.reg) * 8), .rax);
         }
@@ -1265,7 +1266,7 @@ pub noinline fn emitBitwiseOp(
     try a.testRegReg(.rax, .rax);
     try a.jcc(.ne, bail_lbl);
     if (result_fits_i32) {
-        try emitLoadNumToXmm(a, reg_to_xmm, op.a, .xmm0, bail_lbl);
+        try emitLoadNumToXmm(a, reg_to_fp, op.a, .xmm0, bail_lbl);
         try a.cvttsd2siReg32Xmm(.r8, .xmm0);
     }
     a.bindLabel(done_lbl);
