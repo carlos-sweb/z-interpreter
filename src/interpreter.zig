@@ -5814,7 +5814,7 @@ test "Fase B3: Atomics.waitAsync, WaiterList FIFO, and multi-thread $262.agent" 
         \\  $262.agent.receiveBroadcast(async function(s) {
         \\    const a = new Int32Array(s);
         \\    Atomics.add(a, 1, 1);
-        \\    const r = Atomics.waitAsync(a, 0, 0, 5000);
+        \\    const r = Atomics.waitAsync(a, 0, 0, Infinity);
         \\    $262.agent.report("async:" + await r.value);
         \\    $262.agent.leaving();
         \\  });

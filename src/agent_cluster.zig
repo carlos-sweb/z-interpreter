@@ -72,7 +72,7 @@ pub const FutexCond = struct {
 
     pub fn broadcast(self: *FutexCond) void {
         _ = self.seq.fetchAdd(1, .release);
-        _ = linux.futex_3arg(&self.seq.raw, futex_wake_private, std.math.maxInt(u32));
+        _ = linux.futex_3arg(&self.seq.raw, futex_wake_private, std.math.maxInt(i32));
     }
 };
 
