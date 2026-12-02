@@ -23,6 +23,16 @@ pub const Label = x64_asm.Label;
 pub const CodeAllocation = code_memory.CodeAllocation;
 pub const is_supported_host = x64_asm.is_supported_host;
 
+pub const RoundMode = enum(u8) {
+    floor = 0x09,
+    ceil = 0x0A,
+    trunc = 0x0B,
+};
+
+pub inline fn hasHardwareRoundF64() bool {
+    return x64_asm.hasSse41();
+}
+
 pub const Cond = enum {
     eq,
     ne,
@@ -121,6 +131,10 @@ pub const Masm = struct {
         try self.asmPtr().callLabel(target);
     }
 
+    pub fn callReg(self: *Masm, target: Gpr) !void {
+        try self.asmPtr().callReg(abi.toX64Reg(target));
+    }
+
     pub fn ret(self: *Masm) !void {
         try self.asmPtr().ret();
     }
@@ -186,6 +200,10 @@ pub const Masm = struct {
 
     pub fn store32(self: *Masm, base: Gpr, disp: i32, src: Gpr) !void {
         try self.asmPtr().movMem32Reg(abi.toX64Reg(base), disp, abi.toX64Reg(src));
+    }
+
+    pub fn store16(self: *Masm, base: Gpr, disp: i32, src: Gpr) !void {
+        try self.asmPtr().movMem16Reg(abi.toX64Reg(base), disp, abi.toX64Reg(src));
     }
 
     pub fn loadZeroExt8(self: *Masm, dst: Gpr, base: Gpr, disp: i32) !void {
@@ -306,6 +324,10 @@ pub const Masm = struct {
         try self.asmPtr().imulReg32Reg32(abi.toX64Reg(dst), abi.toX64Reg(src));
     }
 
+    pub fn imulImm32(self: *Masm, dst: Gpr, src: Gpr, imm: i32) !void {
+        try self.asmPtr().imulReg32Reg32Imm32(abi.toX64Reg(dst), abi.toX64Reg(src), imm);
+    }
+
     pub fn addImm32(self: *Masm, dst: Gpr, imm: i32) !void {
         try self.asmPtr().addReg32Imm32(abi.toX64Reg(dst), imm);
     }
@@ -318,16 +340,50 @@ pub const Masm = struct {
         try self.asmPtr().andReg32Reg32(abi.toX64Reg(dst), abi.toX64Reg(src));
     }
 
+    pub fn andImm32(self: *Masm, dst: Gpr, imm: i32) !void {
+        try self.asmPtr().andReg32Imm32(abi.toX64Reg(dst), imm);
+    }
+
     pub fn or32(self: *Masm, dst: Gpr, src: Gpr) !void {
         try self.asmPtr().orReg32Reg32(abi.toX64Reg(dst), abi.toX64Reg(src));
+    }
+
+    pub fn orImm32(self: *Masm, dst: Gpr, imm: i32) !void {
+        try self.asmPtr().orReg32Imm32(abi.toX64Reg(dst), imm);
     }
 
     pub fn xor32(self: *Masm, dst: Gpr, src: Gpr) !void {
         try self.asmPtr().xorReg32Reg32(abi.toX64Reg(dst), abi.toX64Reg(src));
     }
 
+    pub fn xorImm32(self: *Masm, dst: Gpr, imm: i32) !void {
+        try self.asmPtr().xorReg32Imm32(abi.toX64Reg(dst), imm);
+    }
+
     pub fn not32(self: *Masm, dst: Gpr) !void {
         try self.asmPtr().notReg32(abi.toX64Reg(dst));
+    }
+
+    pub fn shlImm32(self: *Masm, dst: Gpr, shift: u8) !void {
+        try self.asmPtr().shlReg32Imm8(abi.toX64Reg(dst), shift);
+    }
+
+    pub fn shrImm32(self: *Masm, dst: Gpr, shift: u8) !void {
+        try self.asmPtr().shrReg32Imm8(abi.toX64Reg(dst), shift);
+    }
+
+    pub fn sarImm32(self: *Masm, dst: Gpr, shift: u8) !void {
+        try self.asmPtr().sarReg32Imm8(abi.toX64Reg(dst), shift);
+    }
+
+    /// Bit test: sets carry flag (`.u_lt` / `.u_ge`) to bit `bit` of `base`.
+    pub fn bt64(self: *Masm, base: Gpr, bit: Gpr) !void {
+        try self.asmPtr().btReg64Reg64(abi.toX64Reg(base), abi.toX64Reg(bit));
+    }
+
+    /// Bit test and reset: clears bit `bit` of `dst`.
+    pub fn btr64(self: *Masm, dst: Gpr, bit: Gpr) !void {
+        try self.asmPtr().btrReg64Reg64(abi.toX64Reg(dst), abi.toX64Reg(bit));
     }
 
     /// 32-bit shifts using shift count in `Gpr.r1` (x64 `cl`, low 5 bits).
@@ -412,6 +468,14 @@ pub const Masm = struct {
         try self.asmPtr().movsdMemXmm(abi.toX64Reg(base), disp, abi.toX64Xmm(src));
     }
 
+    pub fn loadIndexedF64(self: *Masm, dst: Fpr, base: Gpr, index: Gpr, disp: i32) !void {
+        try self.asmPtr().movsdXmmMemIndexed8(abi.toX64Xmm(dst), abi.toX64Reg(base), abi.toX64Reg(index), disp);
+    }
+
+    pub fn storeIndexedF64(self: *Masm, base: Gpr, index: Gpr, disp: i32, src: Fpr) !void {
+        try self.asmPtr().movsdMemIndexed8Xmm(abi.toX64Reg(base), abi.toX64Reg(index), disp, abi.toX64Xmm(src));
+    }
+
     pub fn zeroF64(self: *Masm, dst: Fpr) !void {
         const x = abi.toX64Xmm(dst);
         try self.asmPtr().xorpd(x, x);
@@ -419,6 +483,26 @@ pub const Masm = struct {
 
     pub fn xorF64(self: *Masm, dst: Fpr, src: Fpr) !void {
         try self.asmPtr().xorpd(abi.toX64Xmm(dst), abi.toX64Xmm(src));
+    }
+
+    pub fn andF64(self: *Masm, dst: Fpr, src: Fpr) !void {
+        try self.asmPtr().andpd(abi.toX64Xmm(dst), abi.toX64Xmm(src));
+    }
+
+    pub fn orF64(self: *Masm, dst: Fpr, src: Fpr) !void {
+        try self.asmPtr().orpd(abi.toX64Xmm(dst), abi.toX64Xmm(src));
+    }
+
+    pub fn minF64(self: *Masm, dst: Fpr, src: Fpr) !void {
+        try self.asmPtr().minsd(abi.toX64Xmm(dst), abi.toX64Xmm(src));
+    }
+
+    pub fn maxF64(self: *Masm, dst: Fpr, src: Fpr) !void {
+        try self.asmPtr().maxsd(abi.toX64Xmm(dst), abi.toX64Xmm(src));
+    }
+
+    pub fn roundF64(self: *Masm, dst: Fpr, src: Fpr, mode: RoundMode) !void {
+        try self.asmPtr().roundsd(abi.toX64Xmm(dst), abi.toX64Xmm(src), @intFromEnum(mode));
     }
 
     pub fn addF64(self: *Masm, dst: Fpr, src: Fpr) !void {

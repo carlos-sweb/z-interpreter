@@ -6,8 +6,8 @@ const Allocator = @import("jit_common.zig").Allocator;
 const JSValue = @import("jit_common.zig").JSValue;
 const codeblock = @import("jit_common.zig").codeblock;
 const CodeAllocation = @import("jit_common.zig").CodeAllocation;
-const x64_asm = @import("jit_common.zig").x64_asm;
-const Assembler = @import("jit_common.zig").Assembler;
+const masm = @import("jit_common.zig").masm;
+const Masm = @import("jit_common.zig").Masm;
 const Label = @import("jit_common.zig").Label;
 pub const JitFn = @import("jit_common.zig").JitFn;
 pub const OsrFn = @import("jit_common.zig").OsrFn;
@@ -89,7 +89,7 @@ pub noinline fn compile(allocator: Allocator, block: *codeblock.CodeBlock) bool 
 }
 
 pub noinline fn canCompileOsr(block: *const codeblock.CodeBlock, start_ip: usize, end_ip: usize) bool {
-    if (!comptime x64_asm.is_supported_host) return false;
+    if (!comptime masm.is_supported_host) return false;
     if (block.exception_table.len > 0 or block.flags.has_try) return false;
     if (block.register_count == 0 or block.register_count > 64) return false;
     if (start_ip >= end_ip or end_ip >= block.ops.len) return false;
@@ -417,8 +417,8 @@ pub noinline fn compileOsrImpl(
         }
     }
 
-    var a = Assembler.init(allocator);
-    defer a.deinit();
+    var m = Masm.init(allocator);
+    defer m.deinit();
 
     const op_labels = try allocator.alloc(Label, loop_len);
     defer allocator.free(op_labels);
@@ -432,13 +432,13 @@ pub noinline fn compileOsrImpl(
     @memset(elided_consts, null);
 
     for (0..loop_len) |i| {
-        op_labels[i] = try a.createLabel();
-        bailout_labels[i] = try a.createLabel();
+        op_labels[i] = try m.createLabel();
+        bailout_labels[i] = try m.createLabel();
         bailout_target_ips[i] = prepass.compound_span_start[i] orelse @intCast(start_ip + i);
     }
-    const preheader_bailout = try a.createLabel();
-    const flush_and_exit = try a.createLabel();
-    const osr_epilogue = try a.createLabel();
+    const preheader_bailout = try m.createLabel();
+    const flush_and_exit = try m.createLabel();
+    const osr_epilogue = try m.createLabel();
 
     const elided_op = try allocator.alloc(bool, loop_len);
     defer allocator.free(elided_op);
@@ -462,7 +462,7 @@ pub noinline fn compileOsrImpl(
 
     var oc = OsrCompiler{
         .allocator = allocator,
-        .a = &a,
+        .m = &m,
         .block = block,
         .start_ip = start_ip,
         .end_ip = end_ip,
@@ -503,7 +503,7 @@ pub noinline fn compileOsrImpl(
         const ip = start_ip + idx;
         const op = block.ops[ip];
         const bail_lbl = oc.bailout_labels[idx];
-        a.bindLabel(oc.op_labels[idx]);
+        m.bindLabel(oc.op_labels[idx]);
         oc.mergeIncomingState(idx);
         if (oc.skip_ops_remaining > 0) {
             oc.skip_ops_remaining -= 1;
@@ -517,7 +517,7 @@ pub noinline fn compileOsrImpl(
     }
 
     try oc.emitExitsAndEpilogue();
-    return a.finalizeExecutable();
+    return m.finalizeExecutable();
 }
 
 
