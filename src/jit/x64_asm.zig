@@ -871,6 +871,20 @@ pub const Assembler = struct {
         try self.emitMemOperand(src.low3(), base, disp);
     }
 
+    pub noinline fn movupsXmmMem(self: *Assembler, dst: Xmm, base: Reg, disp: i32) !void {
+        if (rexSSE(dst.isExt(), base.isExt())) |r| try self.emitByte(r);
+        try self.emitByte(0x0F);
+        try self.emitByte(0x10);
+        try self.emitMemOperand(dst.low3(), base, disp);
+    }
+
+    pub noinline fn movupsMemXmm(self: *Assembler, base: Reg, disp: i32, src: Xmm) !void {
+        if (rexSSE(src.isExt(), base.isExt())) |r| try self.emitByte(r);
+        try self.emitByte(0x0F);
+        try self.emitByte(0x11);
+        try self.emitMemOperand(src.low3(), base, disp);
+    }
+
     pub noinline fn addsd(self: *Assembler, dst: Xmm, src: Xmm) !void {
         try self.emitByte(0xF2);
         if (rexSSE(dst.isExt(), src.isExt())) |r| try self.emitByte(r);

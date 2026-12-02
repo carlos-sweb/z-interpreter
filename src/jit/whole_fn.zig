@@ -606,14 +606,17 @@ pub noinline fn compileFastSelfRec(
     try m.push(.s3);
     try m.push(.s4);
     try m.push(.s5);
-    // 5 callee-saved registers pushed -> sp % 16 == 0
+    const win64_saved = try m.saveWin64CalleeSaved(true);
+    const sp_from_entry: i32 = 40 + win64_saved;
+    // 5 callee-saved registers (+ 16B-aligned Win64 save area) pushed -> sp % 16 == 0
     // Save `out` (ARG1) in s2:
     try m.mov64(.s2, abi.ARG1);
 
-    // 1. Validate regs[0] < BASE_TAG
+    // 1. Validate regs[0] < BASE_TAG and load fp0 = regs[0]
     try m.load64(.r0, abi.ARG0, 0);
     try m.movImm64(abi.REG_BASE_TAG, JSValue.BASE_TAG);
     try m.branchIfNotNumber(.r0, wrapper_bailout);
+    try m.bitcastGprToFpr(.fp0, .r0);
 
     // 2. Validate *rt.global_version_ptr == cache.global_version once per distinct call_target_cache index
     var checked_cs: [64]bool = @splat(false);
@@ -623,11 +626,12 @@ pub noinline fn compileFastSelfRec(
                 checked_cs[op.c] = true;
                 const cs = &block.call_target_cache[op.c];
                 const cs_gver_addr: u64 = @intFromPtr(&cs.global_version);
-                try m.load64(.r0, abi.ARG4, jit_rt_global_ver_ptr_off);
+                try m.loadEntryArg(.r0, 4, sp_from_entry);
+                try m.load64(.r0, .r0, jit_rt_global_ver_ptr_off);
                 try m.load64(.r0, .r0, 0);
-                try m.movImm64(.r1, cs_gver_addr);
-                try m.load64(.r1, .r1, 0);
-                try m.cmp64(.r0, .r1);
+                try m.movImm64(.r7, cs_gver_addr);
+                try m.load64(.r7, .r7, 0);
+                try m.cmp64(.r0, .r7);
                 try m.branch(.ne, wrapper_bailout);
             }
         }
@@ -641,8 +645,8 @@ pub noinline fn compileFastSelfRec(
     try m.sub64(.r0, abi.ARG0);
 
     const frame_bytes_caller: u32 = @as(u32, block.register_count) * 8;
-    try m.movImm32(.r1, frame_bytes_caller);
-    try m.udiv32(.r1);
+    try m.movImm32(.r7, frame_bytes_caller);
+    try m.udiv32(.r7);
 
     try m.test64(.r0, .r0);
     try m.branch(.eq, wrapper_bailout);
@@ -653,9 +657,6 @@ pub noinline fn compileFastSelfRec(
     try m.movImm32(.r0, 4096);
     m.bindLabel(cap_lbl);
     try m.mov64(.s0, .r0);
-
-    // 4. Load fp0 = regs[0] (as raw f64)
-    try m.loadF64(.fp0, abi.ARG0, 0);
 
     // 5. Preload up to 4 distinct constants into fp12..fp15
     var const_vals: [4]f64 = undefined;
@@ -711,6 +712,7 @@ pub noinline fn compileFastSelfRec(
     try m.movImm32(.r0, 1);
 
     m.bindLabel(ext_done);
+    try m.restoreWin64CalleeSaved(true);
     try m.pop(.s5);
     try m.pop(.s4);
     try m.pop(.s3);
@@ -965,6 +967,7 @@ pub noinline fn compileImpl(
     try m.push(abi.REG_CTX);
     try m.push(abi.REG_ENV);
     try m.push(abi.REG_BASE_TAG);
+    const win64_saved = try m.saveWin64CalleeSaved(false);
     if (use_fast_int_ascii) {
         try m.subImm64(.sp, 96);
         inline for (0..12) |xi| {
@@ -972,11 +975,12 @@ pub noinline fn compileImpl(
         }
     }
     try m.push(abi.ARG1);
+    const sp_from_entry: i32 = 48 + win64_saved + @as(i32, if (use_fast_int_ascii) 96 else 0) + 8;
 
-    try m.mov64(abi.REG_RT_CTX, abi.ARG4);
-    try m.mov64(abi.REG_REGS, abi.ARG0);
-    try m.mov64(abi.REG_CTX, abi.ARG2);
-    try m.mov64(abi.REG_ENV, abi.ARG3);
+    try m.loadEntryArg(abi.REG_RT_CTX, 4, sp_from_entry);
+    try m.loadEntryArg(abi.REG_REGS, 0, sp_from_entry);
+    try m.loadEntryArg(abi.REG_CTX, 2, sp_from_entry);
+    try m.loadEntryArg(abi.REG_ENV, 3, sp_from_entry);
     try m.movImm64(abi.REG_BASE_TAG, JSValue.BASE_TAG);
 
     try m.callLabel(internal_entry);
@@ -995,6 +999,7 @@ pub noinline fn compileImpl(
         }
         try m.addImm64(.sp, 96);
     }
+    try m.restoreWin64CalleeSaved(false);
     try m.pop(abi.REG_BASE_TAG);
     try m.pop(abi.REG_ENV);
     try m.pop(abi.REG_CTX);

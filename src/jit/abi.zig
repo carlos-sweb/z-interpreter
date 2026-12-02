@@ -109,13 +109,47 @@ pub const REG_HEAP_BASE = Gpr.s4;
 pub const REG_ENV = Gpr.s4;
 pub const REG_BASE_TAG = Gpr.s5;
 
-// Incoming C-ABI argument registers for System V x86-64 (abstracted in J-Port 1C/2 for Win64/AAPCS64).
-pub const ARG0 = Gpr.r4; // rdi
-pub const ARG1 = Gpr.r3; // rsi
-pub const ARG2 = Gpr.r2; // rdx
-pub const ARG3 = Gpr.r1; // rcx
-pub const ARG4 = Gpr.r5; // r8
-pub const ARG5 = Gpr.r6; // r9
+// Incoming C-ABI argument registers for the active host ABI (up to 4 register args on Win64, 6 on SysV).
+// Arguments beyond `abiInfo(host_abi).max_int_arg_regs` (e.g. arg 4 on Win64) are loaded via `Masm.loadEntryArg`.
+pub const ARG0: Gpr = entryArgGpr(host_abi, 0) orelse .r4;
+pub const ARG1: Gpr = entryArgGpr(host_abi, 1) orelse .r3;
+pub const ARG2: Gpr = entryArgGpr(host_abi, 2) orelse .r2;
+pub const ARG3: Gpr = entryArgGpr(host_abi, 3) orelse .r1;
+pub const ARG4: Gpr = entryArgGpr(host_abi, 4) orelse .r5;
+pub const ARG5: Gpr = entryArgGpr(host_abi, 5) orelse .r6;
+
+pub fn entryArgGpr(target_abi: TargetAbi, index: usize) ?Gpr {
+    return switch (target_abi) {
+        .sysv_x64 => switch (index) {
+            0 => .r4, // rdi
+            1 => .r3, // rsi
+            2 => .r2, // rdx
+            3 => .r1, // rcx
+            4 => .r5, // r8
+            5 => .r6, // r9
+            else => null,
+        },
+        .win64_x64 => switch (index) {
+            0 => .r1, // rcx
+            1 => .r2, // rdx
+            2 => .r5, // r8
+            3 => .r6, // r9
+            else => null,
+        },
+        .aapcs64, .apple_arm64, .riscv64_lp64d => switch (index) {
+            0 => .r0,
+            1 => .r1,
+            2 => .r2,
+            3 => .r3,
+            4 => .r4,
+            5 => .r5,
+            6 => .r6,
+            7 => .r7,
+            else => null,
+        },
+        .unsupported => null,
+    };
+}
 
 /// Logical 64-bit IEEE-754 floating-point register / slot.
 /// - `fp0..fp3`: scratch/temporary FP registers (`xmm0..xmm3` on x64, `d0..d3` on arm64).

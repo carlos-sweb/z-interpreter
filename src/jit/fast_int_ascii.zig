@@ -417,6 +417,7 @@ pub noinline fn canCompileFastIntAscii(
     block: *const codeblock.CodeBlock,
     str_analysis: *const WholeFnStringAnalysis,
 ) bool {
+    if (comptime abi.host_abi != .sysv_x64) return false;
     if (block.param_count != 1 or str_analysis.param_mask != 1) return false;
     if (block.register_count < 2 or block.register_count > 11) return false;
     if (block.local_count > block.register_count) return false;

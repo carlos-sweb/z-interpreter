@@ -582,8 +582,65 @@ pub const Masm = struct {
     }
 
     // -------------------------------------------------------------------------
-    // ABI-aware C helper calls
+    // ABI-aware entry prologues, epilogues & C helper calls
     // -------------------------------------------------------------------------
+
+    /// Saves extra Win64 callee-saved registers (`rsi`, `rdi`, and optionally
+    /// 128-bit `xmm6..xmm15`) while preserving 16-byte stack alignment.
+    /// No-op returning `0` on System V x86-64.
+    pub fn saveWin64CalleeSaved(self: *Masm, save_fp: bool) !i32 {
+        if (comptime abi.host_abi != .win64_x64) return 0;
+        const a = self.asmPtr();
+        try a.pushReg(.rsi);
+        try a.pushReg(.rdi);
+        var saved_bytes: i32 = 16;
+        if (save_fp) {
+            try self.subImm64(.sp, 160);
+            inline for (6..16) |xi| {
+                const xmm: x64_asm.Xmm = @enumFromInt(xi);
+                try a.movupsMemXmm(.rsp, @intCast((xi - 6) * 16), xmm);
+            }
+            saved_bytes += 160;
+        }
+        return saved_bytes;
+    }
+
+    /// Restores extra Win64 callee-saved registers saved by `saveWin64CalleeSaved`.
+    /// No-op on System V x86-64.
+    pub fn restoreWin64CalleeSaved(self: *Masm, save_fp: bool) !void {
+        if (comptime abi.host_abi != .win64_x64) return;
+        const a = self.asmPtr();
+        if (save_fp) {
+            inline for (6..16) |xi| {
+                const xmm: x64_asm.Xmm = @enumFromInt(xi);
+                try a.movupsXmmMem(xmm, .rsp, @intCast((xi - 6) * 16));
+            }
+            try self.addImm64(.sp, 160);
+        }
+        try a.popReg(.rdi);
+        try a.popReg(.rsi);
+    }
+
+    /// Loads incoming C-ABI integer/pointer argument `arg_idx` (0..5) into `dst`.
+    /// `sp_offset_from_entry` is the number of bytes subtracted from `sp` since
+    /// function entry (excluding the 8-byte return address pushed by `call`).
+    pub fn loadEntryArg(self: *Masm, dst: Gpr, arg_idx: usize, sp_offset_from_entry: i32) !void {
+        if (abi.entryArgGpr(abi.host_abi, arg_idx)) |src_gpr| {
+            try self.mov64(dst, src_gpr);
+            return;
+        }
+        const info = abi.abiInfo(abi.host_abi);
+        std.debug.assert(arg_idx >= info.max_int_arg_regs);
+        const stack_idx: i32 = @intCast(arg_idx - info.max_int_arg_regs);
+        // [sp + sp_offset_from_entry + 8 (ret addr) + shadow_space + stack_idx * 8]
+        const disp: i32 = sp_offset_from_entry + 8 + @as(i32, info.shadow_space) + stack_idx * 8;
+        try self.load64(dst, .sp, disp);
+    }
+
+    const CallTarget = union(enum) {
+        addr: u64,
+        reg: Gpr,
+    };
 
     /// Calls a C-ABI helper function at `target_addr` with up to 6 integer/pointer
     /// arguments. Automatically marshals arguments according to `abi.host_abi`
@@ -595,6 +652,25 @@ pub const Masm = struct {
     pub fn callC(
         self: *Masm,
         target_addr: u64,
+        args: []const CArg,
+        align_stack: bool,
+    ) !void {
+        try self.callCImpl(.{ .addr = target_addr }, args, align_stack);
+    }
+
+    /// Indirect C-ABI call to the function pointer held in `target_reg`.
+    pub fn callCIndirect(
+        self: *Masm,
+        target_reg: Gpr,
+        args: []const CArg,
+        align_stack: bool,
+    ) !void {
+        try self.callCImpl(.{ .reg = target_reg }, args, align_stack);
+    }
+
+    fn callCImpl(
+        self: *Masm,
+        target: CallTarget,
         args: []const CArg,
         align_stack: bool,
     ) !void {
@@ -617,22 +693,29 @@ pub const Masm = struct {
             try self.subImm64(.sp, call_frame_bytes);
         }
 
-        // Pick a scratch register guaranteed not to be used as `base` by any `.addr` arg.
+        const phys_target_opt: ?x64_asm.Reg = switch (target) {
+            .addr => null,
+            .reg => |g| abi.toX64Reg(g),
+        };
+
+        // Pick a scratch register guaranteed not to be used as `base` by any `.addr` arg or as `target`.
         const scratch_candidates = [_]x64_asm.Reg{ .rax, .r11, .r10, .r9, .r8, .rdx, .rcx };
         var tmp_reg: x64_asm.Reg = .rax;
         for (scratch_candidates) |cand| {
-            var used = false;
-            for (args) |arg| {
-                switch (arg) {
-                    .gpr => |g| if (abi.toX64Reg(g) == cand) {
-                        used = true;
-                        break;
-                    },
-                    .addr => |m| if (abi.toX64Reg(m.base) == cand) {
-                        used = true;
-                        break;
-                    },
-                    else => {},
+            var used = (phys_target_opt != null and phys_target_opt.? == cand);
+            if (!used) {
+                for (args) |arg| {
+                    switch (arg) {
+                        .gpr => |g| if (abi.toX64Reg(g) == cand) {
+                            used = true;
+                            break;
+                        },
+                        .addr => |m| if (abi.toX64Reg(m.base) == cand) {
+                            used = true;
+                            break;
+                        },
+                        else => {},
+                    }
                 }
             }
             if (!used) {
@@ -661,20 +744,25 @@ pub const Masm = struct {
                         try a.movMemReg(.rsp, slot_off, tmp_reg);
                     },
                     .addr => |m| {
-                        try a.lea(tmp_reg, abi.toX64Reg(m.base), m.disp);
+                        const eff_disp = if (m.base == .sp) m.disp + call_frame_bytes else m.disp;
+                        try a.lea(tmp_reg, abi.toX64Reg(m.base), eff_disp);
                         try a.movMemReg(.rsp, slot_off, tmp_reg);
                     },
                 }
             }
         }
 
-        // Marshal register arguments. To stay safe even if a later arg reads a
-        // physical register written by an earlier arg (e.g. Win64 rcx/rdx),
-        // stage register arguments via stack only if a conflict exists.
+        // Marshal register arguments. To stay safe even if a later arg (or indirect target)
+        // reads a physical register written by an earlier arg, stage via stack if a conflict exists.
         const reg_arg_count = @min(args.len, info.max_int_arg_regs);
         var has_reg_conflict = false;
+        var target_conflicts = false;
         for (0..reg_arg_count) |i| {
             const dst_i = abi.x64ArgReg(cur_abi, i).?;
+            if (phys_target_opt != null and phys_target_opt.? == dst_i) {
+                has_reg_conflict = true;
+                target_conflicts = true;
+            }
             for (i + 1 .. reg_arg_count) |j| {
                 switch (args[j]) {
                     .gpr => |g| if (abi.toX64Reg(g) == dst_i) {
@@ -688,8 +776,10 @@ pub const Masm = struct {
             }
         }
 
+        var call_reg: x64_asm.Reg = .rax;
         if (has_reg_conflict) {
-            const spill_bytes: i32 = @intCast(std.mem.alignForward(usize, reg_arg_count * 8, 16));
+            const spill_slots = reg_arg_count + @as(usize, if (target_conflicts) 1 else 0);
+            const spill_bytes: i32 = @intCast(std.mem.alignForward(usize, spill_slots * 8, 16));
             try self.subImm64(.sp, spill_bytes);
             for (0..reg_arg_count) |i| {
                 const off: i32 = @intCast(i * 8);
@@ -708,14 +798,24 @@ pub const Masm = struct {
                         try a.movMemReg(.rsp, off, tmp_reg);
                     },
                     .addr => |m| {
-                        try a.lea(tmp_reg, abi.toX64Reg(m.base), m.disp);
+                        const eff_disp = if (m.base == .sp) m.disp + call_frame_bytes + spill_bytes else m.disp;
+                        try a.lea(tmp_reg, abi.toX64Reg(m.base), eff_disp);
                         try a.movMemReg(.rsp, off, tmp_reg);
                     },
                 }
             }
+            if (target_conflicts) {
+                try a.movMemReg(.rsp, @intCast(reg_arg_count * 8), phys_target_opt.?);
+            }
             for (0..reg_arg_count) |i| {
                 const dst = abi.x64ArgReg(cur_abi, i).?;
                 try a.movRegMem(dst, .rsp, @intCast(i * 8));
+            }
+            if (target_conflicts) {
+                try a.movRegMem(.rax, .rsp, @intCast(reg_arg_count * 8));
+                call_reg = .rax;
+            } else if (phys_target_opt) |pt| {
+                call_reg = pt;
             }
             try self.addImm64(.sp, spill_bytes);
         } else {
@@ -729,13 +829,24 @@ pub const Masm = struct {
                     .fpr_bits => |f| try a.movqRegXmm(dst, abi.toX64Xmm(f)),
                     .imm32 => |v| try a.movRegImm32(dst, v),
                     .imm64 => |v| try a.movRegImm64(dst, v),
-                    .addr => |m| try a.lea(dst, abi.toX64Reg(m.base), m.disp),
+                    .addr => |m| {
+                        const eff_disp = if (m.base == .sp) m.disp + call_frame_bytes else m.disp;
+                        try a.lea(dst, abi.toX64Reg(m.base), eff_disp);
+                    },
                 }
+            }
+            if (phys_target_opt) |pt| {
+                call_reg = pt;
             }
         }
 
-        try a.movRegImm64(.rax, target_addr);
-        try a.callReg(.rax);
+        switch (target) {
+            .addr => |addr| {
+                try a.movRegImm64(.rax, addr);
+                try a.callReg(.rax);
+            },
+            .reg => try a.callReg(call_reg),
+        }
 
         if (call_frame_bytes > 0) {
             try self.addImm64(.sp, call_frame_bytes);
@@ -776,4 +887,51 @@ test "masm emits executable FP math and 5-arg ABI callC with conflict resolution
     const f: Fn = @ptrCast(alloc.ptr);
     // 3*1 + 2*10 + 4*100 + 5*1000 + 6*10000 = 65423
     try std.testing.expectEqual(@as(u64, 65423), f());
+}
+
+test "masm callCIndirect with target/arg conflict and loadEntryArg for 5 args" {
+    if (!comptime x64_asm.is_supported_host) return;
+    var m = Masm.init(std.testing.allocator);
+    defer m.deinit();
+
+    // fn(a, b, c, d, e) callconv(.c) u64:
+    // loads e via loadEntryArg(4), places &testHelperSum5 in ARG0 (forcing conflict),
+    // and invokes callCIndirect(ARG0, {a, b, c, d, e}).
+    try m.push(.s0);
+    try m.push(.s1);
+    try m.push(.s2);
+    try m.push(.s3);
+    try m.push(.s4);
+    const w64 = try m.saveWin64CalleeSaved(true);
+    const sp_off: i32 = 40 + w64;
+
+    try m.loadEntryArg(.s1, 0, sp_off);
+    try m.loadEntryArg(.s2, 1, sp_off);
+    try m.loadEntryArg(.s3, 2, sp_off);
+    try m.loadEntryArg(.s4, 3, sp_off);
+    try m.loadEntryArg(.r7, 4, sp_off);
+    try m.movImm64(abi.ARG0, @intFromPtr(&testHelperSum5));
+    try m.callCIndirect(abi.ARG0, &.{
+        .{ .gpr = .s1 },
+        .{ .gpr = .s2 },
+        .{ .gpr = .s3 },
+        .{ .gpr = .s4 },
+        .{ .gpr = .r7 },
+    }, false);
+
+    try m.restoreWin64CalleeSaved(true);
+    try m.pop(.s4);
+    try m.pop(.s3);
+    try m.pop(.s2);
+    try m.pop(.s1);
+    try m.pop(.s0);
+    try m.ret();
+
+    const alloc = try m.finalizeExecutable();
+    defer code_memory.freeExecutable(alloc);
+
+    const Fn5 = *const fn (u64, u64, u64, u64, u64) callconv(.c) u64;
+    const f: Fn5 = @ptrCast(alloc.ptr);
+    // 1*1 + 2*10 + 3*100 + 4*1000 + 5*10000 = 54321
+    try std.testing.expectEqual(@as(u64, 54321), f(1, 2, 3, 4, 5));
 }

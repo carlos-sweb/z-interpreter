@@ -740,6 +740,7 @@ pub const OsrCompiler = struct {
         try m.push(.s3);
         try m.push(.s4);
         try m.push(.s5);
+        _ = try m.saveWin64CalleeSaved(true);
         try m.subImm64(.sp, self.hoisted_stack_bytes);
 
         try m.mov64(abi.REG_REGS, abi.ARG0);

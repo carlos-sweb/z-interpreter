@@ -21,10 +21,7 @@ pub const Gpr = abi.Gpr;
 pub const Fpr = abi.Fpr;
 pub const code_memory = @import("code_memory.zig");
 pub const CodeAllocation = code_memory.CodeAllocation;
-pub const x64_asm = @import("x64_asm.zig");
-pub const Assembler = x64_asm.Assembler;
-pub const Label = x64_asm.Label;
-pub const Xmm = x64_asm.Xmm;
+pub const Label = masm.Label;
 
 pub const JitFn = codeblock.JitFn;
 pub const OsrFn = codeblock.OsrFn;
