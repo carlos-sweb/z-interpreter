@@ -1321,7 +1321,7 @@ pub noinline fn jitPrepareHoistedTypedArray(ctx: *codeblock.OsrContext, box_addr
     if (@intFromEnum(ta.kind) != expected_kind) return 1;
     if (!ta.owner.isArrayBuffer()) return 1;
     const ab = &ta.owner.asArrayBuffer().value;
-    if (ab.isDetached()) return 1;
+    if (ab.isDetached() or !ab.isFixedLength() or ta.is_length_tracking) return 1;
     if (ta.len > 0x7FFF_F000) return 1;
     const elem_bytes = std.math.mul(usize, ta.len, ta.kind.elemSize()) catch return 1;
     const byte_end = std.math.add(usize, ta.byte_offset, elem_bytes) catch return 1;

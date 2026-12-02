@@ -142,7 +142,7 @@ fn bufferOf(self: *Interpreter, this_value: JSValue, comptime shared: bool, comp
     return &this_value.asArrayBuffer().value;
 }
 
-fn bufferGetter(comptime shared: bool, comptime field: enum { byte_length, max_byte_length, flag_false, detached, immutable }, comptime what: []const u8) NativeFn {
+fn bufferGetter(comptime shared: bool, comptime field: enum { byte_length, max_byte_length, resizable, growable, detached, immutable }, comptime what: []const u8) NativeFn {
     return struct {
         fn call(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
             _ = allocator;
@@ -150,8 +150,10 @@ fn bufferGetter(comptime shared: bool, comptime field: enum { byte_length, max_b
             const self = interp(ctx);
             const buf = try bufferOf(self, this_value, shared, what);
             return switch (field) {
-                .byte_length, .max_byte_length => num(buf.byteLength()),
-                .flag_false => JSValue.fromBool(false),
+                .byte_length => num(buf.byteLength()),
+                .max_byte_length => num(buf.maxByteLength()),
+                .resizable => JSValue.fromBool(buf.isResizable()),
+                .growable => JSValue.fromBool(buf.isGrowable()),
                 .detached => JSValue.fromBool(buf.isDetached()),
                 .immutable => JSValue.fromBool(self.isImmutableArrayBuffer(this_value)),
             };
@@ -171,11 +173,11 @@ fn dataViewGetter(comptime field: enum { buffer, byte_length, byte_offset }, com
             return switch (field) {
                 .buffer => dv.owner.retain(),
                 .byte_length => blk: {
-                    if (dv.view.buffer.isDetached()) return interp(ctx).throwError(.type_error, "Cannot access byteLength on a detached ArrayBuffer", .{});
-                    break :blk num(dv.view.byte_length);
+                    if (dv.view.isOutOfBounds()) return interp(ctx).throwError(.type_error, "Cannot access byteLength on a detached or out-of-bounds DataView", .{});
+                    break :blk num(dv.view.byteLength());
                 },
                 .byte_offset => blk: {
-                    if (dv.view.buffer.isDetached()) return interp(ctx).throwError(.type_error, "Cannot access byteOffset on a detached ArrayBuffer", .{});
+                    if (dv.view.isOutOfBounds()) return interp(ctx).throwError(.type_error, "Cannot access byteOffset on a detached or out-of-bounds DataView", .{});
                     break :blk num(dv.view.byte_offset);
                 },
             };
@@ -192,12 +194,12 @@ fn typedArrayGetter(comptime field: enum { buffer, byte_length, byte_offset, len
             _ = args;
             if (this_value.tag() != .typed_array) return incompatible(interp(ctx), what);
             const ta = &this_value.asTypedArray().value;
-            const is_detached = builtin_helpers.isTypedArrayDetached(ta);
+            const oob = ta.isOutOfBounds();
             return switch (field) {
                 .buffer => ta.owner.retain(),
-                .byte_length => num(if (is_detached) 0 else ta.len * ta.kind.elemSize()),
-                .byte_offset => num(if (is_detached) 0 else ta.byte_offset),
-                .length => num(if (is_detached) 0 else ta.len),
+                .byte_length => num(if (oob) 0 else ta.byteLength()),
+                .byte_offset => num(if (oob) 0 else ta.byte_offset),
+                .length => num(if (oob) 0 else ta.length()),
             };
         }
     }.call;
@@ -301,12 +303,12 @@ pub fn install(self: *Interpreter) !void {
 
     try defineAccessor(self, p.array_buffer, "byteLength", "byteLength", bufferGetter(false, .byte_length, "ArrayBuffer.prototype.byteLength"), null);
     try defineAccessor(self, p.array_buffer, "maxByteLength", "maxByteLength", bufferGetter(false, .max_byte_length, "ArrayBuffer.prototype.maxByteLength"), null);
-    try defineAccessor(self, p.array_buffer, "resizable", "resizable", bufferGetter(false, .flag_false, "ArrayBuffer.prototype.resizable"), null);
+    try defineAccessor(self, p.array_buffer, "resizable", "resizable", bufferGetter(false, .resizable, "ArrayBuffer.prototype.resizable"), null);
     try defineAccessor(self, p.array_buffer, "detached", "detached", bufferGetter(false, .detached, "ArrayBuffer.prototype.detached"), null);
     try defineAccessor(self, p.array_buffer, "immutable", "immutable", bufferGetter(false, .immutable, "ArrayBuffer.prototype.immutable"), null);
     try defineAccessor(self, p.shared_array_buffer, "byteLength", "byteLength", bufferGetter(true, .byte_length, "SharedArrayBuffer.prototype.byteLength"), null);
     try defineAccessor(self, p.shared_array_buffer, "maxByteLength", "maxByteLength", bufferGetter(true, .max_byte_length, "SharedArrayBuffer.prototype.maxByteLength"), null);
-    try defineAccessor(self, p.shared_array_buffer, "growable", "growable", bufferGetter(true, .flag_false, "SharedArrayBuffer.prototype.growable"), null);
+    try defineAccessor(self, p.shared_array_buffer, "growable", "growable", bufferGetter(true, .growable, "SharedArrayBuffer.prototype.growable"), null);
 
     try defineAccessor(self, p.data_view, "buffer", "buffer", dataViewGetter(.buffer, "DataView.prototype.buffer"), null);
     try defineAccessor(self, p.data_view, "byteLength", "byteLength", dataViewGetter(.byte_length, "DataView.prototype.byteLength"), null);

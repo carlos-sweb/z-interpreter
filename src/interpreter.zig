@@ -888,6 +888,9 @@ pub const Interpreter = struct {
     pending_dataview_offset: ?usize = null,
     pending_dataview_has_len: bool = false,
     pending_dataview_len: ?usize = null,
+    pending_ab_has_pre: bool = false,
+    pending_ab_len: usize = 0,
+    pending_ab_max: ?usize = null,
     /// User code runs in this child of global_env (created on first
     /// run(), persistent across runs). The separation makes the lexical
     /// redeclaration check ("already declared in THIS env") correct:
@@ -1135,7 +1138,9 @@ pub const Interpreter = struct {
     pub const gcNewBigIntValue = interpreter_gc.gcNewBigIntValue;
     pub const gcNewProxy = interpreter_gc.gcNewProxy;
     pub const gcNewArrayBuffer = interpreter_gc.gcNewArrayBuffer;
+    pub const gcNewResizableArrayBuffer = interpreter_gc.gcNewResizableArrayBuffer;
     pub const gcNewSharedArrayBuffer = interpreter_gc.gcNewSharedArrayBuffer;
+    pub const gcNewGrowableSharedArrayBuffer = interpreter_gc.gcNewGrowableSharedArrayBuffer;
     pub const gcNewArrayBufferFromValue = interpreter_gc.gcNewArrayBufferFromValue;
     pub const gcNewDataView = interpreter_gc.gcNewDataView;
     pub const gcNewTypedArray = interpreter_gc.gcNewTypedArray;
@@ -5374,5 +5379,220 @@ test "Lote 15: Atomics.store/notify detached, async-generator return/yield* tick
     );
     defer r3.deinit();
     try testing.expect(r3.isBool() and r3.asBool());
+}
+
+test "Fase B1.1: RAB/GSAB constructors, resize/grow, transfer, sliceToImmutable, and DataView OOB/length-tracking" {
+    const testing = std.testing;
+    var allocating: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer allocating.deinit();
+    var interp = try gcTestInterp(&allocating);
+    defer interp.deinit();
+    const res = try interp.run(
+        \\// 1. ArrayBuffer with maxByteLength + validation before newTarget.prototype
+        \\var ab = new ArrayBuffer(4, { maxByteLength: 16 });
+        \\var abInitOk = ab.byteLength === 4 && ab.maxByteLength === 16 && ab.resizable === true;
+        \\var fixedAb = new ArrayBuffer(4);
+        \\var fixedOk = fixedAb.byteLength === 4 && fixedAb.maxByteLength === 4 && fixedAb.resizable === false;
+        \\var protoAccessed = false;
+        \\var nt = Object.defineProperty(function(){}.bind(null), "prototype", { get() { protoAccessed = true; } });
+        \\var cmpBeforeProtoOk = false;
+        \\try { Reflect.construct(ArrayBuffer, [10, { maxByteLength: 4 }], nt); } catch (e) { cmpBeforeProtoOk = (e instanceof RangeError) && !protoAccessed; }
+        \\var allocLimitOk = false;
+        \\try { new ArrayBuffer(0, { maxByteLength: 7 * 1125899906842624 }); } catch (e) { allocLimitOk = e instanceof RangeError; }
+        \\
+        \\// 2. resize grow / shrink / implicit zero / detached / transfer
+        \\var dvTrack = new DataView(ab, 2);
+        \\var dvFixed = new DataView(ab, 0, 4);
+        \\dvFixed.setUint8(3, 0x5A);
+        \\ab.resize(8);
+        \\var growOk = ab.byteLength === 8 && dvTrack.byteLength === 6 && dvFixed.byteLength === 4 && dvTrack.getUint8(1) === 0x5A && dvTrack.getUint8(5) === 0;
+        \\ab.resize(3);
+        \\var fixedOobThrow = false;
+        \\try { dvFixed.getUint8(0); } catch (e) { fixedOobThrow = e instanceof TypeError; }
+        \\var fixedBlThrow = false;
+        \\try { dvFixed.byteLength; } catch (e) { fixedBlThrow = e instanceof TypeError; }
+        \\var shrinkOk = dvTrack.byteLength === 1 && fixedOobThrow && fixedBlThrow;
+        \\ab.resize(); // implicit undefined -> 0
+        \\var trackOobThrow = false;
+        \\try { dvTrack.byteOffset; } catch (e) { trackOobThrow = e instanceof TypeError; }
+        \\ab.resize(4);
+        \\var regrowOk = ab.byteLength === 4 && dvFixed.byteLength === 4 && dvTrack.byteLength === 2 && trackOobThrow;
+        \\
+        \\// 3. transfer preserves resizability & maxByteLength; detached RAB keeps resizable === true
+        \\var t1 = ab.transfer(6);
+        \\var transferOk = ab.detached === true && ab.resizable === true && ab.byteLength === 0 && ab.maxByteLength === 0 &&
+        \\  t1.resizable === true && t1.byteLength === 6 && t1.maxByteLength === 16;
+        \\var t2 = t1.transferToFixedLength(3);
+        \\var transferFixedOk = t2.resizable === false && t2.byteLength === 3 && t2.maxByteLength === 3;
+        \\
+        \\// 4. SharedArrayBuffer growable
+        \\var sab = new SharedArrayBuffer(4, { maxByteLength: 12 });
+        \\var sabDv = new DataView(sab);
+        \\sab.grow(8);
+        \\var sabShrinkThrow = false;
+        \\try { sab.grow(6); } catch (e) { sabShrinkThrow = e instanceof RangeError; }
+        \\var sabOk = sab.growable === true && sab.byteLength === 8 && sab.maxByteLength === 12 && sabDv.byteLength === 8 && sabShrinkThrow;
+        \\
+        \\abInitOk && fixedOk && cmpBeforeProtoOk && allocLimitOk && growOk && shrinkOk && regrowOk && transferOk && transferFixedOk && sabOk;
+    );
+    defer res.deinit();
+    try testing.expect(res.isBool() and res.asBool());
+}
+
+test "Fase B1.2: TypedArray OOB/length-tracking exotics, Object.freeze/defineProperty, Atomics, for-of, destructuring, Function.apply, Array.prototype" {
+    const testing = std.testing;
+    var allocating: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer allocating.deinit();
+    var interp = try gcTestInterp(&allocating);
+    defer interp.deinit();
+    const res = try interp.run(
+        \\// 1. TypedArray auto-length-tracking (including non-multiple byteLength) & OOB behaves like detached
+        \\var rab = new ArrayBuffer(6, { maxByteLength: 16 });
+        \\var taAuto = new Int32Array(rab);
+        \\var taFixed = new Int32Array(rab, 0, 1);
+        \\var initOk = taAuto.length === 1 && taAuto.byteLength === 4 && taFixed.length === 1;
+        \\taAuto[0] = 42;
+        \\rab.resize(12);
+        \\taAuto[2] = 99;
+        \\var growOk = taAuto.length === 3 && taAuto[0] === 42 && taAuto[2] === 99 && (2 in taAuto) && Object.keys(taAuto).join(",") === "0,1,2";
+        \\var taFixed2 = new Int32Array(rab, 0, 2);
+        \\taFixed.__proto__ = { 0: "protoVal" };
+        \\rab.resize(2);
+        \\var oobOk = taFixed2.length === 0 && taFixed[0] === undefined && !(0 in taFixed) && Object.keys(taFixed).length === 0 &&
+        \\  taAuto.length === 0 && taAuto[0] === undefined;
+        \\
+        \\// 2. TypedArray [[Set]] resized out-of-bounds to in-bounds during value coercion
+        \\var rab2 = new ArrayBuffer(0, { maxByteLength: 4 });
+        \\var ta2 = new Int8Array(rab2);
+        \\ta2[0] = { valueOf() { rab2.resize(1); return 77; } };
+        \\var setGrowOk = ta2.length === 1 && ta2[0] === 77;
+        \\
+        \\// 3. Object.freeze / preventExtensions throws TypeError on ANY RAB-backed TypedArray (even len 0)
+        \\var rab3 = new ArrayBuffer(8, { maxByteLength: 16 });
+        \\var taZero = new Int32Array(rab3, 0, 0);
+        \\var freezeThrows = false;
+        \\try { Object.freeze(taZero); } catch (e) { freezeThrows = e instanceof TypeError; }
+        \\var preventFalse = Reflect.preventExtensions(taZero) === false;
+        \\
+        \\// 4. Object.defineProperty with coerced P growing buffer
+        \\var rab4 = new ArrayBuffer(4, { maxByteLength: 8 });
+        \\var ta4 = new Int32Array(rab4);
+        \\Object.defineProperty(ta4, { toString() { rab4.resize(8); return "1"; } }, { value: 55 });
+        \\var defPropOk = ta4.length === 2 && ta4[1] === 55;
+        \\
+        \\// 5. Atomics.notify retrieves length before index coercion
+        \\var rab5 = new ArrayBuffer(0, { maxByteLength: 4 });
+        \\var ta5 = new Int32Array(rab5);
+        \\var atomicsRangeErr = false;
+        \\try { Atomics.notify(ta5, { valueOf() { rab5.resize(4); return 0; } }); } catch (e) { atomicsRangeErr = e instanceof RangeError; }
+        \\var rab5b = new ArrayBuffer(4, { maxByteLength: 4 });
+        \\var ta5b = new Int32Array(rab5b);
+        \\var atomicsShrinkOk = Atomics.notify(ta5b, { valueOf() { rab5b.resize(0); return 0; } }) === 0;
+        \\
+        \\// 6. for-of grow mid-iteration, destructuring OOB throws, Function.prototype.apply, Array.prototype.forEach resize
+        \\var rab6 = new ArrayBuffer(8, { maxByteLength: 16 });
+        \\var ta6 = new Int32Array(rab6);
+        \\ta6[0] = 10; ta6[1] = 20;
+        \\var seen = [];
+        \\for (var x of ta6) {
+        \\  seen.push(x);
+        \\  if (seen.length === 1) rab6.resize(12);
+        \\}
+        \\var forOfOk = seen.join(",") === "10,20,0";
+        \\var ta6Fixed = new Int32Array(rab6, 0, 3);
+        \\rab6.resize(4);
+        \\var destructOobThrow = false;
+        \\try { var [a6] = ta6Fixed; } catch (e) { destructOobThrow = e instanceof TypeError; }
+        \\var applyOk = (function(...xs) { return xs.join(","); }).apply(null, ta6) === "10" &&
+        \\  (function(...xs) { return xs.length; }).apply(null, ta6Fixed) === 0;
+        \\var rab7 = new ArrayBuffer(12, { maxByteLength: 16 });
+        \\var ta7 = new Int32Array(rab7);
+        \\ta7[0] = 1; ta7[1] = 2; ta7[2] = 3;
+        \\var fe = [];
+        \\Array.prototype.forEach.call(ta7, function(el) { if (fe.length === 0) rab7.resize(8); fe.push(el); });
+        \\var arrProtoOk = fe.join(",") === "1,2";
+        \\
+        \\initOk && growOk && oobOk && setGrowOk && freezeThrows && preventFalse && defPropOk &&
+        \\  atomicsRangeErr && atomicsShrinkOk && forOfOk && destructOobThrow && applyOk && arrProtoOk;
+    );
+    defer res.deinit();
+    try testing.expect(res.isBool() and res.asBool());
+}
+
+test "Fase B1.3: TypedArray.prototype methods, constructors, from, and of on RAB/GSAB" {
+    const testing = std.testing;
+    var allocating: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer allocating.deinit();
+    var interp = try gcTestInterp(&allocating);
+    defer interp.deinit();
+    const res = try interp.run(
+        \\// 1. subarray preserves length-tracking when end is omitted
+        \\var rab1 = new ArrayBuffer(16, { maxByteLength: 32 });
+        \\var ta1 = new Int32Array(rab1);
+        \\ta1[0] = 10; ta1[1] = 20; ta1[2] = 30; ta1[3] = 40;
+        \\var subTrack = ta1.subarray(1);
+        \\var subFixed = ta1.subarray(1, 3);
+        \\rab1.resize(24);
+        \\var subOk = subTrack.length === 5 && subTrack[0] === 20 && subTrack[4] === 0 && subFixed.length === 2;
+        \\
+        \\// 2. slice shrink mid-coercion (length-tracking pads zeros; fixed-length OOB throws TypeError)
+        \\var rab2 = new ArrayBuffer(16, { maxByteLength: 16 });
+        \\var ta2Track = new Int32Array(rab2);
+        \\ta2Track[0] = 1; ta2Track[1] = 2; ta2Track[2] = 3; ta2Track[3] = 4;
+        \\var sl2 = ta2Track.slice({ valueOf() { rab2.resize(8); return 0; } });
+        \\var sliceTrackOk = sl2.length === 4 && sl2[0] === 1 && sl2[1] === 2 && sl2[2] === 0 && sl2[3] === 0;
+        \\rab2.resize(16);
+        \\var ta2Fixed = new Int32Array(rab2, 0, 4);
+        \\var sliceFixedThrow = false;
+        \\try { ta2Fixed.slice({ valueOf() { rab2.resize(8); return 0; } }); } catch (e) { sliceFixedThrow = e instanceof TypeError; }
+        \\
+        \\// 3. fill & copyWithin shrink mid-coercion
+        \\var rab3 = new ArrayBuffer(16, { maxByteLength: 16 });
+        \\var ta3 = new Int32Array(rab3);
+        \\ta3.fill(7, { valueOf() { rab3.resize(8); return 0; } });
+        \\var fillOk = ta3.length === 2 && ta3[0] === 7 && ta3[1] === 7;
+        \\rab3.resize(16);
+        \\ta3[0] = 1; ta3[1] = 2; ta3[2] = 3; ta3[3] = 4;
+        \\ta3.copyWithin(1, { valueOf() { rab3.resize(12); return 0; } }, 3);
+        \\var cwOk = ta3.length === 3 && ta3[0] === 1 && ta3[1] === 1 && ta3[2] === 2;
+        \\
+        \\// 4. with() shrinking negative index to OOB throws RangeError
+        \\var rab4 = new ArrayBuffer(16, { maxByteLength: 16 });
+        \\var ta4 = new Int32Array(rab4);
+        \\var withThrow = false;
+        \\try { ta4.with(-1, { valueOf() { rab4.resize(4); return 99; } }); } catch (e) { withThrow = e instanceof RangeError; }
+        \\
+        \\// 5. sort() comparator shrinks fixed-length OOB (leaves buffer untouched)
+        \\var rab5 = new ArrayBuffer(16, { maxByteLength: 16 });
+        \\var ta5Fixed = new Int32Array(rab5, 0, 4);
+        \\var ta5Full = new Int32Array(rab5);
+        \\ta5Full[0] = 4; ta5Full[1] = 3; ta5Full[2] = 2; ta5Full[3] = 1;
+        \\ta5Fixed.sort((a, b) => { rab5.resize(8); return a - b; });
+        \\var sortOk = ta5Full.length === 2 && ta5Full[0] === 4 && ta5Full[1] === 3;
+        \\
+        \\// 6. includes(undefined) after shrink & filter speciesctor-destination-resizable throws TypeError
+        \\var rab6 = new ArrayBuffer(16, { maxByteLength: 16 });
+        \\var ta6 = new Int32Array(rab6);
+        \\var incUndefOk = ta6.includes(undefined, { valueOf() { rab6.resize(4); return 0; } }) === true;
+        \\var rab6b = new ArrayBuffer(8, { maxByteLength: 16 });
+        \\var ta6b = new Int32Array(rab6b);
+        \\rab6b.resize(0);
+        \\ta6.constructor = { [Symbol.species]: function() { return ta6b; } };
+        \\var filterSpecThrow = false;
+        \\try { ta6.filter(() => true); } catch (e) { filterSpecThrow = e instanceof TypeError; }
+        \\
+        \\// 7. TypedArray.of & TypedArray.from with RAB resize mid-call
+        \\var rab7 = new ArrayBuffer(3, { maxByteLength: 4 });
+        \\var ta7 = new Int8Array(rab7);
+        \\Int8Array.of.call(function() { return ta7; },
+        \\  { valueOf() { rab7.resize(0); return 1; } },
+        \\  { valueOf() { rab7.resize(4); return 2; } },
+        \\  3);
+        \\var ofOk = ta7.length === 4 && ta7[0] === 0 && ta7[1] === 2 && ta7[2] === 3 && ta7[3] === 0;
+        \\
+        \\subOk && sliceTrackOk && sliceFixedThrow && fillOk && cwOk && withThrow && sortOk && incUndefOk && filterSpecThrow && ofOk;
+    );
+    defer res.deinit();
+    try testing.expect(res.isBool() and res.asBool());
 }
 

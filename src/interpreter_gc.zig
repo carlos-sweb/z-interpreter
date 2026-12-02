@@ -667,8 +667,20 @@ pub fn gcNewArrayBuffer(self: *Interpreter, byte_length: usize) !JSValue {
     try self.gcTrack(v);
     return v;
 }
+pub fn gcNewResizableArrayBuffer(self: *Interpreter, byte_length: usize, max_byte_length: usize) !JSValue {
+    const v = try JSValue.newResizableArrayBuffer(self.gc_allocator, byte_length, max_byte_length);
+    errdefer v.deinit();
+    try self.gcTrack(v);
+    return v;
+}
 pub fn gcNewSharedArrayBuffer(self: *Interpreter, byte_length: usize) !JSValue {
     const v = try JSValue.newSharedArrayBuffer(self.gc_allocator, byte_length);
+    errdefer v.deinit();
+    try self.gcTrack(v);
+    return v;
+}
+pub fn gcNewGrowableSharedArrayBuffer(self: *Interpreter, byte_length: usize, max_byte_length: usize) !JSValue {
+    const v = try JSValue.newGrowableSharedArrayBuffer(self.gc_allocator, byte_length, max_byte_length);
     errdefer v.deinit();
     try self.gcTrack(v);
     return v;

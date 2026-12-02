@@ -33,14 +33,22 @@ pub const NumericIndexClass = union(enum) {
     valid_index: usize,
 };
 
-/// ECMA-262 7.1.21 CanonicalNumericIndexString + 10.4.5.9 IsValidIntegerIndex.
-pub fn canonicalNumericIndex(allocator: std.mem.Allocator, key: []const u8, len: usize) NumericIndexClass {
+pub const CanonicalNumeric = union(enum) {
+    not_numeric,
+    invalid_index,
+    integer_index: usize,
+};
+
+/// ECMA-262 7.1.21 CanonicalNumericIndexString without length check, so
+/// TypedArray [[Set]] can coerce `value` (which may resize the backing buffer)
+/// before checking bounds against live `ta.length()`.
+pub fn parseCanonicalNumericIndex(allocator: std.mem.Allocator, key: []const u8) CanonicalNumeric {
     if (key.len == 0 or key[0] == 0) return .not_numeric;
     if (std.mem.eql(u8, key, "-0") or std.mem.eql(u8, key, "NaN") or std.mem.eql(u8, key, "Infinity") or std.mem.eql(u8, key, "-Infinity")) {
         return .invalid_index;
     }
     if (zarray.CanonicalNumericIndexString(key)) |idx| {
-        return if (idx < len) .{ .valid_index = idx } else .invalid_index;
+        return .{ .integer_index = idx };
     }
     const n = std.fmt.parseFloat(f64, key) catch return .not_numeric;
     if (std.math.isNan(n)) return .not_numeric;
@@ -48,8 +56,17 @@ pub fn canonicalNumericIndex(allocator: std.mem.Allocator, key: []const u8, len:
     defer allocator.free(s);
     if (!std.mem.eql(u8, s, key)) return .not_numeric;
     if (!std.math.isFinite(n) or @trunc(n) != n or n < 0) return .invalid_index;
-    if (n >= @as(f64, @floatFromInt(len))) return .invalid_index;
-    return .{ .valid_index = @intFromFloat(n) };
+    if (n >= @as(f64, @floatFromInt(std.math.maxInt(usize)))) return .invalid_index;
+    return .{ .integer_index = @intFromFloat(n) };
+}
+
+/// ECMA-262 7.1.21 CanonicalNumericIndexString + 10.4.5.9 IsValidIntegerIndex.
+pub fn canonicalNumericIndex(allocator: std.mem.Allocator, key: []const u8, len: usize) NumericIndexClass {
+    return switch (parseCanonicalNumericIndex(allocator, key)) {
+        .not_numeric => .not_numeric,
+        .invalid_index => .invalid_index,
+        .integer_index => |idx| if (idx < len) .{ .valid_index = idx } else .invalid_index,
+    };
 }
 
 pub fn typedArrayInstanceProto(self: *Interpreter, obj: JSValue) JSValue {
@@ -128,8 +145,8 @@ pub fn getPropertyWithReceiver(self: *Interpreter, obj: JSValue, key: []const u8
             if (self.proto_refs.get(@intFromPtr(last_box))) |ext_proto| {
                 if (ext_proto.isTypedArray()) {
                     const tbox = ext_proto.asTypedArray();
-                    switch (canonicalNumericIndex(self.gc_allocator, key, tbox.value.len)) {
-                        .valid_index => |idx| break :blk try builtins.typedElemGet(self, tbox.value.kind, &tbox.value.owner.asArrayBuffer().value, tbox.value.byte_offset, tbox.value.len, idx),
+                    switch (canonicalNumericIndex(self.gc_allocator, key, tbox.value.length())) {
+                        .valid_index => |idx| break :blk try builtin_helpers.typedElemGetBox(self, &tbox.value, idx),
                         .invalid_index => break :blk JSValue.UNDEFINED,
                         .not_numeric => {
                             if (self.extraProps(ext_proto)) |bag| {
@@ -315,8 +332,8 @@ pub fn getPropertyWithReceiver(self: *Interpreter, obj: JSValue, key: []const u8
         .array_buffer => |box| try self.getExtraPropsOrProtoWithReceiver(obj, receiver, self.arrayBufferProto(box.value.is_shared), key),
         .data_view => try self.getExtraPropsOrProtoWithReceiver(obj, receiver, self.protos.data_view, key),
         .typed_array => |box| blk: {
-            switch (canonicalNumericIndex(self.gc_allocator, key, box.value.len)) {
-                .valid_index => |idx| break :blk try builtins.typedElemGet(self, box.value.kind, &box.value.owner.asArrayBuffer().value, box.value.byte_offset, box.value.len, idx),
+            switch (canonicalNumericIndex(self.gc_allocator, key, box.value.length())) {
+                .valid_index => |idx| break :blk try builtin_helpers.typedElemGetBox(self, &box.value, idx),
                 .invalid_index => break :blk JSValue.UNDEFINED,
                 .not_numeric => break :blk try self.getExtraPropsOrProtoWithReceiver(obj, receiver, typedArrayInstanceProto(self, obj), key),
             }
@@ -363,7 +380,7 @@ pub fn setArrayProperty(self: *Interpreter, obj: JSValue, key: []const u8, value
     const idx = zarray.CanonicalNumericIndexString(key) orelse {
         if (self.proto_refs.get(@intFromPtr(obj.asArray()))) |ext_proto| {
             if (ext_proto.isTypedArray()) {
-                switch (canonicalNumericIndex(self.gc_allocator, key, ext_proto.asTypedArray().value.len)) {
+                switch (canonicalNumericIndex(self.gc_allocator, key, ext_proto.asTypedArray().value.length())) {
                     .invalid_index => return,
                     else => {},
                 }
@@ -423,7 +440,7 @@ pub fn setArrayProperty(self: *Interpreter, obj: JSValue, key: []const u8, value
     if (!has_own_elem) {
         const arr_proto = self.proto_refs.get(@intFromPtr(obj.asArray())) orelse
             if (self.arguments_arrays.contains(@intFromPtr(obj.asArray()))) self.protos.object else self.protos.array;
-        if (arr_proto.isTypedArray() and idx >= arr_proto.asTypedArray().value.len) {
+        if (arr_proto.isTypedArray() and (arr_proto.asTypedArray().value.isOutOfBounds() or idx >= arr_proto.asTypedArray().value.length())) {
             return;
         }
         if (arr_proto.isObject()) {
@@ -496,19 +513,19 @@ pub fn setArrayProperty(self: *Interpreter, obj: JSValue, key: []const u8, value
 /// delegate to OrdinarySet (extraProps bag + prototype chain).
 pub fn setTypedArrayProperty(self: *Interpreter, obj: JSValue, key: []const u8, value: JSValue) anyerror!void {
     const box = obj.asTypedArray();
-    switch (canonicalNumericIndex(self.gc_allocator, key, box.value.len)) {
-        .valid_index => |idx| {
+    switch (parseCanonicalNumericIndex(self.gc_allocator, key)) {
+        .integer_index => |idx| {
             if (self.isTypedArrayImmutable(obj)) {
                 return self.throwError(.type_error, "Cannot modify an immutable TypedArray", .{});
             }
-            try builtins.typedElemSet(self, box.value.kind, &box.value.owner.asArrayBuffer().value, box.value.byte_offset, box.value.len, idx, value);
+            try builtin_helpers.typedElemSetBox(self, &box.value, idx, value);
             return;
         },
         .invalid_index => {
             if (self.isTypedArrayImmutable(obj)) {
                 return self.throwError(.type_error, "Cannot modify an immutable TypedArray", .{});
             }
-            try builtins.typedElemSet(self, box.value.kind, &box.value.owner.asArrayBuffer().value, box.value.byte_offset, box.value.len, box.value.len, value);
+            try builtin_helpers.typedElemSetBox(self, &box.value, null, value);
             return;
         },
         .not_numeric => {
@@ -575,7 +592,7 @@ pub fn setObjectProperty(self: *Interpreter, obj: JSValue, key: []const u8, valu
         const last_box: *const Box = @fieldParentPtr("value", last_obj);
         if (self.proto_refs.get(@intFromPtr(last_box))) |ext_proto| {
             if (ext_proto.isTypedArray()) {
-                switch (canonicalNumericIndex(self.gc_allocator, key, ext_proto.asTypedArray().value.len)) {
+                switch (canonicalNumericIndex(self.gc_allocator, key, ext_proto.asTypedArray().value.length())) {
                     .invalid_index => return,
                     .valid_index => {},
                     .not_numeric => {
@@ -682,9 +699,9 @@ fn setOnReceiver(self: *Interpreter, receiver: JSValue, key: []const u8, value: 
             }
         },
         .typed_array => |box| {
-            switch (canonicalNumericIndex(self.gc_allocator, key, box.value.len)) {
+            switch (canonicalNumericIndex(self.gc_allocator, key, box.value.length())) {
                 .valid_index => {
-                    if (builtin_helpers.isTypedArrayDetached(&box.value)) return false;
+                    if (box.value.isOutOfBounds()) return false;
                     has_existing = true;
                 },
                 .invalid_index => return false,
@@ -738,20 +755,20 @@ fn setOnReceiver(self: *Interpreter, receiver: JSValue, key: []const u8, value: 
 pub fn setPropertyWithReceiver(self: *Interpreter, obj: JSValue, key: []const u8, value: JSValue, receiver: JSValue) anyerror!bool {
     switch (obj.unpack()) {
         .typed_array => |box| {
-            switch (canonicalNumericIndex(self.gc_allocator, key, box.value.len)) {
-                .valid_index => |idx| {
+            switch (parseCanonicalNumericIndex(self.gc_allocator, key)) {
+                .integer_index => |idx| {
                     if (self.isTypedArrayImmutable(obj)) return false;
                     if (property_desc.sameValue(obj, receiver)) {
-                        try builtins.typedElemSet(self, box.value.kind, &box.value.owner.asArrayBuffer().value, box.value.byte_offset, box.value.len, idx, value);
+                        try builtin_helpers.typedElemSetBox(self, &box.value, idx, value);
                         return true;
                     }
-                    if (builtin_helpers.isTypedArrayDetached(&box.value)) return true;
+                    if (box.value.isOutOfBounds() or idx >= box.value.length()) return true;
                     return setOnReceiver(self, receiver, key, value);
                 },
                 .invalid_index => {
                     if (self.isTypedArrayImmutable(obj)) return false;
                     if (property_desc.sameValue(obj, receiver)) {
-                        try builtins.typedElemSet(self, box.value.kind, &box.value.owner.asArrayBuffer().value, box.value.byte_offset, box.value.len, box.value.len, value);
+                        try builtin_helpers.typedElemSetBox(self, &box.value, null, value);
                         return true;
                     }
                     return true;
@@ -1380,8 +1397,8 @@ pub fn deletePropertyOnValue(self: *Interpreter, obj: JSValue, key: []const u8) 
     }
     if (obj.isTypedArray()) {
         const box = obj.asTypedArray();
-        return switch (canonicalNumericIndex(self.gc_allocator, key, box.value.len)) {
-            .valid_index => builtin_helpers.isTypedArrayDetached(&box.value),
+        return switch (canonicalNumericIndex(self.gc_allocator, key, box.value.length())) {
+            .valid_index => box.value.isOutOfBounds(),
             .invalid_index => true,
             .not_numeric => if (self.extraProps(obj)) |bag| try self.deleteObjectProperty(bag, key) else true,
         };

@@ -107,10 +107,14 @@ pub fn iterableItems(self: *Interpreter, value: JSValue) anyerror![]const JSValu
         // constructors' iterable-source overload
         // (`new Int32Array(new Uint8Array([1,2,3]))`).
         .typed_array => |box| blk: {
-            const out = try arena.alloc(JSValue, box.value.len);
+            if (box.value.isOutOfBounds()) {
+                return self.throwError(.type_error, "Cannot iterate over a detached or out-of-bounds TypedArray", .{});
+            }
+            const ta_len = box.value.length();
+            const out = try arena.alloc(JSValue, ta_len);
             var i: usize = 0;
-            while (i < box.value.len) : (i += 1) {
-                out[i] = try builtins.typedElemGet(self, box.value.kind, &box.value.owner.asArrayBuffer().value, box.value.byte_offset, box.value.len, i);
+            while (i < ta_len) : (i += 1) {
+                out[i] = try builtins.typedElemGet(self, box.value.kind, &box.value.owner.asArrayBuffer().value, box.value.byte_offset, ta_len, i);
             }
             break :blk out;
         },
@@ -567,7 +571,8 @@ pub fn bindPattern(self: *Interpreter, env: *Environment, pattern: *const zstate
             }
         },
         .array => |arr_pat| {
-            if (isIntactArrayIterator(self, value) or value.isString() or value.isSet() or value.isMap() or value.isTypedArray()) {
+            const is_fixed_ta = value.isTypedArray() and value.asTypedArray().value.owner.asArrayBuffer().value.isFixedLength();
+            if (isIntactArrayIterator(self, value) or value.isString() or value.isSet() or value.isMap() or is_fixed_ta) {
                 const items = try self.iterableItems(value);
                 defer arena.free(items);
                 for (arr_pat.elements, 0..) |maybe_el, i| {
@@ -788,7 +793,8 @@ pub fn destructuringAssign(self: *Interpreter, env: *Environment, target: *zpars
     const arena = self.gc_allocator;
     switch (target.data) {
         .array_literal => |elements| {
-            if (isIntactArrayIterator(self, value) or value.isString() or value.isSet() or value.isMap() or value.isTypedArray()) {
+            const is_fixed_ta = value.isTypedArray() and value.asTypedArray().value.owner.asArrayBuffer().value.isFixedLength();
+            if (isIntactArrayIterator(self, value) or value.isString() or value.isSet() or value.isMap() or is_fixed_ta) {
                 const items = try self.iterableItems(value);
                 defer arena.free(items);
                 for (elements, 0..) |maybe_el, i| {
@@ -1460,11 +1466,13 @@ pub fn evalForOf(self: *Interpreter, env: *Environment, head: anytype, body: *zs
             };
             if (is_intact) {
                 var i: usize = 0;
-                while (i < box.value.len) : (i += 1) {
-                    if (@import("builtin_helpers.zig").isTypedArrayDetached(&box.value)) {
-                        return self.throwError(.type_error, "Cannot iterate over a detached TypedArray", .{});
+                while (true) : (i += 1) {
+                    if (box.value.isOutOfBounds()) {
+                        return self.throwError(.type_error, "Cannot iterate over a detached or out-of-bounds TypedArray", .{});
                     }
-                    var item = try @import("builtins.zig").typedElemGet(self, box.value.kind, &box.value.owner.asArrayBuffer().value, box.value.byte_offset, box.value.len, i);
+                    const live_len = box.value.length();
+                    if (i >= live_len) break;
+                    var item = try @import("builtins.zig").typedElemGet(self, box.value.kind, &box.value.owner.asArrayBuffer().value, box.value.byte_offset, live_len, i);
                     if (is_await) {
                         const awaited = try self.awaitValue(fs.?, item);
                         item.deinit();

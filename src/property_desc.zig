@@ -184,8 +184,8 @@ pub fn hasProperty(self: *Interpreter, v: JSValue, key: []const u8) anyerror!boo
                 cur = next;
             },
             .typed_array => |box| {
-                switch (@import("interpreter_props.zig").canonicalNumericIndex(self.gc_allocator, key, box.value.len)) {
-                    .valid_index => return true,
+                switch (@import("interpreter_props.zig").canonicalNumericIndex(self.gc_allocator, key, box.value.length())) {
+                    .valid_index => return !box.value.isOutOfBounds(),
                     .invalid_index => return false,
                     .not_numeric => {},
                 }
@@ -702,16 +702,17 @@ pub fn arraySetLengthRaw(self: *Interpreter, obj: JSValue, new_len: u32) anyerro
 
 pub fn typedArrayDefineOwnProperty(self: *Interpreter, obj: JSValue, key: []const u8, d: *const ParsedDesc) anyerror!bool {
     const box = obj.asTypedArray();
-    switch (@import("interpreter_props.zig").canonicalNumericIndex(self.gc_allocator, key, box.value.len)) {
+    const ta_len = box.value.length();
+    switch (@import("interpreter_props.zig").canonicalNumericIndex(self.gc_allocator, key, ta_len)) {
         .valid_index => |idx| {
-            if (builtin_helpers.isTypedArrayDetached(&box.value)) return false;
+            if (box.value.isOutOfBounds()) return false;
             if (d.isAccessor()) return false;
             if (self.isTypedArrayImmutable(obj)) {
                 if (d.has_configurable and d.configurable) return false;
                 if (d.has_enumerable and !d.enumerable) return false;
                 if (d.has_writable and d.writable) return false;
                 if (d.has_value) {
-                    const cur = try builtin_helpers.typedElemGet(self, box.value.kind, &box.value.owner.asArrayBuffer().value, box.value.byte_offset, box.value.len, idx);
+                    const cur = try builtin_helpers.typedElemGetBox(self, &box.value, idx);
                     defer cur.deinit();
                     return sameValue(d.value, cur);
                 }
@@ -721,7 +722,7 @@ pub fn typedArrayDefineOwnProperty(self: *Interpreter, obj: JSValue, key: []cons
             if (d.has_enumerable and !d.enumerable) return false;
             if (d.has_writable and !d.writable) return false;
             if (d.has_value) {
-                try builtin_helpers.typedElemSet(self, box.value.kind, &box.value.owner.asArrayBuffer().value, box.value.byte_offset, box.value.len, idx, d.value);
+                try builtin_helpers.typedElemSetBox(self, &box.value, idx, d.value);
             }
             return true;
         },

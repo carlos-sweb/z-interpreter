@@ -55,6 +55,7 @@ const iteratorSelfBuiltin = builtin_helpers.iteratorSelfBuiltin;
 const normIndex = builtins.normIndex;
 
 pub const array_buffer_methods = std.StaticStringMap(MethodSpec).initComptime(.{
+    .{ "resize", MethodSpec{ .call = arrayBufferResize, .arity = 1 } },
     .{ "slice", MethodSpec{ .call = arrayBufferSlice, .arity = 2 } },
     .{ "sliceToImmutable", MethodSpec{ .call = arrayBufferSliceToImmutable, .arity = 2 } },
     .{ "transfer", MethodSpec{ .call = arrayBufferTransfer, .arity = 0 } },
@@ -63,6 +64,7 @@ pub const array_buffer_methods = std.StaticStringMap(MethodSpec).initComptime(.{
 });
 
 pub const shared_array_buffer_methods = std.StaticStringMap(MethodSpec).initComptime(.{
+    .{ "grow", MethodSpec{ .call = sharedArrayBufferGrow, .arity = 1 } },
     .{ "slice", MethodSpec{ .call = sharedArrayBufferSlice, .arity = 2 } },
 });
 
@@ -97,17 +99,61 @@ pub const dataview_methods = std.StaticStringMap(MethodSpec).initComptime(.{
 // not-yet-started follow-up phase (see the durable plan). Only
 // ArrayBuffer + DataView are wired here.
 
+const MAX_ARRAY_BUFFER_BYTES: usize = 512 * 1024 * 1024;
+
+pub const ArrayBufferPrevalidated = struct {
+    byte_length: usize,
+    max_byte_length: ?usize,
+};
+
+pub fn isArrayBufferOrSharedConstructor(v: JSValue) bool {
+    if (!v.isFunction()) return false;
+    const call_fn = v.asFunction().value.call;
+    return call_fn == arrayBufferConstructor or call_fn == sharedArrayBufferConstructor;
+}
+
+/// ECMA-262 25.1.2.10 GetArrayBufferMaxByteLengthOption(options).
+fn getArrayBufferMaxByteLengthOption(self: *Interpreter, options: JSValue) anyerror!?usize {
+    if (!builtin_helpers.isObjectLike(options)) return null;
+    const max_val = try self.getProperty(options, "maxByteLength");
+    defer max_val.deinit();
+    if (max_val.isUndefined()) return null;
+    return try toByteIndexArg(self, max_val, "maxByteLength");
+}
+
+/// Validates `(length, options)` before `GetPrototypeFromConstructor` per
+/// ECMA-262 25.1.3.1 / 25.2.3.1 (e.g. `byteLength > maxByteLength` throws
+/// `RangeError` before observing `newTarget.prototype`).
+pub fn prevalidateArrayBufferArgs(self: *Interpreter, args: []const JSValue) anyerror!ArrayBufferPrevalidated {
+    const len_arg = arg(args, 0);
+    const byte_length: usize = if (len_arg.tag() == .undefined) 0 else try toByteIndexArg(self, len_arg, "length");
+    const requested_max = try getArrayBufferMaxByteLengthOption(self, arg(args, 1));
+    if (requested_max) |max_len| {
+        if (byte_length > max_len) {
+            return self.throwError(.range_error, "ArrayBuffer byteLength cannot exceed maxByteLength", .{});
+        }
+        if (max_len > MAX_ARRAY_BUFFER_BYTES) {
+            return self.throwError(.range_error, "Array buffer allocation failed", .{});
+        }
+    } else if (byte_length > MAX_ARRAY_BUFFER_BYTES) {
+        return self.throwError(.range_error, "Array buffer allocation failed", .{});
+    }
+    return .{ .byte_length = byte_length, .max_byte_length = requested_max };
+}
+
 fn arrayBufferConstructor(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
     _ = allocator;
     _ = this_value;
     const self = interp(ctx);
     if (self.construct_target != ctx) return self.throwError(.type_error, "Constructor ArrayBuffer requires 'new'", .{});
-    const len_arg = arg(args, 0);
-    const byte_length: usize = if (len_arg.tag() == .undefined) 0 else try toByteIndexArg(self, len_arg, "length");
-    if (byte_length > 512 * 1024 * 1024) {
-        return self.throwError(.range_error, "Array buffer allocation failed", .{});
-    }
-    const ab = self.gcNewArrayBuffer(byte_length) catch {
+    const pre = if (self.pending_ab_has_pre)
+        ArrayBufferPrevalidated{ .byte_length = self.pending_ab_len, .max_byte_length = self.pending_ab_max }
+    else
+        try prevalidateArrayBufferArgs(self, args);
+    const ab = (if (pre.max_byte_length) |max_len|
+        self.gcNewResizableArrayBuffer(pre.byte_length, max_len)
+    else
+        self.gcNewArrayBuffer(pre.byte_length)) catch {
         return self.throwError(.range_error, "Array buffer allocation failed", .{});
     };
     errdefer ab.deinit();
@@ -128,12 +174,14 @@ fn sharedArrayBufferConstructor(ctx: *anyopaque, allocator: Allocator, this_valu
     _ = this_value;
     const self = interp(ctx);
     if (self.construct_target != ctx) return self.throwError(.type_error, "Constructor SharedArrayBuffer requires 'new'", .{});
-    const len_arg = arg(args, 0);
-    const byte_length: usize = if (len_arg.tag() == .undefined) 0 else try toByteIndexArg(self, len_arg, "length");
-    if (byte_length > 512 * 1024 * 1024) {
-        return self.throwError(.range_error, "Array buffer allocation failed", .{});
-    }
-    const sab = self.gcNewSharedArrayBuffer(byte_length) catch {
+    const pre = if (self.pending_ab_has_pre)
+        ArrayBufferPrevalidated{ .byte_length = self.pending_ab_len, .max_byte_length = self.pending_ab_max }
+    else
+        try prevalidateArrayBufferArgs(self, args);
+    const sab = (if (pre.max_byte_length) |max_len|
+        self.gcNewGrowableSharedArrayBuffer(pre.byte_length, max_len)
+    else
+        self.gcNewSharedArrayBuffer(pre.byte_length)) catch {
         return self.throwError(.range_error, "Array buffer allocation failed", .{});
     };
     errdefer sab.deinit();
@@ -143,6 +191,51 @@ fn sharedArrayBufferConstructor(ctx: *anyopaque, allocator: Allocator, this_valu
         }
     }
     return sab;
+}
+
+/// ECMA-262 25.1.5.3 ArrayBuffer.prototype.resize(newLength).
+fn arrayBufferResize(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
+    _ = allocator;
+    const self = interp(ctx);
+    if (this_value.tag() != .array_buffer or this_value.asArrayBuffer().value.is_shared) {
+        return self.throwError(.type_error, "ArrayBuffer.prototype.resize called on incompatible receiver", .{});
+    }
+    const src = &this_value.asArrayBuffer().value;
+    if (!src.isResizable()) {
+        return self.throwError(.type_error, "ArrayBuffer is not resizable", .{});
+    }
+    const new_byte_length = try toByteIndexArg(self, arg(args, 0), "newLength");
+    if (src.isDetached()) {
+        return self.throwError(.type_error, "Cannot perform ArrayBuffer.prototype.resize on a detached ArrayBuffer", .{});
+    }
+    if (new_byte_length > src.maxByteLength()) {
+        return self.throwError(.range_error, "ArrayBuffer.prototype.resize newLength exceeds maxByteLength", .{});
+    }
+    src.resize(new_byte_length) catch {
+        return self.throwError(.range_error, "ArrayBuffer resize failed", .{});
+    };
+    return JSValue.UNDEFINED;
+}
+
+/// ECMA-262 25.2.5.4 SharedArrayBuffer.prototype.grow(newLength).
+fn sharedArrayBufferGrow(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
+    _ = allocator;
+    const self = interp(ctx);
+    if (this_value.tag() != .array_buffer or !this_value.asArrayBuffer().value.is_shared) {
+        return self.throwError(.type_error, "SharedArrayBuffer.prototype.grow called on incompatible receiver", .{});
+    }
+    const src = &this_value.asArrayBuffer().value;
+    if (!src.isGrowable()) {
+        return self.throwError(.type_error, "SharedArrayBuffer is not growable", .{});
+    }
+    const new_byte_length = try toByteIndexArg(self, arg(args, 0), "newLength");
+    if (new_byte_length < src.byteLength() or new_byte_length > src.maxByteLength()) {
+        return self.throwError(.range_error, "SharedArrayBuffer.prototype.grow newLength is out of range", .{});
+    }
+    src.grow(new_byte_length) catch {
+        return self.throwError(.range_error, "SharedArrayBuffer grow failed", .{});
+    };
+    return JSValue.UNDEFINED;
 }
 
 /// Shared by `ArrayBuffer.prototype.slice` and
@@ -187,16 +280,21 @@ fn arrayBufferSliceImpl(ctx: *anyopaque, this_value: JSValue, args: []const JSVa
         if (src.isDetached()) {
             return self.throwError(.type_error, "ArrayBuffer was detached during slice", .{});
         }
-        if (new_len > 0) {
-            @memcpy(new_buf.asArrayBuffer().value.bytes[0..new_len], src.bytes[first .. first + new_len]);
+        if (new_len > 0 and first < src.byteLength()) {
+            const count = @min(new_len, src.byteLength() - first);
+            @memcpy(new_buf.asArrayBuffer().value.bytes[0..count], src.bytes[first .. first + count]);
         }
         return new_buf;
     }
     if (src.isDetached()) {
         return self.throwError(.type_error, "ArrayBuffer was detached during slice", .{});
     }
-    var copy = src.slice(self.gc_allocator, first, final) catch |e| return self.bufferErr(e);
+    var copy = try zbuffer.ArrayBuffer.init(self.gc_allocator, new_len);
     copy.is_shared = src.is_shared;
+    if (new_len > 0 and first < src.byteLength()) {
+        const count = @min(new_len, src.byteLength() - first);
+        @memcpy(copy.bytes[0..count], src.bytes[first .. first + count]);
+    }
     return self.gcNewArrayBufferFromValue(copy);
 }
 
@@ -247,7 +345,7 @@ fn arrayBufferSliceToImmutable(ctx: *anyopaque, allocator: Allocator, this_value
 }
 
 /// ECMA-262 25.1.3.1 ArrayBufferCopyAndDetach(arrayBuffer, newLength, preserveResizability).
-fn arrayBufferCopyAndDetach(ctx: *anyopaque, this_value: JSValue, args: []const JSValue, method: []const u8, make_immutable: bool) anyerror!JSValue {
+fn arrayBufferCopyAndDetach(ctx: *anyopaque, this_value: JSValue, args: []const JSValue, method: []const u8, preserve_resizability: bool, make_immutable: bool) anyerror!JSValue {
     const self = interp(ctx);
     if (this_value.tag() != .array_buffer) {
         return self.throwError(.type_error, "ArrayBuffer.prototype.{s} called on incompatible receiver", .{method});
@@ -267,12 +365,22 @@ fn arrayBufferCopyAndDetach(ctx: *anyopaque, this_value: JSValue, args: []const 
     if (self.isImmutableArrayBuffer(this_value)) {
         return self.throwError(.type_error, "Cannot perform ArrayBuffer.prototype.{s} on an immutable ArrayBuffer", .{method});
     }
-    // Guard against excessive allocations under 2 GiB address space cap.
-    if (new_byte_length > 512 * 1024 * 1024) {
-        return self.throwError(.range_error, "Array buffer allocation failed", .{});
-    }
-    const new_ab = self.gcNewArrayBuffer(new_byte_length) catch {
-        return self.throwError(.range_error, "Array buffer allocation failed", .{});
+    const new_ab = if (preserve_resizability and src.isResizable()) blk: {
+        const new_max = src.maxByteLength();
+        if (new_byte_length > new_max) {
+            return self.throwError(.range_error, "ArrayBuffer.prototype.{s} newLength exceeds maxByteLength", .{method});
+        }
+        break :blk self.gcNewResizableArrayBuffer(new_byte_length, new_max) catch {
+            return self.throwError(.range_error, "Array buffer allocation failed", .{});
+        };
+    } else blk: {
+        // Guard against excessive allocations under 2 GiB address space cap.
+        if (new_byte_length > MAX_ARRAY_BUFFER_BYTES) {
+            return self.throwError(.range_error, "Array buffer allocation failed", .{});
+        }
+        break :blk self.gcNewArrayBuffer(new_byte_length) catch {
+            return self.throwError(.range_error, "Array buffer allocation failed", .{});
+        };
     };
     errdefer new_ab.deinit();
     const copy_len = @min(src.byteLength(), new_byte_length);
@@ -288,17 +396,17 @@ fn arrayBufferCopyAndDetach(ctx: *anyopaque, this_value: JSValue, args: []const 
 
 fn arrayBufferTransfer(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
     _ = allocator;
-    return arrayBufferCopyAndDetach(ctx, this_value, args, "transfer", false);
+    return arrayBufferCopyAndDetach(ctx, this_value, args, "transfer", true, false);
 }
 
 fn arrayBufferTransferToFixedLength(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
     _ = allocator;
-    return arrayBufferCopyAndDetach(ctx, this_value, args, "transferToFixedLength", false);
+    return arrayBufferCopyAndDetach(ctx, this_value, args, "transferToFixedLength", false, false);
 }
 
 fn arrayBufferTransferToImmutable(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
     _ = allocator;
-    return arrayBufferCopyAndDetach(ctx, this_value, args, "transferToImmutable", true);
+    return arrayBufferCopyAndDetach(ctx, this_value, args, "transferToImmutable", false, true);
 }
 
 pub fn isDataViewConstructor(v: JSValue) bool {
@@ -327,6 +435,9 @@ pub fn prevalidateDataViewArgs(self: *Interpreter, args: []const JSValue) anyerr
     const length_arg = arg(args, 2);
     const byte_length: ?usize = if (length_arg.tag() == .undefined) null else blk: {
         const l = try toByteIndexArg(self, length_arg, "byteLength");
+        if (ab.isDetached()) {
+            return self.throwError(.type_error, "Cannot construct DataView on a detached ArrayBuffer", .{});
+        }
         if (byte_offset +| l > ab.byteLength()) {
             return self.throwError(.range_error, "Offset is outside the bounds of the buffer", .{});
         }
@@ -379,7 +490,7 @@ fn dataViewGetInt8(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, a
     const self = interp(ctx);
     const dv = try requireDataView(self, this_value, "getInt8");
     const offset = try toByteIndexArg(self, arg(args, 0), "byteOffset");
-    if (dv.buffer.isDetached()) return self.throwError(.type_error, "Cannot perform DataView operation on a detached ArrayBuffer", .{});
+    try requireNotDetached(self, dv);
     const v = dv.getInt8(offset) catch |e| return self.bufferErr(e);
     return JSValue.fromNumber(@floatFromInt(v));
 }
@@ -388,7 +499,7 @@ fn dataViewGetUint8(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, 
     const self = interp(ctx);
     const dv = try requireDataView(self, this_value, "getUint8");
     const offset = try toByteIndexArg(self, arg(args, 0), "byteOffset");
-    if (dv.buffer.isDetached()) return self.throwError(.type_error, "Cannot perform DataView operation on a detached ArrayBuffer", .{});
+    try requireNotDetached(self, dv);
     const v = dv.getUint8(offset) catch |e| return self.bufferErr(e);
     return JSValue.fromNumber(@floatFromInt(v));
 }
@@ -398,7 +509,7 @@ fn dataViewSetInt8(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, a
     const dv = try requireWritableDataView(self, this_value, "setInt8");
     const offset = try toByteIndexArg(self, arg(args, 0), "byteOffset");
     const value = try toInt8Wrap(self, arg(args, 1));
-    if (dv.buffer.isDetached()) return self.throwError(.type_error, "Cannot perform DataView operation on a detached ArrayBuffer", .{});
+    try requireNotDetached(self, dv);
     dv.setInt8(offset, value) catch |e| return self.bufferErr(e);
     return JSValue.UNDEFINED;
 }
@@ -408,14 +519,14 @@ fn dataViewSetUint8(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, 
     const dv = try requireWritableDataView(self, this_value, "setUint8");
     const offset = try toByteIndexArg(self, arg(args, 0), "byteOffset");
     const value = try toUint8Wrap(self, arg(args, 1));
-    if (dv.buffer.isDetached()) return self.throwError(.type_error, "Cannot perform DataView operation on a detached ArrayBuffer", .{});
+    try requireNotDetached(self, dv);
     dv.setUint8(offset, value) catch |e| return self.bufferErr(e);
     return JSValue.UNDEFINED;
 }
 
 fn requireNotDetached(self: *Interpreter, dv: zbuffer.DataView) anyerror!void {
-    if (dv.buffer.isDetached()) {
-        return self.throwError(.type_error, "Cannot perform DataView operation on a detached ArrayBuffer", .{});
+    if (dv.isOutOfBounds()) {
+        return self.throwError(.type_error, "Cannot perform DataView operation on a detached or out-of-bounds ArrayBuffer", .{});
     }
 }
 
@@ -691,10 +802,13 @@ fn typedArrayConstructor(ctx: *anyopaque, allocator: Allocator, this_value: JSVa
     }
 
     if (first.tag() == .typed_array) {
+        if (isTypedArrayDetached(first)) {
+            return self.throwError(.type_error, "Cannot construct TypedArray from a detached or out-of-bounds TypedArray", .{});
+        }
         if (first.asTypedArray().value.kind.isBigInt() != kind.isBigInt()) {
             return self.throwError(.type_error, "Cannot mix BigInt and other types, use explicit conversions", .{});
         }
-        const src_len = first.asTypedArray().value.len;
+        const src_len = taLen(first);
         const buf = self.gcNewArrayBuffer(src_len * elem_size) catch return self.throwError(.range_error, "Invalid typed array length: {d}", .{src_len});
         const ta = try constructedTypedArray(self, buf, 0, src_len, kind);
         errdefer ta.deinit();
@@ -779,7 +893,7 @@ fn requireWritableTypedArray(ctx: *anyopaque, this_value: JSValue, method: []con
 }
 
 fn taLen(this_value: JSValue) usize {
-    return this_value.asTypedArray().value.len;
+    return this_value.asTypedArray().value.length();
 }
 
 fn taBuf(this_value: JSValue) *zbuffer.ArrayBuffer {
@@ -787,13 +901,11 @@ fn taBuf(this_value: JSValue) *zbuffer.ArrayBuffer {
 }
 
 fn taGet(self: *Interpreter, this_value: JSValue, i: usize) anyerror!JSValue {
-    const box = this_value.asTypedArray().value;
-    return typedElemGet(self, box.kind, taBuf(this_value), box.byte_offset, box.len, i);
+    return builtin_helpers.typedElemGetBox(self, &this_value.asTypedArray().value, i);
 }
 
 fn taWrite(self: *Interpreter, this_value: JSValue, i: usize, v: JSValue) anyerror!void {
-    const box = this_value.asTypedArray().value;
-    return typedElemSet(self, box.kind, taBuf(this_value), box.byte_offset, box.len, i, v);
+    return builtin_helpers.typedElemSetBox(self, &this_value.asTypedArray().value, i, v);
 }
 
 /// Fresh zero-filled buffer + a same-kind view over the whole thing -- the
@@ -844,8 +956,7 @@ fn taMap(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []con
     const cb = try requireCallback(ctx, args);
     const this_arg = arg(args, 1);
     const self = interp(ctx);
-    const box = this_value.asTypedArray().value;
-    const len = box.len;
+    const len = taLen(this_value);
     const result = try typedArraySpeciesCreate(self, this_value, len);
     errdefer result.deinit();
     var i: usize = 0;
@@ -862,8 +973,7 @@ fn taFilter(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []
     const cb = try requireCallback(ctx, args);
     const this_arg = arg(args, 1);
     const self = interp(ctx);
-    const box = this_value.asTypedArray().value;
-    const len = box.len;
+    const len = taLen(this_value);
     var kept: std.ArrayList(JSValue) = .empty;
     defer {
         for (kept.items) |v| v.deinit();
@@ -1116,6 +1226,7 @@ fn taToLocaleString(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, 
         if (i != 0) try buf.appendSlice(allocator, ",");
         const elem = try taGet(self, this_value, i);
         defer elem.deinit();
+        if (elem.isUndefined() or elem.isNull()) continue;
         const tl_fn = try self.getProperty(elem, "toLocaleString");
         defer tl_fn.deinit();
         if (tl_fn.tag() != .function and tl_fn.tag() != .proxy) {
@@ -1141,7 +1252,7 @@ fn taFill(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []co
     try requireWritableTypedArray(ctx, this_value, "fill");
     const self = interp(ctx);
     const box = this_value.asTypedArray().value;
-    const len = box.len;
+    const len = taLen(this_value);
     const coerced_val: JSValue = if (box.kind.isBigInt())
         try toBigIntValue(self, self.gc_allocator, arg(args, 0))
     else
@@ -1149,9 +1260,10 @@ fn taFill(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []co
     defer coerced_val.deinit();
     const start = if (arg(args, 1).tag() == .undefined) 0 else normIndex(try toNumberStrict(self, arg(args, 1)), len);
     const end = if (arg(args, 2).tag() == .undefined) len else normIndex(try toNumberStrict(self, arg(args, 2)), len);
-    if (isTypedArrayDetached(this_value)) return self.throwError(.type_error, "Cannot perform TypedArray.prototype.fill on a detached ArrayBuffer", .{});
+    if (isTypedArrayDetached(this_value)) return self.throwError(.type_error, "Cannot perform TypedArray.prototype.fill on a detached or out-of-bounds ArrayBuffer", .{});
+    const final_end = @min(end, taLen(this_value));
     var i = start;
-    while (i < end) : (i += 1) try taWrite(self, this_value, i, coerced_val);
+    while (i < final_end) : (i += 1) try taWrite(self, this_value, i, coerced_val);
     return this_value.retain();
 }
 
@@ -1162,16 +1274,25 @@ fn taCopyWithin(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args
     const target = normIndex(try toNumberStrict(self, arg(args, 0)), len);
     const start = if (arg(args, 1).tag() == .undefined) 0 else normIndex(try toNumberStrict(self, arg(args, 1)), len);
     const end = if (arg(args, 2).tag() == .undefined) len else normIndex(try toNumberStrict(self, arg(args, 2)), len);
-    if (isTypedArrayDetached(this_value)) return self.throwError(.type_error, "Cannot perform TypedArray.prototype.copyWithin on a detached ArrayBuffer", .{});
-    if (start >= end or target >= len) return this_value.retain();
-    const count = @min(end - start, len - target);
+    if (isTypedArrayDetached(this_value)) return self.throwError(.type_error, "Cannot perform TypedArray.prototype.copyWithin on a detached or out-of-bounds ArrayBuffer", .{});
+    const cur_len = taLen(this_value);
+    const clamped_end = @min(end, cur_len);
+    if (start >= clamped_end or target >= cur_len) return this_value.retain();
+    const count = @min(clamped_end - start, cur_len - target);
     // Snapshot first so overlapping source/destination ranges are always
     // correct regardless of copy direction (same trick `arrayCopyWithin`
     // already uses).
     const tmp = try allocator.alloc(JSValue, count);
-    defer allocator.free(tmp);
+    var filled: usize = 0;
+    defer {
+        for (tmp[0..filled]) |v| v.deinit();
+        allocator.free(tmp);
+    }
     var i: usize = 0;
-    while (i < count) : (i += 1) tmp[i] = try taGet(self, this_value, start + i);
+    while (i < count) : (i += 1) {
+        tmp[i] = try taGet(self, this_value, start + i);
+        filled += 1;
+    }
     i = 0;
     while (i < count) : (i += 1) try taWrite(self, this_value, target + i, tmp[i]);
     return this_value.retain();
@@ -1222,12 +1343,19 @@ fn taSort(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []co
     if (cmp.tag() != .undefined and cmp.tag() != .function) return self.throwError(.type_error, "The comparison function must be either a function or undefined", .{});
     try requireWritableTypedArray(ctx, this_value, "sort");
     const box = this_value.asTypedArray().value;
-    const n = box.len;
+    const n = taLen(this_value);
     if (n < 2) return this_value.retain();
     const tmp = try allocator.alloc(JSValue, n);
-    defer allocator.free(tmp);
+    var filled: usize = 0;
+    defer {
+        for (tmp[0..filled]) |v| v.deinit();
+        allocator.free(tmp);
+    }
     var i: usize = 0;
-    while (i < n) : (i += 1) tmp[i] = try taGet(self, this_value, i);
+    while (i < n) : (i += 1) {
+        tmp[i] = try taGet(self, this_value, i);
+        filled += 1;
+    }
     // Insertion sort (stable), same shape as `arraySort`.
     i = 1;
     while (i < n) : (i += 1) {
@@ -1242,8 +1370,9 @@ fn taSort(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []co
         tmp[j] = key;
     }
     if (isTypedArrayDetached(this_value)) return this_value.retain();
+    const write_n = @min(n, taLen(this_value));
     i = 0;
-    while (i < n) : (i += 1) try taWrite(self, this_value, i, tmp[i]);
+    while (i < write_n) : (i += 1) try taWrite(self, this_value, i, tmp[i]);
     return this_value.retain();
 }
 
@@ -1253,7 +1382,7 @@ fn taToReversed(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args
     try requireTypedArray(ctx, this_value, "toReversed");
     const self = interp(ctx);
     const box = this_value.asTypedArray().value;
-    const len = box.len;
+    const len = taLen(this_value);
     const result = try newSameKindTypedArray(self, box.kind, len);
     errdefer result.deinit();
     var i: usize = 0;
@@ -1271,11 +1400,18 @@ fn taToSorted(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: 
     const cmp = arg(args, 0);
     if (cmp.tag() != .undefined and cmp.tag() != .function) return self.throwError(.type_error, "The comparison function must be either a function or undefined", .{});
     const box = this_value.asTypedArray().value;
-    const n = box.len;
+    const n = taLen(this_value);
     const tmp = try allocator.alloc(JSValue, n);
-    defer allocator.free(tmp);
+    var filled: usize = 0;
+    defer {
+        for (tmp[0..filled]) |v| v.deinit();
+        allocator.free(tmp);
+    }
     var i: usize = 0;
-    while (i < n) : (i += 1) tmp[i] = try taGet(self, this_value, i);
+    while (i < n) : (i += 1) {
+        tmp[i] = try taGet(self, this_value, i);
+        filled += 1;
+    }
     if (n >= 2) {
         i = 1;
         while (i < n) : (i += 1) {
@@ -1302,7 +1438,7 @@ fn taWith(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []co
     try requireTypedArray(ctx, this_value, "with");
     const self = interp(ctx);
     const box = this_value.asTypedArray().value;
-    const len = box.len;
+    const len = taLen(this_value);
     const rel = toIntSat(try toNumberStrict(self, arg(args, 0)));
     const actual_index: isize = if (rel >= 0) rel else @as(isize, @intCast(len)) + rel;
     const coerced_val: JSValue = if (box.kind.isBigInt())
@@ -1310,7 +1446,8 @@ fn taWith(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []co
     else
         JSValue.fromNumber(try toNumberStrict(self, arg(args, 1)));
     defer coerced_val.deinit();
-    if (actual_index < 0 or actual_index >= @as(isize, @intCast(len))) {
+    // ECMA-262 23.2.3.32 step 8: IsValidIntegerIndex(O, actualIndex) AFTER coercing value.
+    if (isTypedArrayDetached(this_value) or actual_index < 0 or actual_index >= @as(isize, @intCast(taLen(this_value)))) {
         return self.throwError(.range_error, "Invalid typed array index", .{});
     }
     const target_idx: usize = @intCast(actual_index);
@@ -1335,19 +1472,19 @@ fn taWith(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []co
 fn taSetMethod(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
     try requireWritableTypedArray(ctx, this_value, "set");
     const self = interp(ctx);
-    const len = taLen(this_value);
     const source = arg(args, 0);
     const offset_raw = if (arg(args, 1).tag() == .undefined) 0.0 else try toNumberStrict(self, arg(args, 1));
     const offset_int: f64 = if (std.math.isNan(offset_raw)) 0.0 else @trunc(offset_raw);
     if (offset_int < 0) return self.throwError(.range_error, "Offset is out of bounds", .{});
-    if (isTypedArrayDetached(this_value)) return self.throwError(.type_error, "Cannot perform TypedArray.prototype.set on a detached ArrayBuffer", .{});
+    if (isTypedArrayDetached(this_value)) return self.throwError(.type_error, "Cannot perform TypedArray.prototype.set on a detached or out-of-bounds ArrayBuffer", .{});
+    const len = taLen(this_value);
 
     if (source.tag() == .typed_array) {
-        if (isTypedArrayDetached(source)) return self.throwError(.type_error, "Cannot perform TypedArray.prototype.set on a detached ArrayBuffer", .{});
+        if (isTypedArrayDetached(source)) return self.throwError(.type_error, "Cannot perform TypedArray.prototype.set on a detached or out-of-bounds ArrayBuffer", .{});
         if (source.asTypedArray().value.kind.isBigInt() != this_value.asTypedArray().value.kind.isBigInt()) {
             return self.throwError(.type_error, "Cannot mix BigInt and other types, use explicit conversions", .{});
         }
-        const slen = source.asTypedArray().value.len;
+        const slen = taLen(source);
         if (std.math.isPositiveInf(offset_int) or offset_int + @as(f64, @floatFromInt(slen)) > @as(f64, @floatFromInt(len))) {
             const msg = if (offset_int > @as(f64, @floatFromInt(len))) "Offset is out of bounds" else "Source is too large";
             return self.throwError(.range_error, "{s}", .{msg});
@@ -1387,30 +1524,44 @@ fn taSetMethod(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args:
 }
 
 /// A VIEW sharing the SAME underlying `.array_buffer` (unlike `slice`,
-/// which copies) -- clamped like `slice`, never throws on out-of-range.
+/// which copies) -- clamped like `slice`, preserving length-tracking on
+/// RAB/GSAB when `end` is omitted per ECMA-262 23.2.3.28.
 fn taSubarray(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
     _ = allocator;
     const self = interp(ctx);
     if (this_value.tag() != .typed_array) return self.throwError(.type_error, "Method TypedArray.prototype.subarray called on incompatible receiver", .{});
     const box = this_value.asTypedArray().value;
-    const len = if (isTypedArrayDetached(this_value)) 0 else box.len;
-    const start = if (arg(args, 0).tag() == .undefined) 0 else normIndex(try toNumberStrict(self, arg(args, 0)), len);
-    const end = if (arg(args, 1).tag() == .undefined) len else normIndex(try toNumberStrict(self, arg(args, 1)), len);
+    const len = taLen(this_value);
+    const begin_arg = arg(args, 0);
+    const end_arg = arg(args, 1);
+    const start = if (begin_arg.tag() == .undefined) 0 else normIndex(try toNumberStrict(self, begin_arg), len);
+    const preserve_tracking = end_arg.tag() == .undefined and box.is_length_tracking;
+    const end = if (end_arg.tag() == .undefined) len else normIndex(try toNumberStrict(self, end_arg), len);
     const count = if (end > start) end - start else 0;
     const new_byte_offset = box.byte_offset + start * box.kind.elemSize();
     if (try speciesConstructor(self, this_value)) |ctor| {
         defer ctor.deinit();
-        const new_ta = try self.constructValue(ctor, &.{
-            box.owner,
-            JSValue.fromNumber(@floatFromInt(new_byte_offset)),
-            JSValue.fromNumber(@floatFromInt(count)),
-        }, "TypedArray");
+        const new_ta = if (preserve_tracking)
+            try self.constructValue(ctor, &.{
+                box.owner,
+                JSValue.fromNumber(@floatFromInt(new_byte_offset)),
+            }, "TypedArray")
+        else
+            try self.constructValue(ctor, &.{
+                box.owner,
+                JSValue.fromNumber(@floatFromInt(new_byte_offset)),
+                JSValue.fromNumber(@floatFromInt(count)),
+            }, "TypedArray");
         errdefer new_ta.deinit();
         if (new_ta.tag() != .typed_array) return self.throwError(.type_error, "Derived TypedArray constructor created a non-TypedArray object", .{});
         if (isTypedArrayDetached(new_ta)) return self.throwError(.type_error, "Derived TypedArray constructor created a detached TypedArray", .{});
         return new_ta;
     }
-    return self.gcNewTypedArray(box.owner.retain(), new_byte_offset, count, box.kind) catch |e| self.bufferErr(e);
+    if (box.owner.asArrayBuffer().value.isDetached()) {
+        return self.throwError(.type_error, "Cannot perform TypedArray.prototype.subarray on a detached ArrayBuffer", .{});
+    }
+    const target_len: ?usize = if (preserve_tracking) null else count;
+    return self.gcNewTypedArray(box.owner.retain(), new_byte_offset, target_len, box.kind) catch |e| self.bufferErr(e);
 }
 
 /// A COPY into a fresh buffer (unlike `subarray`).
@@ -1418,17 +1569,19 @@ fn taSlice(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []c
     _ = allocator;
     try requireTypedArray(ctx, this_value, "slice");
     const self = interp(ctx);
-    const box = this_value.asTypedArray().value;
-    const len = box.len;
+    const len = taLen(this_value);
     const start = if (arg(args, 0).tag() == .undefined) 0 else normIndex(try toNumberStrict(self, arg(args, 0)), len);
     const end = if (arg(args, 1).tag() == .undefined) len else normIndex(try toNumberStrict(self, arg(args, 1)), len);
     const count = if (end > start) end - start else 0;
     const result = try typedArraySpeciesCreate(self, this_value, count);
     errdefer result.deinit();
     if (count > 0) {
-        if (isTypedArrayDetached(this_value)) return self.throwError(.type_error, "Cannot perform TypedArray.prototype.slice on a detached ArrayBuffer", .{});
+        if (isTypedArrayDetached(this_value)) return self.throwError(.type_error, "Cannot perform TypedArray.prototype.slice on a detached or out-of-bounds ArrayBuffer", .{});
+        const cur_len = taLen(this_value);
+        const clamped_end = @min(end, cur_len);
+        const copy_count = if (clamped_end > start) clamped_end - start else 0;
         var i: usize = 0;
-        while (i < count) : (i += 1) {
+        while (i < copy_count) : (i += 1) {
             const v = try taGet(self, this_value, start + i);
             defer v.deinit();
             try taWrite(self, result, i, v);
@@ -1516,7 +1669,7 @@ fn typedArrayCreateFromConstructor(self: *Interpreter, ctor: JSValue, len: usize
     if (new_ta.tag() != .typed_array) return self.throwError(.type_error, "Derived TypedArray constructor created a non-TypedArray object", .{});
     if (isTypedArrayDetached(new_ta)) return self.throwError(.type_error, "Derived TypedArray constructor created a detached TypedArray", .{});
     if (self.isTypedArrayImmutable(new_ta)) return self.throwError(.type_error, "Derived TypedArray constructor created an immutable TypedArray", .{});
-    if (new_ta.asTypedArray().value.len < len) return self.throwError(.type_error, "Derived TypedArray constructor created an array which was too small", .{});
+    if (taLen(new_ta) < len) return self.throwError(.type_error, "Derived TypedArray constructor created an array which was too small", .{});
     return new_ta;
 }
 
@@ -1744,7 +1897,7 @@ fn uint8ToBase64(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, arg
         return self.throwError(.type_error, "Cannot perform Uint8Array.prototype.toBase64 on a detached ArrayBuffer", .{});
     }
     const ab = &ta.value.owner.asArrayBuffer().value;
-    const slice = ab.bytes[ta.value.byte_offset .. ta.value.byte_offset + ta.value.len];
+    const slice = ab.bytes[ta.value.byte_offset .. ta.value.byte_offset + ta.value.length()];
     const encoded = try uint8_encoding.encodeBase64(allocator, slice, alphabet, omit_padding);
     defer allocator.free(encoded);
     return self.gcNewString(encoded);
@@ -1758,7 +1911,7 @@ fn uint8ToHex(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: 
         return self.throwError(.type_error, "Cannot perform Uint8Array.prototype.toHex on a detached ArrayBuffer", .{});
     }
     const ab = &ta.value.owner.asArrayBuffer().value;
-    const slice = ab.bytes[ta.value.byte_offset .. ta.value.byte_offset + ta.value.len];
+    const slice = ab.bytes[ta.value.byte_offset .. ta.value.byte_offset + ta.value.length()];
     const encoded = try uint8_encoding.encodeHex(allocator, slice);
     defer allocator.free(encoded);
     return self.gcNewString(encoded);
@@ -1788,7 +1941,7 @@ fn uint8SetFromBase64(ctx: *anyopaque, allocator: Allocator, this_value: JSValue
         return self.throwError(.type_error, "Cannot perform Uint8Array.prototype.setFromBase64 on a detached ArrayBuffer", .{});
     }
     const ab = &ta.value.owner.asArrayBuffer().value;
-    const dst = ab.bytes[ta.value.byte_offset .. ta.value.byte_offset + ta.value.len];
+    const dst = ab.bytes[ta.value.byte_offset .. ta.value.byte_offset + ta.value.length()];
     const res = uint8_encoding.decodeBase64Into(str_arg.asString().value.data, alphabet, last_chunk, dst) catch |err| switch (err) {
         error.SyntaxError => return self.throwError(.syntax_error, "Invalid base64 string", .{}),
     };
@@ -1808,7 +1961,7 @@ fn uint8SetFromHex(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, a
         return self.throwError(.type_error, "Cannot perform Uint8Array.prototype.setFromHex on a detached ArrayBuffer", .{});
     }
     const ab = &ta.value.owner.asArrayBuffer().value;
-    const dst = ab.bytes[ta.value.byte_offset .. ta.value.byte_offset + ta.value.len];
+    const dst = ab.bytes[ta.value.byte_offset .. ta.value.byte_offset + ta.value.length()];
     const res = uint8_encoding.decodeHexInto(str_arg.asString().value.data, dst) catch |err| switch (err) {
         error.SyntaxError => return self.throwError(.syntax_error, "Invalid hex string", .{}),
     };

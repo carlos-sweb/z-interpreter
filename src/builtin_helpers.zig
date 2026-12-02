@@ -337,7 +337,77 @@ pub fn typedView(comptime T: type, buffer: *zbuffer.ArrayBuffer, byte_offset: us
 /// out-of-range reads are `undefined` handled entirely at the
 /// getProperty call site, never reaching this far).
 pub fn isTypedArrayDetached(ta: anytype) bool {
-    return ta.owner.isArrayBuffer() and ta.owner.asArrayBuffer().value.isDetached();
+    return ta.isOutOfBounds();
+}
+
+pub fn typedElemGetBox(self: *Interpreter, ta: *const zvalue.TypedArrayBox, index: usize) anyerror!JSValue {
+    if (ta.isOutOfBounds()) return JSValue.UNDEFINED;
+    const len = ta.length();
+    if (index >= len) return JSValue.UNDEFINED;
+    return typedElemGet(self, ta.kind, &ta.owner.asArrayBuffer().value, ta.byte_offset, len, index);
+}
+
+/// ECMA-262 10.4.5.14 TypedArraySetElement(O, index, value):
+/// Coerces `value` UNCONDITIONALLY first (which may resize or detach O's
+/// buffer), then checks `IsValidIntegerIndex(O, index)` against the LIVE
+/// buffer bounds after coercion before writing. Out-of-bounds/detached is a
+/// silent no-op.
+pub fn typedElemSetBox(self: *Interpreter, ta: *const zvalue.TypedArrayBox, index: ?usize, value: JSValue) anyerror!void {
+    if (value.isSymbol()) return self.throwError(.type_error, "Cannot convert a Symbol value to a {s}", .{if (ta.kind.isBigInt()) "BigInt" else "number"});
+    const num_val: JSValue = if (ta.kind.isBigInt()) JSValue.UNDEFINED else JSValue.fromNumber(try toNumberStrict(self, value));
+    const big_val: JSValue = if (ta.kind.isBigInt()) try toBigIntValue(self, self.gc_allocator, value) else JSValue.UNDEFINED;
+    defer big_val.deinit();
+    const idx = index orelse return;
+    if (ta.isOutOfBounds()) return;
+    const live_len = ta.length();
+    if (idx >= live_len) return;
+    const buffer = &ta.owner.asArrayBuffer().value;
+    switch (ta.kind) {
+        .i8 => {
+            const v = try toInt8Wrap(self, num_val);
+            typedView(i8, buffer, ta.byte_offset, live_len).set(idx, v) catch |e| return oobIsNoop(e);
+        },
+        .u8 => {
+            const v = try toUint8Wrap(self, num_val);
+            typedView(u8, buffer, ta.byte_offset, live_len).set(idx, v) catch |e| return oobIsNoop(e);
+        },
+        .u8_clamped => {
+            const v = try toUint8Clamp(self, num_val);
+            typedView(u8, buffer, ta.byte_offset, live_len).set(idx, v) catch |e| return oobIsNoop(e);
+        },
+        .i16 => {
+            const v = try toInt16Wrap(self, num_val);
+            typedView(i16, buffer, ta.byte_offset, live_len).set(idx, v) catch |e| return oobIsNoop(e);
+        },
+        .u16 => {
+            const v = try toUint16Wrap(self, num_val);
+            typedView(u16, buffer, ta.byte_offset, live_len).set(idx, v) catch |e| return oobIsNoop(e);
+        },
+        .i32 => {
+            const v = try self.toInt32JS(num_val);
+            typedView(i32, buffer, ta.byte_offset, live_len).set(idx, v) catch |e| return oobIsNoop(e);
+        },
+        .u32 => {
+            const v = try self.toUint32JS(num_val);
+            typedView(u32, buffer, ta.byte_offset, live_len).set(idx, v) catch |e| return oobIsNoop(e);
+        },
+        .f32 => {
+            const v: f32 = @floatCast(num_val.asNumber());
+            typedView(f32, buffer, ta.byte_offset, live_len).set(idx, v) catch |e| return oobIsNoop(e);
+        },
+        .f64 => {
+            const v = num_val.asNumber();
+            typedView(f64, buffer, ta.byte_offset, live_len).set(idx, v) catch |e| return oobIsNoop(e);
+        },
+        .i64 => {
+            const v = try toI64Wrapped(self, big_val.asBigInt().value);
+            typedView(i64, buffer, ta.byte_offset, live_len).set(idx, v) catch |e| return oobIsNoop(e);
+        },
+        .u64 => {
+            const v = try toU64Wrapped(self, big_val.asBigInt().value);
+            typedView(u64, buffer, ta.byte_offset, live_len).set(idx, v) catch |e| return oobIsNoop(e);
+        },
+    }
 }
 
 pub fn typedElemGet(self: *Interpreter, kind: zvalue.TypedKind, buffer: *zbuffer.ArrayBuffer, byte_offset: usize, len: usize, index: usize) anyerror!JSValue {
@@ -563,10 +633,10 @@ fn iterStepFromCtx(ic: *ArrayIterCtx) anyerror!JSValue {
             return result;
         },
         .typed_array => |box| {
-            if (isTypedArrayDetached(&box.value)) {
-                return self.throwError(.type_error, "Cannot iterate over a detached TypedArray", .{});
+            if (box.value.isOutOfBounds()) {
+                return self.throwError(.type_error, "Cannot iterate over a detached or out-of-bounds TypedArray", .{});
             }
-            const len = box.value.len;
+            const len = box.value.length();
             if (ic.index >= len) {
                 ic.exhausted = true;
                 try result.asObject().value.set("value", JSValue.UNDEFINED);

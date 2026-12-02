@@ -250,8 +250,8 @@ pub fn objHasOwnProperty(ctx: *anyopaque, allocator: Allocator, this_value: JSVa
         .regex => JSValue.fromBool(std.mem.eql(u8, key, "lastIndex") or
             (if (self.regexProps(this_value)) |bag| bag.asObject().value.hasOwnProperty(key) else false)),
         .temporal => JSValue.fromBool(if (self.temporalProps(this_value)) |bag| bag.asObject().value.hasOwnProperty(key) else false),
-        .typed_array => |box| switch (@import("interpreter_props.zig").canonicalNumericIndex(self.gc_allocator, key, box.value.len)) {
-            .valid_index => JSValue.fromBool(!builtin_helpers.isTypedArrayDetached(&box.value)),
+        .typed_array => |box| switch (@import("interpreter_props.zig").canonicalNumericIndex(self.gc_allocator, key, box.value.length())) {
+            .valid_index => JSValue.fromBool(!box.value.isOutOfBounds()),
             .invalid_index => JSValue.fromBool(false),
             .not_numeric => JSValue.fromBool(if (self.extraProps(this_value)) |bag| bag.asObject().value.hasOwnProperty(key) else false),
         },
@@ -290,8 +290,8 @@ fn objPropertyIsEnumerable(ctx: *anyopaque, allocator: Allocator, this_value: JS
             const idx = zarray.CanonicalNumericIndexString(key) orelse return JSValue.fromBool(false);
             return JSValue.fromBool(idx < box.value.length() and !box.value.isHole(idx));
         },
-        .typed_array => |box| switch (@import("interpreter_props.zig").canonicalNumericIndex(self.gc_allocator, key, box.value.len)) {
-            .valid_index => return JSValue.fromBool(!builtin_helpers.isTypedArrayDetached(&box.value)),
+        .typed_array => |box| switch (@import("interpreter_props.zig").canonicalNumericIndex(self.gc_allocator, key, box.value.length())) {
+            .valid_index => return JSValue.fromBool(!box.value.isOutOfBounds()),
             .invalid_index => return JSValue.fromBool(false),
             .not_numeric => return JSValue.fromBool(if (self.extraProps(this_value)) |bag| bag.asObject().value.propertyIsEnumerable(key) else false),
         },
@@ -706,10 +706,10 @@ pub fn objectGetOwnPropertyDescriptor(ctx: *anyopaque, allocator: Allocator, thi
             return dataDescObj(self, val.retain(), !is_frozen, true, !(is_frozen or is_sealed));
         },
         .typed_array => |box| {
-            switch (@import("interpreter_props.zig").canonicalNumericIndex(self.gc_allocator, key, box.value.len)) {
+            switch (@import("interpreter_props.zig").canonicalNumericIndex(self.gc_allocator, key, box.value.length())) {
                 .valid_index => |idx| {
-                    if (builtin_helpers.isTypedArrayDetached(&box.value)) return JSValue.UNDEFINED;
-                    const val = try builtin_helpers.typedElemGet(self, box.value.kind, &box.value.owner.asArrayBuffer().value, box.value.byte_offset, box.value.len, idx);
+                    if (box.value.isOutOfBounds()) return JSValue.UNDEFINED;
+                    const val = try builtin_helpers.typedElemGetBox(self, &box.value, idx);
                     const is_imm = self.isTypedArrayImmutable(obj);
                     return dataDescObj(self, val, !is_imm, true, !is_imm);
                 },
@@ -1075,7 +1075,7 @@ pub fn objectGetOwnPropertyNames(ctx: *anyopaque, allocator: Allocator, this_val
         },
         .typed_array => |box| {
             var i: usize = 0;
-            const ta_len = if (builtin_helpers.isTypedArrayDetached(&box.value)) 0 else box.value.len;
+            const ta_len = box.value.length();
             while (i < ta_len) : (i += 1) {
                 const idx_str = try std.fmt.allocPrint(allocator, "{d}", .{i});
                 defer allocator.free(idx_str);
@@ -1287,6 +1287,15 @@ pub fn preventExtensionsInternal(self: *Interpreter, obj: JSValue) anyerror!bool
             return boolean_trap_result;
         }
         return preventExtensionsInternal(self, box.value.target);
+    }
+    // ECMA-262 10.4.5.2 [[PreventExtensions]] on TypedArray:
+    // If IsTypedArrayFixedLength(O) is false (length-tracking or backed by
+    // a resizable/growable ArrayBuffer), return false.
+    if (obj.tag() == .typed_array) {
+        const ta = &obj.asTypedArray().value;
+        if (ta.is_length_tracking or !ta.owner.asArrayBuffer().value.isFixedLength()) {
+            return false;
+        }
     }
     if (try extensibilityBagForWrite(self, obj)) |bag| bag.asObject().value.preventExtensions();
     return true;

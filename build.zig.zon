@@ -26,8 +26,8 @@
             .hash = "zfunctions-0.2.2-vB_Ir7Y2AQD2O0-fFO4mkIqs_hcKBHFjCl3RsX8T5T_s",
         },
         .zvalue = .{
-            .url = "https://github.com/carlos-sweb/z-value/archive/refs/tags/v0.1.8.tar.gz",
-            .hash = "zvalue-0.1.0-DI9AtW7EAQAq-wX4fElt0lgoUV1InWllJmKoigzztECo",
+            .url = "https://github.com/carlos-sweb/z-value/archive/refs/tags/v0.1.9.tar.gz",
+            .hash = "zvalue-0.1.0-DI9AtXHMAQDQ2EwmVLh-Lnm8r4yXUZ-5EB1jwADvzRd1",
         },
         .zregex = .{
             .url = "https://github.com/carlos-sweb/z-regex/archive/refs/tags/v0.9.1.tar.gz",
@@ -42,8 +42,8 @@
             .hash = "zmath-0.1.0-Jp7-TqptAABCbOk5rAylx9riLtEhDwrRJOaIIAL5kqrN",
         },
         .zjson = .{
-            .url = "https://github.com/carlos-sweb/z-json/archive/refs/tags/v0.1.8.tar.gz",
-            .hash = "zjson-0.1.0-HTnR7xTAAADeViIRjdhK70HaCIBHIMSGMi-3RKIQIEX6",
+            .url = "https://github.com/carlos-sweb/z-json/archive/refs/tags/v0.1.9.tar.gz",
+            .hash = "zjson-0.1.0-HTnR7xTAAAB1-NTH5u72t0NrGkz5Ufg0WMeXIrRQ102k",
         },
         .zstring = .{
             .url = "https://github.com/carlos-sweb/z-string/archive/refs/tags/v0.4.1.tar.gz",
@@ -82,8 +82,8 @@
             .hash = "zbigint-0.1.1-PA8m8fUUAQADoXc77HdlXnJX2eNf9grFx_VvAy4rL8j0",
         },
         .zbuffer = .{
-            .url = "https://github.com/carlos-sweb/z-buffer/archive/refs/tags/v0.1.2.tar.gz",
-            .hash = "zbuffer-0.1.0-bUHCsLbNAACFgIa6_Fkp5fmtDQwiRXnGCKuL52UYODVv",
+            .url = "https://github.com/carlos-sweb/z-buffer/archive/refs/tags/v0.2.0.tar.gz",
+            .hash = "zbuffer-0.1.0-bUHCsJv7AAD2vfSCpkfMT-ZKYZXTBHdGChNXhnFmDhJt",
         },
         .ztemporal = .{
             .url = "https://github.com/carlos-sweb/z-temporal/archive/913675a.tar.gz",

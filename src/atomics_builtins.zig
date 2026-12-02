@@ -84,8 +84,8 @@ fn requireIntegerTypedArray(self: *Interpreter, v: JSValue, comptime waitable: b
         return self.throwError(.type_error, "Cannot perform Atomics write on an immutable ArrayBuffer", .{});
     }
     const buffer = &box.owner.asArrayBuffer().value;
-    if (buffer.isDetached()) return self.throwError(.type_error, "Cannot perform Atomics operation on a detached ArrayBuffer", .{});
-    return .{ .buffer = buffer, .byte_offset = box.byte_offset, .len = box.len, .kind = box.kind, .is_shared = buffer.is_shared };
+    if (box.isOutOfBounds()) return self.throwError(.type_error, "Cannot perform Atomics operation on a detached or out-of-bounds ArrayBuffer", .{});
+    return .{ .buffer = buffer, .byte_offset = box.byte_offset, .len = box.length(), .kind = box.kind, .is_shared = buffer.is_shared };
 }
 
 /// ECMA `ValidateAtomicAccess`: ToIndex(index) then bounds-check.

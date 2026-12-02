@@ -413,7 +413,7 @@ pub fn classifyTypedArrayForHoist(v: JSValue) ?HoistedElemKind {
     const ta = &v.asTypedArray().value;
     if (!ta.owner.isArrayBuffer()) return null;
     const ab = &ta.owner.asArrayBuffer().value;
-    if (ab.isDetached()) return null;
+    if (ab.isDetached() or !ab.isFixedLength() or ta.is_length_tracking) return null;
     if (ta.len > 0x7FFF_F000) return null;
     return switch (ta.kind) {
         .f64 => .ta_f64,

@@ -624,8 +624,8 @@ pub fn evalIn(self: *Interpreter, l: JSValue, r: JSValue) anyerror!JSValue {
         .temporal => |box| JSValue.fromBool((if (self.temporal_props.get(@intFromPtr(box))) |bag| bag.asObject().value.hasOwnProperty(key) else false) or
             self.protos.temporalProtoFor(box.value).asObject().value.has(key)),
         .typed_array => |box| blk: {
-            switch (@import("interpreter_props.zig").canonicalNumericIndex(self.gc_allocator, key, box.value.len)) {
-                .valid_index => break :blk JSValue.fromBool(!@import("builtin_helpers.zig").isTypedArrayDetached(&box.value)),
+            switch (@import("interpreter_props.zig").canonicalNumericIndex(self.gc_allocator, key, box.value.length())) {
+                .valid_index => break :blk JSValue.fromBool(!box.value.isOutOfBounds()),
                 .invalid_index => break :blk JSValue.fromBool(false),
                 .not_numeric => {
                     if (self.extraProps(r)) |bag| {
@@ -1720,6 +1720,7 @@ pub fn constructValueWithNewTarget(self: *Interpreter, target: JSValue, args: []
 
     // Pre-prototype validation for builtins that validate arguments before OrdinaryCreateFromConstructor:
     var dv_pre: ?arraybuffer_builtins.DataViewPrevalidated = null;
+    var ab_pre: ?arraybuffer_builtins.ArrayBufferPrevalidated = null;
     if (promise_builtins.isPromiseConstructor(target)) {
         const executor = if (args.len > 0) args[0] else JSValue.UNDEFINED;
         if (!executor.isFunction()) {
@@ -1734,6 +1735,8 @@ pub fn constructValueWithNewTarget(self: *Interpreter, target: JSValue, args: []
         }
     } else if (arraybuffer_builtins.isDataViewConstructor(target)) {
         dv_pre = try arraybuffer_builtins.prevalidateDataViewArgs(self, args);
+    } else if (arraybuffer_builtins.isArrayBufferOrSharedConstructor(target)) {
+        ab_pre = try arraybuffer_builtins.prevalidateArrayBufferArgs(self, args);
     }
 
     // GetPrototypeFromConstructor observes newTarget.prototype exactly once.
@@ -1772,6 +1775,9 @@ pub fn constructValueWithNewTarget(self: *Interpreter, target: JSValue, args: []
     const prev_dv_offset = self.pending_dataview_offset;
     const prev_dv_has_len = self.pending_dataview_has_len;
     const prev_dv_len = self.pending_dataview_len;
+    const prev_ab_has_pre = self.pending_ab_has_pre;
+    const prev_ab_len = self.pending_ab_len;
+    const prev_ab_max = self.pending_ab_max;
     self.construct_target = target.asFunction().value.ctx;
     self.construct_new_target = new_target.retain();
     self.construct_proto = if (has_custom_proto) observed_proto.retain() else null;
@@ -1784,6 +1790,15 @@ pub fn constructValueWithNewTarget(self: *Interpreter, target: JSValue, args: []
         self.pending_dataview_has_len = false;
         self.pending_dataview_len = null;
     }
+    if (ab_pre) |abp| {
+        self.pending_ab_has_pre = true;
+        self.pending_ab_len = abp.byte_length;
+        self.pending_ab_max = abp.max_byte_length;
+    } else {
+        self.pending_ab_has_pre = false;
+        self.pending_ab_len = 0;
+        self.pending_ab_max = null;
+    }
     defer {
         self.construct_target = prev_target;
         self.construct_new_target.?.deinit();
@@ -1793,6 +1808,9 @@ pub fn constructValueWithNewTarget(self: *Interpreter, target: JSValue, args: []
         self.pending_dataview_offset = prev_dv_offset;
         self.pending_dataview_has_len = prev_dv_has_len;
         self.pending_dataview_len = prev_dv_len;
+        self.pending_ab_has_pre = prev_ab_has_pre;
+        self.pending_ab_len = prev_ab_len;
+        self.pending_ab_max = prev_ab_max;
     }
 
     const result = try target.asFunction().value.call(target.asFunction().value.ctx, self.gc_allocator, instance, args);
