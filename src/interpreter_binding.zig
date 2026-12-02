@@ -1035,8 +1035,13 @@ pub fn bindForIteration(self: *Interpreter, env: *Environment, binding: zstateme
                 return env;
             }
             const iter_env = try self.gcChildEnv(env);
+            if (d.kind == .using or d.kind == .await_using) {
+                try @import("interpreter_stmt.zig").addDisposableResource(self, iter_env, value, d.kind == .await_using);
+            }
             try self.bindPattern(iter_env, d.pattern, value, .define);
-            if (d.kind == .@"const") try self.markPatternConst(iter_env, d.pattern);
+            if (d.kind == .@"const" or d.kind == .using or d.kind == .await_using) {
+                try self.markPatternConst(iter_env, d.pattern);
+            }
             return iter_env;
         },
         .existing => |name| {
@@ -1077,8 +1082,12 @@ pub fn bindForIteration(self: *Interpreter, env: *Environment, binding: zstateme
 /// UpdateEmpty(result, V) -- see `loopStep` for the ownership contract.
 pub fn forIterationStep(self: *Interpreter, env: *Environment, binding: zstatements.ForBinding, value: JSValue, body: *zstatements.Statement, labels: []const []const u8, last_value: *JSValue) anyerror!?Completion {
     const iter_env = try self.bindForIteration(env, binding, value);
-    const c = try self.evalStatement(iter_env, body);
-    return @import("interpreter_stmt.zig").loopStep(c, labels, last_value);
+    const stmt_mod = @import("interpreter_stmt.zig");
+    const c = if (iter_env.disposables.items.len > 0) blk: {
+        const outcome = try stmt_mod.runCapturing(self, iter_env, body);
+        break :blk try stmt_mod.disposeResources(self, iter_env, outcome);
+    } else try self.evalStatement(iter_env, body);
+    return stmt_mod.loopStep(c, labels, last_value);
 }
 
 pub fn closeIterator(self: *Interpreter, iterator: JSValue) anyerror!void {

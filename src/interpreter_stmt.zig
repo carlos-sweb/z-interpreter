@@ -12,6 +12,9 @@ const zstatements = @import("zstatements");
 const zfunctions = @import("zfunctions");
 
 const coercion = @import("coercion.zig");
+const builtin_helpers = @import("builtin_helpers.zig");
+const property_desc = @import("property_desc.zig");
+const error_builtins = @import("error_builtins.zig");
 
 const interpreter_mod = @import("interpreter.zig");
 const Interpreter = interpreter_mod.Interpreter;
@@ -21,10 +24,230 @@ const Completion = interpreter_mod.Completion;
 /// Everything a statement can do, flattened into one value: the
 /// Completion channel (normal/return/break/continue) and the JsThrow
 /// channel. This is the merge point try/finally hangs on.
-const Outcome = union(enum) {
+pub const Outcome = union(enum) {
     completion: Completion,
     thrown: JSValue,
 };
+
+fn isConstLike(kind: zstatements.VariableKind) bool {
+    return kind == .@"const" or kind == .using or kind == .await_using;
+}
+
+fn isUsingKind(kind: zstatements.VariableKind) bool {
+    return kind == .using or kind == .await_using;
+}
+
+/// ECMA-262 AddDisposableResource / CreateDisposableResource / GetDisposeMethod.
+pub fn addDisposableResource(self: *Interpreter, env: *Environment, value: JSValue, is_async: bool) anyerror!void {
+    if (!is_async) {
+        if (value.isNull() or value.isUndefined()) return;
+        if (!builtin_helpers.isObjectLike(value)) {
+            return self.throwError(.type_error, "Value is not an object", .{});
+        }
+        const sym = self.symbol_dispose orelse return self.throwError(.type_error, "Symbol.dispose is not defined", .{});
+        const key = try self.encodeKey(sym);
+        defer self.gc_allocator.free(key);
+        const method = try self.getProperty(value, key);
+        errdefer method.deinit();
+        if (method.isUndefined() or method.isNull()) {
+            return self.throwError(.type_error, "Object is not disposable", .{});
+        }
+        if (!property_desc.isCallable(method)) {
+            return self.throwError(.type_error, "Symbol.dispose is not a function", .{});
+        }
+        try env.disposables.append(self.gc_allocator, .{
+            .value = value.retain(),
+            .method = method,
+            .hint = .sync,
+        });
+        return;
+    }
+
+    if (value.isNull() or value.isUndefined()) {
+        try env.disposables.append(self.gc_allocator, .{
+            .value = JSValue.UNDEFINED,
+            .method = JSValue.UNDEFINED,
+            .hint = .dummy,
+        });
+        return;
+    }
+    if (!builtin_helpers.isObjectLike(value)) {
+        return self.throwError(.type_error, "Value is not an object", .{});
+    }
+    const async_sym = self.symbol_async_dispose orelse return self.throwError(.type_error, "Symbol.asyncDispose is not defined", .{});
+    const async_key = try self.encodeKey(async_sym);
+    defer self.gc_allocator.free(async_key);
+    const async_method = try self.getProperty(value, async_key);
+    if (!async_method.isUndefined() and !async_method.isNull()) {
+        errdefer async_method.deinit();
+        if (!property_desc.isCallable(async_method)) {
+            return self.throwError(.type_error, "Symbol.asyncDispose is not a function", .{});
+        }
+        try env.disposables.append(self.gc_allocator, .{
+            .value = value.retain(),
+            .method = async_method,
+            .hint = .async_method,
+        });
+        return;
+    }
+    async_method.deinit();
+
+    const sync_sym = self.symbol_dispose orelse return self.throwError(.type_error, "Symbol.dispose is not defined", .{});
+    const sync_key = try self.encodeKey(sync_sym);
+    defer self.gc_allocator.free(sync_key);
+    const sync_method = try self.getProperty(value, sync_key);
+    errdefer sync_method.deinit();
+    if (sync_method.isUndefined() or sync_method.isNull()) {
+        return self.throwError(.type_error, "Object is not disposable", .{});
+    }
+    if (!property_desc.isCallable(sync_method)) {
+        return self.throwError(.type_error, "Symbol.dispose is not a function", .{});
+    }
+    try env.disposables.append(self.gc_allocator, .{
+        .value = value.retain(),
+        .method = sync_method,
+        .hint = .sync_fallback,
+    });
+}
+
+fn recordDisposalThrow(self: *Interpreter, outcome: *Outcome, caught: JSValue) anyerror!void {
+    switch (outcome.*) {
+        .thrown => |prev| {
+            const sup = error_builtins.newSuppressedError(self, caught, prev, "An error was suppressed during disposal") catch |alloc_err| {
+                caught.deinit();
+                return alloc_err;
+            };
+            caught.deinit();
+            prev.deinit();
+            outcome.* = .{ .thrown = sup };
+        },
+        .completion => |c| {
+            c.value.deinit();
+            outcome.* = .{ .thrown = caught };
+        },
+    }
+}
+
+/// ECMA-262 DisposeResources(env.[[DisposeCapability]], completion).
+/// Pops resources LIFO directly from `env.disposables` so any remaining
+/// entries stay GC-reachable across `awaitValue` suspensions.
+pub fn disposeResources(self: *Interpreter, env: *Environment, initial_outcome: Outcome) anyerror!Completion {
+    if (env.disposables.items.len == 0) return deliver(self, initial_outcome);
+
+    var outcome = initial_outcome;
+    var outcome_owned = true;
+    errdefer if (outcome_owned) deinitOutcome(outcome);
+
+    var needs_await = false;
+    var has_awaited = false;
+
+    while (env.disposables.pop()) |entry| {
+        defer {
+            entry.value.deinit();
+            entry.method.deinit();
+        }
+        switch (entry.hint) {
+            .dummy => {
+                needs_await = true;
+            },
+            .sync => {
+                const call_res = self.callValue(entry.method, entry.value, &.{}, "dispose");
+                if (call_res) |r| {
+                    r.deinit();
+                } else |err0| {
+                    const err = self.throwIfGap(err0);
+                    if (err != error.JsThrow) return err;
+                    const caught = self.pending_exception orelse JSValue.UNDEFINED;
+                    self.pending_exception = null;
+                    try recordDisposalThrow(self, &outcome, caught);
+                }
+            },
+            .sync_fallback => {
+                needs_await = true;
+                const call_res = self.callValue(entry.method, entry.value, &.{}, "dispose");
+                if (call_res) |r| {
+                    r.deinit();
+                    if (self.current_fiber) |fs| {
+                        has_awaited = true;
+                        const aw = self.awaitValue(fs, JSValue.UNDEFINED) catch |err0| {
+                            const err = self.throwIfGap(err0);
+                            if (err != error.JsThrow) return err;
+                            const caught = self.pending_exception orelse JSValue.UNDEFINED;
+                            self.pending_exception = null;
+                            try recordDisposalThrow(self, &outcome, caught);
+                            continue;
+                        };
+                        aw.deinit();
+                    }
+                } else |err0| {
+                    const err = self.throwIfGap(err0);
+                    if (err != error.JsThrow) return err;
+                    const caught = self.pending_exception orelse JSValue.UNDEFINED;
+                    self.pending_exception = null;
+                    try recordDisposalThrow(self, &outcome, caught);
+                }
+            },
+            .async_method => {
+                needs_await = true;
+                const call_res = self.callValue(entry.method, entry.value, &.{}, "asyncDispose");
+                if (call_res) |r| {
+                    defer r.deinit();
+                    if (self.current_fiber) |fs| {
+                        has_awaited = true;
+                        const aw = self.awaitValue(fs, r) catch |err0| {
+                            const err = self.throwIfGap(err0);
+                            if (err != error.JsThrow) return err;
+                            const caught = self.pending_exception orelse JSValue.UNDEFINED;
+                            self.pending_exception = null;
+                            try recordDisposalThrow(self, &outcome, caught);
+                            continue;
+                        };
+                        aw.deinit();
+                    }
+                } else |err0| {
+                    const err = self.throwIfGap(err0);
+                    if (err != error.JsThrow) return err;
+                    const caught = self.pending_exception orelse JSValue.UNDEFINED;
+                    self.pending_exception = null;
+                    try recordDisposalThrow(self, &outcome, caught);
+                }
+            },
+        }
+    }
+
+    if (needs_await and !has_awaited) {
+        if (self.current_fiber) |fs| {
+            if (self.awaitValue(fs, JSValue.UNDEFINED)) |aw| {
+                aw.deinit();
+            } else |err0| {
+                const err = self.throwIfGap(err0);
+                if (err != error.JsThrow) return err;
+                const caught = self.pending_exception orelse JSValue.UNDEFINED;
+                self.pending_exception = null;
+                try recordDisposalThrow(self, &outcome, caught);
+            }
+        }
+    }
+
+    outcome_owned = false;
+    return deliver(self, outcome);
+}
+
+fn runProgramCapturing(self: *Interpreter, env: *Environment, stmts: []const *zstatements.Statement) anyerror!Outcome {
+    const c = self.evalProgram(env, stmts) catch |err0| {
+        if (err0 == error.JsReturn) {
+            const rv = self.pending_return orelse JSValue.UNDEFINED;
+            self.pending_return = null;
+            return Outcome{ .completion = .{ .type = .return_completion, .value = rv } };
+        }
+        const err = self.throwIfGap(err0);
+        if (err != error.JsThrow) return err;
+        const ex = self.pending_exception orelse unreachable;
+        self.pending_exception = null;
+        return Outcome{ .thrown = ex };
+    };
+    return Outcome{ .completion = c };
+}
 
 /// Runs a statement, capturing BOTH abrupt channels. Catches
 /// error.JsThrow, and a feature gap (error.NotImplemented) as the
@@ -117,7 +340,8 @@ pub fn evalBody(self: *Interpreter, env: *Environment, stmts: []const *zstatemen
 /// statements run.
 pub fn evalStatementList(self: *Interpreter, env: *Environment, stmts: []const *zstatements.Statement) anyerror!Completion {
     try self.hoistLexical(env, stmts);
-    return self.evalProgram(env, stmts);
+    const outcome = try runProgramCapturing(self, env, stmts);
+    return disposeResources(self, env, outcome);
 }
 
 // ===== Hoisting pre-passes =====
@@ -337,7 +561,7 @@ pub fn hoistLexical(self: *Interpreter, env: *Environment, stmts: []const *zstat
                     continue;
                 }
                 for (v.declarators) |decl| try self.markPatternTDZ(env, decl.pattern);
-                if (v.kind == .@"const") {
+                if (isConstLike(v.kind)) {
                     for (v.declarators) |decl| try self.markPatternConst(env, decl.pattern);
                 }
             },
@@ -492,9 +716,12 @@ pub fn evalStatement(self: *Interpreter, env: *Environment, stmt: *zstatements.S
                         try self.maybeNameAnonymousValue(init_expr, value, decl.pattern.identifier.name);
                     }
                 }
+                if (isUsingKind(v.kind)) {
+                    try addDisposableResource(self, env, value, v.kind == .await_using);
+                }
                 // var writes to its hoisted function-scope binding
                 // (that's how `if (1) { var x = 5; } x` works);
-                // let/const define here, ending their TDZ.
+                // let/const/using define here, ending their TDZ.
                 try self.bindPattern(env, decl.pattern, value, if (v.kind == .@"var") .assign else .define);
             }
             return .{ .empty = true };
@@ -959,53 +1186,88 @@ fn createPerIterationEnv(self: *Interpreter, outer_env: *Environment, last_env: 
     return next_env;
 }
 
+fn evalForCStyleBody(self: *Interpreter, env: *Environment, loop_env: *Environment, head: anytype, body: *zstatements.Statement, labels: []const []const u8) anyerror!Completion {
+    var is_let_init = false;
+    if (head.init) |init_clause| {
+        switch (init_clause) {
+            .decl => |d| {
+                is_let_init = d.kind == .let;
+                if (d.kind != .@"var") {
+                    for (d.declarators) |decl| try self.markPatternTDZ(loop_env, decl.pattern);
+                    if (isConstLike(d.kind)) {
+                        for (d.declarators) |decl| try self.markPatternConst(loop_env, decl.pattern);
+                    }
+                }
+                for (d.declarators) |decl| {
+                    // Same no-op rule as the .variable arm:
+                    // `for (var i; ...)` must not reset a
+                    // hoisted binding.
+                    if (d.kind == .@"var" and decl.init == null) continue;
+                    const value = if (decl.init) |e| blk_init: {
+                        if (decl.pattern.* == .identifier and @import("interpreter_class.zig").isAnonClassNode(e)) {
+                            self.pending_class_name = decl.pattern.identifier.name;
+                        }
+                        defer self.pending_class_name = null;
+                        break :blk_init try self.evalExpression(loop_env, e);
+                    } else JSValue.UNDEFINED;
+                    defer value.deinit();
+                    if (decl.init) |init_expr| {
+                        if (decl.pattern.* == .identifier) {
+                            try self.maybeNameAnonymousValue(init_expr, value, decl.pattern.identifier.name);
+                        }
+                    }
+                    if (isUsingKind(d.kind)) {
+                        try addDisposableResource(self, loop_env, value, d.kind == .await_using);
+                    }
+                    try self.bindPattern(loop_env, decl.pattern, value, if (d.kind == .@"var") .assign else .define);
+                }
+            },
+            .expr => |e| (try self.evalExpression(loop_env, e)).deinit(),
+        }
+    }
+    const needs_per_iter = is_let_init and forLetNeedsPerIterationEnv(head, body);
+    var cur_env = if (needs_per_iter) try createPerIterationEnv(self, env, loop_env) else loop_env;
+    var v: JSValue = JSValue.UNDEFINED;
+    errdefer v.deinit();
+    while (true) {
+        if (head.test_expr) |t| {
+            if (!try evalTruthy(self, cur_env, t)) break;
+        }
+        const c = try self.evalStatement(cur_env, body);
+        if (loopStep(c, labels, &v)) |out| return out;
+        if (needs_per_iter) cur_env = try createPerIterationEnv(self, env, cur_env);
+        if (head.update) |u| (try self.evalExpression(cur_env, u)).deinit();
+    }
+    return .{ .type = .normal, .value = v };
+}
+
 pub fn evalForStatement(self: *Interpreter, env: *Environment, s: anytype, labels: []const []const u8) anyerror!Completion {
     switch (s.head) {
         .c_style => |head| {
             const loop_env = try self.gcChildEnv(env);
-            var is_let_init = false;
-            if (head.init) |init_clause| {
-                switch (init_clause) {
-                    .decl => |d| {
-                        is_let_init = d.kind == .let;
-                        if (d.kind != .@"var") {
-                            for (d.declarators) |decl| try self.markPatternTDZ(loop_env, decl.pattern);
-                            if (d.kind == .@"const") {
-                                for (d.declarators) |decl| try self.markPatternConst(loop_env, decl.pattern);
-                            }
-                        }
-                        for (d.declarators) |decl| {
-                            // Same no-op rule as the .variable arm:
-                            // `for (var i; ...)` must not reset a
-                            // hoisted binding.
-                            if (d.kind == .@"var" and decl.init == null) continue;
-                            const value = if (decl.init) |e| try self.evalExpression(loop_env, e) else JSValue.UNDEFINED;
-                            defer value.deinit();
-                            if (decl.init) |init_expr| {
-                                if (decl.pattern.* == .identifier) {
-                                    try self.maybeNameAnonymousValue(init_expr, value, decl.pattern.identifier.name);
-                                }
-                            }
-                            try self.bindPattern(loop_env, decl.pattern, value, if (d.kind == .@"var") .assign else .define);
-                        }
-                    },
-                    .expr => |e| (try self.evalExpression(loop_env, e)).deinit(),
-                }
+            const has_using_head = if (head.init) |ic| switch (ic) {
+                .decl => |d| isUsingKind(d.kind),
+                .expr => false,
+            } else false;
+            if (!has_using_head) {
+                return evalForCStyleBody(self, env, loop_env, head, s.body, labels);
             }
-            const needs_per_iter = is_let_init and forLetNeedsPerIterationEnv(head, s.body);
-            var cur_env = if (needs_per_iter) try createPerIterationEnv(self, env, loop_env) else loop_env;
-            var v: JSValue = JSValue.UNDEFINED;
-            errdefer v.deinit();
-            while (true) {
-                if (head.test_expr) |t| {
-                    if (!try evalTruthy(self, cur_env, t)) break;
-                }
-                const c = try self.evalStatement(cur_env, s.body);
-                if (loopStep(c, labels, &v)) |out| return out;
-                if (needs_per_iter) cur_env = try createPerIterationEnv(self, env, cur_env);
-                if (head.update) |u| (try self.evalExpression(cur_env, u)).deinit();
-            }
-            return .{ .type = .normal, .value = v };
+            const outcome: Outcome = blk: {
+                const c = evalForCStyleBody(self, env, loop_env, head, s.body, labels) catch |err0| {
+                    if (err0 == error.JsReturn) {
+                        const rv = self.pending_return orelse JSValue.UNDEFINED;
+                        self.pending_return = null;
+                        break :blk Outcome{ .completion = .{ .type = .return_completion, .value = rv } };
+                    }
+                    const err = self.throwIfGap(err0);
+                    if (err != error.JsThrow) return err;
+                    const ex = self.pending_exception orelse unreachable;
+                    self.pending_exception = null;
+                    break :blk Outcome{ .thrown = ex };
+                };
+                break :blk Outcome{ .completion = c };
+            };
+            return disposeResources(self, loop_env, outcome);
         },
         .for_in => |head| return self.evalForIn(env, head, s.body, labels),
         .for_of => |head| return self.evalForOf(env, head, s.body, labels),

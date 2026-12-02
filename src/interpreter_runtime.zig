@@ -845,7 +845,7 @@ fn evalSourceImpl(self: *Interpreter, scope: *Environment, src: []const u8, is_d
                 switch (stmt.data) {
                     .variable => |v| if (v.kind != .@"var") {
                         for (v.declarators) |decl| try self.markPatternTDZ(lex_scope, decl.pattern);
-                        if (v.kind == .@"const") {
+                        if (v.kind == .@"const" or v.kind == .using or v.kind == .await_using) {
                             for (v.declarators) |decl| try self.markPatternConst(lex_scope, decl.pattern);
                         }
                     },
@@ -869,7 +869,7 @@ fn evalSourceImpl(self: *Interpreter, scope: *Environment, src: []const u8, is_d
                     last.deinit();
                     return c.value;
                 }
-                if (stmt.data != .variable and stmt.data != .empty and stmt.data != .class_declaration) {
+                if (!c.empty and stmt.data != .variable and stmt.data != .empty and stmt.data != .class_declaration) {
                     last.deinit();
                     last = c.value;
                 } else {

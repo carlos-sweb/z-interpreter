@@ -527,11 +527,12 @@ pub const ScopeAnalyzer = struct {
         }
     }
 
-    fn kindFor(variable_kind: zstatements.VariableKind) LocalKind {
+    fn kindFor(variable_kind: zstatements.VariableKind) error{UnsupportedSyntax}!LocalKind {
         return switch (variable_kind) {
             .@"var" => .@"var",
             .let => .let,
             .@"const" => .@"const",
+            .using, .await_using => return error.UnsupportedSyntax,
         };
     }
 
@@ -575,7 +576,7 @@ pub const ScopeAnalyzer = struct {
             switch (stmt.data) {
                 .variable => |variable| {
                     if (variable.kind != .@"var") {
-                        const lkind = kindFor(variable.kind);
+                        const lkind = try kindFor(variable.kind);
                         for (variable.declarators) |declarator| {
                             try self.predeclLexicalPattern(declarator.pattern, lkind);
                         }
@@ -667,6 +668,7 @@ pub const ScopeAnalyzer = struct {
         switch (statement.data) {
             .block => |items| for (items) |item| try self.precollectVarsInStatement(item),
             .variable => |variable| {
+                if (variable.kind == .using or variable.kind == .await_using) return error.UnsupportedSyntax;
                 if (variable.kind == .@"var") {
                     for (variable.declarators) |declarator| try self.precollectVarPattern(declarator.pattern);
                 }
@@ -751,6 +753,7 @@ pub const ScopeAnalyzer = struct {
                 for (items) |item| try self.walkStatement(item);
             },
             .variable => |variable| {
+                if (variable.kind == .using or variable.kind == .await_using) return error.UnsupportedSyntax;
                 if (variable.kind == .@"var") {
                     for (variable.declarators) |declarator| {
                         try self.checkVarPatternNoLexicalShadow(declarator.pattern);
@@ -806,7 +809,7 @@ pub const ScopeAnalyzer = struct {
                                 } else {
                                     self.current_depth += 1;
                                     pushed_scope = true;
-                                    const lkind = kindFor(variable.kind);
+                                    const lkind = try kindFor(variable.kind);
                                     for (variable.declarators) |declarator| {
                                         try self.predeclLexicalPattern(declarator.pattern, lkind);
                                     }
@@ -828,7 +831,7 @@ pub const ScopeAnalyzer = struct {
                             } else {
                                 self.current_depth += 1;
                                 pushed_scope = true;
-                                try self.predeclLexicalPattern(head.binding.declared.pattern, kindFor(head.binding.declared.kind));
+                                try self.predeclLexicalPattern(head.binding.declared.pattern, try kindFor(head.binding.declared.kind));
                             }
                         }
                         try self.scanNode(head.object);
@@ -840,7 +843,7 @@ pub const ScopeAnalyzer = struct {
                             } else {
                                 self.current_depth += 1;
                                 pushed_scope = true;
-                                try self.predeclLexicalPattern(head.binding.declared.pattern, kindFor(head.binding.declared.kind));
+                                try self.predeclLexicalPattern(head.binding.declared.pattern, try kindFor(head.binding.declared.kind));
                             }
                         }
                         try self.scanNode(head.iterable);

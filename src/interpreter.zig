@@ -5611,3 +5611,137 @@ test "Fase B1.3: TypedArray.prototype methods, constructors, from, and of on RAB
     try testing.expect(res.isBool() and res.asBool());
 }
 
+test "Fase B2: using and await using runtime semantics" {
+    const testing = std.testing;
+    var allocating: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer allocating.deinit();
+    var interp = try gcTestInterp(&allocating);
+    defer interp.deinit();
+    const res = try interp.run(
+        \\// 1. LIFO order + null/undefined + Symbol.dispose read once + correct this
+        \\var log = [];
+        \\var getterCount = 0;
+        \\var r1 = {
+        \\  tag: "r1",
+        \\  get [Symbol.dispose]() { getterCount++; return function() { log.push(this.tag); }; }
+        \\};
+        \\var r2 = { tag: "r2", [Symbol.dispose]() { log.push(this.tag); } };
+        \\{
+        \\  using _n = null, _u = undefined;
+        \\  using a = r1, b = r2;
+        \\}
+        \\var lifoOk = log.join(",") === "r2,r1" && getterCount === 1;
+        \\
+        \\// 2. TDZ + immutability + NamedEvaluation + cptn-value
+        \\var tdzOk = false;
+        \\try { { x; using x = null; } } catch (e) { tdzOk = e instanceof ReferenceError; }
+        \\var immutOk = false;
+        \\try { { using x = null; x = 1; } } catch (e) { immutOk = e instanceof TypeError; }
+        \\var fnNameOk = false;
+        \\{ using cls = class { static [Symbol.dispose]() {} }; fnNameOk = cls.name === "cls"; }
+        \\var cptnOk = eval('4; { using _c = null; }') === 4 && eval('{ using _c2 = null; }') === undefined;
+        \\
+        \\// 3. SuppressedError chaining & subsequent initializer throws (block + c-style for)
+        \\var e1 = new Error("e1"), e2 = new Error("e2"), e3 = new Error("e3");
+        \\var supOk = false;
+        \\try {
+        \\  using _1 = { [Symbol.dispose]() { throw e1; } };
+        \\  using _2 = { [Symbol.dispose]() { throw e2; } };
+        \\  throw e3;
+        \\} catch (e) {
+        \\  supOk = (e instanceof SuppressedError) && e.error === e1 &&
+        \\    (e.suppressed instanceof SuppressedError) && e.suppressed.error === e2 && e.suppressed.suppressed === e3;
+        \\}
+        \\var forInitDisposed = false;
+        \\var forInitThrew = false;
+        \\try {
+        \\  for (using _a = { [Symbol.dispose]() { forInitDisposed = true; } }, _b = (() => { throw new Error("boom"); })(); false; ) {}
+        \\} catch (e) { forInitThrew = e.message === "boom"; }
+        \\
+        \\// 4. for-of per-iteration disposal + fresh binding + generator body disposal
+        \\var iterLog = [];
+        \\var fns = [];
+        \\function* src() {
+        \\  iterLog.push("y1");
+        \\  yield { id: 1, [Symbol.dispose]() { iterLog.push("d1"); } };
+        \\  iterLog.push("y2");
+        \\  yield { id: 2, [Symbol.dispose]() { iterLog.push("d2"); } };
+        \\  iterLog.push("end");
+        \\}
+        \\for (using item of src()) {
+        \\  iterLog.push("b" + item.id);
+        \\  fns.push(() => item.id);
+        \\}
+        \\var forOfOk = iterLog.join(",") === "y1,b1,d1,y2,b2,d2,end" && fns[0]() === 1 && fns[1]() === 2;
+        \\
+        \\var genDisposed = false;
+        \\function* gen() { using _g = { [Symbol.dispose]() { genDisposed = true; } }; yield 1; }
+        \\var it = gen();
+        \\var genBefore = genDisposed;
+        \\it.next();
+        \\var genSuspended = genDisposed;
+        \\it.next();
+        \\var genOk = !genBefore && !genSuspended && genDisposed;
+        \\
+        \\// 5. class static block + nested arrow `using await = null`
+        \\class StaticOk { static { (() => { using await = null; }); } }
+        \\
+        \\// 6. await using: asyncDispose, sync fallback, null tick, SuppressedError, async generator, for (await using of of [])
+        \\var asyncRes = null;
+        \\(async () => {
+        \\  var alog = [];
+        \\  {
+        \\    await using _1 = { async [Symbol.asyncDispose]() { alog.push("a1"); } };
+        \\    await using _2 = { [Symbol.dispose]() { alog.push("s2"); } };
+        \\  }
+        \\  var sameTick = true;
+        \\  var skippedSame = false, evaledSame = true;
+        \\  async function tickTest() {
+        \\    outer: {
+        \\      if (true) break outer;
+        \\      await using _skip = null;
+        \\    }
+        \\    skippedSame = sameTick;
+        \\    {
+        \\      await using _eval = null;
+        \\    }
+        \\    evaledSame = sameTick;
+        \\  }
+        \\  var tp = tickTest();
+        \\  sameTick = false;
+        \\  await tp;
+        \\
+        \\  var aSupOk = false;
+        \\  try {
+        \\    await using _x = { async [Symbol.asyncDispose]() { throw e1; } };
+        \\    await using _y = { [Symbol.dispose]() { throw e2; } };
+        \\    throw e3;
+        \\  } catch (e) {
+        \\    aSupOk = (e instanceof SuppressedError) && e.error === e1 &&
+        \\      (e.suppressed instanceof SuppressedError) && e.suppressed.error === e2 && e.suppressed.suppressed === e3;
+        \\  }
+        \\
+        \\  for (await using of of []) {}
+        \\
+        \\  var agDisposed = false;
+        \\  async function* agen() {
+        \\    await using _ag = { async [Symbol.asyncDispose]() { agDisposed = true; } };
+        \\    yield 1;
+        \\  }
+        \\  var ait = agen();
+        \\  await ait.next();
+        \\  var agSusp = agDisposed;
+        \\  await ait.next();
+        \\  var agOk = !agSusp && agDisposed;
+        \\
+        \\  asyncRes = (alog.join(",") === "s2,a1") && skippedSame && !evaledSame && aSupOk && agOk;
+        \\})();
+        \\lifoOk && tdzOk && immutOk && fnNameOk && cptnOk && supOk && forInitDisposed && forInitThrew && forOfOk && genOk;
+    );
+    defer res.deinit();
+    try testing.expect(res.isBool() and res.asBool());
+    const async_res = try interp.run("asyncRes === true;");
+    defer async_res.deinit();
+    try testing.expect(async_res.isBool() and async_res.asBool());
+}
+

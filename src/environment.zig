@@ -19,6 +19,19 @@ pub const Binding = struct {
     value: JSValue,
 };
 
+pub const DisposableHint = enum {
+    sync,
+    async_method,
+    sync_fallback,
+    dummy,
+};
+
+pub const DisposableResource = struct {
+    value: JSValue,
+    method: JSValue,
+    hint: DisposableHint,
+};
+
 /// A lexical scope. Environments are arena-allocated for the whole
 /// interpreter run and never individually freed -- see Interpreter's own
 /// doc comment for why (closures need their defining environment to
@@ -76,6 +89,9 @@ pub const Environment = struct {
     /// False only inside a derived class constructor before `super()` completes
     /// (ECMA-262 Function Environment Record [[ThisBindingStatus]] == uninitialized).
     this_initialized: bool = true,
+    /// LIFO stack of resources registered via `using` / `await using` in this
+    /// lexical scope (ECMA-262 EnvironmentRecord.[[DisposeCapability]]).
+    disposables: std.ArrayListUnmanaged(DisposableResource) = .empty,
 
     pub fn destroy(self: *Environment, allocator: Allocator) void {
         env_struct_version +%= 1;
@@ -90,6 +106,11 @@ pub const Environment = struct {
         if (self.super_ctor) |v| v.deinit();
         if (self.new_target) |v| v.deinit();
         if (self.home_object) |v| v.deinit();
+        for (self.disposables.items) |d| {
+            d.value.deinit();
+            d.method.deinit();
+        }
+        self.disposables.deinit(allocator);
         self.tdz.deinit(allocator);
         self.consts.deinit(allocator);
         allocator.destroy(self);
@@ -362,6 +383,10 @@ pub const Environment = struct {
         if (self.super_ctor) |v| visitor.value(v);
         if (self.new_target) |v| visitor.value(v);
         if (self.home_object) |v| visitor.value(v);
+        for (self.disposables.items) |d| {
+            visitor.value(d.value);
+            visitor.value(d.method);
+        }
     }
 };
 

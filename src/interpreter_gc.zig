@@ -1080,6 +1080,11 @@ pub fn freeGarbageNode(self: *Interpreter, node: GcNode, sweeper: *Sweeper) void
             if (e.super_proto) |v| sweeper.value(v);
             if (e.super_ctor) |v| sweeper.value(v);
             if (e.home_object) |v| sweeper.value(v);
+            for (e.disposables.items) |d| {
+                sweeper.value(d.value);
+                sweeper.value(d.method);
+            }
+            e.disposables.deinit(self.gc_allocator);
             // parent/private_ctx are unowned traversal links (see
             // Sweeper.environment's doc comment) -- nothing to release.
             e.bindings.deinit(self.gc_allocator);
