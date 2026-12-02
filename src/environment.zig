@@ -6,7 +6,7 @@ const JSValue = zvalue.JSValue;
 pub const EnvError = error{ReferenceError};
 pub const AssignError = error{ ReferenceError, BeforeInitialization, ImmutableBinding };
 
-pub var env_struct_version: u64 = 1;
+pub threadlocal var env_struct_version: u64 = 1;
 
 /// Result of a chain lookup: a live value, a binding that exists but is
 /// still in its temporal dead zone (`x; let x = 1;`), or nothing at all.

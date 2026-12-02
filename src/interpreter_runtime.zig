@@ -2095,37 +2095,121 @@ pub fn clearTimer(self: *Interpreter, id: f64) void {
     }
 }
 
+pub fn ensureAgentCluster(self: *Interpreter) !*@import("agent_cluster.zig").AgentCluster {
+    if (self.agent_cluster) |c| return c;
+    const c = try @import("agent_cluster.zig").AgentCluster.create();
+    self.agent_cluster = c;
+    self.owns_agent_cluster = true;
+    return c;
+}
+
+pub fn flushAsyncWaiters(self: *Interpreter) anyerror!bool {
+    if (self.async_waiters.items.len == 0) return false;
+    const cluster = self.agent_cluster orelse return false;
+    const ac = @import("agent_cluster.zig");
+    const now_ns = ac.monotonicNowNs();
+    var any_resolved = false;
+    var i: usize = 0;
+    while (i < self.async_waiters.items.len) {
+        const aw = self.async_waiters.items[i];
+        if (cluster.pollAsyncWaiter(aw.waiter, now_ns)) |status| {
+            _ = self.async_waiters.orderedRemove(i);
+            defer aw.promise.deinit();
+            const outcome = try self.gcNewString(if (status == .ok) "ok" else "timed-out");
+            defer outcome.deinit();
+            try self.resolvePromise(aw.promise, outcome);
+            any_resolved = true;
+        } else {
+            i += 1;
+        }
+    }
+    return any_resolved;
+}
+
 /// The convenience event loop qjs calls js_std_loop: drain microtasks,
-/// then sleep to the earliest timer and fire it, until both queues are
-/// empty. Lives here until z-run takes ownership of the loop (Etapa C
-/// completa); a timer callback that throws is an ordinary uncaught
-/// exception. Linux-only sleep, same note as Date's clock_gettime.
+/// flush resolved/timed-out Atomics.waitAsync waiters, fire due timers,
+/// and sleep on the cluster condvar (waking immediately on cross-thread
+/// Atomics.notify or worker exit) until all queues are empty.
 pub fn runEventLoop(self: *Interpreter) anyerror!void {
     const arena = self.gc_allocator;
+    const ac = @import("agent_cluster.zig");
     while (true) {
-        while (self.hasPendingJobs()) try self.runPendingJob();
-        if (self.timers.items.len == 0) return;
-
-        var earliest: usize = 0;
-        for (self.timers.items, 0..) |t, i| {
-            if (t.due_ms < self.timers.items[earliest].due_ms) earliest = i;
+        while (true) {
+            const flushed = try self.flushAsyncWaiters();
+            if (self.hasPendingJobs()) {
+                try self.runPendingJob();
+                continue;
+            }
+            if (flushed) continue;
+            break;
         }
-        const timer = self.timers.items[earliest];
-        _ = self.timers.swapRemove(earliest);
 
-        const now = builtins.nowMs();
-        if (timer.due_ms > now) {
-            const wait_ms: u64 = @intCast(timer.due_ms - now);
+        const now_ms = builtins.nowMs();
+        var fired_timer = false;
+        if (self.timers.items.len > 0) {
+            var earliest: usize = 0;
+            for (self.timers.items, 0..) |t, i| {
+                if (t.due_ms < self.timers.items[earliest].due_ms) earliest = i;
+            }
+            if (self.timers.items[earliest].due_ms <= now_ms) {
+                const timer = self.timers.items[earliest];
+                _ = self.timers.swapRemove(earliest);
+                _ = timer.callback.asFunction().value.call(timer.callback.asFunction().value.ctx, arena, JSValue.UNDEFINED, &.{}) catch |err0| {
+                    const err = self.throwIfGap(err0);
+                    if (err != error.JsThrow) return err;
+                    return error.UncaughtException;
+                };
+                fired_timer = true;
+            }
+        }
+        if (fired_timer) continue;
+
+        const has_timers = self.timers.items.len > 0;
+        const has_async_waiters = self.async_waiters.items.len > 0;
+        if (!has_timers and !has_async_waiters) return;
+
+        var min_wait_ns: ?i128 = null;
+        if (has_timers) {
+            var earliest_ms: i64 = self.timers.items[0].due_ms;
+            for (self.timers.items[1..]) |t| {
+                if (t.due_ms < earliest_ms) earliest_ms = t.due_ms;
+            }
+            const rem_ms: i64 = earliest_ms - builtins.nowMs();
+            const rem_ns: i128 = if (rem_ms > 0) @as(i128, rem_ms) * std.time.ns_per_ms else 0;
+            min_wait_ns = rem_ns;
+        }
+        const now_ns = ac.monotonicNowNs();
+        var has_infinite_waiter = false;
+        for (self.async_waiters.items) |aw| {
+            if (aw.waiter.deadline_ns) |dl| {
+                const rem_ns = dl - now_ns;
+                const clamped: i128 = if (rem_ns > 0) rem_ns else 0;
+                min_wait_ns = if (min_wait_ns) |cur| @min(cur, clamped) else clamped;
+            } else {
+                has_infinite_waiter = true;
+            }
+        }
+
+        if (min_wait_ns == null) {
+            if (!has_infinite_waiter) return;
+            const cluster = self.agent_cluster orelse return;
+            if (cluster.isShuttingDown()) return;
+            if (self.owns_agent_cluster and !cluster.hasActiveWorkers()) return;
+            cluster.waitForEventLoop(null, self.async_waiters.items, self.owns_agent_cluster);
+            continue;
+        }
+
+        if (min_wait_ns.? <= 0) continue;
+
+        if (self.agent_cluster) |cluster| {
+            cluster.waitForEventLoop(min_wait_ns.?, self.async_waiters.items, self.owns_agent_cluster);
+        } else {
+            const ns_total = min_wait_ns.?;
             var req: std.os.linux.timespec = .{
-                .sec = @intCast(wait_ms / 1000),
-                .nsec = @intCast((wait_ms % 1000) * 1_000_000),
+                .sec = @intCast(@divFloor(ns_total, std.time.ns_per_s)),
+                .nsec = @intCast(@mod(ns_total, std.time.ns_per_s)),
             };
             _ = std.os.linux.nanosleep(&req, null);
         }
-        _ = timer.callback.asFunction().value.call(timer.callback.asFunction().value.ctx, arena, JSValue.UNDEFINED, &.{}) catch |err0| {
-            const err = self.throwIfGap(err0);
-            if (err != error.JsThrow) return err;
-            return error.UncaughtException;
-        };
     }
 }

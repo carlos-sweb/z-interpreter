@@ -2003,6 +2003,110 @@ fn hostEvalScript(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, ar
     return @import("interpreter_runtime.zig").evalScriptSource(self, str);
 }
 
+const agent_cluster_mod = @import("agent_cluster.zig");
+
+fn hostAgentStart(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
+    _ = this_value;
+    const self = interp(ctx);
+    const script = try self.toDisplayStringJS(allocator, arg(args, 0));
+    defer allocator.free(script);
+    const cluster = try self.ensureAgentCluster();
+    try cluster.startWorker(script);
+    return JSValue.UNDEFINED;
+}
+
+fn hostAgentBroadcast(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
+    _ = allocator;
+    _ = this_value;
+    const self = interp(ctx);
+    const sab = arg(args, 0);
+    if (sab.tag() != .array_buffer or !sab.asArrayBuffer().value.is_shared) {
+        return self.throwError(.type_error, "$262.agent.broadcast requires a SharedArrayBuffer", .{});
+    }
+    const cluster = try self.ensureAgentCluster();
+    try cluster.broadcast(sab);
+    return JSValue.UNDEFINED;
+}
+
+fn hostAgentReceiveBroadcast(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
+    _ = allocator;
+    _ = this_value;
+    const self = interp(ctx);
+    const cb = arg(args, 0);
+    const cluster = self.agent_cluster orelse return self.throwError(.type_error, "$262.agent.receiveBroadcast called outside worker agent", .{});
+    const slot = self.agent_slot orelse return self.throwError(.type_error, "$262.agent.receiveBroadcast called outside worker agent", .{});
+    const bytes = cluster.receiveBroadcast(slot) orelse return JSValue.UNDEFINED;
+
+    const sab_val = try self.gcNewSharedArrayBuffer(0);
+    defer sab_val.deinit();
+    const ab = &sab_val.asArrayBuffer().value;
+    ab.deinit();
+    ab.* = .{
+        .allocator = agent_cluster_mod.noop_free_allocator,
+        .bytes = bytes,
+        .is_shared = true,
+        .detached = false,
+        .max_byte_length = null,
+    };
+
+    const res = try self.callValue(cb, JSValue.UNDEFINED, &.{sab_val}, "receiveBroadcast");
+    res.deinit();
+    return JSValue.UNDEFINED;
+}
+
+fn hostAgentReport(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
+    _ = this_value;
+    const self = interp(ctx);
+    const msg = try self.toDisplayStringJS(allocator, arg(args, 0));
+    defer allocator.free(msg);
+    const cluster = try self.ensureAgentCluster();
+    try cluster.pushReport(msg);
+    return JSValue.UNDEFINED;
+}
+
+fn hostAgentGetReport(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
+    _ = allocator;
+    _ = this_value;
+    _ = args;
+    const self = interp(ctx);
+    const cluster = self.agent_cluster orelse return JSValue.NULL;
+    const msg = cluster.popReport() orelse return JSValue.NULL;
+    defer cluster.allocator.free(msg);
+    return self.gcNewString(msg);
+}
+
+fn hostAgentSleep(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
+    _ = allocator;
+    _ = this_value;
+    const self = interp(ctx);
+    const ms = try self.toNumberJS(arg(args, 0));
+    agent_cluster_mod.rawSleepMs(ms);
+    return JSValue.UNDEFINED;
+}
+
+fn hostAgentLeaving(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
+    _ = allocator;
+    _ = this_value;
+    _ = args;
+    const self = interp(ctx);
+    if (self.agent_cluster) |cluster| {
+        if (self.agent_slot) |slot| {
+            cluster.mutex.lock();
+            slot.left = true;
+            cluster.mutex.unlock();
+        }
+    }
+    return JSValue.UNDEFINED;
+}
+
+fn hostAgentMonotonicNow(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
+    _ = ctx;
+    _ = allocator;
+    _ = this_value;
+    _ = args;
+    return JSValue.fromNumber(agent_cluster_mod.monotonicNowMs());
+}
+
 fn arrayBufferIsView(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
     _ = ctx;
     _ = allocator;
@@ -2065,5 +2169,17 @@ pub fn install(self: *Interpreter) !void {
     const dollar262 = try self.ordinaryObject();
     try builtin_helpers.dneMethod(dollar262, "detachArrayBuffer", try native(self, "detachArrayBuffer", 1, hostDetachArrayBuffer));
     try builtin_helpers.dneMethod(dollar262, "evalScript", try native(self, "evalScript", 1, hostEvalScript));
+
+    const agent_obj = try self.ordinaryObject();
+    try builtin_helpers.dneMethod(agent_obj, "start", try native(self, "start", 1, hostAgentStart));
+    try builtin_helpers.dneMethod(agent_obj, "broadcast", try native(self, "broadcast", 1, hostAgentBroadcast));
+    try builtin_helpers.dneMethod(agent_obj, "receiveBroadcast", try native(self, "receiveBroadcast", 1, hostAgentReceiveBroadcast));
+    try builtin_helpers.dneMethod(agent_obj, "report", try native(self, "report", 1, hostAgentReport));
+    try builtin_helpers.dneMethod(agent_obj, "getReport", try native(self, "getReport", 0, hostAgentGetReport));
+    try builtin_helpers.dneMethod(agent_obj, "sleep", try native(self, "sleep", 1, hostAgentSleep));
+    try builtin_helpers.dneMethod(agent_obj, "leaving", try native(self, "leaving", 0, hostAgentLeaving));
+    try builtin_helpers.dneMethod(agent_obj, "monotonicNow", try native(self, "monotonicNow", 0, hostAgentMonotonicNow));
+    try dollar262.asObject().value.defineProperty("agent", agent_obj, .{ .writable = true, .enumerable = false, .configurable = true });
+
     try g.define(arena, "$262", dollar262);
 }

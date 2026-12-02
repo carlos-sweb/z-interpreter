@@ -271,7 +271,7 @@ fn readPlainOverflow(self: *Interpreter, options: JSValue) anyerror!Overflow {
 /// out. Same pattern `z-print/src/stdio.zig` already established for
 /// this ecosystem's identical problem (`async_limit`/`concurrent_limit`
 /// = `.nothing` since nothing here is ever actually async).
-var temporal_io_threaded: ?std.Io.Threaded = null;
+threadlocal var temporal_io_threaded: ?std.Io.Threaded = null;
 fn ioHandle() std.Io {
     if (temporal_io_threaded == null) {
         temporal_io_threaded = std.Io.Threaded.init(std.heap.page_allocator, .{

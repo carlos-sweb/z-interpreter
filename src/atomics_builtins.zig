@@ -1,22 +1,6 @@
-//! `Atomics` -- see ~/.plans/pendientes/atomics-sharedarraybuffer.md.
-//! A plain namespace object (no constructor), same shape as
-//! `Reflect`/`Math`. This engine is single-threaded, so every method
-//! here is SPEC-CORRECT for that context, not an approximation:
-//! - `add`/`sub`/`and`/`or`/`xor`/`exchange`/`compareExchange`/`load`/
-//!   `store` need no real locking (nothing else can ever be touching
-//!   the same memory concurrently) -- they delegate to the same
-//!   `typedView`/`typedElemGet`/`typedElemSet` primitives
-//!   TypedArray element access already uses.
-//! - `wait` validates its arguments in spec order, then throws
-//!   TypeError -- the mandated behavior when the host declares
-//!   `AgentCanSuspend()` false (this one always does; it has no other
-//!   agent to suspend for).
-//! - `notify` validates its arguments, then always returns 0 -- the
-//!   mandated behavior when no other agent could ever be sleeping in
-//!   `Atomics.wait` (since `wait` always throws here, none ever is).
-//! - `isLockFree`/`pause` are pure/no-op, real spec-legal answers.
-//! - `waitAsync` is deliberately NOT implemented (Fase 2 of the plan --
-//!   needs this engine's timer/microtask maturity investigated first).
+//! `Atomics` -- ECMA-262 25.4 (with real `.seq_cst` atomic operations,
+//! thread-safe FIFO WaiterList, `Atomics.wait`, `Atomics.waitAsync`, and
+//! `Atomics.notify`).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -28,6 +12,7 @@ const TypedKind = zvalue.TypedKind;
 
 const interpreter_mod = @import("interpreter.zig");
 const Interpreter = interpreter_mod.Interpreter;
+const agent_cluster = @import("agent_cluster.zig");
 const native_helpers = @import("native_helpers.zig");
 const builtin_helpers = @import("builtin_helpers.zig");
 
@@ -43,15 +28,9 @@ const toU64Wrapped = builtin_helpers.toU64Wrapped;
 const toI64Wrapped = builtin_helpers.toI64Wrapped;
 const bigIntFromU64 = builtin_helpers.bigIntFromU64;
 const toBigIntValue = builtin_helpers.toBigIntValue;
-const typedView = builtin_helpers.typedView;
-const typedElemGet = builtin_helpers.typedElemGet;
-const typedElemSet = builtin_helpers.typedElemSet;
 
-/// The 8 integer TypedArray kinds `Atomics.*` (other than `wait`/
-/// `notify`) operate on -- excludes Uint8ClampedArray and the 2 float
-/// kinds (real TypeError target, confirmed against Node:
-/// `Atomics.add(new Float64Array(1), 0, 1)` throws "not an integer or
-/// bigint typed array").
+const data_attrs = zvalue.PropertyDescriptor{ .writable = true, .enumerable = true, .configurable = true };
+
 fn isAtomicsKind(kind: TypedKind) bool {
     return switch (kind) {
         .u8_clamped, .f32, .f64 => false,
@@ -59,14 +38,10 @@ fn isAtomicsKind(kind: TypedKind) bool {
     };
 }
 
-/// `Atomics.wait`/`notify` accept ONLY Int32Array/BigInt64Array (real
-/// spec's narrower "waitable" TypedArray check).
 fn isWaitableKind(kind: TypedKind) bool {
     return kind == .i32 or kind == .i64;
 }
 
-/// A validated `(typedArray, index)` pair's resolved storage --
-/// resolved once per call, shared by every op below.
 const TA = struct {
     buffer: *zbuffer.ArrayBuffer,
     byte_offset: usize,
@@ -88,95 +63,88 @@ fn requireIntegerTypedArray(self: *Interpreter, v: JSValue, comptime waitable: b
     return .{ .buffer = buffer, .byte_offset = box.byte_offset, .len = box.length(), .kind = box.kind, .is_shared = buffer.is_shared };
 }
 
-/// ECMA `ValidateAtomicAccess`: ToIndex(index) then bounds-check.
 fn requireIndex(self: *Interpreter, ta: TA, index_arg: JSValue) anyerror!usize {
     const idx = try toByteIndexArg(self, index_arg, "index");
     if (idx >= ta.len) return self.throwError(.range_error, "index out of bounds", .{});
     return idx;
 }
 
+fn atomicPtrChecked(comptime T: type, ta: TA, index: usize) ?*align(@alignOf(T)) T {
+    if (ta.buffer.isDetached()) return null;
+    const off = ta.byte_offset + index * @sizeOf(T);
+    if (off + @sizeOf(T) > ta.buffer.bytes.len) return null;
+    return @ptrCast(@alignCast(&ta.buffer.bytes[off]));
+}
+
 const AtomicOp = enum { add, sub, @"and", @"or", xor, exchange };
 
-fn applyOp(comptime op: AtomicOp, comptime T: type, old: T, operand: T) T {
+fn rmwOp(comptime op: AtomicOp) std.builtin.AtomicRmwOp {
     return switch (op) {
-        // Wrapping arithmetic matches JS's fixed-width integer overflow
-        // (mod 2^n) for every element size Atomics supports.
-        .add => old +% operand,
-        .sub => old -% operand,
-        .@"and" => old & operand,
-        .@"or" => old | operand,
-        .xor => old ^ operand,
-        .exchange => operand,
+        .add => .Add,
+        .sub => .Sub,
+        .@"and" => .And,
+        .@"or" => .Or,
+        .xor => .Xor,
+        .exchange => .Xchg,
     };
 }
 
-/// `add`/`sub`/`and`/`or`/`xor`/`exchange`: read-modify-write, return
-/// the value that existed prior to the operation (real spec). No real
-/// atomicity needed -- single-threaded, nothing else can observe the
-/// gap between the read and the write.
 fn atomicRMW(self: *Interpreter, comptime op: AtomicOp, ta: TA, index: usize, value_arg: JSValue) anyerror!JSValue {
+    const r = comptime rmwOp(op);
     switch (ta.kind) {
         .i8 => {
             const operand = try toInt8Wrap(self, value_arg);
-            const view = typedView(i8, ta.buffer, ta.byte_offset, ta.len);
-            const old = view.get(index) catch unreachable;
-            view.set(index, applyOp(op, i8, old, operand)) catch unreachable;
+            const ptr = atomicPtrChecked(i8, ta, index) orelse return JSValue.fromNumber(0);
+            const old = @atomicRmw(i8, ptr, r, operand, .seq_cst);
             return JSValue.fromNumber(@floatFromInt(old));
         },
         .u8 => {
             const operand = try toUint8Wrap(self, value_arg);
-            const view = typedView(u8, ta.buffer, ta.byte_offset, ta.len);
-            const old = view.get(index) catch unreachable;
-            view.set(index, applyOp(op, u8, old, operand)) catch unreachable;
+            const ptr = atomicPtrChecked(u8, ta, index) orelse return JSValue.fromNumber(0);
+            const old = @atomicRmw(u8, ptr, r, operand, .seq_cst);
             return JSValue.fromNumber(@floatFromInt(old));
         },
         .i16 => {
             const operand = try toInt16Wrap(self, value_arg);
-            const view = typedView(i16, ta.buffer, ta.byte_offset, ta.len);
-            const old = view.get(index) catch unreachable;
-            view.set(index, applyOp(op, i16, old, operand)) catch unreachable;
+            const ptr = atomicPtrChecked(i16, ta, index) orelse return JSValue.fromNumber(0);
+            const old = @atomicRmw(i16, ptr, r, operand, .seq_cst);
             return JSValue.fromNumber(@floatFromInt(old));
         },
         .u16 => {
             const operand = try toUint16Wrap(self, value_arg);
-            const view = typedView(u16, ta.buffer, ta.byte_offset, ta.len);
-            const old = view.get(index) catch unreachable;
-            view.set(index, applyOp(op, u16, old, operand)) catch unreachable;
+            const ptr = atomicPtrChecked(u16, ta, index) orelse return JSValue.fromNumber(0);
+            const old = @atomicRmw(u16, ptr, r, operand, .seq_cst);
             return JSValue.fromNumber(@floatFromInt(old));
         },
         .i32 => {
             const operand = try self.toInt32JS(value_arg);
-            const view = typedView(i32, ta.buffer, ta.byte_offset, ta.len);
-            const old = view.get(index) catch unreachable;
-            view.set(index, applyOp(op, i32, old, operand)) catch unreachable;
+            const ptr = atomicPtrChecked(i32, ta, index) orelse return JSValue.fromNumber(0);
+            const old = @atomicRmw(i32, ptr, r, operand, .seq_cst);
             return JSValue.fromNumber(@floatFromInt(old));
         },
         .u32 => {
             const operand = try self.toUint32JS(value_arg);
-            const view = typedView(u32, ta.buffer, ta.byte_offset, ta.len);
-            const old = view.get(index) catch unreachable;
-            view.set(index, applyOp(op, u32, old, operand)) catch unreachable;
+            const ptr = atomicPtrChecked(u32, ta, index) orelse return JSValue.fromNumber(0);
+            const old = @atomicRmw(u32, ptr, r, operand, .seq_cst);
             return JSValue.fromNumber(@floatFromInt(old));
         },
         .i64 => {
             const big = try toBigIntValue(self, self.gc_allocator, value_arg);
             defer big.deinit();
             const operand = try toI64Wrapped(self, big.asBigInt().value);
-            const view = typedView(i64, ta.buffer, ta.byte_offset, ta.len);
-            const old = view.get(index) catch unreachable;
-            view.set(index, applyOp(op, i64, old, operand)) catch unreachable;
+            const ptr = atomicPtrChecked(i64, ta, index) orelse return self.gcNewBigIntValue(try zbigint.ZBigInt.fromInt(self.gc_allocator, 0));
+            const old = @atomicRmw(i64, ptr, r, operand, .seq_cst);
             return self.gcNewBigIntValue(try zbigint.ZBigInt.fromInt(self.gc_allocator, old));
         },
         .u64 => {
             const big = try toBigIntValue(self, self.gc_allocator, value_arg);
             defer big.deinit();
             const operand = try toU64Wrapped(self, big.asBigInt().value);
-            const view = typedView(u64, ta.buffer, ta.byte_offset, ta.len);
-            const old = view.get(index) catch unreachable;
-            view.set(index, applyOp(op, u64, old, operand)) catch unreachable;
+            const ptr = atomicPtrChecked(u64, ta, index) orelse return bigIntFromU64(self, 0);
+            const old = @atomicRmw(u64, ptr, r, operand, .seq_cst);
             return bigIntFromU64(self, old);
         },
-        .u8_clamped, .f32, .f64 => unreachable, // rejected by requireIntegerTypedArray
+        .u8_clamped, .f32, .f64 => unreachable,
     }
 }
 
@@ -185,49 +153,43 @@ fn atomicCompareExchange(self: *Interpreter, ta: TA, index: usize, expected_arg:
         .i8 => {
             const expected = try toInt8Wrap(self, expected_arg);
             const replacement = try toInt8Wrap(self, replacement_arg);
-            const view = typedView(i8, ta.buffer, ta.byte_offset, ta.len);
-            const old = view.get(index) catch unreachable;
-            if (old == expected) view.set(index, replacement) catch unreachable;
+            const ptr = atomicPtrChecked(i8, ta, index) orelse return JSValue.fromNumber(0);
+            const old = @cmpxchgStrong(i8, ptr, expected, replacement, .seq_cst, .seq_cst) orelse expected;
             return JSValue.fromNumber(@floatFromInt(old));
         },
         .u8 => {
             const expected = try toUint8Wrap(self, expected_arg);
             const replacement = try toUint8Wrap(self, replacement_arg);
-            const view = typedView(u8, ta.buffer, ta.byte_offset, ta.len);
-            const old = view.get(index) catch unreachable;
-            if (old == expected) view.set(index, replacement) catch unreachable;
+            const ptr = atomicPtrChecked(u8, ta, index) orelse return JSValue.fromNumber(0);
+            const old = @cmpxchgStrong(u8, ptr, expected, replacement, .seq_cst, .seq_cst) orelse expected;
             return JSValue.fromNumber(@floatFromInt(old));
         },
         .i16 => {
             const expected = try toInt16Wrap(self, expected_arg);
             const replacement = try toInt16Wrap(self, replacement_arg);
-            const view = typedView(i16, ta.buffer, ta.byte_offset, ta.len);
-            const old = view.get(index) catch unreachable;
-            if (old == expected) view.set(index, replacement) catch unreachable;
+            const ptr = atomicPtrChecked(i16, ta, index) orelse return JSValue.fromNumber(0);
+            const old = @cmpxchgStrong(i16, ptr, expected, replacement, .seq_cst, .seq_cst) orelse expected;
             return JSValue.fromNumber(@floatFromInt(old));
         },
         .u16 => {
             const expected = try toUint16Wrap(self, expected_arg);
             const replacement = try toUint16Wrap(self, replacement_arg);
-            const view = typedView(u16, ta.buffer, ta.byte_offset, ta.len);
-            const old = view.get(index) catch unreachable;
-            if (old == expected) view.set(index, replacement) catch unreachable;
+            const ptr = atomicPtrChecked(u16, ta, index) orelse return JSValue.fromNumber(0);
+            const old = @cmpxchgStrong(u16, ptr, expected, replacement, .seq_cst, .seq_cst) orelse expected;
             return JSValue.fromNumber(@floatFromInt(old));
         },
         .i32 => {
             const expected = try self.toInt32JS(expected_arg);
             const replacement = try self.toInt32JS(replacement_arg);
-            const view = typedView(i32, ta.buffer, ta.byte_offset, ta.len);
-            const old = view.get(index) catch unreachable;
-            if (old == expected) view.set(index, replacement) catch unreachable;
+            const ptr = atomicPtrChecked(i32, ta, index) orelse return JSValue.fromNumber(0);
+            const old = @cmpxchgStrong(i32, ptr, expected, replacement, .seq_cst, .seq_cst) orelse expected;
             return JSValue.fromNumber(@floatFromInt(old));
         },
         .u32 => {
             const expected = try self.toUint32JS(expected_arg);
             const replacement = try self.toUint32JS(replacement_arg);
-            const view = typedView(u32, ta.buffer, ta.byte_offset, ta.len);
-            const old = view.get(index) catch unreachable;
-            if (old == expected) view.set(index, replacement) catch unreachable;
+            const ptr = atomicPtrChecked(u32, ta, index) orelse return JSValue.fromNumber(0);
+            const old = @cmpxchgStrong(u32, ptr, expected, replacement, .seq_cst, .seq_cst) orelse expected;
             return JSValue.fromNumber(@floatFromInt(old));
         },
         .i64 => {
@@ -237,9 +199,8 @@ fn atomicCompareExchange(self: *Interpreter, ta: TA, index: usize, expected_arg:
             const rb = try toBigIntValue(self, self.gc_allocator, replacement_arg);
             defer rb.deinit();
             const replacement = try toI64Wrapped(self, rb.asBigInt().value);
-            const view = typedView(i64, ta.buffer, ta.byte_offset, ta.len);
-            const old = view.get(index) catch unreachable;
-            if (old == expected) view.set(index, replacement) catch unreachable;
+            const ptr = atomicPtrChecked(i64, ta, index) orelse return self.gcNewBigIntValue(try zbigint.ZBigInt.fromInt(self.gc_allocator, 0));
+            const old = @cmpxchgStrong(i64, ptr, expected, replacement, .seq_cst, .seq_cst) orelse expected;
             return self.gcNewBigIntValue(try zbigint.ZBigInt.fromInt(self.gc_allocator, old));
         },
         .u64 => {
@@ -249,9 +210,8 @@ fn atomicCompareExchange(self: *Interpreter, ta: TA, index: usize, expected_arg:
             const rb = try toBigIntValue(self, self.gc_allocator, replacement_arg);
             defer rb.deinit();
             const replacement = try toU64Wrapped(self, rb.asBigInt().value);
-            const view = typedView(u64, ta.buffer, ta.byte_offset, ta.len);
-            const old = view.get(index) catch unreachable;
-            if (old == expected) view.set(index, replacement) catch unreachable;
+            const ptr = atomicPtrChecked(u64, ta, index) orelse return bigIntFromU64(self, 0);
+            const old = @cmpxchgStrong(u64, ptr, expected, replacement, .seq_cst, .seq_cst) orelse expected;
             return bigIntFromU64(self, old);
         },
         .u8_clamped, .f32, .f64 => unreachable,
@@ -314,14 +274,26 @@ fn atomicsCompareExchange(ctx: *anyopaque, allocator: Allocator, this_value: JSV
     const index = try requireIndex(self, ta, arg(args, 1));
     return atomicCompareExchange(self, ta, index, arg(args, 2), arg(args, 3));
 }
+
 fn atomicsLoad(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
     _ = allocator;
     _ = this_value;
     const self = interp(ctx);
     const ta = try requireIntegerTypedArray(self, arg(args, 0), false, false);
     const index = try requireIndex(self, ta, arg(args, 1));
-    return typedElemGet(self, ta.kind, ta.buffer, ta.byte_offset, ta.len, index);
+    return switch (ta.kind) {
+        .i8 => JSValue.fromNumber(@floatFromInt(if (atomicPtrChecked(i8, ta, index)) |p| @atomicLoad(i8, p, .seq_cst) else 0)),
+        .u8 => JSValue.fromNumber(@floatFromInt(if (atomicPtrChecked(u8, ta, index)) |p| @atomicLoad(u8, p, .seq_cst) else 0)),
+        .i16 => JSValue.fromNumber(@floatFromInt(if (atomicPtrChecked(i16, ta, index)) |p| @atomicLoad(i16, p, .seq_cst) else 0)),
+        .u16 => JSValue.fromNumber(@floatFromInt(if (atomicPtrChecked(u16, ta, index)) |p| @atomicLoad(u16, p, .seq_cst) else 0)),
+        .i32 => JSValue.fromNumber(@floatFromInt(if (atomicPtrChecked(i32, ta, index)) |p| @atomicLoad(i32, p, .seq_cst) else 0)),
+        .u32 => JSValue.fromNumber(@floatFromInt(if (atomicPtrChecked(u32, ta, index)) |p| @atomicLoad(u32, p, .seq_cst) else 0)),
+        .i64 => self.gcNewBigIntValue(try zbigint.ZBigInt.fromInt(self.gc_allocator, if (atomicPtrChecked(i64, ta, index)) |p| @atomicLoad(i64, p, .seq_cst) else 0)),
+        .u64 => bigIntFromU64(self, if (atomicPtrChecked(u64, ta, index)) |p| @atomicLoad(u64, p, .seq_cst) else 0),
+        .u8_clamped, .f32, .f64 => unreachable,
+    };
 }
+
 fn atomicsStore(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
     _ = allocator;
     _ = this_value;
@@ -333,7 +305,13 @@ fn atomicsStore(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args
         if (val_arg.isSymbol()) return self.throwError(.type_error, "Cannot convert a Symbol value to a BigInt", .{});
         const v = try toBigIntValue(self, self.gc_allocator, val_arg);
         errdefer v.deinit();
-        try typedElemSet(self, ta.kind, ta.buffer, ta.byte_offset, ta.len, index, v);
+        if (ta.kind == .i64) {
+            const wrapped = try toI64Wrapped(self, v.asBigInt().value);
+            if (atomicPtrChecked(i64, ta, index)) |p| @atomicStore(i64, p, wrapped, .seq_cst);
+        } else {
+            const wrapped = try toU64Wrapped(self, v.asBigInt().value);
+            if (atomicPtrChecked(u64, ta, index)) |p| @atomicStore(u64, p, wrapped, .seq_cst);
+        }
         return v;
     }
     if (val_arg.isSymbol()) return self.throwError(.type_error, "Cannot convert a Symbol value to a number", .{});
@@ -347,9 +325,18 @@ fn atomicsStore(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args
         break :blk if (t == 0.0) 0.0 else t;
     };
     const v = JSValue.fromNumber(int_v);
-    try typedElemSet(self, ta.kind, ta.buffer, ta.byte_offset, ta.len, index, v);
+    switch (ta.kind) {
+        .i8 => if (atomicPtrChecked(i8, ta, index)) |p| @atomicStore(i8, p, try toInt8Wrap(self, v), .seq_cst),
+        .u8 => if (atomicPtrChecked(u8, ta, index)) |p| @atomicStore(u8, p, try toUint8Wrap(self, v), .seq_cst),
+        .i16 => if (atomicPtrChecked(i16, ta, index)) |p| @atomicStore(i16, p, try toInt16Wrap(self, v), .seq_cst),
+        .u16 => if (atomicPtrChecked(u16, ta, index)) |p| @atomicStore(u16, p, try toUint16Wrap(self, v), .seq_cst),
+        .i32 => if (atomicPtrChecked(i32, ta, index)) |p| @atomicStore(i32, p, try self.toInt32JS(v), .seq_cst),
+        .u32 => if (atomicPtrChecked(u32, ta, index)) |p| @atomicStore(u32, p, try self.toUint32JS(v), .seq_cst),
+        .i64, .u64, .u8_clamped, .f32, .f64 => unreachable,
+    }
     return v;
 }
+
 fn atomicsIsLockFree(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
     _ = allocator;
     _ = this_value;
@@ -358,52 +345,35 @@ fn atomicsIsLockFree(ctx: *anyopaque, allocator: Allocator, this_value: JSValue,
     const size: i64 = if (std.math.isFinite(n)) @intFromFloat(@trunc(n)) else 0;
     return JSValue.fromBool(size == 1 or size == 2 or size == 4 or size == 8);
 }
+
 fn atomicsPause(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
     _ = allocator;
     _ = this_value;
     _ = args;
     _ = ctx;
+    std.atomic.spinLoopHint();
     return JSValue.UNDEFINED;
 }
 
-/// A raw `nanosleep(2)` syscall, bypassing `std.Io` -- Zig 0.16 moved
-/// blocking sleep behind an `Io` instance (`std.time.sleep` was
-/// removed, see the zig-0.16 skill), which this interpreter doesn't
-/// thread down to native builtins, and adding that just for one method
-/// would be exactly the interpreter-architecture change the plan ruled
-/// out. This engine/repo family targets Linux only (no other target
-/// mentioned anywhere in the ~30-repo tree), so a direct
-/// `std.os.linux.nanosleep` is a reasonable, small, local escape
-/// hatch instead.
-fn rawSleepMs(ms_val: f64) void {
-    if (ms_val <= 0) return;
-    const ns_total: i128 = @intFromFloat(ms_val * std.time.ns_per_ms);
-    var req: std.os.linux.timespec = .{
-        .sec = @intCast(@divFloor(ns_total, std.time.ns_per_s)),
-        .nsec = @intCast(@mod(ns_total, std.time.ns_per_s)),
-    };
-    while (true) {
-        var rem: std.os.linux.timespec = undefined;
-        const rc = std.os.linux.nanosleep(&req, &rem);
-        if (rc == 0) return;
-        req = rem; // interrupted by a signal -- resume the remaining time
-    }
+/// Converts JS timeout argument per ECMA-262 DoWait step 6-7:
+/// NaN or +Infinity -> null (infinite), <= 0 -> 0, else ns (clamped to 1e12 ms).
+fn coerceTimeoutNs(self: *Interpreter, timeout_arg: JSValue) anyerror!?i128 {
+    const q = try self.toNumberJS(timeout_arg);
+    if (std.math.isNan(q) or std.math.isPositiveInf(q)) return null;
+    if (q <= 0) return 0;
+    const clamped_ms: f64 = @min(q, 1e12);
+    return @intFromFloat(clamped_ms * 1_000_000.0);
 }
 
-/// Real spec order: ValidateIntegerTypedArray(waitable) -> require a
-/// SHARED buffer -> ValidateAtomicAccess(index) -> coerce value ->
-/// coerce timeout -> compare the CURRENT value against the coerced
-/// one -> if it doesn't match, return "not-equal" immediately -> else
-/// block until timeout elapses (no other agent can ever exist to
-/// `notify` this one, so "ok" is unreachable here -- confirmed against
-/// real Node, which does NOT restrict `Atomics.wait` to workers the
-/// way a browser main thread does; `AgentCanSuspend()` is true). Real,
-/// wall-clock blocking -- this is what every engine's synchronous
-/// `Atomics.wait` actually does, not an approximation. A stray
-/// pathological timeout is clamped to 2s as a safety net (every
-/// reachable, agent-free test262 case actually exercised uses a
-/// timeout of 0 -- confirmed by reading the suite -- so this never
-/// fires in practice).
+fn makeWaitAsyncResult(self: *Interpreter, is_async: bool, value: JSValue) anyerror!JSValue {
+    errdefer value.deinit();
+    var obj = try self.ordinaryObject();
+    errdefer obj.deinit();
+    try obj.asObject().value.defineProperty("async", JSValue.fromBool(is_async), data_attrs);
+    try obj.asObject().value.defineProperty("value", value, data_attrs);
+    return obj;
+}
+
 fn atomicsWait(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
     _ = allocator;
     _ = this_value;
@@ -411,40 +381,108 @@ fn atomicsWait(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args:
     const ta = try requireIntegerTypedArray(self, arg(args, 0), true, false);
     if (!ta.is_shared) return self.throwError(.type_error, "Atomics.wait requires a shared typed array", .{});
     const index = try requireIndex(self, ta, arg(args, 1));
-    var matches: bool = undefined;
+
+    var exp_i32: i32 = 0;
+    var exp_i64: i64 = 0;
     if (ta.kind == .i64) {
         const big = try toBigIntValue(self, self.gc_allocator, arg(args, 2));
         defer big.deinit();
-        const expected = try toI64Wrapped(self, big.asBigInt().value);
-        const view = typedView(i64, ta.buffer, ta.byte_offset, ta.len);
-        matches = (view.get(index) catch unreachable) == expected;
+        exp_i64 = try toI64Wrapped(self, big.asBigInt().value);
     } else {
-        const expected = try self.toInt32JS(arg(args, 2));
-        const view = typedView(i32, ta.buffer, ta.byte_offset, ta.len);
-        matches = (view.get(index) catch unreachable) == expected;
+        exp_i32 = try self.toInt32JS(arg(args, 2));
     }
-    const timeout_n = try self.toNumberJS(arg(args, 3));
-    if (!matches) return self.gcNewString("not-equal");
-    const clamped_ms: f64 = if (std.math.isNan(timeout_n)) 2000 else @min(@max(timeout_n, 0), 2000);
-    rawSleepMs(clamped_ms);
-    return self.gcNewString("timed-out");
+    const timeout_ns = try coerceTimeoutNs(self, arg(args, 3));
+    const cluster = try self.ensureAgentCluster();
+
+    const res: agent_cluster.SyncWaitResult = if (ta.kind == .i64) blk: {
+        const ptr = atomicPtrChecked(i64, ta, index) orelse return self.gcNewString("not-equal");
+        break :blk try cluster.waitSync(i64, ptr, exp_i64, timeout_ns, self.owns_agent_cluster);
+    } else blk: {
+        const ptr = atomicPtrChecked(i32, ta, index) orelse return self.gcNewString("not-equal");
+        break :blk try cluster.waitSync(i32, ptr, exp_i32, timeout_ns, self.owns_agent_cluster);
+    };
+
+    return switch (res) {
+        .not_equal => self.gcNewString("not-equal"),
+        .timed_out => self.gcNewString("timed-out"),
+        .ok => self.gcNewString("ok"),
+    };
 }
 
-/// Real spec: `notify` validates like `wait` but does NOT require a
-/// shared buffer -- it just returns 0 for a non-shared one (no other
-/// agent could ever be waiting on it either way). Since this host's
-/// `wait` always throws, NO agent can ever be sleeping in it, so this
-/// always returns 0 regardless of sharedness -- the spec-mandated
-/// answer for "how many agents were woken", not an approximation.
+fn atomicsWaitAsync(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
+    _ = allocator;
+    _ = this_value;
+    const self = interp(ctx);
+    const ta = try requireIntegerTypedArray(self, arg(args, 0), true, false);
+    if (!ta.is_shared) return self.throwError(.type_error, "Atomics.waitAsync requires a shared typed array", .{});
+    const index = try requireIndex(self, ta, arg(args, 1));
+
+    var exp_i32: i32 = 0;
+    var exp_i64: i64 = 0;
+    if (ta.kind == .i64) {
+        const big = try toBigIntValue(self, self.gc_allocator, arg(args, 2));
+        defer big.deinit();
+        exp_i64 = try toI64Wrapped(self, big.asBigInt().value);
+    } else {
+        exp_i32 = try self.toInt32JS(arg(args, 2));
+    }
+    const timeout_ns = try coerceTimeoutNs(self, arg(args, 3));
+    const cluster = try self.ensureAgentCluster();
+
+    const reg: agent_cluster.AsyncWaitResult = if (ta.kind == .i64) blk: {
+        const ptr = atomicPtrChecked(i64, ta, index) orelse return makeWaitAsyncResult(self, false, try self.gcNewString("not-equal"));
+        break :blk try cluster.registerAsyncWaiter(i64, ptr, exp_i64, timeout_ns, self.agent_id);
+    } else blk: {
+        const ptr = atomicPtrChecked(i32, ta, index) orelse return makeWaitAsyncResult(self, false, try self.gcNewString("not-equal"));
+        break :blk try cluster.registerAsyncWaiter(i32, ptr, exp_i32, timeout_ns, self.agent_id);
+    };
+
+    return switch (reg) {
+        .not_equal => makeWaitAsyncResult(self, false, try self.gcNewString("not-equal")),
+        .timed_out => makeWaitAsyncResult(self, false, try self.gcNewString("timed-out")),
+        .waiting => |w| blk: {
+            errdefer cluster.cancelAsyncWaiter(w);
+            const p = try self.gcNewPromise();
+            errdefer p.deinit();
+            try self.async_waiters.append(self.gc_allocator, .{
+                .waiter_id = w.waiter_id,
+                .promise = p.retain(),
+                .waiter = w,
+            });
+            break :blk makeWaitAsyncResult(self, true, p);
+        },
+    };
+}
+
 fn atomicsNotify(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
     _ = allocator;
     _ = this_value;
     const self = interp(ctx);
     const ta = try requireIntegerTypedArray(self, arg(args, 0), true, false);
-    _ = try requireIndex(self, ta, arg(args, 1));
+    const index = try requireIndex(self, ta, arg(args, 1));
     const count_arg = arg(args, 2);
-    if (count_arg.tag() != .undefined) _ = try self.toNumberJS(count_arg);
-    return JSValue.fromNumber(0);
+    const count_limit: usize = if (count_arg.tag() == .undefined)
+        std.math.maxInt(usize)
+    else blk: {
+        const n = try self.toNumberJS(count_arg);
+        if (std.math.isNan(n) or n <= 0) break :blk 0;
+        if (std.math.isPositiveInf(n) or n >= @as(f64, @floatFromInt(std.math.maxInt(usize)))) {
+            break :blk std.math.maxInt(usize);
+        }
+        break :blk @intFromFloat(@trunc(n));
+    };
+    if (!ta.is_shared) return JSValue.fromNumber(0);
+    const cluster = self.agent_cluster orelse return JSValue.fromNumber(0);
+    const elem_size: usize = if (ta.kind == .i64) @sizeOf(i64) else @sizeOf(i32);
+    if (ta.buffer.isDetached() or ta.byte_offset + (index + 1) * elem_size > ta.buffer.bytes.len) {
+        return JSValue.fromNumber(0);
+    }
+    const addr = @intFromPtr(&ta.buffer.bytes[ta.byte_offset + index * elem_size]);
+    const res = cluster.notify(addr, count_limit, self.agent_id);
+    if (res.woke_same_thread_async) {
+        _ = try self.flushAsyncWaiters();
+    }
+    return JSValue.fromNumber(@floatFromInt(res.woken));
 }
 
 pub fn install(self: *Interpreter) !void {
@@ -461,6 +499,7 @@ pub fn install(self: *Interpreter) !void {
         .{ .name = "isLockFree", .value = .{ .method = .{ .call = atomicsIsLockFree, .arity = 1 } } },
         .{ .name = "pause", .value = .{ .method = .{ .call = atomicsPause, .arity = 0 } } },
         .{ .name = "wait", .value = .{ .method = .{ .call = atomicsWait, .arity = 4 } } },
+        .{ .name = "waitAsync", .value = .{ .method = .{ .call = atomicsWaitAsync, .arity = 4 } } },
         .{ .name = "notify", .value = .{ .method = .{ .call = atomicsNotify, .arity = 3 } } },
     } });
 }

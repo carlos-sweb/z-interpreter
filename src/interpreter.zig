@@ -906,6 +906,13 @@ pub const Interpreter = struct {
     /// earliest due). Cleared entries are swap-removed.
     timers: std.ArrayList(Timer) = .empty,
     next_timer_id: f64 = 1,
+    /// Shared Atomics WaiterList + `$262.agent` worker cluster (lazily
+    /// created on first use by the main agent; borrowed by worker agents).
+    agent_cluster: ?*@import("agent_cluster.zig").AgentCluster = null,
+    owns_agent_cluster: bool = false,
+    agent_slot: ?*@import("agent_cluster.zig").WorkerSlot = null,
+    agent_id: u64 = 0,
+    async_waiters: std.ArrayListUnmanaged(@import("agent_cluster.zig").PendingAsyncWaiter) = .empty,
     /// The fiber whose stack is currently executing, if any --
     /// yield/await evaluation reaches its state through this;
     /// resumeFiber save/restores it (nesting: a generator driven from
@@ -1239,6 +1246,8 @@ pub const Interpreter = struct {
     pub const addTimer = interpreter_runtime.addTimer;
     pub const clearTimer = interpreter_runtime.clearTimer;
     pub const runEventLoop = interpreter_runtime.runEventLoop;
+    pub const ensureAgentCluster = interpreter_runtime.ensureAgentCluster;
+    pub const flushAsyncWaiters = interpreter_runtime.flushAsyncWaiters;
 
     // ===== Exception machinery =====
     // z-interpreter-refactor.md, Step 5 Phase C batch 1: moved to
@@ -5743,5 +5752,108 @@ test "Fase B2: using and await using runtime semantics" {
     const async_res = try interp.run("asyncRes === true;");
     defer async_res.deinit();
     try testing.expect(async_res.isBool() and async_res.asBool());
+}
+
+test "Fase B3: Atomics.waitAsync, WaiterList FIFO, and multi-thread $262.agent" {
+    const testing = std.testing;
+    var allocating: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer allocating.deinit();
+    var interp = try gcTestInterp(&allocating);
+    defer interp.deinit();
+    const res = try interp.run(
+        \\// 1. Atomics.waitAsync surface & validations
+        \\var desc = Object.getOwnPropertyDescriptor(Atomics, "waitAsync");
+        \\var surfaceOk = typeof Atomics.waitAsync === "function" &&
+        \\  Atomics.waitAsync.length === 4 && Atomics.waitAsync.name === "waitAsync" &&
+        \\  desc.writable === true && desc.enumerable === false && desc.configurable === true;
+        \\
+        \\var sab = new SharedArrayBuffer(32);
+        \\var i32a = new Int32Array(sab);
+        \\var i64a = new BigInt64Array(sab);
+        \\
+        \\var valErrOk = false;
+        \\try { Atomics.waitAsync(new Int32Array(new ArrayBuffer(8)), 0, 0, 0); } catch (e) { valErrOk = e instanceof TypeError; }
+        \\var oobErrOk = false;
+        \\try { Atomics.waitAsync(i32a, 99, 0, 0); } catch (e) { oobErrOk = e instanceof RangeError; }
+        \\var gsab = new SharedArrayBuffer(0, { maxByteLength: 4 });
+        \\var gta = new Int32Array(gsab);
+        \\var gsabOrderOk = false;
+        \\try { Atomics.waitAsync(gta, { valueOf() { gsab.grow(4); return 0; } }, 0, 0); } catch (e) { gsabOrderOk = e instanceof RangeError && gsab.byteLength === 4; }
+        \\
+        \\// 2. Sync waitAsync results: not-equal and timed-out (i32 + i64)
+        \\var rNe = Atomics.waitAsync(i32a, 0, 1);
+        \\var rTo = Atomics.waitAsync(i32a, 0, 0, 0);
+        \\var rToNeg = Atomics.waitAsync(i64a, 0, 0n, -5);
+        \\var syncResOk = rNe.async === false && rNe.value === "not-equal" &&
+        \\  rTo.async === false && rTo.value === "timed-out" &&
+        \\  rToNeg.async === false && rToNeg.value === "timed-out";
+        \\
+        \\// 3. Same-thread async waitAsync notified + finite timeout
+        \\var asyncOkVal = null;
+        \\var asyncToVal = null;
+        \\var w1 = Atomics.waitAsync(i32a, 0, 0);
+        \\w1.value.then(v => { asyncOkVal = v; });
+        \\var wokenSame = Atomics.notify(i32a, 0, 1);
+        \\var w2 = Atomics.waitAsync(i32a, 1, 0, 10);
+        \\w2.value.then(v => { asyncToVal = v; });
+        \\
+        \\// 4. Multi-thread $262.agent: sync wait + notify + timeout + async waitAsync in worker
+        \\var t0 = $262.agent.monotonicNow();
+        \\var shared = new SharedArrayBuffer(32);
+        \\var view = new Int32Array(shared);
+        \\
+        \\$262.agent.start(`
+        \\  $262.agent.receiveBroadcast(function(s) {
+        \\    const a = new Int32Array(s);
+        \\    Atomics.add(a, 1, 1);
+        \\    $262.agent.report("sync:" + Atomics.wait(a, 0, 0, 5000));
+        \\    $262.agent.leaving();
+        \\  });
+        \\`);
+        \\$262.agent.start(`
+        \\  $262.agent.receiveBroadcast(async function(s) {
+        \\    const a = new Int32Array(s);
+        \\    Atomics.add(a, 1, 1);
+        \\    const r = Atomics.waitAsync(a, 0, 0, 5000);
+        \\    $262.agent.report("async:" + await r.value);
+        \\    $262.agent.leaving();
+        \\  });
+        \\`);
+        \\$262.agent.start(`
+        \\  $262.agent.receiveBroadcast(function(s) {
+        \\    const a = new Int32Array(s);
+        \\    Atomics.add(a, 1, 1);
+        \\    $262.agent.report("to:" + Atomics.wait(a, 2, 0, 20));
+        \\    $262.agent.leaving();
+        \\  });
+        \\`);
+        \\
+        \\$262.agent.broadcast(shared);
+        \\while (Atomics.load(view, 1) !== 3) { $262.agent.sleep(1); }
+        \\$262.agent.sleep(30);
+        \\var wokenWorkers = 0;
+        \\while (wokenWorkers < 2) {
+        \\  wokenWorkers += Atomics.notify(view, 0, 2 - wokenWorkers);
+        \\  if (wokenWorkers < 2) $262.agent.sleep(1);
+        \\}
+        \\var reports = [];
+        \\while (reports.length < 3) {
+        \\  var rep = $262.agent.getReport();
+        \\  if (rep !== null) reports.push(rep);
+        \\  else $262.agent.sleep(1);
+        \\}
+        \\reports.sort();
+        \\var t1 = $262.agent.monotonicNow();
+        \\var workerOk = wokenWorkers === 2 &&
+        \\  reports[0] === "async:ok" && reports[1] === "sync:ok" && reports[2] === "to:timed-out" &&
+        \\  t1 >= t0;
+        \\
+        \\surfaceOk && valErrOk && oobErrOk && gsabOrderOk && syncResOk && w1.async === true && wokenSame === 1 && workerOk;
+    );
+    defer res.deinit();
+    try testing.expect(res.isBool() and res.asBool());
+    const after = try interp.run("asyncOkVal === 'ok' && asyncToVal === 'timed-out';");
+    defer after.deinit();
+    try testing.expect(after.isBool() and after.asBool());
 }
 

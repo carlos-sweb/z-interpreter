@@ -304,6 +304,19 @@ pub fn init(backing_allocator: Allocator, console_writer: *std.Io.Writer) !Inter
 /// key strings, then each map/list's internal array) -- touching any
 /// JSValue still stored in them again would be a double-free.
 pub fn deinit(self: *Interpreter) void {
+    // Join all `$262.agent` worker threads BEFORE freeing any GC-tracked
+    // SharedArrayBuffer backing storage so workers never observe freed memory.
+    if (self.owns_agent_cluster) {
+        if (self.agent_cluster) |cluster| {
+            cluster.shutdownAndJoin();
+        }
+    }
+    if (self.agent_cluster) |cluster| {
+        for (self.async_waiters.items) |aw| {
+            cluster.cancelAsyncWaiter(aw.waiter);
+        }
+    }
+
     self.tearing_down = true;
 
     var bcit = self.compiled_bytecode.valueIterator();
@@ -369,6 +382,13 @@ pub fn deinit(self: *Interpreter) void {
     self.raw_json_objects.deinit(self.gc_allocator);
     self.pending_jobs.deinit(self.gc_allocator);
     self.timers.deinit(self.gc_allocator);
+    self.async_waiters.deinit(self.gc_allocator);
+    if (self.owns_agent_cluster) {
+        if (self.agent_cluster) |cluster| {
+            cluster.destroy();
+            self.agent_cluster = null;
+        }
+    }
 
     self.arena_state.deinit();
 }
@@ -841,6 +861,12 @@ pub fn markRoots(self: *Interpreter, marker: *Marker) void {
         if (job.derived) |d| marker.value(d);
     }
     for (self.timers.items) |timer| marker.value(timer.callback);
+    for (self.async_waiters.items) |aw| marker.value(aw.promise);
+    if (self.owns_agent_cluster) {
+        if (self.agent_cluster) |cluster| {
+            for (cluster.broadcast_sabs.items) |sab| marker.value(sab);
+        }
+    }
     // Deliberately NOT "every unfinished fiber is a root": a
     // suspended-mid-await FiberState is already reachable through
     // normal graph tracing -- awaitOnFulfilled/awaitOnRejected's ctx

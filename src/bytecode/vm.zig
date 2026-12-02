@@ -3605,8 +3605,8 @@ const GlobalCacheEntry = struct {
     is_mutable: bool = false,
 };
 
-var global_cache: [32]GlobalCacheEntry = @splat(.{});
-pub var global_version: u64 = 1;
+threadlocal var global_cache: [32]GlobalCacheEntry = @splat(.{});
+pub threadlocal var global_version: u64 = 1;
 
 pub fn clearGlobalCache() void {
     @memset(&global_cache, .{});
