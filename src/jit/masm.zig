@@ -21,6 +21,7 @@ pub const Gpr = abi.Gpr;
 pub const Fpr = abi.Fpr;
 pub const Label = x64_asm.Label;
 pub const CodeAllocation = code_memory.CodeAllocation;
+pub const is_supported_host = x64_asm.is_supported_host;
 
 pub const Cond = enum {
     eq,
@@ -282,6 +283,17 @@ pub const Masm = struct {
         try self.asmPtr().divReg64(abi.toX64Reg(divisor));
     }
 
+    /// Unsigned 32-bit division: computes `quot = r0 / divisor`, `rem = r0 % divisor`
+    /// leaving quotient in `r0` and remainder in `r2`.
+    pub fn udiv32(self: *Masm, divisor: Gpr) !void {
+        try self.zero32(.r2);
+        try self.asmPtr().divReg32(abi.toX64Reg(divisor));
+    }
+
+    pub fn imulImm64(self: *Masm, dst: Gpr, src: Gpr, imm: i32) !void {
+        try self.asmPtr().imulRegRegImm32(abi.toX64Reg(dst), abi.toX64Reg(src), imm);
+    }
+
     pub fn add32(self: *Masm, dst: Gpr, src: Gpr) !void {
         try self.asmPtr().addReg32Reg32(abi.toX64Reg(dst), abi.toX64Reg(src));
     }
@@ -371,6 +383,10 @@ pub const Masm = struct {
         try self.asmPtr().testReg32Reg32(abi.toX64Reg(a_reg), abi.toX64Reg(b_reg));
     }
 
+    pub fn testMem32Imm32(self: *Masm, base: Gpr, disp: i32, imm: u32) !void {
+        try self.asmPtr().testMem32Imm32(abi.toX64Reg(base), disp, imm);
+    }
+
     // -------------------------------------------------------------------------
     // Floating-point (IEEE-754 f64)
     // -------------------------------------------------------------------------
@@ -399,6 +415,10 @@ pub const Masm = struct {
     pub fn zeroF64(self: *Masm, dst: Fpr) !void {
         const x = abi.toX64Xmm(dst);
         try self.asmPtr().xorpd(x, x);
+    }
+
+    pub fn xorF64(self: *Masm, dst: Fpr, src: Fpr) !void {
+        try self.asmPtr().xorpd(abi.toX64Xmm(dst), abi.toX64Xmm(src));
     }
 
     pub fn addF64(self: *Masm, dst: Fpr, src: Fpr) !void {

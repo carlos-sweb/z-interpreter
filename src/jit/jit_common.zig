@@ -297,12 +297,11 @@ pub fn jitResolveGlobalSlot(
 }
 
 pub noinline fn emitGlobalSlotLookup(
-    a: *Assembler,
+    m: *Masm,
     slot_addr: u64,
     name: []const u8,
     bailout_label: Label,
 ) !void {
-    var m = Masm.wrap(a);
     const resolve_label = try m.createLabel();
     const hit_label = try m.createLabel();
 
@@ -332,8 +331,7 @@ pub noinline fn emitGlobalSlotLookup(
     m.bindLabel(hit_label);
 }
 
-pub noinline fn emitGuardNonHeapInOsr(a: *Assembler, reg_idx: u8, _: Label) !void {
-    var m = Masm.wrap(a);
+pub noinline fn emitGuardNonHeapInOsr(m: *Masm, reg_idx: u8, _: Label) !void {
     const clean_lbl = try m.createLabel();
     try m.loadJsSlot(.r2, reg_idx);
     try m.branchIfNonHeap(.r2, clean_lbl);
@@ -347,9 +345,8 @@ pub noinline fn emitGuardNonHeapInOsr(a: *Assembler, reg_idx: u8, _: Label) !voi
     m.bindLabel(clean_lbl);
 }
 
-pub noinline fn emitCmpToBool(a: *Assembler, opcode: codeblock.Opcode) !void {
+pub noinline fn emitCmpToBool(m: *Masm, opcode: codeblock.Opcode) !void {
     // Assumes fp0 = lhs, fp1 = rhs; produces JSValue.fromBool(result) in r0.
-    var m = Masm.wrap(a);
     const done_lbl = try m.createLabel();
     const true_lbl = try m.createLabel();
 
@@ -391,8 +388,7 @@ pub noinline fn emitCmpToBool(a: *Assembler, opcode: codeblock.Opcode) !void {
     m.bindLabel(done_lbl);
 }
 
-pub noinline fn emitCondJump(a: *Assembler, is_true_jump: bool, src_reg: u8, target_lbl: Label, bail_lbl: Label) !void {
-    var m = Masm.wrap(a);
+pub noinline fn emitCondJump(m: *Masm, is_true_jump: bool, src_reg: u8, target_lbl: Label, bail_lbl: Label) !void {
     const num_lbl = try m.createLabel();
     const fallthrough_lbl = try m.createLabel();
 
@@ -430,23 +426,22 @@ pub noinline fn emitCondJump(a: *Assembler, is_true_jump: bool, src_reg: u8, tar
     m.bindLabel(fallthrough_lbl);
 }
 
-pub noinline fn emitSharedOp(a: *Assembler, block: *const codeblock.CodeBlock, op: codeblock.Op, is_osr: bool, bail_lbl: Label) !bool {
-    var m = Masm.wrap(a);
+pub noinline fn emitSharedOp(m: *Masm, block: *const codeblock.CodeBlock, op: codeblock.Op, is_osr: bool, bail_lbl: Label) !bool {
     switch (op.opcode) {
         .load_null => {
-            if (is_osr) try emitGuardNonHeapInOsr(a, op.a, bail_lbl);
+            if (is_osr) try emitGuardNonHeapInOsr(m, op.a, bail_lbl);
             try m.movImm64(.r0, JSValue.NULL.bits);
             try m.storeJsSlot(op.a, .r0);
             return true;
         },
         .load_true => {
-            if (is_osr) try emitGuardNonHeapInOsr(a, op.a, bail_lbl);
+            if (is_osr) try emitGuardNonHeapInOsr(m, op.a, bail_lbl);
             try m.movImm64(.r0, JSValue.fromBool(true).bits);
             try m.storeJsSlot(op.a, .r0);
             return true;
         },
         .load_false => {
-            if (is_osr) try emitGuardNonHeapInOsr(a, op.a, bail_lbl);
+            if (is_osr) try emitGuardNonHeapInOsr(m, op.a, bail_lbl);
             try m.movImm64(.r0, JSValue.fromBool(false).bits);
             try m.storeJsSlot(op.a, .r0);
             return true;
@@ -468,14 +463,14 @@ pub noinline fn emitSharedOp(a: *Assembler, block: *const codeblock.CodeBlock, o
             m.bindLabel(is_false_lbl);
             try m.movImm64(.r0, true_bits);
             m.bindLabel(store_lbl);
-            if (is_osr and op.a != op.b) try emitGuardNonHeapInOsr(a, op.a, bail_lbl);
+            if (is_osr and op.a != op.b) try emitGuardNonHeapInOsr(m, op.a, bail_lbl);
             try m.storeJsSlot(op.a, .r0);
             return true;
         },
         .neg => {
             try m.loadJsSlot(.r0, op.b);
             try m.branchIfNotNumber(.r0, bail_lbl);
-            if (is_osr and op.a != op.b) try emitGuardNonHeapInOsr(a, op.a, bail_lbl);
+            if (is_osr and op.a != op.b) try emitGuardNonHeapInOsr(m, op.a, bail_lbl);
             try m.bitcastGprToFpr(.fp0, .r0);
             try m.movImm64(.r1, 0x8000_0000_0000_0000);
             try m.xor64(.r0, .r1);
@@ -490,7 +485,7 @@ pub noinline fn emitSharedOp(a: *Assembler, block: *const codeblock.CodeBlock, o
             try m.branchIfNotNumber(.r0, bail_lbl);
             try m.loadJsSlot(.r1, op.c);
             try m.branchIfNotNumber(.r1, bail_lbl);
-            if (is_osr and op.a != op.b and op.a != op.c) try emitGuardNonHeapInOsr(a, op.a, bail_lbl);
+            if (is_osr and op.a != op.b and op.a != op.c) try emitGuardNonHeapInOsr(m, op.a, bail_lbl);
             try m.bitcastGprToFpr(.fp0, .r0);
             try m.bitcastGprToFpr(.fp1, .r1);
             try m.divF64(.fp0, .fp1);
@@ -535,7 +530,7 @@ pub noinline fn emitSharedOp(a: *Assembler, block: *const codeblock.CodeBlock, o
             try m.cmpF64(.fp1, .fp2);
             try m.branch(.unordered, bail_lbl);
             try m.branch(.ne, bail_lbl);
-            if (is_osr and op.a != op.b and op.a != op.c) try emitGuardNonHeapInOsr(a, op.a, bail_lbl);
+            if (is_osr and op.a != op.b and op.a != op.c) try emitGuardNonHeapInOsr(m, op.a, bail_lbl);
             try m.udiv64(.r1);
             try m.int64ToF64(.fp0, .r2);
             try m.bitcastFprToGpr(.r0, .fp0);
@@ -551,7 +546,7 @@ pub noinline fn emitSharedOp(a: *Assembler, block: *const codeblock.CodeBlock, o
             try m.truncF64ToI32(.r0, .fp0);
             try m.cmpImm32(.r0, -0x80000000);
             try m.branch(.eq, slow_lbl);
-            if (is_osr and op.a != op.b) try emitGuardNonHeapInOsr(a, op.a, bail_lbl);
+            if (is_osr and op.a != op.b) try emitGuardNonHeapInOsr(m, op.a, bail_lbl);
             try m.not32(.r0);
             try m.int32ToF64(.fp0, .r0);
             try m.bitcastFprToGpr(.r0, .fp0);
@@ -586,7 +581,7 @@ pub noinline fn emitSharedOp(a: *Assembler, block: *const codeblock.CodeBlock, o
             try m.truncF64ToI32(.r1, .fp1);
             try m.cmpImm32(.r1, -0x80000000);
             try m.branch(.eq, slow_lbl);
-            if (is_osr and op.a != op.b and op.a != op.c) try emitGuardNonHeapInOsr(a, op.a, bail_lbl);
+            if (is_osr and op.a != op.b and op.a != op.c) try emitGuardNonHeapInOsr(m, op.a, bail_lbl);
             switch (op.opcode) {
                 .and_bits => {
                     try m.and32(.r0, .r1);
@@ -645,10 +640,10 @@ pub noinline fn emitSharedOp(a: *Assembler, block: *const codeblock.CodeBlock, o
             try m.branchIfNotNumber(.r0, bail_lbl);
             try m.loadJsSlot(.r1, op.c);
             try m.branchIfNotNumber(.r1, bail_lbl);
-            if (is_osr and op.a != op.b and op.a != op.c) try emitGuardNonHeapInOsr(a, op.a, bail_lbl);
+            if (is_osr and op.a != op.b and op.a != op.c) try emitGuardNonHeapInOsr(m, op.a, bail_lbl);
             try m.bitcastGprToFpr(.fp0, .r0);
             try m.bitcastGprToFpr(.fp1, .r1);
-            try emitCmpToBool(a, op.opcode);
+            try emitCmpToBool(m, op.opcode);
             try m.storeJsSlot(op.a, .r0);
             return true;
         },
@@ -656,11 +651,11 @@ pub noinline fn emitSharedOp(a: *Assembler, block: *const codeblock.CodeBlock, o
             const c_bits = JSValue.fromNumber(block.constants[op.c].number).bits;
             try m.loadJsSlot(.r0, op.b);
             try m.branchIfNotNumber(.r0, bail_lbl);
-            if (is_osr and op.a != op.b) try emitGuardNonHeapInOsr(a, op.a, bail_lbl);
+            if (is_osr and op.a != op.b) try emitGuardNonHeapInOsr(m, op.a, bail_lbl);
             try m.bitcastGprToFpr(.fp0, .r0);
             try m.movImm64(.r1, c_bits);
             try m.bitcastGprToFpr(.fp1, .r1);
-            try emitCmpToBool(a, op.opcode);
+            try emitCmpToBool(m, op.opcode);
             try m.storeJsSlot(op.a, .r0);
             return true;
         },
@@ -695,12 +690,11 @@ pub fn clearReg(reg: u8, known_num: *u64, known_non_heap: *u64) void {
 }
 
 pub noinline fn emitStringLengthToXmm0(
-    a: *Assembler,
+    m: *Masm,
     str_reg: u8,
     use_r14_prepared: bool,
     bail_lbl: Label,
 ) !void {
-    var m = Masm.wrap(a);
     if (use_r14_prepared) {
         try m.mov64(.r0, abi.REG_ENV);
         try m.movImm64(.r1, 0x3FFF_FFFF_FFFF_FFFF);
@@ -724,13 +718,12 @@ pub noinline fn emitStringLengthToXmm0(
 }
 
 pub noinline fn emitStringCharCodeAtFromXmm0(
-    a: *Assembler,
+    m: *Masm,
     str_reg: u8,
     use_r14_prepared: bool,
     idx_is_exact_int: bool,
     bail_lbl: Label,
 ) !void {
-    var m = Masm.wrap(a);
     const slow_lbl = try m.createLabel();
     const done_lbl = try m.createLabel();
 

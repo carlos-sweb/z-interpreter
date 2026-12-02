@@ -6,6 +6,7 @@ const JSValue = @import("jit_common.zig").JSValue;
 const codeblock = @import("jit_common.zig").codeblock;
 const vm = @import("jit_common.zig").vm;
 const abi = @import("abi.zig");
+const Masm = @import("jit_common.zig").Masm;
 const x64_asm = @import("jit_common.zig").x64_asm;
 const Label = @import("jit_common.zig").Label;
 const Xmm = @import("jit_common.zig").Xmm;
@@ -90,7 +91,8 @@ pub noinline fn emitComparisonOrBranch(
         .jump_if_false, .jump_if_true => {
             const target_pc = (@as(usize, op.b) << 8) | op.c;
             const target_lbl = try self.resolveJumpTarget(target_pc);
-            try emitCondJump(a, op.opcode == .jump_if_true, op.a, target_lbl, bail_lbl);
+            var m = Masm.wrap(a);
+            try emitCondJump(&m, op.opcode == .jump_if_true, op.a, target_lbl, bail_lbl);
         },
         .jeq_local_const_false,
         .jlt_local_const_false,
@@ -145,7 +147,8 @@ pub noinline fn emitComparisonOrBranch(
                 self.skip_ops_remaining = fc.skip_ops;
             } else {
                 try emitReleaseHeapIfRefGt1(a, op.a, bail_lbl);
-                try emitCmpToBool(a, op.opcode);
+                var m = Masm.wrap(a);
+                try emitCmpToBool(&m, op.opcode);
                 try a.movMemReg(.r12, @intCast(@as(usize, op.a) * 8), .rax);
             }
         },
@@ -160,7 +163,8 @@ pub noinline fn emitComparisonOrBranch(
                 self.skip_ops_remaining = fc.skip_ops;
             } else {
                 try emitReleaseHeapIfRefGt1(a, op.a, bail_lbl);
-                try emitCmpToBool(a, op.opcode);
+                var m = Masm.wrap(a);
+                try emitCmpToBool(&m, op.opcode);
                 try a.movMemReg(.r12, @intCast(@as(usize, op.a) * 8), .rax);
             }
         },
@@ -2181,7 +2185,8 @@ pub noinline fn emitInlinedCall(
                     c_skip = 1;
                 } else {
                     reg_alias[c_op.a] = null;
-                    try emitCmpToBool(a, c_op.opcode);
+                    var m = Masm.wrap(a);
+                    try emitCmpToBool(&m, c_op.opcode);
                     try a.movMemReg(.r12, @intCast((caller_regs + c_op.a) * 8), .rax);
                 }
             },
@@ -2200,7 +2205,8 @@ pub noinline fn emitInlinedCall(
                     c_skip = 1;
                 } else {
                     reg_alias[c_op.a] = null;
-                    try emitCmpToBool(a, c_op.opcode);
+                    var m = Masm.wrap(a);
+                    try emitCmpToBool(&m, c_op.opcode);
                     try a.movMemReg(.r12, @intCast((caller_regs + c_op.a) * 8), .rax);
                 }
             },
@@ -2225,11 +2231,12 @@ pub noinline fn emitInlinedCall(
                 }, false, c_labels[t_pc]);
             },
             .not => {
+                var m = Masm.wrap(a);
                 if (reg_alias[c_op.b]) |cr| {
                     if (cr < 64 and reg_to_fp[cr] != null) return error.CannotCompile;
-                    _ = try emitSharedOp(a, tb, .{ .opcode = .not, .a = @intCast(caller_regs + c_op.a), .b = cr }, true, bail_lbl);
+                    _ = try emitSharedOp(&m, tb, .{ .opcode = .not, .a = @intCast(caller_regs + c_op.a), .b = cr }, true, bail_lbl);
                 } else {
-                    _ = try emitSharedOp(a, tb, .{ .opcode = .not, .a = @intCast(caller_regs + c_op.a), .b = @intCast(caller_regs + c_op.b) }, true, bail_lbl);
+                    _ = try emitSharedOp(&m, tb, .{ .opcode = .not, .a = @intCast(caller_regs + c_op.a), .b = @intCast(caller_regs + c_op.b) }, true, bail_lbl);
                 }
                 reg_alias[c_op.a] = null;
             },
@@ -2239,7 +2246,8 @@ pub noinline fn emitInlinedCall(
                     if (cr < 64 and reg_to_fp[cr] != null) return error.CannotCompile;
                     break :blk cr;
                 } else @intCast(caller_regs + c_op.a);
-                try emitCondJump(a, c_op.opcode == .jump_if_true, cond_slot, c_labels[t_pc], bail_lbl);
+                var m = Masm.wrap(a);
+                try emitCondJump(&m, c_op.opcode == .jump_if_true, cond_slot, c_labels[t_pc], bail_lbl);
             },
             .jump => {
                 const t_pc = (@as(usize, c_op.b) << 8) | c_op.c;
@@ -2335,7 +2343,8 @@ pub noinline fn emitLoopOp(
         },
         else => {
             self.cached_obj_ptrs = .{ null, null };
-            if (!(try emitSharedOp(self.a, self.block, op, true, bail_lbl))) unreachable;
+            var m = Masm.wrap(self.a);
+            if (!(try emitSharedOp(&m, self.block, op, true, bail_lbl))) unreachable;
         },
     }
 }

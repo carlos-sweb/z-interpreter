@@ -109,6 +109,14 @@ pub const REG_HEAP_BASE = Gpr.s4;
 pub const REG_ENV = Gpr.s4;
 pub const REG_BASE_TAG = Gpr.s5;
 
+// Incoming C-ABI argument registers for System V x86-64 (abstracted in J-Port 1C/2 for Win64/AAPCS64).
+pub const ARG0 = Gpr.r4; // rdi
+pub const ARG1 = Gpr.r3; // rsi
+pub const ARG2 = Gpr.r2; // rdx
+pub const ARG3 = Gpr.r1; // rcx
+pub const ARG4 = Gpr.r5; // r8
+pub const ARG5 = Gpr.r6; // r9
+
 /// Logical 64-bit IEEE-754 floating-point register / slot.
 /// - `fp0..fp3`: scratch/temporary FP registers (`xmm0..xmm3` on x64, `d0..d3` on arm64).
 /// - `fp4..fp15`: 12 cached/promoted loop numeric slots (`xmm4..xmm15` on x64, `d8..d15` + `d16..d19` on arm64).

@@ -8,10 +8,11 @@ const codeblock = @import("jit_common.zig").codeblock;
 const CodeAllocation = @import("jit_common.zig").CodeAllocation;
 const vm = @import("jit_common.zig").vm;
 const string_builtins = @import("jit_common.zig").string_builtins;
-const x64_asm = @import("jit_common.zig").x64_asm;
-const Assembler = @import("jit_common.zig").Assembler;
+const abi = @import("jit_common.zig").abi;
+const masm = @import("jit_common.zig").masm;
+const Masm = @import("jit_common.zig").Masm;
+const Fpr = @import("jit_common.zig").Fpr;
 const Label = @import("jit_common.zig").Label;
-const Xmm = @import("jit_common.zig").Xmm;
 const JitGlobalSlot = @import("jit_common.zig").JitGlobalSlot;
 const jit_rt_global_ver_ptr_off = @import("jit_common.zig").jit_rt_global_ver_ptr_off;
 const constantName = @import("jit_common.zig").constantName;
@@ -30,7 +31,7 @@ const regBit64 = @import("osr_analysis.zig").regBit64;
 const opUseDefMasks = @import("osr_analysis.zig").opUseDefMasks;
 
 pub fn canUseFastSelfRec(block: *const codeblock.CodeBlock) bool {
-    if (!comptime x64_asm.is_supported_host) return false;
+    if (!comptime masm.is_supported_host) return false;
     if (block.exception_table.len > 0 or block.flags.has_try) return false;
     if (block.flags.is_generator or block.flags.is_async or block.flags.needs_arguments) return false;
     if (block.ops.len == 0) return false;
@@ -400,7 +401,7 @@ pub noinline fn analyzeWholeFnStrings(block: *const codeblock.CodeBlock) ?WholeF
 }
 
 pub fn canCompile(block: *const codeblock.CodeBlock) bool {
-    if (!comptime x64_asm.is_supported_host) return false;
+    if (!comptime masm.is_supported_host) return false;
     if (block.exception_table.len > 0 or block.flags.has_try) return false;
     if (block.flags.is_generator or block.flags.is_async or block.flags.needs_arguments) return false;
     if (block.register_count == 0 or block.register_count > 32) return false;
@@ -564,14 +565,14 @@ pub fn canCompile(block: *const codeblock.CodeBlock) bool {
     return true;
 }
 
-pub fn findPreloadXmm(val: f64, const_vals: []const f64) ?Xmm {
+pub fn findPreloadFpr(val: f64, const_vals: []const f64) ?Fpr {
     for (const_vals, 0..) |cv, i| {
         if (@as(u64, @bitCast(cv)) == @as(u64, @bitCast(val))) {
             return switch (i) {
-                0 => .xmm12,
-                1 => .xmm13,
-                2 => .xmm14,
-                3 => .xmm15,
+                0 => .fp12,
+                1 => .fp13,
+                2 => .fp14,
+                3 => .fp15,
                 else => unreachable,
             };
         }
@@ -583,38 +584,36 @@ pub noinline fn compileFastSelfRec(
     allocator: Allocator,
     block: *const codeblock.CodeBlock,
 ) !CodeAllocation {
-    var a = Assembler.init(allocator);
-    defer a.deinit();
+    var m = Masm.init(allocator);
+    defer m.deinit();
 
     var op_labels = try allocator.alloc(Label, block.ops.len);
     defer allocator.free(op_labels);
     for (0..block.ops.len) |i| {
-        op_labels[i] = try a.createLabel();
+        op_labels[i] = try m.createLabel();
     }
 
-    const fast_entry = try a.createLabel();
-    const fast_overflow = try a.createLabel();
-    const fast_unwind = try a.createLabel();
-    const wrapper_bailout = try a.createLabel();
-    const ext_done = try a.createLabel();
+    const fast_entry = try m.createLabel();
+    const fast_overflow = try m.createLabel();
+    const fast_unwind = try m.createLabel();
+    const wrapper_bailout = try m.createLabel();
+    const ext_done = try m.createLabel();
 
-    // System V ABI Entry:
-    // fn(regs: [*]JSValue, out: *JSValue, regs_limit: [*]JSValue, env: ?*anyopaque, rt: *const JitRuntimeContext) callconv(.c) u8
-    // %rdi = regs, %rsi = out, %rdx = regs_limit, %rcx = env, %r8 = rt
-    try a.pushReg(.rbx);
-    try a.pushReg(.r12);
-    try a.pushReg(.r13);
-    try a.pushReg(.r14);
-    try a.pushReg(.r15);
-    // 5 callee-saved registers pushed -> %rsp % 16 == 0 !
-    // Save `out` (%rsi) in %r12 so we don't need an extra push:
-    try a.movRegReg(.r12, .rsi);
+    // Entry: fn(regs: [*]JSValue, out: *JSValue, regs_limit: [*]JSValue, env: ?*anyopaque, rt: *const JitRuntimeContext) callconv(.c) u8
+    // ARG0 = regs, ARG1 = out, ARG2 = regs_limit, ARG3 = env, ARG4 = rt
+    try m.push(.s0);
+    try m.push(.s2);
+    try m.push(.s3);
+    try m.push(.s4);
+    try m.push(.s5);
+    // 5 callee-saved registers pushed -> sp % 16 == 0
+    // Save `out` (ARG1) in s2:
+    try m.mov64(.s2, abi.ARG1);
 
     // 1. Validate regs[0] < BASE_TAG
-    try a.movRegMem(.rax, .rdi, 0);
-    try a.movRegImm64(.r15, JSValue.BASE_TAG);
-    try a.cmpRegReg(.rax, .r15);
-    try a.jcc(.ae, wrapper_bailout);
+    try m.load64(.r0, abi.ARG0, 0);
+    try m.movImm64(abi.REG_BASE_TAG, JSValue.BASE_TAG);
+    try m.branchIfNotNumber(.r0, wrapper_bailout);
 
     // 2. Validate *rt.global_version_ptr == cache.global_version once per distinct call_target_cache index
     var checked_cs: [64]bool = @splat(false);
@@ -624,42 +623,41 @@ pub noinline fn compileFastSelfRec(
                 checked_cs[op.c] = true;
                 const cs = &block.call_target_cache[op.c];
                 const cs_gver_addr: u64 = @intFromPtr(&cs.global_version);
-                try a.movRegMem(.rax, .r8, jit_rt_global_ver_ptr_off);
-                try a.movRegMem(.rax, .rax, 0);
-                try a.movRegImm64(.rcx, cs_gver_addr);
-                try a.movRegMem(.rcx, .rcx, 0);
-                try a.cmpRegReg(.rax, .rcx);
-                try a.jcc(.ne, wrapper_bailout);
+                try m.load64(.r0, abi.ARG4, jit_rt_global_ver_ptr_off);
+                try m.load64(.r0, .r0, 0);
+                try m.movImm64(.r1, cs_gver_addr);
+                try m.load64(.r1, .r1, 0);
+                try m.cmp64(.r0, .r1);
+                try m.branch(.ne, wrapper_bailout);
             }
         }
     }
 
-    // 3. Max depth in %rbx: (regs_limit - regs) / reg_count bounded to 4096 (if <= 0 -> bailout)
-    try a.cmpRegReg(.rdx, .rdi);
-    try a.jcc(.be, wrapper_bailout);
+    // 3. Max depth in s0: (regs_limit - regs) / frame_bytes bounded to 4096 (if <= 0 -> bailout)
+    try m.cmp64(abi.ARG2, abi.ARG0);
+    try m.branch(.u_le, wrapper_bailout);
 
-    try a.movRegReg(.rax, .rdx);
-    try a.subRegReg(.rax, .rdi);
+    try m.mov64(.r0, abi.ARG2);
+    try m.sub64(.r0, abi.ARG0);
 
     const frame_bytes_caller: u32 = @as(u32, block.register_count) * 8;
-    try a.movRegImm32(.rcx, frame_bytes_caller);
-    try a.xorReg32Reg32(.rdx, .rdx);
-    try a.divReg32(.rcx);
+    try m.movImm32(.r1, frame_bytes_caller);
+    try m.udiv32(.r1);
 
-    try a.testRegReg(.rax, .rax);
-    try a.jcc(.e, wrapper_bailout);
+    try m.test64(.r0, .r0);
+    try m.branch(.eq, wrapper_bailout);
 
-    const cap_lbl = try a.createLabel();
-    try a.cmpRegImm32(.rax, 4096);
-    try a.jcc(.be, cap_lbl);
-    try a.movRegImm32(.rax, 4096);
-    a.bindLabel(cap_lbl);
-    try a.movRegReg(.rbx, .rax);
+    const cap_lbl = try m.createLabel();
+    try m.cmpImm64(.r0, 4096);
+    try m.branch(.u_le, cap_lbl);
+    try m.movImm32(.r0, 4096);
+    m.bindLabel(cap_lbl);
+    try m.mov64(.s0, .r0);
 
-    // 4. Load xmm0 = regs[0] (as raw f64)
-    try a.movsdXmmMem(.xmm0, .rdi, 0);
+    // 4. Load fp0 = regs[0] (as raw f64)
+    try m.loadF64(.fp0, abi.ARG0, 0);
 
-    // 5. Preload up to 4 distinct constants into xmm12..xmm15
+    // 5. Preload up to 4 distinct constants into fp12..fp15
     var const_vals: [4]f64 = undefined;
     var const_count: usize = 0;
     for (block.ops) |op| {
@@ -691,47 +689,44 @@ pub noinline fn compileFastSelfRec(
         }
     }
 
-    const preload_xmms = [_]Xmm{ .xmm12, .xmm13, .xmm14, .xmm15 };
+    const preload_fprs = [_]Fpr{ .fp12, .fp13, .fp14, .fp15 };
     for (0..const_count) |i| {
         const bits = @as(u64, @bitCast(const_vals[i]));
-        try a.movRegImm64(.rax, bits);
-        try a.movqXmmReg(preload_xmms[i], .rax);
+        try m.movImm64(.r0, bits);
+        try m.bitcastGprToFpr(preload_fprs[i], .r0);
     }
 
-    // Call fast_entry (%rsp % 16 == 0 before call)
-    try a.callLabel(fast_entry);
-    try a.testRegReg(.rax, .rax);
-    try a.jcc(.ne, ext_done);
+    // Call fast_entry (sp % 16 == 0 before call)
+    try m.callLabel(fast_entry);
+    try m.test64(.r0, .r0);
+    try m.branch(.ne, ext_done);
 
-    // Success: canonicalize NaN in %xmm0
-    try a.movqRegXmm(.rax, .xmm0);
-    try a.ucomisd(.xmm0, .xmm0);
-    try a.movRegImm64(.rcx, JSValue.CANONICAL_NAN);
-    try a.cmovpRegReg(.rax, .rcx);
-    try a.movMemReg(.r12, 0, .rax); // out.* = canonicalized JSValue
-    try a.xorRegReg(.rax, .rax);    // return 0
-    try a.jmp(ext_done);
+    // Success: canonicalize NaN in fp0
+    try m.canonicalizeF64ToGpr(.r0, .fp0, .r1);
+    try m.store64(.s2, 0, .r0); // out.* = canonicalized JSValue
+    try m.zero64(.r0); // return 0
+    try m.jmp(ext_done);
 
-    a.bindLabel(wrapper_bailout);
-    try a.movRegImm32(.rax, 1);
+    m.bindLabel(wrapper_bailout);
+    try m.movImm32(.r0, 1);
 
-    a.bindLabel(ext_done);
-    try a.popReg(.r15);
-    try a.popReg(.r14);
-    try a.popReg(.r13);
-    try a.popReg(.r12);
-    try a.popReg(.rbx);
-    try a.ret();
+    m.bindLabel(ext_done);
+    try m.pop(.s5);
+    try m.pop(.s4);
+    try m.pop(.s3);
+    try m.pop(.s2);
+    try m.pop(.s0);
+    try m.ret();
 
     // Internal fast_entry
-    a.bindLabel(fast_entry);
+    m.bindLabel(fast_entry);
     const frame_bytes: i32 = @intCast(((@as(usize, block.register_count) * 8 + 15) & ~@as(usize, 15)) + 8);
 
-    try a.testRegReg(.rbx, .rbx);
-    try a.jcc(.e, fast_overflow);
-    try a.decReg64(.rbx);
-    try a.subRegImm32(.rsp, frame_bytes);
-    try a.movsdMemXmm(.rsp, 0, .xmm0); // store initial argument to slot 0
+    try m.test64(.s0, .s0);
+    try m.branch(.eq, fast_overflow);
+    try m.dec64(.s0);
+    try m.subImm64(.sp, frame_bytes);
+    try m.storeF64(.sp, 0, .fp0); // store initial argument to slot 0
 
     const is_jump_target = try allocator.alloc(bool, block.ops.len);
     defer allocator.free(is_jump_target);
@@ -757,7 +752,7 @@ pub noinline fn compileFastSelfRec(
 
     var ip: usize = 0;
     while (ip < block.ops.len) : (ip += 1) {
-        a.bindLabel(op_labels[ip]);
+        m.bindLabel(op_labels[ip]);
         const op = block.ops[ip];
         switch (op.opcode) {
             .nop => {},
@@ -768,163 +763,163 @@ pub noinline fn compileFastSelfRec(
             .jeq_local_const_false => {
                 const c_val = block.constants[op.b].number;
                 const target_lbl = op_labels[ip + @as(usize, op.c)];
-                try a.movsdXmmMem(.xmm0, .rsp, @intCast(@as(usize, op.a) * 8));
-                const preload = findPreloadXmm(c_val, const_vals[0..const_count]);
-                const rhs_reg: Xmm = if (preload) |x| x else blk: {
-                    try a.movRegImm64(.rax, @as(u64, @bitCast(c_val)));
-                    try a.movqXmmReg(.xmm1, .rax);
-                    break :blk .xmm1;
+                try m.loadF64(.fp0, .sp, @intCast(@as(usize, op.a) * 8));
+                const preload = findPreloadFpr(c_val, const_vals[0..const_count]);
+                const rhs_reg: Fpr = if (preload) |x| x else blk: {
+                    try m.movImm64(.r0, @as(u64, @bitCast(c_val)));
+                    try m.bitcastGprToFpr(.fp1, .r0);
+                    break :blk .fp1;
                 };
                 switch (op.opcode) {
                     .jeq_local_const_false => {
-                        try a.ucomisd(.xmm0, rhs_reg);
-                        try a.jcc(.p, target_lbl);
-                        try a.jcc(.ne, target_lbl);
+                        try m.cmpF64(.fp0, rhs_reg);
+                        try m.branch(.unordered, target_lbl);
+                        try m.branch(.ne, target_lbl);
                     },
                     .jlt_local_const_false => {
-                        try a.ucomisd(rhs_reg, .xmm0);
-                        try a.jcc(.be, target_lbl);
+                        try m.cmpF64(rhs_reg, .fp0);
+                        try m.branch(.u_le, target_lbl);
                     },
                     .jle_local_const_false => {
-                        try a.ucomisd(rhs_reg, .xmm0);
-                        try a.jcc(.b, target_lbl);
+                        try m.cmpF64(rhs_reg, .fp0);
+                        try m.branch(.u_lt, target_lbl);
                     },
                     .jgt_local_const_false => {
-                        try a.ucomisd(.xmm0, rhs_reg);
-                        try a.jcc(.be, target_lbl);
+                        try m.cmpF64(.fp0, rhs_reg);
+                        try m.branch(.u_le, target_lbl);
                     },
                     .jge_local_const_false => {
-                        try a.ucomisd(.xmm0, rhs_reg);
-                        try a.jcc(.b, target_lbl);
+                        try m.cmpF64(.fp0, rhs_reg);
+                        try m.branch(.u_lt, target_lbl);
                     },
                     else => unreachable,
                 }
             },
             .add_local_const, .sub_local_const => {
                 const c_val = block.constants[op.c].number;
-                try a.movsdXmmMem(.xmm0, .rsp, @intCast(@as(usize, op.b) * 8));
-                const preload = findPreloadXmm(c_val, const_vals[0..const_count]);
-                const rhs_reg: Xmm = if (preload) |x| x else blk: {
-                    try a.movRegImm64(.rax, @as(u64, @bitCast(c_val)));
-                    try a.movqXmmReg(.xmm1, .rax);
-                    break :blk .xmm1;
+                try m.loadF64(.fp0, .sp, @intCast(@as(usize, op.b) * 8));
+                const preload = findPreloadFpr(c_val, const_vals[0..const_count]);
+                const rhs_reg: Fpr = if (preload) |x| x else blk: {
+                    try m.movImm64(.r0, @as(u64, @bitCast(c_val)));
+                    try m.bitcastGprToFpr(.fp1, .r0);
+                    break :blk .fp1;
                 };
                 if (op.opcode == .add_local_const) {
-                    try a.addsd(.xmm0, rhs_reg);
+                    try m.addF64(.fp0, rhs_reg);
                 } else {
-                    try a.subsd(.xmm0, rhs_reg);
+                    try m.subF64(.fp0, rhs_reg);
                 }
                 if (ip + 1 < block.ops.len and !is_jump_target[ip + 1] and block.ops[ip + 1].opcode == .return_value and block.ops[ip + 1].a == op.a) {
-                    try a.addRegImm32(.rsp, frame_bytes);
-                    try a.incReg64(.rbx);
-                    try a.xorRegReg(.rax, .rax);
-                    try a.ret();
-                    a.bindLabel(op_labels[ip + 1]);
+                    try m.addImm64(.sp, frame_bytes);
+                    try m.inc64(.s0);
+                    try m.zero64(.r0);
+                    try m.ret();
+                    m.bindLabel(op_labels[ip + 1]);
                     ip += 1;
                 } else {
-                    try a.movsdMemXmm(.rsp, @intCast(@as(usize, op.a) * 8), .xmm0);
+                    try m.storeF64(.sp, @intCast(@as(usize, op.a) * 8), .fp0);
                 }
             },
             .add, .add_num, .sub_num, .mul_num, .div_num => {
-                try a.movsdXmmMem(.xmm0, .rsp, @intCast(@as(usize, op.b) * 8));
-                try a.movsdXmmMem(.xmm1, .rsp, @intCast(@as(usize, op.c) * 8));
+                try m.loadF64(.fp0, .sp, @intCast(@as(usize, op.b) * 8));
+                try m.loadF64(.fp1, .sp, @intCast(@as(usize, op.c) * 8));
                 switch (op.opcode) {
-                    .add, .add_num => try a.addsd(.xmm0, .xmm1),
-                    .sub_num => try a.subsd(.xmm0, .xmm1),
-                    .mul_num => try a.mulsd(.xmm0, .xmm1),
-                    .div_num => try a.divsd(.xmm0, .xmm1),
+                    .add, .add_num => try m.addF64(.fp0, .fp1),
+                    .sub_num => try m.subF64(.fp0, .fp1),
+                    .mul_num => try m.mulF64(.fp0, .fp1),
+                    .div_num => try m.divF64(.fp0, .fp1),
                     else => unreachable,
                 }
                 if (ip + 1 < block.ops.len and !is_jump_target[ip + 1] and block.ops[ip + 1].opcode == .return_value and block.ops[ip + 1].a == op.a) {
-                    try a.addRegImm32(.rsp, frame_bytes);
-                    try a.incReg64(.rbx);
-                    try a.xorRegReg(.rax, .rax);
-                    try a.ret();
-                    a.bindLabel(op_labels[ip + 1]);
+                    try m.addImm64(.sp, frame_bytes);
+                    try m.inc64(.s0);
+                    try m.zero64(.r0);
+                    try m.ret();
+                    m.bindLabel(op_labels[ip + 1]);
                     ip += 1;
                 } else {
-                    try a.movsdMemXmm(.rsp, @intCast(@as(usize, op.a) * 8), .xmm0);
+                    try m.storeF64(.sp, @intCast(@as(usize, op.a) * 8), .fp0);
                 }
             },
             .neg => {
-                try a.movsdXmmMem(.xmm0, .rsp, @intCast(@as(usize, op.b) * 8));
-                try a.movRegImm64(.rax, 0x8000_0000_0000_0000);
-                try a.movqXmmReg(.xmm1, .rax);
-                try a.xorpd(.xmm0, .xmm1);
-                try a.movsdMemXmm(.rsp, @intCast(@as(usize, op.a) * 8), .xmm0);
+                try m.loadF64(.fp0, .sp, @intCast(@as(usize, op.b) * 8));
+                try m.movImm64(.r0, 0x8000_0000_0000_0000);
+                try m.bitcastGprToFpr(.fp1, .r0);
+                try m.xorF64(.fp0, .fp1);
+                try m.storeF64(.sp, @intCast(@as(usize, op.a) * 8), .fp0);
             },
             .load_const => {
                 const c_val = block.constants[op.b].number;
-                try a.movRegImm64(.rax, @as(u64, @bitCast(c_val)));
-                try a.movqXmmReg(.xmm0, .rax);
-                try a.movsdMemXmm(.rsp, @intCast(@as(usize, op.a) * 8), .xmm0);
+                try m.movImm64(.r0, @as(u64, @bitCast(c_val)));
+                try m.bitcastGprToFpr(.fp0, .r0);
+                try m.storeF64(.sp, @intCast(@as(usize, op.a) * 8), .fp0);
             },
             .load_local, .move => {
-                try a.movsdXmmMem(.xmm0, .rsp, @intCast(@as(usize, op.b) * 8));
-                try a.movsdMemXmm(.rsp, @intCast(@as(usize, op.a) * 8), .xmm0);
+                try m.loadF64(.fp0, .sp, @intCast(@as(usize, op.b) * 8));
+                try m.storeF64(.sp, @intCast(@as(usize, op.a) * 8), .fp0);
             },
             .jump => {
                 const target_pc = (@as(usize, op.b) << 8) | op.c;
-                try a.jmp(op_labels[target_pc]);
+                try m.jmp(op_labels[target_pc]);
             },
             .loose_eq, .loose_ne, .eq, .ne => {
                 const next_op = block.ops[ip + 1];
                 const target_pc = (@as(usize, next_op.b) << 8) | next_op.c;
                 const target_lbl = op_labels[target_pc];
-                try a.movsdXmmMem(.xmm0, .rsp, @intCast(@as(usize, op.b) * 8));
-                try a.movsdXmmMem(.xmm1, .rsp, @intCast(@as(usize, op.c) * 8));
-                try a.ucomisd(.xmm0, .xmm1);
+                try m.loadF64(.fp0, .sp, @intCast(@as(usize, op.b) * 8));
+                try m.loadF64(.fp1, .sp, @intCast(@as(usize, op.c) * 8));
+                try m.cmpF64(.fp0, .fp1);
                 const is_eq_op = (op.opcode == .loose_eq or op.opcode == .eq);
                 const is_true_jmp = (next_op.opcode == .jump_if_true);
                 if (is_eq_op != is_true_jmp) {
-                    try a.jcc(.p, target_lbl);
-                    try a.jcc(.ne, target_lbl);
+                    try m.branch(.unordered, target_lbl);
+                    try m.branch(.ne, target_lbl);
                 } else {
-                    const skip_lbl = try a.createLabel();
-                    try a.jcc(.p, skip_lbl);
-                    try a.jcc(.e, target_lbl);
-                    a.bindLabel(skip_lbl);
+                    const skip_lbl = try m.createLabel();
+                    try m.branch(.unordered, skip_lbl);
+                    try m.branch(.eq, target_lbl);
+                    m.bindLabel(skip_lbl);
                 }
-                a.bindLabel(op_labels[ip + 1]);
+                m.bindLabel(op_labels[ip + 1]);
                 ip += 1;
             },
             .call_global => {
-                try a.movsdXmmMem(.xmm0, .rsp, @intCast((@as(usize, op.b) + 1) * 8));
-                try a.callLabel(fast_entry);
-                try a.testRegReg(.rax, .rax);
-                try a.jcc(.ne, fast_unwind);
-                try a.movsdMemXmm(.rsp, @intCast(@as(usize, op.a) * 8), .xmm0);
+                try m.loadF64(.fp0, .sp, @intCast((@as(usize, op.b) + 1) * 8));
+                try m.callLabel(fast_entry);
+                try m.test64(.r0, .r0);
+                try m.branch(.ne, fast_unwind);
+                try m.storeF64(.sp, @intCast(@as(usize, op.a) * 8), .fp0);
             },
             .return_value => {
-                try a.movsdXmmMem(.xmm0, .rsp, @intCast(@as(usize, op.a) * 8));
-                try a.addRegImm32(.rsp, frame_bytes);
-                try a.incReg64(.rbx);
-                try a.xorRegReg(.rax, .rax);
-                try a.ret();
+                try m.loadF64(.fp0, .sp, @intCast(@as(usize, op.a) * 8));
+                try m.addImm64(.sp, frame_bytes);
+                try m.inc64(.s0);
+                try m.zero64(.r0);
+                try m.ret();
             },
             .return_undefined => {
-                try a.movRegImm64(.rax, JSValue.UNDEFINED.bits);
-                try a.movqXmmReg(.xmm0, .rax);
-                try a.addRegImm32(.rsp, frame_bytes);
-                try a.incReg64(.rbx);
-                try a.xorRegReg(.rax, .rax);
-                try a.ret();
+                try m.movImm64(.r0, JSValue.UNDEFINED.bits);
+                try m.bitcastGprToFpr(.fp0, .r0);
+                try m.addImm64(.sp, frame_bytes);
+                try m.inc64(.s0);
+                try m.zero64(.r0);
+                try m.ret();
             },
             else => unreachable,
         }
     }
 
-    a.bindLabel(fast_overflow);
-    try a.movRegImm32(.rax, 1);
-    try a.ret();
+    m.bindLabel(fast_overflow);
+    try m.movImm32(.r0, 1);
+    try m.ret();
 
-    a.bindLabel(fast_unwind);
-    try a.addRegImm32(.rsp, frame_bytes);
-    try a.incReg64(.rbx);
-    try a.movRegImm32(.rax, 1);
-    try a.ret();
+    m.bindLabel(fast_unwind);
+    try m.addImm64(.sp, frame_bytes);
+    try m.inc64(.s0);
+    try m.movImm32(.r0, 1);
+    try m.ret();
 
-    return a.finalizeExecutable();
+    return m.finalizeExecutable();
 }
 
 pub noinline fn compileImpl(
@@ -933,11 +928,11 @@ pub noinline fn compileImpl(
     slots_opt: ?[]JitGlobalSlot,
 ) !CodeAllocation {
     const str_analysis = analyzeWholeFnStrings(block) orelse return error.CannotCompile;
-    var a = Assembler.init(allocator);
-    defer a.deinit();
+    var m = Masm.init(allocator);
+    defer m.deinit();
 
     const use_fast_int_ascii = (slots_opt == null and canCompileFastIntAscii(allocator, block, &str_analysis));
-    const general_entry_lbl = try a.createLabel();
+    const general_entry_lbl = try m.createLabel();
     if (use_fast_int_ascii) {
         var guard_opt: ?vm.StringCharCodeAtGuard = null;
         if (str_analysis.has_char_code_at) {
@@ -946,81 +941,79 @@ pub noinline fn compileImpl(
                 guard_opt = g;
             }
         }
-        try emitFastIntAsciiTier(allocator, &a, block, &str_analysis, guard_opt, general_entry_lbl);
+        try emitFastIntAsciiTier(allocator, &m, block, &str_analysis, guard_opt, general_entry_lbl);
     }
 
     var op_labels = try allocator.alloc(Label, block.ops.len);
     defer allocator.free(op_labels);
     for (0..block.ops.len) |i| {
-        op_labels[i] = try a.createLabel();
+        op_labels[i] = try m.createLabel();
     }
 
-    const internal_entry = try a.createLabel();
-    const bailout_label = try a.createLabel();
-    const ext_done = try a.createLabel();
+    const internal_entry = try m.createLabel();
+    const bailout_label = try m.createLabel();
+    const ext_done = try m.createLabel();
 
     // External entry: fn(regs: [*]JSValue, out: *JSValue, regs_limit: [*]JSValue, env: ?*anyopaque, rt: *const JitRuntimeContext) callconv(.c) u8
-    // %rdi = regs, %rsi = out, %rdx = regs_limit, %rcx = env, %r8 = rt
     // Callee-saved register assignment inside JIT:
-    // %rbp = rt, %r12 = regs, %r13 = regs_limit, %r14 = env, %r15 = JSValue.BASE_TAG, %rbx = scratch rsp
-    a.bindLabel(general_entry_lbl);
-    try a.pushReg(.rbx);
-    try a.pushReg(.rbp);
-    try a.pushReg(.r12);
-    try a.pushReg(.r13);
-    try a.pushReg(.r14);
-    try a.pushReg(.r15);
+    // REG_RT_CTX (s1) = rt, REG_REGS (s2) = regs, REG_CTX (s3) = regs_limit,
+    // REG_ENV (s4) = env, REG_BASE_TAG (s5) = JSValue.BASE_TAG, REG_SAVED_SP (s0) = scratch sp
+    m.bindLabel(general_entry_lbl);
+    try m.push(abi.REG_SAVED_SP);
+    try m.push(abi.REG_RT_CTX);
+    try m.push(abi.REG_REGS);
+    try m.push(abi.REG_CTX);
+    try m.push(abi.REG_ENV);
+    try m.push(abi.REG_BASE_TAG);
     if (use_fast_int_ascii) {
-        try a.subRegImm32(.rsp, 96);
+        try m.subImm64(.sp, 96);
         inline for (0..12) |xi| {
-            const xmm_save: Xmm = @enumFromInt(4 + xi);
-            try a.movsdMemXmm(.rsp, @intCast(xi * 8), xmm_save);
+            try m.storeF64(.sp, @intCast(xi * 8), Fpr.cached(xi));
         }
     }
-    try a.pushReg(.rsi);
+    try m.push(abi.ARG1);
 
-    try a.movRegReg(.rbp, .r8);
-    try a.movRegReg(.r12, .rdi);
-    try a.movRegReg(.r13, .rdx);
-    try a.movRegReg(.r14, .rcx);
-    try a.movRegImm64(.r15, JSValue.BASE_TAG);
+    try m.mov64(abi.REG_RT_CTX, abi.ARG4);
+    try m.mov64(abi.REG_REGS, abi.ARG0);
+    try m.mov64(abi.REG_CTX, abi.ARG2);
+    try m.mov64(abi.REG_ENV, abi.ARG3);
+    try m.movImm64(abi.REG_BASE_TAG, JSValue.BASE_TAG);
 
-    try a.callLabel(internal_entry);
-    try a.popReg(.rsi);
-    try a.testRegReg(.rax, .rax);
-    try a.jcc(.ne, ext_done);
-    try a.movMemReg(.rsi, 0, .rcx);
+    try m.callLabel(internal_entry);
+    try m.pop(abi.ARG1);
+    try m.test64(.r0, .r0);
+    try m.branch(.ne, ext_done);
+    try m.store64(abi.ARG1, 0, .r1);
     if (use_fast_int_ascii) {
-        try a.movqXmmReg(.xmm0, .rcx);
+        try m.bitcastGprToFpr(.fp0, .r1);
     }
 
-    a.bindLabel(ext_done);
+    m.bindLabel(ext_done);
     if (use_fast_int_ascii) {
         inline for (0..12) |xi| {
-            const xmm_save: Xmm = @enumFromInt(4 + xi);
-            try a.movsdXmmMem(xmm_save, .rsp, @intCast(xi * 8));
+            try m.loadF64(Fpr.cached(xi), .sp, @intCast(xi * 8));
         }
-        try a.addRegImm32(.rsp, 96);
+        try m.addImm64(.sp, 96);
     }
-    try a.popReg(.r15);
-    try a.popReg(.r14);
-    try a.popReg(.r13);
-    try a.popReg(.r12);
-    try a.popReg(.rbp);
-    try a.popReg(.rbx);
-    try a.ret();
+    try m.pop(abi.REG_BASE_TAG);
+    try m.pop(abi.REG_ENV);
+    try m.pop(abi.REG_CTX);
+    try m.pop(abi.REG_REGS);
+    try m.pop(abi.REG_RT_CTX);
+    try m.pop(abi.REG_SAVED_SP);
+    try m.ret();
 
     // Internal entry (also target of direct self-recursive calls)
-    a.bindLabel(internal_entry);
+    m.bindLabel(internal_entry);
     const frame_bytes: i32 = @intCast(@as(usize, block.register_count) * 8);
-    try a.lea(.rax, .r12, frame_bytes);
-    try a.cmpRegReg(.rax, .r13);
-    try a.jcc(.a, bailout_label);
+    try m.lea(.r0, abi.REG_REGS, frame_bytes);
+    try m.cmp64(.r0, abi.REG_CTX);
+    try m.branch(.u_gt, bailout_label);
 
     if (block.local_count > block.param_count) {
         var slot: usize = block.param_count;
         while (slot < block.local_count) : (slot += 1) {
-            try a.movMemReg(.r12, @intCast(slot * 8), .r15);
+            try m.store64(abi.REG_REGS, @intCast(slot * 8), abi.REG_BASE_TAG);
         }
     }
 
@@ -1030,27 +1023,22 @@ pub noinline fn compileImpl(
         null;
 
     if (single_str_param) |sp| {
-        try a.movRegImm64(.rdi, @intFromPtr(block));
-        try a.movRegMem(.rsi, .r12, @intCast(@as(usize, sp) * 8));
-        try a.movRegImm32(.rdx, @intFromBool(str_analysis.has_char_code_at));
-        try a.movRegImm64(.rax, @intFromPtr(&vm.jitPrepareWholeFnString));
-        try a.movRegReg(.rbx, .rsp);
-        try a.andRegImm8(.rsp, -16);
-        try a.callReg(.rax);
-        try a.movRegReg(.rsp, .rbx);
-        try a.movRegReg(.r14, .rax);
-        try a.shrRegImm8(.rax, 63);
-        try a.testRegReg(.rax, .rax);
-        try a.jcc(.ne, bailout_label);
+        try m.loadJsSlot(.r3, sp);
+        try m.callC(@intFromPtr(&vm.jitPrepareWholeFnString), &.{
+            .{ .imm64 = @intFromPtr(block) },
+            .{ .gpr = .r3 },
+            .{ .imm32 = @intFromBool(str_analysis.has_char_code_at) },
+        }, true);
+        try m.mov64(abi.REG_ENV, .r0);
+        try m.shrImm64(.r0, 63);
+        try m.test64(.r0, .r0);
+        try m.branch(.ne, bailout_label);
     } else if (str_analysis.has_char_code_at) {
-        try a.movRegImm64(.rdi, @intFromPtr(block));
-        try a.movRegImm64(.rax, @intFromPtr(&vm.jitCheckStringCharCodeAtBlock));
-        try a.movRegReg(.rbx, .rsp);
-        try a.andRegImm8(.rsp, -16);
-        try a.callReg(.rax);
-        try a.movRegReg(.rsp, .rbx);
-        try a.testRegReg(.rax, .rax);
-        try a.jcc(.ne, bailout_label);
+        try m.callC(@intFromPtr(&vm.jitCheckStringCharCodeAtBlock), &.{
+            .{ .imm64 = @intFromPtr(block) },
+        }, true);
+        try m.test64(.r0, .r0);
+        try m.branch(.ne, bailout_label);
     }
 
     var next_slot_idx: usize = 0;
@@ -1130,7 +1118,7 @@ pub noinline fn compileImpl(
             known_non_heap = 0;
             global_ver_checked = false;
         }
-        a.bindLabel(op_labels[ip]);
+        m.bindLabel(op_labels[ip]);
         if (ip < MAX_WHOLE_FN_STRING_OPS and str_analysis.elided[ip]) continue;
         const op = block.ops[ip];
         switch (op.opcode) {
@@ -1138,29 +1126,28 @@ pub noinline fn compileImpl(
             .get_prop => {
                 const s_reg = str_analysis.get_prop_len_str[ip].?;
                 const use_r14 = (single_str_param != null and single_str_param.? == s_reg);
-                try emitStringLengthToXmm0(&a, s_reg, use_r14, bailout_label);
-                try a.movqRegXmm(.rax, .xmm0);
-                try a.movMemReg(.r12, @intCast(@as(usize, op.a) * 8), .rax);
+                try emitStringLengthToXmm0(&m, s_reg, use_r14, bailout_label);
+                try m.bitcastFprToGpr(.r0, .fp0);
+                try m.storeJsSlot(op.a, .r0);
                 markNum(op.a, &known_num, &known_non_heap);
             },
             .call => {
                 const s_reg = str_analysis.char_code_at_str[ip].?;
                 const use_r14 = (single_str_param != null and single_str_param.? == s_reg);
                 const arg_r: u8 = op.b + 1;
-                try a.movRegMem(.rax, .r12, @intCast(@as(usize, arg_r) * 8));
+                try m.loadJsSlot(.r0, arg_r);
                 if (!isKnownNum(known_num, arg_r)) {
-                    try a.cmpRegReg(.rax, .r15);
-                    try a.jcc(.ae, bailout_label);
+                    try m.branchIfNotNumber(.r0, bailout_label);
                     markNum(arg_r, &known_num, &known_non_heap);
                 }
-                try a.movqXmmReg(.xmm0, .rax);
-                try emitStringCharCodeAtFromXmm0(&a, s_reg, use_r14, false, bailout_label);
-                try a.movqRegXmm(.rax, .xmm0);
-                try a.movMemReg(.r12, @intCast(@as(usize, op.a) * 8), .rax);
+                try m.bitcastGprToFpr(.fp0, .r0);
+                try emitStringCharCodeAtFromXmm0(&m, s_reg, use_r14, false, bailout_label);
+                try m.bitcastFprToGpr(.r0, .fp0);
+                try m.storeJsSlot(op.a, .r0);
                 markNum(op.a, &known_num, &known_non_heap);
             },
             .load_undefined => {
-                try a.movMemReg(.r12, @intCast(@as(usize, op.a) * 8), .r15);
+                try m.storeJsSlot(op.a, abi.REG_BASE_TAG);
                 clearReg(op.a, &known_num, &known_non_heap);
                 if (op.a < 64) known_non_heap |= (@as(u64, 1) << @intCast(op.a));
             },
@@ -1171,8 +1158,8 @@ pub noinline fn compileImpl(
                     .boolean => |b| JSValue.fromBool(b).bits,
                     else => unreachable,
                 };
-                try a.movRegImm64(.rax, bits);
-                try a.movMemReg(.r12, @intCast(@as(usize, op.a) * 8), .rax);
+                try m.movImm64(.r0, bits);
+                try m.storeJsSlot(op.a, .r0);
                 if (c == .number) {
                     markNum(op.a, &known_num, &known_non_heap);
                 } else {
@@ -1181,14 +1168,14 @@ pub noinline fn compileImpl(
                 }
             },
             .move, .load_local, .store_local => {
-                try a.movRegMem(.rax, .r12, @intCast(@as(usize, op.b) * 8));
+                try m.loadJsSlot(.r0, op.b);
                 if (!isKnownNonHeap(known_non_heap, op.b)) {
-                    try a.movRegImm64(.rcx, JSValue.HEAP_BASE);
-                    try a.cmpRegReg(.rax, .rcx);
-                    try a.jcc(.ae, bailout_label);
+                    try m.movImm64(.r1, JSValue.HEAP_BASE);
+                    try m.cmp64(.r0, .r1);
+                    try m.branch(.u_ge, bailout_label);
                     if (op.b < 64) known_non_heap |= (@as(u64, 1) << @intCast(op.b));
                 }
-                try a.movMemReg(.r12, @intCast(@as(usize, op.a) * 8), .rax);
+                try m.storeJsSlot(op.a, .r0);
                 if (isKnownNum(known_num, op.b)) {
                     markNum(op.a, &known_num, &known_non_heap);
                 } else if (isKnownNonHeap(known_non_heap, op.b)) {
@@ -1200,118 +1187,97 @@ pub noinline fn compileImpl(
             },
             .jump_if_false, .jump_if_true => {
                 const target_pc = (@as(usize, op.b) << 8) | op.c;
-                try emitCondJump(&a, op.opcode == .jump_if_true, op.a, op_labels[target_pc], bailout_label);
+                try emitCondJump(&m, op.opcode == .jump_if_true, op.a, op_labels[target_pc], bailout_label);
             },
             .add, .add_num, .sub_num, .mul_num => {
-                try a.movRegMem(.rax, .r12, @intCast(@as(usize, op.b) * 8));
+                try m.loadJsSlot(.r0, op.b);
                 if (!isKnownNum(known_num, op.b)) {
-                    try a.cmpRegReg(.rax, .r15);
-                    try a.jcc(.ae, bailout_label);
+                    try m.branchIfNotNumber(.r0, bailout_label);
                     markNum(op.b, &known_num, &known_non_heap);
                 }
-                try a.movRegMem(.rcx, .r12, @intCast(@as(usize, op.c) * 8));
+                try m.loadJsSlot(.r1, op.c);
                 if (!isKnownNum(known_num, op.c)) {
-                    try a.cmpRegReg(.rcx, .r15);
-                    try a.jcc(.ae, bailout_label);
+                    try m.branchIfNotNumber(.r1, bailout_label);
                     markNum(op.c, &known_num, &known_non_heap);
                 }
-                try a.movqXmmReg(.xmm0, .rax);
-                try a.movqXmmReg(.xmm1, .rcx);
+                try m.bitcastGprToFpr(.fp0, .r0);
+                try m.bitcastGprToFpr(.fp1, .r1);
                 switch (op.opcode) {
-                    .add, .add_num => try a.addsd(.xmm0, .xmm1),
-                    .sub_num => try a.subsd(.xmm0, .xmm1),
-                    .mul_num => try a.mulsd(.xmm0, .xmm1),
+                    .add, .add_num => try m.addF64(.fp0, .fp1),
+                    .sub_num => try m.subF64(.fp0, .fp1),
+                    .mul_num => try m.mulF64(.fp0, .fp1),
                     else => unreachable,
                 }
                 if (ip + 1 < block.ops.len and !is_jump_target[ip + 1] and block.ops[ip + 1].opcode == .return_value and block.ops[ip + 1].a == op.a) {
-                    try a.movqRegXmm(.rcx, .xmm0);
-                    try a.ucomisd(.xmm0, .xmm0);
-                    try a.movRegImm64(.rax, JSValue.CANONICAL_NAN);
-                    try a.cmovpRegReg(.rcx, .rax);
-                    try a.xorRegReg(.rax, .rax);
-                    try a.ret();
-                    a.bindLabel(op_labels[ip + 1]);
+                    try m.canonicalizeF64ToGpr(.r1, .fp0, .r0);
+                    try m.zero64(.r0);
+                    try m.ret();
+                    m.bindLabel(op_labels[ip + 1]);
                     ip += 1;
                 } else {
-                    try a.movqRegXmm(.rax, .xmm0);
-                    try a.ucomisd(.xmm0, .xmm0);
-                    try a.movRegImm64(.rcx, JSValue.CANONICAL_NAN);
-                    try a.cmovpRegReg(.rax, .rcx);
-                    try a.movMemReg(.r12, @intCast(@as(usize, op.a) * 8), .rax);
+                    try m.canonicalizeF64ToGpr(.r0, .fp0, .r1);
+                    try m.storeJsSlot(op.a, .r0);
                     markNum(op.a, &known_num, &known_non_heap);
                 }
             },
             .add_local_const, .sub_local_const => {
                 const c_bits = JSValue.fromNumber(block.constants[op.c].number).bits;
-                try a.movRegMem(.rax, .r12, @intCast(@as(usize, op.b) * 8));
+                try m.loadJsSlot(.r0, op.b);
                 if (!isKnownNum(known_num, op.b)) {
-                    try a.cmpRegReg(.rax, .r15);
-                    try a.jcc(.ae, bailout_label);
+                    try m.branchIfNotNumber(.r0, bailout_label);
                     markNum(op.b, &known_num, &known_non_heap);
                 }
-                try a.movqXmmReg(.xmm0, .rax);
-                try a.movRegImm64(.rcx, c_bits);
-                try a.movqXmmReg(.xmm1, .rcx);
+                try m.bitcastGprToFpr(.fp0, .r0);
+                try m.movImm64(.r1, c_bits);
+                try m.bitcastGprToFpr(.fp1, .r1);
                 if (op.opcode == .add_local_const) {
-                    try a.addsd(.xmm0, .xmm1);
+                    try m.addF64(.fp0, .fp1);
                 } else {
-                    try a.subsd(.xmm0, .xmm1);
+                    try m.subF64(.fp0, .fp1);
                 }
                 if (ip + 1 < block.ops.len and !is_jump_target[ip + 1] and block.ops[ip + 1].opcode == .return_value and block.ops[ip + 1].a == op.a) {
-                    try a.movqRegXmm(.rcx, .xmm0);
-                    try a.ucomisd(.xmm0, .xmm0);
-                    try a.movRegImm64(.rax, JSValue.CANONICAL_NAN);
-                    try a.cmovpRegReg(.rcx, .rax);
-                    try a.xorRegReg(.rax, .rax);
-                    try a.ret();
-                    a.bindLabel(op_labels[ip + 1]);
+                    try m.canonicalizeF64ToGpr(.r1, .fp0, .r0);
+                    try m.zero64(.r0);
+                    try m.ret();
+                    m.bindLabel(op_labels[ip + 1]);
                     ip += 1;
                 } else {
-                    try a.movqRegXmm(.rax, .xmm0);
-                    try a.ucomisd(.xmm0, .xmm0);
-                    try a.movRegImm64(.rcx, JSValue.CANONICAL_NAN);
-                    try a.cmovpRegReg(.rax, .rcx);
-                    try a.movMemReg(.r12, @intCast(@as(usize, op.a) * 8), .rax);
+                    try m.canonicalizeF64ToGpr(.r0, .fp0, .r1);
+                    try m.storeJsSlot(op.a, .r0);
                     markNum(op.a, &known_num, &known_non_heap);
                 }
             },
             .div_num => {
-                try a.movRegMem(.rax, .r12, @intCast(@as(usize, op.b) * 8));
+                try m.loadJsSlot(.r0, op.b);
                 if (!isKnownNum(known_num, op.b)) {
-                    try a.cmpRegReg(.rax, .r15);
-                    try a.jcc(.ae, bailout_label);
+                    try m.branchIfNotNumber(.r0, bailout_label);
                     markNum(op.b, &known_num, &known_non_heap);
                 }
-                try a.movRegMem(.rcx, .r12, @intCast(@as(usize, op.c) * 8));
+                try m.loadJsSlot(.r1, op.c);
                 if (!isKnownNum(known_num, op.c)) {
-                    try a.cmpRegReg(.rcx, .r15);
-                    try a.jcc(.ae, bailout_label);
+                    try m.branchIfNotNumber(.r1, bailout_label);
                     markNum(op.c, &known_num, &known_non_heap);
                 }
-                try a.movqXmmReg(.xmm0, .rax);
-                try a.movqXmmReg(.xmm1, .rcx);
-                try a.divsd(.xmm0, .xmm1);
-                try a.movqRegXmm(.rax, .xmm0);
-                try a.ucomisd(.xmm0, .xmm0);
-                try a.movRegImm64(.rcx, JSValue.CANONICAL_NAN);
-                try a.cmovpRegReg(.rax, .rcx);
-                try a.movMemReg(.r12, @intCast(@as(usize, op.a) * 8), .rax);
+                try m.bitcastGprToFpr(.fp0, .r0);
+                try m.bitcastGprToFpr(.fp1, .r1);
+                try m.divF64(.fp0, .fp1);
+                try m.canonicalizeF64ToGpr(.r0, .fp0, .r1);
+                try m.storeJsSlot(op.a, .r0);
                 markNum(op.a, &known_num, &known_non_heap);
             },
             .neg => {
-                try a.movRegMem(.rax, .r12, @intCast(@as(usize, op.b) * 8));
+                try m.loadJsSlot(.r0, op.b);
                 if (!isKnownNum(known_num, op.b)) {
-                    try a.cmpRegReg(.rax, .r15);
-                    try a.jcc(.ae, bailout_label);
+                    try m.branchIfNotNumber(.r0, bailout_label);
                     markNum(op.b, &known_num, &known_non_heap);
                 }
-                try a.movqXmmReg(.xmm0, .rax);
-                try a.movRegImm64(.rcx, 0x8000_0000_0000_0000);
-                try a.xorRegReg64(.rax, .rcx);
-                try a.ucomisd(.xmm0, .xmm0);
-                try a.movRegImm64(.rcx, JSValue.CANONICAL_NAN);
-                try a.cmovpRegReg(.rax, .rcx);
-                try a.movMemReg(.r12, @intCast(@as(usize, op.a) * 8), .rax);
+                try m.bitcastGprToFpr(.fp0, .r0);
+                try m.movImm64(.r1, 0x8000_0000_0000_0000);
+                try m.xor64(.r0, .r1);
+                try m.cmpF64(.fp0, .fp0);
+                try m.movImm64(.r1, JSValue.CANONICAL_NAN);
+                try m.cmovUnordered64(.r0, .r1);
+                try m.storeJsSlot(op.a, .r0);
                 markNum(op.a, &known_num, &known_non_heap);
             },
             .jeq_local_const_false,
@@ -1322,43 +1288,42 @@ pub noinline fn compileImpl(
             => {
                 const c_bits = JSValue.fromNumber(block.constants[op.b].number).bits;
                 const target_lbl = op_labels[ip + @as(usize, op.c)];
-                try a.movRegMem(.rax, .r12, @intCast(@as(usize, op.a) * 8));
+                try m.loadJsSlot(.r0, op.a);
                 if (!isKnownNum(known_num, op.a)) {
-                    try a.cmpRegReg(.rax, .r15);
-                    try a.jcc(.ae, bailout_label);
+                    try m.branchIfNotNumber(.r0, bailout_label);
                     markNum(op.a, &known_num, &known_non_heap);
                 }
-                try a.movqXmmReg(.xmm0, .rax);
-                try a.movRegImm64(.rcx, c_bits);
-                try a.movqXmmReg(.xmm1, .rcx);
+                try m.bitcastGprToFpr(.fp0, .r0);
+                try m.movImm64(.r1, c_bits);
+                try m.bitcastGprToFpr(.fp1, .r1);
                 switch (op.opcode) {
                     .jeq_local_const_false => {
-                        try a.ucomisd(.xmm0, .xmm1);
-                        try a.jcc(.p, target_lbl);
-                        try a.jcc(.ne, target_lbl);
+                        try m.cmpF64(.fp0, .fp1);
+                        try m.branch(.unordered, target_lbl);
+                        try m.branch(.ne, target_lbl);
                     },
                     .jlt_local_const_false => {
-                        try a.ucomisd(.xmm1, .xmm0);
-                        try a.jcc(.be, target_lbl);
+                        try m.cmpF64(.fp1, .fp0);
+                        try m.branch(.u_le, target_lbl);
                     },
                     .jle_local_const_false => {
-                        try a.ucomisd(.xmm1, .xmm0);
-                        try a.jcc(.b, target_lbl);
+                        try m.cmpF64(.fp1, .fp0);
+                        try m.branch(.u_lt, target_lbl);
                     },
                     .jgt_local_const_false => {
-                        try a.ucomisd(.xmm0, .xmm1);
-                        try a.jcc(.be, target_lbl);
+                        try m.cmpF64(.fp0, .fp1);
+                        try m.branch(.u_le, target_lbl);
                     },
                     .jge_local_const_false => {
-                        try a.ucomisd(.xmm0, .xmm1);
-                        try a.jcc(.b, target_lbl);
+                        try m.cmpF64(.fp0, .fp1);
+                        try m.branch(.u_lt, target_lbl);
                     },
                     else => unreachable,
                 }
             },
             .jump => {
                 const target_pc = (@as(usize, op.b) << 8) | op.c;
-                try a.jmp(op_labels[target_pc]);
+                try m.jmp(op_labels[target_pc]);
                 known_num = 0;
                 known_non_heap = 0;
                 global_ver_checked = false;
@@ -1368,15 +1333,15 @@ pub noinline fn compileImpl(
                 const arg_count = cs.arg_count;
                 const arg_start = @as(usize, op.b) + 1;
                 for (0..arg_count) |i| {
-                    try a.movRegMem(.rax, .r12, @intCast((arg_start + i) * 8));
-                    try a.movMemReg(.r12, @intCast((@as(usize, block.register_count) + i) * 8), .rax);
+                    try m.load64(.r0, abi.REG_REGS, @intCast((arg_start + i) * 8));
+                    try m.store64(abi.REG_REGS, @intCast((@as(usize, block.register_count) + i) * 8), .r0);
                 }
-                try a.addRegImm32(.r12, frame_bytes);
-                try a.callLabel(internal_entry);
-                try a.subRegImm32(.r12, frame_bytes);
-                try a.testRegReg(.rax, .rax);
-                try a.jcc(.ne, bailout_label);
-                try a.movMemReg(.r12, @intCast(@as(usize, op.a) * 8), .rcx);
+                try m.addImm64(abi.REG_REGS, frame_bytes);
+                try m.callLabel(internal_entry);
+                try m.subImm64(abi.REG_REGS, frame_bytes);
+                try m.test64(.r0, .r0);
+                try m.branch(.ne, bailout_label);
+                try m.storeJsSlot(op.a, .r1);
                 if (pure_numeric_returns) {
                     markNum(op.a, &known_num, &known_non_heap);
                 } else {
@@ -1389,13 +1354,12 @@ pub noinline fn compileImpl(
                 const slot_addr = @intFromPtr(&slots[next_slot_idx]);
                 next_slot_idx += 1;
                 const name = constantName(block, op.b).?;
-                try emitGlobalSlotLookup(&a, slot_addr, name, bailout_label);
-                // %r10 = slot; load *slot.value_ptr (offset 8)
-                try a.movRegMem(.rax, .r10, 8);
-                try a.movRegMem(.rax, .rax, 0);
-                try a.cmpRegReg(.rax, .r15);
-                try a.jcc(.ae, bailout_label);
-                try a.movMemReg(.r12, @intCast(@as(usize, op.a) * 8), .rax);
+                try emitGlobalSlotLookup(&m, slot_addr, name, bailout_label);
+                // r7 = slot; load *slot.value_ptr (offset 8)
+                try m.load64(.r0, .r7, 8);
+                try m.load64(.r0, .r0, 0);
+                try m.branchIfNotNumber(.r0, bailout_label);
+                try m.storeJsSlot(op.a, .r0);
                 markNum(op.a, &known_num, &known_non_heap);
             },
             .store_global => {
@@ -1404,58 +1368,57 @@ pub noinline fn compileImpl(
                 next_slot_idx += 1;
                 const name = constantName(block, op.a).?;
                 // Validate regs[op.b] is number (< BASE_TAG) before lookup
-                try a.movRegMem(.rax, .r12, @intCast(@as(usize, op.b) * 8));
+                try m.loadJsSlot(.r0, op.b);
                 if (!isKnownNum(known_num, op.b)) {
-                    try a.cmpRegReg(.rax, .r15);
-                    try a.jcc(.ae, bailout_label);
+                    try m.branchIfNotNumber(.r0, bailout_label);
                     markNum(op.b, &known_num, &known_non_heap);
                 }
 
-                try emitGlobalSlotLookup(&a, slot_addr, name, bailout_label);
+                try emitGlobalSlotLookup(&m, slot_addr, name, bailout_label);
                 // Validate slot.is_mutable != 0 (offset 24)
-                try a.movRegMem(.rcx, .r10, 24);
-                try a.testRegReg(.rcx, .rcx);
-                try a.jcc(.e, bailout_label);
+                try m.load64(.r1, .r7, 24);
+                try m.test64(.r1, .r1);
+                try m.branch(.eq, bailout_label);
                 // Load slot.value_ptr (offset 8) and ensure old value is not heap (< HEAP_BASE)
-                try a.movRegMem(.rcx, .r10, 8);
-                try a.movRegMem(.rdx, .rcx, 0);
-                try a.movRegImm64(.r11, JSValue.HEAP_BASE);
-                try a.cmpRegReg(.rdx, .r11);
-                try a.jcc(.ae, bailout_label);
+                try m.load64(.r1, .r7, 8);
+                try m.load64(.r2, .r1, 0);
+                try m.movImm64(.r8, JSValue.HEAP_BASE);
+                try m.cmp64(.r2, .r8);
+                try m.branch(.u_ge, bailout_label);
                 // Store new number into *slot.value_ptr and bump *rt.global_version_ptr
-                try a.movRegMem(.rax, .r12, @intCast(@as(usize, op.b) * 8));
-                try a.movMemReg(.rcx, 0, .rax);
-                try a.movRegMem(.r11, .rbp, jit_rt_global_ver_ptr_off);
-                try a.incMem64(.r11, 0);
+                try m.loadJsSlot(.r0, op.b);
+                try m.store64(.r1, 0, .r0);
+                try m.load64(.r8, abi.REG_RT_CTX, jit_rt_global_ver_ptr_off);
+                try m.incMem64(.r8, 0);
                 if (can_mutate_globals) {
                     global_ver_checked = false;
                 }
             },
             .return_value => {
-                try a.movRegMem(.rcx, .r12, @intCast(@as(usize, op.a) * 8));
+                try m.loadJsSlot(.r1, op.a);
                 if (!pure_numeric_returns and !isKnownNonHeap(known_non_heap, op.a)) {
-                    try a.movRegImm64(.rdx, JSValue.HEAP_BASE);
-                    try a.cmpRegReg(.rcx, .rdx);
-                    try a.jcc(.ae, bailout_label);
+                    try m.movImm64(.r2, JSValue.HEAP_BASE);
+                    try m.cmp64(.r1, .r2);
+                    try m.branch(.u_ge, bailout_label);
                 }
-                try a.xorRegReg(.rax, .rax);
-                try a.ret();
+                try m.zero64(.r0);
+                try m.ret();
             },
             .return_undefined => {
-                try a.movRegReg(.rcx, .r15);
-                try a.xorRegReg(.rax, .rax);
-                try a.ret();
+                try m.mov64(.r1, abi.REG_BASE_TAG);
+                try m.zero64(.r0);
+                try m.ret();
             },
             else => {
-                if (!(try emitSharedOp(&a, block, op, false, bailout_label))) unreachable;
+                if (!(try emitSharedOp(&m, block, op, false, bailout_label))) unreachable;
                 clearReg(op.a, &known_num, &known_non_heap);
             },
         }
     }
 
-    a.bindLabel(bailout_label);
-    try a.movRegImm32(.rax, 1);
-    try a.ret();
+    m.bindLabel(bailout_label);
+    try m.movImm32(.r0, 1);
+    try m.ret();
 
-    return a.finalizeExecutable();
+    return m.finalizeExecutable();
 }
