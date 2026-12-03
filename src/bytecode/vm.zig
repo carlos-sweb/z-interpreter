@@ -3755,7 +3755,7 @@ fn setRegister(registers: []JSValue, index: u8, value: JSValue) !void {
 
 test "vm executes arithmetic and retains its result" {
     try std.testing.expect(@sizeOf(CallFrame) <= 64);
-    const block = codeblock.CodeBlock{
+    var block = codeblock.CodeBlock{
         .ops = &.{
             .{ .opcode = .load_local, .a = 2, .b = 0 },
             .{ .opcode = .load_local, .a = 3, .b = 1 },

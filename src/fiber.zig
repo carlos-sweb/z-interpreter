@@ -56,6 +56,10 @@ pub const Fiber = struct {
         const top = @intFromPtr(stack.ptr) + stack.len;
         const self_addr = std.mem.alignBackward(usize, top - @sizeOf(Fiber), 16);
         const self: *Fiber = @ptrFromInt(self_addr);
+        if (comptime builtin.cpu.arch == .x86_64) {
+            // Terminate DWARF / frame-pointer stack unwinding cleanly at fiber entry.
+            @as(*usize, @ptrFromInt(self_addr - 8)).* = 0;
+        }
         self.* = .{
             .resume_ctx = switch (builtin.cpu.arch) {
                 .x86_64 => .{ .rsp = self_addr - 8, .rbp = 0, .rip = @intFromPtr(&trampoline) },
@@ -105,6 +109,7 @@ pub const Fiber = struct {
             ),
             .aarch64 => asm volatile (
                 \\ mov x0, sp
+                \\ mov x30, #0
                 \\ b %[call]
                 :
                 : [call] "X" (&start),
