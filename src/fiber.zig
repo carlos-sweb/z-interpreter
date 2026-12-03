@@ -88,15 +88,29 @@ pub const Fiber = struct {
         allocator.free(stack);
     }
 
+    inline fn doContextSwitch(s: *const iofiber.Switch) void {
+        // Work around Zig 0.17 std.Io.fiber.contextSwitch omitting x18 from its
+        // AArch64 clobber list: on Linux AArch64 x18 is an allocatable caller-saved
+        // register, so LLVM in ReleaseFast otherwise keeps live values (like `self`)
+        // in x18 across the switch while the resumed fiber clobbers x18.
+        if (comptime builtin.cpu.arch == .aarch64 and builtin.os.tag == .linux) {
+            asm volatile ("" ::: .{ .x18 = true, .memory = true });
+        }
+        _ = iofiber.contextSwitch(s);
+        if (comptime builtin.cpu.arch == .aarch64 and builtin.os.tag == .linux) {
+            asm volatile ("" ::: .{ .x18 = true, .memory = true });
+        }
+    }
+
     /// Scheduler -> fiber. Returns when the fiber suspends or finishes.
-    pub fn switchTo(self: *Fiber) void {
+    pub noinline fn switchTo(self: *Fiber) void {
         std.debug.assert(!self.finished);
-        _ = iofiber.contextSwitch(&.{ .old = &self.return_ctx, .new = &self.resume_ctx });
+        doContextSwitch(&.{ .old = &self.return_ctx, .new = &self.resume_ctx });
     }
 
     /// Fiber -> scheduler. Only legal from code running ON this fiber.
-    pub fn suspendSelf(self: *Fiber) void {
-        _ = iofiber.contextSwitch(&.{ .old = &self.resume_ctx, .new = &self.return_ctx });
+    pub noinline fn suspendSelf(self: *Fiber) void {
+        doContextSwitch(&.{ .old = &self.resume_ctx, .new = &self.return_ctx });
     }
 
     fn trampoline() callconv(.naked) void {
