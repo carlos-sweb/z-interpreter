@@ -1221,7 +1221,7 @@ pub noinline fn compileImpl(
                 if (ip + 1 < block.ops.len and !is_jump_target[ip + 1] and block.ops[ip + 1].opcode == .return_value and block.ops[ip + 1].a == op.a) {
                     try m.canonicalizeF64ToGpr(.r1, .fp0, .r0);
                     try m.zero64(.r0);
-                    try m.ret();
+                    try m.returnSubroutine();
                     m.bindLabel(op_labels[ip + 1]);
                     ip += 1;
                 } else {
@@ -1248,7 +1248,7 @@ pub noinline fn compileImpl(
                 if (ip + 1 < block.ops.len and !is_jump_target[ip + 1] and block.ops[ip + 1].opcode == .return_value and block.ops[ip + 1].a == op.a) {
                     try m.canonicalizeF64ToGpr(.r1, .fp0, .r0);
                     try m.zero64(.r0);
-                    try m.ret();
+                    try m.returnSubroutine();
                     m.bindLabel(op_labels[ip + 1]);
                     ip += 1;
                 } else {

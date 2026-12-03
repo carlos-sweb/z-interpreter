@@ -4,6 +4,7 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const temporal_intl = b.option(bool, "temporal-intl", "Enable ICU calendars in z-temporal") orelse false;
+    const test_filter = b.option([]const u8, "filter", "Filter unit tests by substring");
 
     const zparser_dep = b.dependency("zparser", .{ .target = target, .optimize = optimize });
     const zparser_module = zparser_dep.module("zparser");
@@ -195,6 +196,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
         }),
+        .filters = if (test_filter) |f| &.{f} else &.{},
     });
     src_tests.root_module.addImport("zparser", zparser_module);
     src_tests.root_module.addImport("zstatements", zstatements_module);
@@ -219,8 +221,12 @@ pub fn build(b: *std.Build) void {
     const run_src_tests = b.addRunArtifact(src_tests);
     test_step.dependOn(&run_src_tests.step);
 
+    const test_src_step = b.step("test-src", "Run unit tests in src/ (supports -Dfilter=...)");
+    test_src_step.dependOn(&run_src_tests.step);
+
     const check_step = b.step("check", "Compile src unit tests without executing (for cross-compilation checks)");
-    check_step.dependOn(&src_tests.step);
+    const install_src_tests = b.addInstallBinFile(src_tests.getEmittedBin(), "src_tests");
+    check_step.dependOn(&install_src_tests.step);
 
     b.default_step = test_step;
 }

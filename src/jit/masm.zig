@@ -706,22 +706,35 @@ pub fn MasmFor(comptime backend: Backend) type {
         }
 
         pub fn imul32(self: *Self, dst: Gpr, src: Gpr) !void {
+            self.last_cmp_was_fp = false;
             switch (backend) {
                 .x86_64 => try self.asmPtr().imulReg32Reg32(abi.toX64Reg(dst), abi.toX64Reg(src)),
                 .aarch64 => {
+                    const a = self.asmPtr();
                     const d = abi.toA64Reg(dst);
-                    try self.asmPtr().mul(false, d, d, abi.toA64Reg(src));
+                    const s = abi.toA64Reg(src);
+                    try a.smull(.ip0, d, s);
+                    try a.movReg32(d, .ip0);
+                    // V=1 iff 64-bit signed product != sign_extend_32(low32).
+                    try a.cmpExtSxtw64(.ip0, .ip0);
+                    try a.ccmpImm64(.xzr, 0, 0b0001, .eq);
                 },
             }
         }
 
         pub fn imulImm32(self: *Self, dst: Gpr, src: Gpr, imm: i32) !void {
+            self.last_cmp_was_fp = false;
             switch (backend) {
                 .x86_64 => try self.asmPtr().imulReg32Reg32Imm32(abi.toX64Reg(dst), abi.toX64Reg(src), imm),
                 .aarch64 => {
                     const a = self.asmPtr();
-                    try a.movImm32(.ip0, @bitCast(imm));
-                    try a.mul(false, abi.toA64Reg(dst), abi.toA64Reg(src), .ip0);
+                    const d = abi.toA64Reg(dst);
+                    const s = abi.toA64Reg(src);
+                    try a.movImm32(.ip1, @bitCast(imm));
+                    try a.smull(.ip0, s, .ip1);
+                    try a.movReg32(d, .ip0);
+                    try a.cmpExtSxtw64(.ip0, .ip0);
+                    try a.ccmpImm64(.xzr, 0, 0b0001, .eq);
                 },
             }
         }
@@ -1266,27 +1279,44 @@ pub fn MasmFor(comptime backend: Backend) type {
         pub fn truncF64ToI32(self: *Self, dst: Gpr, src: Fpr) !void {
             switch (backend) {
                 .x86_64 => try self.asmPtr().cvttsd2siReg32Xmm(abi.toX64Reg(dst), abi.toX64Xmm(src)),
-                .aarch64 => try self.asmPtr().fcvtzs32(abi.toA64Reg(dst), abi.toA64VReg(src)),
+                .aarch64 => {
+                    // Match x86 CVTTSD2SI r32, xmm exactly: return 0x8000_0000 (MIN_I32)
+                    // on NaN, ±Inf, or any value outside [-2^31, 2^31 - 1].
+                    const a = self.asmPtr();
+                    const d = abi.toA64Reg(dst);
+                    const s = abi.toA64VReg(src);
+                    try a.fcvtzs64(.ip0, s);
+                    try a.movReg32(d, .ip0);
+                    try a.movz(false, .ip1, 0x8000, 1); // 0x8000_0000 (MIN_I32)
+                    try a.cmpExtSxtw64(.ip0, .ip0);
+                    try a.csel(false, d, d, .ip1, .eq);
+                    try a.fcmpF64(s, s);
+                    try a.csel(false, d, .ip1, d, .vs);
+                    self.last_cmp_was_fp = true;
+                },
             }
         }
 
         /// Truncates `f64` to signed `i64`. On out-of-range inputs (`>= 2^63`,
-        /// `< -2^63`, `±Inf`), produces `0x8000_0000_0000_0000` (matching x86-64
-        /// `cvttsd2siq` sentinel so bitwise slow-paths trigger identically).
+        /// `< -2^63`, `±Inf`, `NaN`), produces `0x8000_0000_0000_0000` (matching
+        /// x86-64 `cvttsd2siq` sentinel so bitwise slow-paths trigger identically).
         pub fn truncF64ToI64(self: *Self, dst: Gpr, src: Fpr) !void {
             switch (backend) {
                 .x86_64 => try self.asmPtr().cvttsd2siqReg64Xmm(abi.toX64Reg(dst), abi.toX64Xmm(src)),
                 .aarch64 => {
                     const a = self.asmPtr();
                     const d = abi.toA64Reg(dst);
-                    try a.fcvtzs64(d, abi.toA64VReg(src));
+                    const s = abi.toA64VReg(src);
+                    try a.fcvtzs64(d, s);
                     // FCVTZS saturates >= 2^63 and +Inf to 0x7FFF_FFFF_FFFF_FFFF.
                     // Because no finite f64 equals 2^63-1, (d + 1) overflows signed
-                    // i64 (V=1) iff FCVTZS saturated positively; map that to MIN_I64.
+                    // i64 (V=1) iff FCVTZS saturated positively; map that and NaN to MIN_I64.
                     try a.addImm(true, true, .xzr, d, 1, false);
                     try a.movz(true, .ip0, 0x8000, 3); // 0x8000_0000_0000_0000
                     try a.csel(true, d, .ip0, d, .vs);
-                    self.last_cmp_was_fp = false;
+                    try a.fcmpF64(s, s);
+                    try a.csel(true, d, .ip0, d, .vs);
+                    self.last_cmp_was_fp = true;
                 },
             }
         }

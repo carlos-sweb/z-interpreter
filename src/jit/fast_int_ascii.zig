@@ -417,7 +417,6 @@ pub noinline fn canCompileFastIntAscii(
     block: *const codeblock.CodeBlock,
     str_analysis: *const WholeFnStringAnalysis,
 ) bool {
-    if (comptime abi.host_abi != .sysv_x64) return false;
     if (block.param_count != 1 or str_analysis.param_mask != 1) return false;
     if (block.register_count < 2 or block.register_count > 11) return false;
     if (block.local_count > block.register_count) return false;
@@ -559,21 +558,34 @@ pub noinline fn emitFastIntAsciiTier(
     const ascii_byte_loop = try m.createLabel();
     const ascii_ok = try m.createLabel();
     const restore_and_general_entry = try m.createLabel();
+    const restore_args_and_general_entry = try m.createLabel();
+
+    // Preserve incoming C-ABI arguments BEFORE clobbering any scratch GPR
+    // (on AArch64 ARG0..ARG3 are r0..r3; on Win64 ARG0..ARG3 are r1,r2,r5,r6).
+    // Only fp1..fp3 are touched so caller's cached fp4..fp15 stay intact.
+    // `.r3` is unused in the FastIntAscii body and holds `out` (zero-cost on SysV where ARG1 == .r3).
+    try m.bitcastGprToFpr(.fp1, abi.ARG0); // regs
+    try m.bitcastGprToFpr(.fp2, abi.ARG2); // regs_limit
+    try m.bitcastGprToFpr(.fp3, abi.ARG3); // env
+    try m.mov64(.r3, abi.ARG1); // out
 
     const frame_bytes: i32 = @intCast(@as(usize, block.register_count) * 8);
-    try m.lea(.r0, abi.ARG0, frame_bytes);
-    try m.cmp64(.r0, abi.ARG2);
+    try m.bitcastFprToGpr(.r0, .fp1);
+    try m.lea(.r0, .r0, frame_bytes);
+    try m.bitcastFprToGpr(.r7, .fp2);
+    try m.cmp64(.r0, .r7);
     try m.branch(.u_gt, fast_bailout);
 
     if (str_analysis.has_char_code_at) {
         if (guard_opt) |g| {
-            try emitInlineCharCodeAtGuard(m, &g, general_entry_lbl);
+            try emitInlineCharCodeAtGuard(m, &g, restore_args_and_general_entry);
         } else {
-            try m.jmp(general_entry_lbl);
+            try m.jmp(restore_args_and_general_entry);
         }
     }
 
-    try m.load64(.r0, abi.ARG0, 0);
+    try m.bitcastFprToGpr(.r0, .fp1);
+    try m.load64(.r0, .r0, 0);
     try m.mov64(.r7, .r0);
     try m.shrImm64(.r7, 47);
     try m.cmpImm64(.r7, HEADER_STRING);
@@ -583,14 +595,14 @@ pub noinline fn emitFastIntAsciiTier(
     try m.load64(.r5, .r0, str_data_ptr_off); // str_data_ptr
     try m.load64(.r6, .r0, str_data_len_off); // str_data_len
     try m.cmpImm64(.r6, 64);
-    try m.branch(.u_gt, general_entry_lbl);
+    try m.branch(.u_gt, restore_args_and_general_entry);
 
     try m.cmpImm64(.r6, 8);
     try m.branch(.ne, ascii_check_general);
     try m.load64(.r0, .r5, 0);
     try m.movImm64(.r8, 0x8080_8080_8080_8080);
     try m.test64(.r0, .r8);
-    try m.branch(.ne, general_entry_lbl);
+    try m.branch(.ne, restore_args_and_general_entry);
     try m.jmp(ascii_ok);
 
     m.bindLabel(ascii_check_general);
@@ -600,14 +612,11 @@ pub noinline fn emitFastIntAsciiTier(
     try m.branch(.u_ge, ascii_ok);
     try m.loadIndexedZeroExt8(.r7, .r5, .r0, 0);
     try m.cmpImm32(.r7, 0x80);
-    try m.branch(.u_ge, general_entry_lbl);
+    try m.branch(.u_ge, restore_args_and_general_entry);
     try m.addImm64(.r0, 1);
     try m.jmp(ascii_byte_loop);
 
     m.bindLabel(ascii_ok);
-    try m.bitcastGprToFpr(.fp1, abi.ARG0);
-    try m.bitcastGprToFpr(.fp2, abi.ARG2);
-    try m.bitcastGprToFpr(.fp3, abi.ARG3);
 
     const num_int_regs: usize = @as(usize, block.register_count) - 1;
     const callee_saved_used: usize = if (num_int_regs > 4) num_int_regs - 4 else 0;
@@ -776,7 +785,7 @@ pub noinline fn emitFastIntAsciiTier(
             .return_value => {
                 const ra = fast_int_gprs[op.a - 1];
                 try m.int32ToF64(.fp0, ra);
-                try m.storeF64(abi.ARG1, 0, .fp0);
+                try m.storeF64(.r3, 0, .fp0);
                 var rev_i: usize = callee_saved_used;
                 while (rev_i > 0) {
                     rev_i -= 1;
@@ -787,7 +796,7 @@ pub noinline fn emitFastIntAsciiTier(
             },
             .return_undefined => {
                 try m.movImm64(.r0, JSValue.UNDEFINED.bits);
-                try m.store64(abi.ARG1, 0, .r0);
+                try m.store64(.r3, 0, .r0);
                 try m.bitcastGprToFpr(.fp0, .r0);
                 var rev_i: usize = callee_saved_used;
                 while (rev_i > 0) {
@@ -807,6 +816,9 @@ pub noinline fn emitFastIntAsciiTier(
         rev_i -= 1;
         try m.pop(fast_int_gprs[4 + rev_i]);
     }
+    m.bindLabel(restore_args_and_general_entry);
+    // Restore ARG1 from .r3 first (before ARG3 overwrites .r3 on AArch64).
+    try m.mov64(abi.ARG1, .r3);
     try m.bitcastFprToGpr(abi.ARG0, .fp1);
     try m.bitcastFprToGpr(abi.ARG2, .fp2);
     try m.bitcastFprToGpr(abi.ARG3, .fp3);

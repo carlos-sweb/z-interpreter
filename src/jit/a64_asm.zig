@@ -445,6 +445,22 @@ pub const Assembler = struct {
         try self.emitInsn(base | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
     }
 
+    /// `SMULL Xd, Wn, Wm` (`SMADDL Xd, Wn, Wm, XZR`): signed 32x32 -> 64-bit multiply.
+    pub noinline fn smull(self: *Assembler, rd: Reg, rn: Reg, rm: Reg) !void {
+        try self.emitInsn(0x9B20_7C00 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
+    }
+
+    /// `CMP Xn, Wm, SXTW` (`SUBS XZR, Xn, Wm, SXTW #0`).
+    pub noinline fn cmpExtSxtw64(self: *Assembler, rn: Reg, rm: Reg) !void {
+        try self.emitInsn(0xEB20_C01F | (rm.enc() << 16) | (rn.enc() << 5));
+    }
+
+    /// `CCMP Xn, #imm5, #nzcv, cond`: if `cond` holds, sets flags from `CMP Xn, #imm5`;
+    /// otherwise sets NZCV directly to `nzcv`.
+    pub noinline fn ccmpImm64(self: *Assembler, rn: Reg, imm5: u5, nzcv: u4, cond: Cond) !void {
+        try self.emitInsn(0xFA40_0800 | (@as(u32, imm5) << 16) | (cond.enc() << 12) | (rn.enc() << 5) | @as(u32, nzcv));
+    }
+
     pub noinline fn msub(self: *Assembler, is64: bool, rd: Reg, rn: Reg, rm: Reg, ra: Reg) !void {
         const base: u32 = if (is64) 0x9B00_8000 else 0x1B00_8000;
         try self.emitInsn(base | (rm.enc() << 16) | (ra.enc() << 10) | (rn.enc() << 5) | rd.enc());

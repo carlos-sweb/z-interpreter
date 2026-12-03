@@ -425,3 +425,31 @@ test "code_memory handles oversized dedicated executable mapping" {
     const f: Fn = @ptrCast(alloc.ptr);
     try std.testing.expectEqual(@as(u32, 99), f());
 }
+
+test "code_memory executes AArch64 W^X slab and I-cache flush" {
+    if (!comptime (builtin.cpu.arch == .aarch64 and (builtin.os.tag == .linux or builtin.os.tag == .macos))) return;
+
+    const before_slabs = activeSlabCount();
+    // AArch64 little-endian:
+    //   MOV w0, #7  (0x528000E0); RET (0xD65F03C0)
+    //   MOV w0, #42 (0x52800540); RET (0xD65F03C0)
+    const fn1_bytes = [_]u8{ 0xE0, 0x00, 0x80, 0x52, 0xC0, 0x03, 0x5F, 0xD6 };
+    const fn2_bytes = [_]u8{ 0x40, 0x05, 0x80, 0x52, 0xC0, 0x03, 0x5F, 0xD6 };
+
+    const a1 = try allocExecutable(&fn1_bytes);
+    const a2 = try allocExecutable(&fn2_bytes);
+    try std.testing.expectEqual(a1.slab_idx, a2.slab_idx);
+    try std.testing.expect(a1.slab_idx != CodeAllocation.DEDICATED);
+    try std.testing.expectEqual(before_slabs + 1, activeSlabCount());
+
+    const Fn = *const fn () callconv(.c) u32;
+    const f1: Fn = @ptrCast(a1.ptr);
+    const f2: Fn = @ptrCast(a2.ptr);
+    try std.testing.expectEqual(@as(u32, 7), f1());
+    try std.testing.expectEqual(@as(u32, 42), f2());
+
+    freeExecutable(a1);
+    try std.testing.expectEqual(before_slabs + 1, activeSlabCount());
+    freeExecutable(a2);
+    try std.testing.expectEqual(before_slabs, activeSlabCount());
+}
