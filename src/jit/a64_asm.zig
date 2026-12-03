@@ -211,7 +211,7 @@ pub const Assembler = struct {
     pub noinline fn finalizeExecutable(self: *Assembler) !CodeAllocation {
         if (!comptime is_supported_host) return error.UnsupportedPlatform;
         try self.patchFixups();
-        return code_memory.allocateExecutable(self.code.items);
+        return code_memory.allocExecutable(self.code.items);
     }
 
     // -------------------------------------------------------------------------
@@ -680,6 +680,18 @@ pub const Assembler = struct {
 
     pub noinline fn ldpF64Post(self: *Assembler, vt1: VReg, vt2: VReg, rn: Reg, byte_off: i32) !void {
         try self.emitPair(0x6CC0_0000, vt1.enc(), vt2.enc(), rn, byte_off);
+    }
+
+    /// Pre-indexed 64-bit store: `STR Xt, [Xn, #simm9]!` (used for 16-byte aligned stack push).
+    pub noinline fn str64Pre(self: *Assembler, rt: Reg, rn: Reg, simm9: i9) !void {
+        const enc9: u32 = @as(u32, @as(u9, @bitCast(simm9)));
+        try self.emitInsn(0xF800_0C00 | (enc9 << 12) | (rn.enc() << 5) | rt.enc());
+    }
+
+    /// Post-indexed 64-bit load: `LDR Xt, [Xn], #simm9` (used for 16-byte aligned stack pop).
+    pub noinline fn ldr64Post(self: *Assembler, rt: Reg, rn: Reg, simm9: i9) !void {
+        const enc9: u32 = @as(u32, @as(u9, @bitCast(simm9)));
+        try self.emitInsn(0xF840_0400 | (enc9 << 12) | (rn.enc() << 5) | rt.enc());
     }
 
     /// Computes `dst = base + disp` for any signed 32-bit `disp`, using `ip1`

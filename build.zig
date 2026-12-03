@@ -219,5 +219,8 @@ pub fn build(b: *std.Build) void {
     const run_src_tests = b.addRunArtifact(src_tests);
     test_step.dependOn(&run_src_tests.step);
 
+    const check_step = b.step("check", "Compile src unit tests without executing (for cross-compilation checks)");
+    check_step.dependOn(&src_tests.step);
+
     b.default_step = test_step;
 }

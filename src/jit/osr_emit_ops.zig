@@ -1292,8 +1292,7 @@ pub noinline fn emitCallOp(
                         try m.cmp64(.r1, .r2);
                         try m.branch(.ne, arg1_ok_lbl);
 
-                        try m.push(.r0);
-                        try m.subImm64(.sp, 8);
+                        try m.pushAligned(.r0);
                         if (cached_count > 0) try emitFlushCached(m, cached_regs, cached_count);
                         if (promoted.count > 0) try emitFlushPromoted(m, promoted);
                         try m.callC(@intFromPtr(&vm.jitF64ToInt32), &.{
@@ -1304,8 +1303,7 @@ pub noinline fn emitCallOp(
                         if (self.cached_obj_ptrs[0] != null) try m.zero32(.r7);
                         if (self.cached_obj_ptrs[1] != null) try m.zero32(.r8);
                         try m.mov32(.r1, .r0);
-                        try m.addImm64(.sp, 8);
-                        try m.pop(.r0);
+                        try m.popAligned(.r0);
                         m.bindLabel(arg1_ok_lbl);
                     }
 
@@ -2340,7 +2338,7 @@ pub noinline fn emitExitsAndEpilogue(self: *OsrCompiler) !void {
 
     m.bindLabel(self.osr_epilogue);
     try m.addImm64(.sp, self.hoisted_stack_bytes);
-    try m.restoreWin64CalleeSaved(true);
+    try m.restoreAbiCalleeSaved(true);
     try m.pop(.s5);
     try m.pop(.s4);
     try m.pop(.s3);

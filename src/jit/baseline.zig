@@ -6,6 +6,7 @@ const Allocator = @import("jit_common.zig").Allocator;
 const JSValue = @import("jit_common.zig").JSValue;
 const codeblock = @import("jit_common.zig").codeblock;
 const CodeAllocation = @import("jit_common.zig").CodeAllocation;
+const abi = @import("jit_common.zig").abi;
 const masm = @import("jit_common.zig").masm;
 const Masm = @import("jit_common.zig").Masm;
 const Label = @import("jit_common.zig").Label;
@@ -476,7 +477,7 @@ pub noinline fn compileOsrImpl(
         .prepass = &prepass,
         .analysis = analysis,
         .single_hoisted_arr = if (hoisted_arrs.count == 1 and !hoisted_arrs.kinds[0].isTypedArray()) hoisted_arrs.regs[0] else null,
-        .hoisted_stack_bytes = if (hoisted_arrs.count > 0) 136 else 8,
+        .hoisted_stack_bytes = (if (hoisted_arrs.count > 0) @as(i32, 128) else 0) + (if (comptime abi.host_abi.pushesReturnAddress()) @as(i32, 8) else 0),
         .has_flush = (analysis.cached_count > 0 or analysis.promoted.count > 0),
         .op_labels = op_labels,
         .bailout_labels = bailout_labels,

@@ -2,6 +2,7 @@
 //! Step 5 Phase A batch 3.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const zvalue = @import("zvalue");
 const JSValue = zvalue.JSValue;
@@ -75,13 +76,39 @@ pub const date_methods = std.StaticStringMap(MethodSpec).initComptime(.{
     .{ "toLocaleTimeString", MethodSpec{ .call = dateLocale("toLocaleTimeString"), .arity = 0 } },
 });
 
-/// Milliseconds since the Unix epoch via the raw Linux syscall -- this
-/// Zig version's portable clock API needs an std.Io instance, which the
-/// interpreter doesn't thread (Linux-only for now, like the dev setup).
+/// Milliseconds since the Unix epoch without threading an `std.Io` instance.
 pub fn nowMs() i64 {
-    var ts: std.os.linux.timespec = undefined;
-    _ = std.os.linux.clock_gettime(.REALTIME, &ts);
-    return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
+    switch (builtin.os.tag) {
+        .linux => {
+            var ts: std.os.linux.timespec = undefined;
+            _ = std.os.linux.clock_gettime(.REALTIME, &ts);
+            return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
+        },
+        .macos, .ios, .freebsd, .openbsd, .netbsd, .dragonfly => {
+            const posix_c = struct {
+                extern "c" fn clock_gettime(clk_id: std.c.clockid_t, tp: *std.c.timespec) c_int;
+            };
+            var ts: std.c.timespec = undefined;
+            _ = posix_c.clock_gettime(.REALTIME, &ts);
+            return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
+        },
+        .windows => {
+            const win = struct {
+                const FILETIME = extern struct {
+                    dwLowDateTime: u32,
+                    dwHighDateTime: u32,
+                };
+                extern "kernel32" fn GetSystemTimeAsFileTime(lpSystemTimeAsFileTime: *FILETIME) callconv(.winapi) void;
+            };
+            var ft: win.FILETIME = undefined;
+            win.GetSystemTimeAsFileTime(&ft);
+            const ticks_100ns: u64 = (@as(u64, ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+            // 11644473600 seconds between 1601-01-01 (Windows epoch) and 1970-01-01 (Unix epoch).
+            const unix_100ns: i64 = @as(i64, @bitCast(ticks_100ns)) - 116_444_736_000_000_000;
+            return @divTrunc(unix_100ns, 10_000);
+        },
+        else => return 0,
+    }
 }
 
 /// z-date's Invalid Date sentinel (`Constants.INVALID_TIME`). `newDate`/

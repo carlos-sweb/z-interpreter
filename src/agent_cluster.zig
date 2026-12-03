@@ -12,17 +12,101 @@
 //!   so every worker thread has exited before any SAB storage is freed.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Alignment = std.mem.Alignment;
-const linux = std.os.linux;
 const zvalue = @import("zvalue");
 const JSValue = zvalue.JSValue;
 
 const interpreter_mod = @import("interpreter.zig");
 const Interpreter = interpreter_mod.Interpreter;
 
-const futex_wait_private: linux.FUTEX_OP = .{ .cmd = .WAIT, .private = true };
-const futex_wake_private: linux.FUTEX_OP = .{ .cmd = .WAKE, .private = true };
+fn futexWait(ptr: *const u32, expected: u32) void {
+    switch (builtin.os.tag) {
+        .linux => {
+            const op: std.os.linux.FUTEX_OP = .{ .cmd = .WAIT, .private = true };
+            _ = std.os.linux.futex_4arg(ptr, op, expected, null);
+        },
+        .macos, .ios => {
+            _ = std.c.__ulock_wait2(
+                .{ .op = .COMPARE_AND_WAIT, .NO_ERRNO = true },
+                ptr,
+                expected,
+                0,
+                0,
+            );
+        },
+        .windows => {
+            var cmp = expected;
+            _ = std.os.windows.ntdll.RtlWaitOnAddress(ptr, &cmp, @sizeOf(u32), null);
+        },
+        else => std.atomic.spinLoopHint(),
+    }
+}
+
+fn futexTimedWait(ptr: *const u32, expected: u32, timeout_ns: i128) void {
+    const capped: i128 = @min(timeout_ns, 3600 * std.time.ns_per_s);
+    switch (builtin.os.tag) {
+        .linux => {
+            const op: std.os.linux.FUTEX_OP = .{ .cmd = .WAIT, .private = true };
+            const ts: std.os.linux.timespec = .{
+                .sec = @intCast(@divFloor(capped, std.time.ns_per_s)),
+                .nsec = @intCast(@mod(capped, std.time.ns_per_s)),
+            };
+            _ = std.os.linux.futex_4arg(ptr, op, expected, &ts);
+        },
+        .macos, .ios => {
+            const ns_u64: u64 = @intCast(@max(capped, 1));
+            _ = std.c.__ulock_wait2(
+                .{ .op = .COMPARE_AND_WAIT, .NO_ERRNO = true },
+                ptr,
+                expected,
+                ns_u64,
+                0,
+            );
+        },
+        .windows => {
+            var cmp = expected;
+            // Negative LARGE_INTEGER = relative timeout in 100ns units.
+            const ticks_100ns: i64 = @intCast(@max(@divTrunc(capped, 100), 1));
+            const rel_timeout: i64 = -ticks_100ns;
+            _ = std.os.windows.ntdll.RtlWaitOnAddress(ptr, &cmp, @sizeOf(u32), &rel_timeout);
+        },
+        else => rawSleepNs(capped),
+    }
+}
+
+fn futexWakeOne(ptr: *const u32) void {
+    switch (builtin.os.tag) {
+        .linux => {
+            const op: std.os.linux.FUTEX_OP = .{ .cmd = .WAKE, .private = true };
+            _ = std.os.linux.futex_3arg(ptr, op, 1);
+        },
+        .macos, .ios => {
+            _ = std.c.__ulock_wake(.{ .op = .COMPARE_AND_WAIT, .NO_ERRNO = true }, ptr, 0);
+        },
+        .windows => {
+            std.os.windows.ntdll.RtlWakeAddressSingle(ptr);
+        },
+        else => {},
+    }
+}
+
+fn futexWakeAll(ptr: *const u32) void {
+    switch (builtin.os.tag) {
+        .linux => {
+            const op: std.os.linux.FUTEX_OP = .{ .cmd = .WAKE, .private = true };
+            _ = std.os.linux.futex_3arg(ptr, op, std.math.maxInt(i32));
+        },
+        .macos, .ios => {
+            _ = std.c.__ulock_wake(.{ .op = .COMPARE_AND_WAIT, .WAKE_ALL = true, .NO_ERRNO = true }, ptr, 0);
+        },
+        .windows => {
+            std.os.windows.ntdll.RtlWakeAddressAll(ptr);
+        },
+        else => {},
+    }
+}
 
 pub const FutexMutex = struct {
     state: std.atomic.Value(u32) = .init(0),
@@ -30,14 +114,14 @@ pub const FutexMutex = struct {
     pub fn lock(self: *FutexMutex) void {
         if (self.state.cmpxchgWeak(0, 1, .acquire, .monotonic) == null) return;
         while (self.state.swap(2, .acquire) != 0) {
-            _ = linux.futex_4arg(&self.state.raw, futex_wait_private, 2, null);
+            futexWait(&self.state.raw, 2);
         }
     }
 
     pub fn unlock(self: *FutexMutex) void {
         if (self.state.fetchSub(1, .release) != 1) {
             self.state.store(0, .release);
-            _ = linux.futex_3arg(&self.state.raw, futex_wake_private, 1);
+            futexWakeOne(&self.state.raw);
         }
     }
 };
@@ -48,58 +132,111 @@ pub const FutexCond = struct {
     pub fn wait(self: *FutexCond, mutex: *FutexMutex) void {
         const s = self.seq.load(.acquire);
         mutex.unlock();
-        _ = linux.futex_4arg(&self.seq.raw, futex_wait_private, s, null);
+        futexWait(&self.seq.raw, s);
         mutex.lock();
     }
 
     pub fn timedWait(self: *FutexCond, mutex: *FutexMutex, timeout_ns: i128) void {
         if (timeout_ns <= 0) return;
-        const capped: i128 = @min(timeout_ns, 3600 * std.time.ns_per_s);
-        const ts: linux.timespec = .{
-            .sec = @intCast(@divFloor(capped, std.time.ns_per_s)),
-            .nsec = @intCast(@mod(capped, std.time.ns_per_s)),
-        };
         const s = self.seq.load(.acquire);
         mutex.unlock();
-        _ = linux.futex_4arg(&self.seq.raw, futex_wait_private, s, &ts);
+        futexTimedWait(&self.seq.raw, s, timeout_ns);
         mutex.lock();
     }
 
     pub fn signal(self: *FutexCond) void {
         _ = self.seq.fetchAdd(1, .release);
-        _ = linux.futex_3arg(&self.seq.raw, futex_wake_private, 1);
+        futexWakeOne(&self.seq.raw);
     }
 
     pub fn broadcast(self: *FutexCond) void {
         _ = self.seq.fetchAdd(1, .release);
-        _ = linux.futex_3arg(&self.seq.raw, futex_wake_private, std.math.maxInt(i32));
+        futexWakeAll(&self.seq.raw);
     }
 };
 
 pub fn monotonicNowNs() i128 {
-    var ts: linux.timespec = undefined;
-    _ = linux.clock_gettime(.MONOTONIC, &ts);
-    return @as(i128, ts.sec) * std.time.ns_per_s + @as(i128, ts.nsec);
+    switch (builtin.os.tag) {
+        .linux => {
+            var ts: std.os.linux.timespec = undefined;
+            _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+            return @as(i128, ts.sec) * std.time.ns_per_s + @as(i128, ts.nsec);
+        },
+        .macos, .ios, .freebsd, .openbsd, .netbsd, .dragonfly => {
+            const posix_c = struct {
+                extern "c" fn clock_gettime(clk_id: std.c.clockid_t, tp: *std.c.timespec) c_int;
+            };
+            var ts: std.c.timespec = undefined;
+            _ = posix_c.clock_gettime(.MONOTONIC, &ts);
+            return @as(i128, ts.sec) * std.time.ns_per_s + @as(i128, ts.nsec);
+        },
+        .windows => {
+            const win = struct {
+                extern "kernel32" fn QueryPerformanceCounter(lpPerformanceCount: *i64) callconv(.winapi) c_int;
+                extern "kernel32" fn QueryPerformanceFrequency(lpFrequency: *i64) callconv(.winapi) c_int;
+            };
+            var counter: i64 = 0;
+            var freq: i64 = 1;
+            _ = win.QueryPerformanceCounter(&counter);
+            _ = win.QueryPerformanceFrequency(&freq);
+            if (freq <= 0) return 0;
+            return @divTrunc(@as(i128, counter) * std.time.ns_per_s, @as(i128, freq));
+        },
+        else => return 0,
+    }
 }
 
 pub fn monotonicNowMs() f64 {
     return @as(f64, @floatFromInt(monotonicNowNs())) / 1_000_000.0;
 }
 
+pub fn rawSleepNs(ns_total: i128) void {
+    if (ns_total <= 0) return;
+    const capped: i128 = @min(ns_total, 3600 * std.time.ns_per_s);
+    switch (builtin.os.tag) {
+        .linux => {
+            var req: std.os.linux.timespec = .{
+                .sec = @intCast(@divFloor(capped, std.time.ns_per_s)),
+                .nsec = @intCast(@mod(capped, std.time.ns_per_s)),
+            };
+            while (true) {
+                var rem: std.os.linux.timespec = undefined;
+                const rc = std.os.linux.nanosleep(&req, &rem);
+                if (rc == 0) return;
+                req = rem;
+            }
+        },
+        .macos, .ios, .freebsd, .openbsd, .netbsd, .dragonfly => {
+            const posix_c = struct {
+                extern "c" fn nanosleep(rqtp: *const std.c.timespec, rmtp: ?*std.c.timespec) c_int;
+            };
+            var req: std.c.timespec = .{
+                .sec = @intCast(@divFloor(capped, std.time.ns_per_s)),
+                .nsec = @intCast(@mod(capped, std.time.ns_per_s)),
+            };
+            while (true) {
+                var rem: std.c.timespec = undefined;
+                const rc = posix_c.nanosleep(&req, &rem);
+                if (rc == 0) return;
+                req = rem;
+            }
+        },
+        .windows => {
+            const win = struct {
+                extern "kernel32" fn Sleep(dwMilliseconds: u32) callconv(.winapi) void;
+            };
+            const ms: u32 = @intCast(@max(@divTrunc(capped + std.time.ns_per_ms - 1, std.time.ns_per_ms), 1));
+            win.Sleep(ms);
+        },
+        else => {},
+    }
+}
+
 pub fn rawSleepMs(ms_val: f64) void {
     if (std.math.isNan(ms_val) or ms_val <= 0) return;
     const clamped: f64 = @min(ms_val, 3600_000.0);
     const ns_total: i128 = @intFromFloat(clamped * std.time.ns_per_ms);
-    var req: linux.timespec = .{
-        .sec = @intCast(@divFloor(ns_total, std.time.ns_per_s)),
-        .nsec = @intCast(@mod(ns_total, std.time.ns_per_s)),
-    };
-    while (true) {
-        var rem: linux.timespec = undefined;
-        const rc = linux.nanosleep(&req, &rem);
-        if (rc == 0) return;
-        req = rem;
-    }
+    rawSleepNs(ns_total);
 }
 
 /// Allocator whose `free` is a no-op, used by worker-side SharedArrayBuffer

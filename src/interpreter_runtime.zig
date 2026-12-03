@@ -2204,12 +2204,7 @@ pub fn runEventLoop(self: *Interpreter) anyerror!void {
         if (self.agent_cluster) |cluster| {
             cluster.waitForEventLoop(min_wait_ns.?, self.async_waiters.items, self.owns_agent_cluster);
         } else {
-            const ns_total = min_wait_ns.?;
-            var req: std.os.linux.timespec = .{
-                .sec = @intCast(@divFloor(ns_total, std.time.ns_per_s)),
-                .nsec = @intCast(@mod(ns_total, std.time.ns_per_s)),
-            };
-            _ = std.os.linux.nanosleep(&req, null);
+            @import("agent_cluster.zig").rawSleepNs(min_wait_ns.?);
         }
     }
 }

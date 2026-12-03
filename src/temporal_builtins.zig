@@ -3269,6 +3269,9 @@ fn resolveTimeZoneArg(self: *Interpreter, allocator: Allocator, tz_arg: JSValue)
         if (tz_arg.tag() != .string) return self.throwError(.type_error, "timeZone must be a string", .{});
         return try allocator.dupe(u8, tz_arg.asString().value.data);
     }
+    if (comptime @import("builtin").os.tag == .windows) {
+        return try allocator.dupe(u8, "UTC");
+    }
     return ztemporal.Now.timeZoneId(allocator, ioHandle(), null) catch |e| return temporalErr(self, e);
 }
 
@@ -3277,7 +3280,8 @@ fn nowZonedDateTimeISO(ctx: *anyopaque, allocator: Allocator, this_value: JSValu
     const self = interp(ctx);
     const tz = try resolveTimeZoneArg(self, allocator, arg(args, 0));
     defer allocator.free(tz);
-    const zdt = ztemporal.Now.zonedDateTimeISO(allocator, ioHandle(), tz) catch |e| return temporalErr(self, e);
+    const io = ioHandle();
+    const zdt = ztemporal.Now.instant(io).toZonedDateTimeISO(allocator, io, tz) catch |e| return temporalErr(self, e);
     return self.gcNewTemporal(.{ .zoned_date_time = zdt });
 }
 fn nowPlainDateISO(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
@@ -3285,7 +3289,9 @@ fn nowPlainDateISO(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, a
     const self = interp(ctx);
     const tz = try resolveTimeZoneArg(self, allocator, arg(args, 0));
     defer allocator.free(tz);
-    const pd = ztemporal.Now.plainDateISO(allocator, ioHandle(), tz) catch |e| return temporalErr(self, e);
+    const io = ioHandle();
+    const zdt = ztemporal.Now.instant(io).toZonedDateTimeISO(allocator, io, tz) catch |e| return temporalErr(self, e);
+    const pd = zdt.toPlainDate(allocator, io) catch |e| return temporalErr(self, e);
     return self.gcNewTemporal(.{ .plain_date = pd });
 }
 fn nowPlainTimeISO(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
@@ -3293,7 +3299,9 @@ fn nowPlainTimeISO(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, a
     const self = interp(ctx);
     const tz = try resolveTimeZoneArg(self, allocator, arg(args, 0));
     defer allocator.free(tz);
-    const pt = ztemporal.Now.plainTimeISO(allocator, ioHandle(), tz) catch |e| return temporalErr(self, e);
+    const io = ioHandle();
+    const zdt = ztemporal.Now.instant(io).toZonedDateTimeISO(allocator, io, tz) catch |e| return temporalErr(self, e);
+    const pt = zdt.toPlainTime(allocator, io) catch |e| return temporalErr(self, e);
     return self.gcNewTemporal(.{ .plain_time = pt });
 }
 fn nowPlainDateTimeISO(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
@@ -3301,13 +3309,18 @@ fn nowPlainDateTimeISO(ctx: *anyopaque, allocator: Allocator, this_value: JSValu
     const self = interp(ctx);
     const tz = try resolveTimeZoneArg(self, allocator, arg(args, 0));
     defer allocator.free(tz);
-    const pdt = ztemporal.Now.plainDateTimeISO(allocator, ioHandle(), tz) catch |e| return temporalErr(self, e);
+    const io = ioHandle();
+    const zdt = ztemporal.Now.instant(io).toZonedDateTimeISO(allocator, io, tz) catch |e| return temporalErr(self, e);
+    const pdt = zdt.toPlainDateTime(allocator, io) catch |e| return temporalErr(self, e);
     return self.gcNewTemporal(.{ .plain_date_time = pdt });
 }
 fn nowTimeZoneId(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
     _ = this_value;
     _ = args;
     const self = interp(ctx);
+    if (comptime @import("builtin").os.tag == .windows) {
+        return self.gcNewString("UTC");
+    }
     const s = ztemporal.Now.timeZoneId(allocator, ioHandle(), null) catch |e| return temporalErr(self, e);
     defer allocator.free(s);
     return self.gcNewString(s);

@@ -19,8 +19,10 @@ pub const is_supported_os = switch (builtin.os.tag) {
     else => false,
 };
 
+pub const CODE_ALIGN: usize = 16;
+
 pub const CodeAllocation = struct {
-    ptr: [*]u8,
+    ptr: [*]align(CODE_ALIGN) u8,
     len: usize,
     /// Non-zero iff this allocation owns a dedicated OS mapping (not slab-backed).
     mapped_len: usize = 0,
@@ -36,7 +38,6 @@ pub const CodeAllocation = struct {
 
 const SLAB_TARGET_BYTES: usize = 64 * 1024;
 const MAX_TL_SLABS: usize = 64;
-const CODE_ALIGN: usize = 16;
 const TRAP_BYTE: u8 = if (builtin.cpu.arch == .x86_64) 0xCC else 0x00;
 
 const Slab = struct {
@@ -92,7 +93,7 @@ pub noinline fn allocExecutable(code: []const u8) !CodeAllocation {
                     s.used = offset + aligned_len;
                     s.live_count += 1;
                     return .{
-                        .ptr = base + offset,
+                        .ptr = @alignCast(base + offset),
                         .len = code.len,
                         .mapped_len = 0,
                         .slab_idx = @intCast(idx),

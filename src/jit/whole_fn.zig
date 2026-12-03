@@ -606,14 +606,17 @@ pub noinline fn compileFastSelfRec(
     try m.push(.s3);
     try m.push(.s4);
     try m.push(.s5);
-    const win64_saved = try m.saveWin64CalleeSaved(true);
-    const sp_from_entry: i32 = 40 + win64_saved;
-    // 5 callee-saved registers (+ 16B-aligned Win64 save area) pushed -> sp % 16 == 0
-    // Save `out` (ARG1) in s2:
-    try m.mov64(.s2, abi.ARG1);
+    const abi_saved = try m.saveAbiCalleeSaved(true);
+    const sp_from_entry: i32 = 40 + abi_saved;
+    // Save incoming C-ABI arguments into callee-saved registers so later
+    // instructions never clobber live argument registers on SysV, Win64, or AArch64.
+    try m.loadEntryArg(.s3, 0, sp_from_entry); // s3 = regs
+    try m.loadEntryArg(.s2, 1, sp_from_entry); // s2 = out
+    try m.loadEntryArg(.s4, 2, sp_from_entry); // s4 = regs_limit
+    try m.loadEntryArg(.s0, 4, sp_from_entry); // s0 = rt (temporarily)
 
     // 1. Validate regs[0] < BASE_TAG and load fp0 = regs[0]
-    try m.load64(.r0, abi.ARG0, 0);
+    try m.load64(.r0, .s3, 0);
     try m.movImm64(abi.REG_BASE_TAG, JSValue.BASE_TAG);
     try m.branchIfNotNumber(.r0, wrapper_bailout);
     try m.bitcastGprToFpr(.fp0, .r0);
@@ -626,8 +629,7 @@ pub noinline fn compileFastSelfRec(
                 checked_cs[op.c] = true;
                 const cs = &block.call_target_cache[op.c];
                 const cs_gver_addr: u64 = @intFromPtr(&cs.global_version);
-                try m.loadEntryArg(.r0, 4, sp_from_entry);
-                try m.load64(.r0, .r0, jit_rt_global_ver_ptr_off);
+                try m.load64(.r0, .s0, jit_rt_global_ver_ptr_off);
                 try m.load64(.r0, .r0, 0);
                 try m.movImm64(.r7, cs_gver_addr);
                 try m.load64(.r7, .r7, 0);
@@ -638,11 +640,11 @@ pub noinline fn compileFastSelfRec(
     }
 
     // 3. Max depth in s0: (regs_limit - regs) / frame_bytes bounded to 4096 (if <= 0 -> bailout)
-    try m.cmp64(abi.ARG2, abi.ARG0);
+    try m.cmp64(.s4, .s3);
     try m.branch(.u_le, wrapper_bailout);
 
-    try m.mov64(.r0, abi.ARG2);
-    try m.sub64(.r0, abi.ARG0);
+    try m.mov64(.r0, .s4);
+    try m.sub64(.r0, .s3);
 
     const frame_bytes_caller: u32 = @as(u32, block.register_count) * 8;
     try m.movImm32(.r7, frame_bytes_caller);
@@ -712,7 +714,7 @@ pub noinline fn compileFastSelfRec(
     try m.movImm32(.r0, 1);
 
     m.bindLabel(ext_done);
-    try m.restoreWin64CalleeSaved(true);
+    try m.restoreAbiCalleeSaved(true);
     try m.pop(.s5);
     try m.pop(.s4);
     try m.pop(.s3);
@@ -722,11 +724,12 @@ pub noinline fn compileFastSelfRec(
 
     // Internal fast_entry
     m.bindLabel(fast_entry);
-    const frame_bytes: i32 = @intCast(((@as(usize, block.register_count) * 8 + 15) & ~@as(usize, 15)) + 8);
+    const frame_bytes: i32 = @intCast(((@as(usize, block.register_count) * 8 + 15) & ~@as(usize, 15)) + @as(usize, if (comptime abi.host_abi.pushesReturnAddress()) 8 else 0));
 
     try m.test64(.s0, .s0);
     try m.branch(.eq, fast_overflow);
     try m.dec64(.s0);
+    try m.enterSubroutine();
     try m.subImm64(.sp, frame_bytes);
     try m.storeF64(.sp, 0, .fp0); // store initial argument to slot 0
 
@@ -815,7 +818,7 @@ pub noinline fn compileFastSelfRec(
                     try m.addImm64(.sp, frame_bytes);
                     try m.inc64(.s0);
                     try m.zero64(.r0);
-                    try m.ret();
+                    try m.returnSubroutine();
                     m.bindLabel(op_labels[ip + 1]);
                     ip += 1;
                 } else {
@@ -836,7 +839,7 @@ pub noinline fn compileFastSelfRec(
                     try m.addImm64(.sp, frame_bytes);
                     try m.inc64(.s0);
                     try m.zero64(.r0);
-                    try m.ret();
+                    try m.returnSubroutine();
                     m.bindLabel(op_labels[ip + 1]);
                     ip += 1;
                 } else {
@@ -897,7 +900,7 @@ pub noinline fn compileFastSelfRec(
                 try m.addImm64(.sp, frame_bytes);
                 try m.inc64(.s0);
                 try m.zero64(.r0);
-                try m.ret();
+                try m.returnSubroutine();
             },
             .return_undefined => {
                 try m.movImm64(.r0, JSValue.UNDEFINED.bits);
@@ -905,7 +908,7 @@ pub noinline fn compileFastSelfRec(
                 try m.addImm64(.sp, frame_bytes);
                 try m.inc64(.s0);
                 try m.zero64(.r0);
-                try m.ret();
+                try m.returnSubroutine();
             },
             else => unreachable,
         }
@@ -919,7 +922,7 @@ pub noinline fn compileFastSelfRec(
     try m.addImm64(.sp, frame_bytes);
     try m.inc64(.s0);
     try m.movImm32(.r0, 1);
-    try m.ret();
+    try m.returnSubroutine();
 
     return m.finalizeExecutable();
 }
@@ -967,7 +970,7 @@ pub noinline fn compileImpl(
     try m.push(abi.REG_CTX);
     try m.push(abi.REG_ENV);
     try m.push(abi.REG_BASE_TAG);
-    const win64_saved = try m.saveWin64CalleeSaved(false);
+    const abi_saved = try m.saveAbiCalleeSaved(false);
     if (use_fast_int_ascii) {
         try m.subImm64(.sp, 96);
         inline for (0..12) |xi| {
@@ -975,7 +978,7 @@ pub noinline fn compileImpl(
         }
     }
     try m.push(abi.ARG1);
-    const sp_from_entry: i32 = 48 + win64_saved + @as(i32, if (use_fast_int_ascii) 96 else 0) + 8;
+    const sp_from_entry: i32 = 48 + abi_saved + @as(i32, if (use_fast_int_ascii) 96 else 0) + 8;
 
     try m.loadEntryArg(abi.REG_RT_CTX, 4, sp_from_entry);
     try m.loadEntryArg(abi.REG_REGS, 0, sp_from_entry);
@@ -984,10 +987,11 @@ pub noinline fn compileImpl(
     try m.movImm64(abi.REG_BASE_TAG, JSValue.BASE_TAG);
 
     try m.callLabel(internal_entry);
-    try m.pop(abi.ARG1);
+    // Pop saved `out` pointer into scratch `.r7` (never `.r0` status or `.r1` return value).
+    try m.pop(.r7);
     try m.test64(.r0, .r0);
     try m.branch(.ne, ext_done);
-    try m.store64(abi.ARG1, 0, .r1);
+    try m.store64(.r7, 0, .r1);
     if (use_fast_int_ascii) {
         try m.bitcastGprToFpr(.fp0, .r1);
     }
@@ -999,7 +1003,7 @@ pub noinline fn compileImpl(
         }
         try m.addImm64(.sp, 96);
     }
-    try m.restoreWin64CalleeSaved(false);
+    try m.restoreAbiCalleeSaved(false);
     try m.pop(abi.REG_BASE_TAG);
     try m.pop(abi.REG_ENV);
     try m.pop(abi.REG_CTX);
@@ -1010,6 +1014,7 @@ pub noinline fn compileImpl(
 
     // Internal entry (also target of direct self-recursive calls)
     m.bindLabel(internal_entry);
+    try m.enterSubroutine();
     const frame_bytes: i32 = @intCast(@as(usize, block.register_count) * 8);
     try m.lea(.r0, abi.REG_REGS, frame_bytes);
     try m.cmp64(.r0, abi.REG_CTX);
@@ -1407,12 +1412,12 @@ pub noinline fn compileImpl(
                     try m.branch(.u_ge, bailout_label);
                 }
                 try m.zero64(.r0);
-                try m.ret();
+                try m.returnSubroutine();
             },
             .return_undefined => {
                 try m.mov64(.r1, abi.REG_BASE_TAG);
                 try m.zero64(.r0);
-                try m.ret();
+                try m.returnSubroutine();
             },
             else => {
                 if (!(try emitSharedOp(&m, block, op, false, bailout_label))) unreachable;
@@ -1423,7 +1428,7 @@ pub noinline fn compileImpl(
 
     m.bindLabel(bailout_label);
     try m.movImm32(.r0, 1);
-    try m.ret();
+    try m.returnSubroutine();
 
     return m.finalizeExecutable();
 }

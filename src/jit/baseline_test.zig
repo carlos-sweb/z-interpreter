@@ -2326,12 +2326,14 @@ test "baseline JIT Phase J3.3: OSR inlining of small leaf functions and prototyp
 test "baseline JIT J-Port 0: SSE4.1 fallback, slab cleanup on bailout, and TLS-free JitRuntimeContext" {
     if (!comptime masm.is_supported_host) return;
     const Interpreter = @import("../interpreter.zig").Interpreter;
-    const code_memory = x64_asm.code_memory;
+    const code_memory = masm.code_memory;
 
     // 1. SSE2-only fallback for Math.floor/ceil/trunc (no roundsd emitted)
     {
-        x64_asm.test_disable_sse41 = true;
-        defer x64_asm.test_disable_sse41 = false;
+        if (comptime masm.host_backend == .x86_64) x64_asm.test_disable_sse41 = true;
+        defer if (comptime masm.host_backend == .x86_64) {
+            x64_asm.test_disable_sse41 = false;
+        };
 
         var allocating = std.Io.Writer.Allocating.init(std.testing.allocator);
         defer allocating.deinit();
