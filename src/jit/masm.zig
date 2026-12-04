@@ -1788,8 +1788,8 @@ pub fn MasmFor(comptime backend: Backend) type {
                     try a.fltD(.t1, .ft0, .ft1);
                     try a.bCond(.eq, .t1, .zero, passthrough);
                     try a.fcvtLD(.t2, s, rv_rm);
-                    try a.fcvtDL(d, .t2);
-                    try a.fsgnjD(d, d, s);
+                    try a.fcvtDL(.ft0, .t2);
+                    try a.fsgnjD(d, .ft0, s);
                     if (d != s) {
                         const done_lbl = try a.createLabel();
                         try a.j(done_lbl);
