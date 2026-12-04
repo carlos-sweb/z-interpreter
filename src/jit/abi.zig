@@ -6,6 +6,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const x64_asm = @import("x64_asm.zig");
 const a64_asm = @import("a64_asm.zig");
+const rv64_asm = @import("rv64_asm.zig");
 
 pub const TargetAbi = enum {
     sysv_x64,
@@ -284,7 +285,63 @@ pub fn a64ArgReg(index: usize) ?a64_asm.Reg {
     };
 }
 
-test "abi logical register mapping preserves x64 and a64 identities and ABI metadata" {
+pub inline fn toRV64Reg(r: Gpr) rv64_asm.Reg {
+    return switch (r) {
+        .r0 => .a0,
+        .r1 => .a1,
+        .r2 => .a2,
+        .r3 => .a3,
+        .r4 => .a4,
+        .r5 => .a5,
+        .r6 => .a6,
+        .r7 => .a7,
+        .r8 => .t0,
+        .s0 => .s1,
+        .s1 => .s2,
+        .s2 => .s3,
+        .s3 => .s4,
+        .s4 => .s5,
+        .s5 => .s6,
+        .sp => .sp,
+    };
+}
+
+pub inline fn toRV64FReg(f: Fpr) rv64_asm.FReg {
+    return switch (f) {
+        .fp0 => .fa0,
+        .fp1 => .fa1,
+        .fp2 => .fa2,
+        .fp3 => .fa3,
+        .fp4 => .fa4,
+        .fp5 => .fa5,
+        .fp6 => .fa6,
+        .fp7 => .fa7,
+        .fp8 => .fs0,
+        .fp9 => .fs1,
+        .fp10 => .fs2,
+        .fp11 => .fs3,
+        .fp12 => .fs4,
+        .fp13 => .fs5,
+        .fp14 => .fs6,
+        .fp15 => .fs7,
+    };
+}
+
+pub fn rv64ArgReg(index: usize) ?rv64_asm.Reg {
+    return switch (index) {
+        0 => .a0,
+        1 => .a1,
+        2 => .a2,
+        3 => .a3,
+        4 => .a4,
+        5 => .a5,
+        6 => .a6,
+        7 => .a7,
+        else => null,
+    };
+}
+
+test "abi logical register mapping preserves x64, a64, and rv64 identities and ABI metadata" {
     try std.testing.expectEqual(x64_asm.Reg.rax, toX64Reg(.r0));
     try std.testing.expectEqual(x64_asm.Reg.r12, toX64Reg(REG_REGS));
     try std.testing.expectEqual(x64_asm.Reg.r15, toX64Reg(REG_BASE_TAG));
@@ -295,9 +352,16 @@ test "abi logical register mapping preserves x64 and a64 identities and ABI meta
     try std.testing.expectEqual(a64_asm.Reg.x24, toA64Reg(REG_BASE_TAG));
     try std.testing.expectEqual(a64_asm.VReg.d4, toA64VReg(Fpr.cached(0)));
     try std.testing.expectEqual(a64_asm.VReg.d15, toA64VReg(Fpr.cached(11)));
+    try std.testing.expectEqual(rv64_asm.Reg.a0, toRV64Reg(.r0));
+    try std.testing.expectEqual(rv64_asm.Reg.s3, toRV64Reg(REG_REGS));
+    try std.testing.expectEqual(rv64_asm.Reg.s6, toRV64Reg(REG_BASE_TAG));
+    try std.testing.expectEqual(rv64_asm.FReg.fa4, toRV64FReg(Fpr.cached(0)));
+    try std.testing.expectEqual(rv64_asm.FReg.fs7, toRV64FReg(Fpr.cached(11)));
     try std.testing.expectEqual(@as(u8, 0), abiInfo(.sysv_x64).shadow_space);
     try std.testing.expectEqual(@as(u8, 32), abiInfo(.win64_x64).shadow_space);
     try std.testing.expectEqual(@as(u8, 8), abiInfo(.apple_arm64).max_int_arg_regs);
+    try std.testing.expectEqual(@as(u8, 8), abiInfo(.riscv64_lp64d).max_int_arg_regs);
     try std.testing.expect(TargetAbi.sysv_x64.pushesReturnAddress());
     try std.testing.expect(!TargetAbi.aapcs64.pushesReturnAddress());
+    try std.testing.expect(!TargetAbi.riscv64_lp64d.pushesReturnAddress());
 }

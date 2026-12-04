@@ -4,9 +4,10 @@
 //! branch, and C-ABI call primitives into the active target backend:
 //! - `.x86_64` (`x64_asm.zig`: System V AMD64 & Win64 ABI)
 //! - `.aarch64` (`a64_asm.zig`: AAPCS64 & Apple ARM64 ABI)
+//! - `.riscv64` (`rv64_asm.zig`: RV64GC / LP64D ABI)
 //!
 //! Parametrized as `MasmFor(backend)` so unit tests on any host can compile
-//! and verify lowering for both backends.
+//! and verify lowering for all backends.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -17,13 +18,19 @@ pub const abi = @import("abi.zig");
 pub const code_memory = @import("code_memory.zig");
 pub const x64_asm = @import("x64_asm.zig");
 pub const a64_asm = @import("a64_asm.zig");
+pub const rv64_asm = @import("rv64_asm.zig");
 
 pub const Backend = enum {
     x86_64,
     aarch64,
+    riscv64,
 };
 
-pub const host_backend: Backend = if (builtin.cpu.arch == .aarch64) .aarch64 else .x86_64;
+pub const host_backend: Backend = switch (builtin.cpu.arch) {
+    .aarch64 => .aarch64,
+    .riscv64 => .riscv64,
+    else => .x86_64,
+};
 
 pub const Gpr = abi.Gpr;
 pub const Fpr = abi.Fpr;
@@ -32,6 +39,7 @@ pub const CodeAllocation = code_memory.CodeAllocation;
 pub const is_supported_host = switch (host_backend) {
     .x86_64 => x64_asm.is_supported_host,
     .aarch64 => a64_asm.is_supported_host,
+    .riscv64 => rv64_asm.is_supported_host,
 };
 
 pub const RoundMode = enum(u8) {
@@ -44,6 +52,7 @@ pub inline fn hasHardwareRoundF64() bool {
     return switch (host_backend) {
         .x86_64 => x64_asm.hasSse41(),
         .aarch64 => true, // FRINTM / FRINTP / FRINTZ are mandatory in ARMv8-A
+        .riscv64 => true, // Inline FCVT.L.D (RDN/RUP/RTZ) + FCVT.D.L + FSGNJ.D in RV64GC
     };
 }
 
@@ -133,14 +142,24 @@ inline fn toA64FpCond(c: Cond) a64_asm.Cond {
     };
 }
 
+const RvCmpKind = enum {
+    cmp64, // t3 = lhs64, t4 = rhs64
+    cmp32, // t3 = sext32(lhs), t4 = sext32(rhs) (preserves both signed & unsigned 32-bit order!)
+    arith32, // t3 = sext32(res), t4 = 0, t5 = non-zero iff signed 32-bit overflow
+    bt, // t3 = 0 or 1 (tested bit)
+    fp, // t3 = feq, t4 = flt, t5 = fgt (unordered iff (t3|t4|t5) == 0)
+};
+
 pub fn MasmFor(comptime backend: Backend) type {
     const Asm = switch (backend) {
         .x86_64 => x64_asm.Assembler,
         .aarch64 => a64_asm.Assembler,
+        .riscv64 => rv64_asm.Assembler,
     };
     const Lbl = switch (backend) {
         .x86_64 => x64_asm.Label,
         .aarch64 => a64_asm.Label,
+        .riscv64 => rv64_asm.Label,
     };
 
     return struct {
@@ -153,6 +172,8 @@ pub fn MasmFor(comptime backend: Backend) type {
         /// Tracks whether the most recent flag-setting instruction was `cmpF64`
         /// so AArch64 `branch` picks FP vs integer condition codes accurately.
         last_cmp_was_fp: bool = false,
+        /// Tracks the virtual flag state held in RV64 scratch regs `(t3, t4, t5)`.
+        rv_cmp_kind: RvCmpKind = .cmp64,
 
         pub fn init(allocator: Allocator) Self {
             return .{ .owned = Asm.init(allocator), .raw = null };
@@ -178,6 +199,80 @@ pub fn MasmFor(comptime backend: Backend) type {
             return self.asmPtr().finalizeExecutable();
         }
 
+        /// Zero-extends low 32 bits of `src` into `dst` (matching x86-64/AArch64
+        /// 32-bit operation invariant on RV64).
+        inline fn rvZext32(a: *rv64_asm.Assembler, dst: rv64_asm.Reg, src: rv64_asm.Reg) !void {
+            try a.slli(dst, src, 32);
+            try a.srli(dst, dst, 32);
+        }
+
+        fn rvEmitBranch(self: *Self, cond: Cond, target: Lbl, invert: bool) !void {
+            const a = self.asmPtr();
+            const emit = struct {
+                fn go(as: *rv64_asm.Assembler, bc: rv64_asm.BranchCond, r1: rv64_asm.Reg, r2: rv64_asm.Reg, lbl: rv64_asm.Label, inv: bool) !void {
+                    try as.bCond(if (inv) bc.invert() else bc, r1, r2, lbl);
+                }
+            }.go;
+
+            switch (self.rv_cmp_kind) {
+                .fp => switch (cond) {
+                    .unordered => {
+                        try a.or_(.t1, .t3, .t4);
+                        try a.or_(.t1, .t1, .t5);
+                        try emit(a, .eq, .t1, .zero, target, invert);
+                    },
+                    .ordered => {
+                        try a.or_(.t1, .t3, .t4);
+                        try a.or_(.t1, .t1, .t5);
+                        try emit(a, .ne, .t1, .zero, target, invert);
+                    },
+                    .eq => try emit(a, .ne, .t3, .zero, target, invert),
+                    .ne => try emit(a, .eq, .t3, .zero, target, invert),
+                    .u_gt => try emit(a, .ne, .t5, .zero, target, invert),
+                    .u_ge => {
+                        try a.or_(.t1, .t3, .t5);
+                        try emit(a, .ne, .t1, .zero, target, invert);
+                    },
+                    .u_lt => {
+                        try a.or_(.t1, .t3, .t5);
+                        try emit(a, .eq, .t1, .zero, target, invert);
+                    },
+                    .u_le => try emit(a, .eq, .t5, .zero, target, invert),
+                    else => unreachable,
+                },
+                .bt => switch (cond) {
+                    .u_lt => try emit(a, .ne, .t3, .zero, target, invert),
+                    .u_ge => try emit(a, .eq, .t3, .zero, target, invert),
+                    else => unreachable,
+                },
+                .arith32 => switch (cond) {
+                    .overflow => try emit(a, .ne, .t5, .zero, target, invert),
+                    .eq => try emit(a, .eq, .t3, .zero, target, invert),
+                    .ne => try emit(a, .ne, .t3, .zero, target, invert),
+                    .sign, .s_lt => try emit(a, .lt, .t3, .zero, target, invert),
+                    .non_sign, .s_ge => try emit(a, .ge, .t3, .zero, target, invert),
+                    .s_gt => try emit(a, .lt, .zero, .t3, target, invert),
+                    .s_le => try emit(a, .ge, .zero, .t3, target, invert),
+                    else => unreachable,
+                },
+                .cmp64, .cmp32 => switch (cond) {
+                    .eq => try emit(a, .eq, .t3, .t4, target, invert),
+                    .ne => try emit(a, .ne, .t3, .t4, target, invert),
+                    .u_lt => try emit(a, .ltu, .t3, .t4, target, invert),
+                    .u_ge => try emit(a, .geu, .t3, .t4, target, invert),
+                    .u_gt => try emit(a, .ltu, .t4, .t3, target, invert),
+                    .u_le => try emit(a, .geu, .t4, .t3, target, invert),
+                    .s_lt => try emit(a, .lt, .t3, .t4, target, invert),
+                    .s_ge => try emit(a, .ge, .t3, .t4, target, invert),
+                    .s_gt => try emit(a, .lt, .t4, .t3, target, invert),
+                    .s_le => try emit(a, .ge, .t4, .t3, target, invert),
+                    .sign => try emit(a, .lt, .t3, .zero, target, invert),
+                    .non_sign => try emit(a, .ge, .t3, .zero, target, invert),
+                    else => unreachable,
+                },
+            }
+        }
+
         // ---------------------------------------------------------------------
         // Labels & control flow
         // ---------------------------------------------------------------------
@@ -194,6 +289,7 @@ pub fn MasmFor(comptime backend: Backend) type {
             switch (backend) {
                 .x86_64 => try self.asmPtr().jmp(target),
                 .aarch64 => try self.asmPtr().b(target),
+                .riscv64 => try self.asmPtr().j(target),
             }
         }
 
@@ -204,6 +300,7 @@ pub fn MasmFor(comptime backend: Backend) type {
                     const c = if (self.last_cmp_was_fp) toA64FpCond(cond) else toA64IntCond(cond);
                     try self.asmPtr().bCond(c, target);
                 },
+                .riscv64 => try self.rvEmitBranch(cond, target, false),
             }
         }
 
@@ -211,6 +308,7 @@ pub fn MasmFor(comptime backend: Backend) type {
             switch (backend) {
                 .x86_64 => try self.asmPtr().callLabel(target),
                 .aarch64 => try self.asmPtr().bl(target),
+                .riscv64 => try self.asmPtr().callLabel(target),
             }
         }
 
@@ -218,6 +316,7 @@ pub fn MasmFor(comptime backend: Backend) type {
             switch (backend) {
                 .x86_64 => try self.asmPtr().callReg(abi.toX64Reg(target)),
                 .aarch64 => try self.asmPtr().blr(abi.toA64Reg(target)),
+                .riscv64 => try self.asmPtr().callReg(abi.toRV64Reg(target)),
             }
         }
 
@@ -231,6 +330,12 @@ pub fn MasmFor(comptime backend: Backend) type {
             switch (backend) {
                 .x86_64 => {},
                 .aarch64 => try self.asmPtr().stp64Pre(.fp, .lr, .sp, -16),
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    try a.addi(.sp, .sp, -16);
+                    try a.sd(.sp, .fp, 0);
+                    try a.sd(.sp, .ra, 8);
+                },
             }
         }
 
@@ -241,6 +346,13 @@ pub fn MasmFor(comptime backend: Backend) type {
                 .aarch64 => {
                     try self.asmPtr().ldp64Post(.fp, .lr, .sp, 16);
                     try self.asmPtr().ret();
+                },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    try a.ld(.fp, .sp, 0);
+                    try a.ld(.ra, .sp, 8);
+                    try a.addi(.sp, .sp, 16);
+                    try a.ret();
                 },
             }
         }
@@ -253,6 +365,11 @@ pub fn MasmFor(comptime backend: Backend) type {
             switch (backend) {
                 .x86_64 => try self.asmPtr().pushReg(abi.toX64Reg(r)),
                 .aarch64 => try self.asmPtr().str64Pre(abi.toA64Reg(r), .sp, -16),
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    try a.addi(.sp, .sp, -16);
+                    try a.sd(.sp, abi.toRV64Reg(r), 0);
+                },
             }
         }
 
@@ -260,6 +377,11 @@ pub fn MasmFor(comptime backend: Backend) type {
             switch (backend) {
                 .x86_64 => try self.asmPtr().popReg(abi.toX64Reg(r)),
                 .aarch64 => try self.asmPtr().ldr64Post(abi.toA64Reg(r), .sp, 16),
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    try a.ld(abi.toRV64Reg(r), .sp, 0);
+                    try a.addi(.sp, .sp, 16);
+                },
             }
         }
 
@@ -271,7 +393,7 @@ pub fn MasmFor(comptime backend: Backend) type {
                     try self.push(r);
                     try self.subImm64(.sp, 8);
                 },
-                .aarch64 => try self.push(r), // already 16 bytes
+                .aarch64, .riscv64 => try self.push(r), // already 16 bytes
             }
         }
 
@@ -281,7 +403,7 @@ pub fn MasmFor(comptime backend: Backend) type {
                     try self.addImm64(.sp, 8);
                     try self.pop(r);
                 },
-                .aarch64 => try self.pop(r),
+                .aarch64, .riscv64 => try self.pop(r),
             }
         }
 
@@ -290,6 +412,7 @@ pub fn MasmFor(comptime backend: Backend) type {
             switch (backend) {
                 .x86_64 => try self.asmPtr().movRegReg(abi.toX64Reg(dst), abi.toX64Reg(src)),
                 .aarch64 => try self.asmPtr().movReg64(abi.toA64Reg(dst), abi.toA64Reg(src)),
+                .riscv64 => try self.asmPtr().mv(abi.toRV64Reg(dst), abi.toRV64Reg(src)),
             }
         }
 
@@ -297,6 +420,7 @@ pub fn MasmFor(comptime backend: Backend) type {
             switch (backend) {
                 .x86_64 => try self.asmPtr().movReg32Reg32(abi.toX64Reg(dst), abi.toX64Reg(src)),
                 .aarch64 => try self.asmPtr().movReg32(abi.toA64Reg(dst), abi.toA64Reg(src)),
+                .riscv64 => try rvZext32(self.asmPtr(), abi.toRV64Reg(dst), abi.toRV64Reg(src)),
             }
         }
 
@@ -304,6 +428,7 @@ pub fn MasmFor(comptime backend: Backend) type {
             switch (backend) {
                 .x86_64 => try self.asmPtr().movRegImm64(abi.toX64Reg(dst), imm),
                 .aarch64 => try self.asmPtr().movImm64(abi.toA64Reg(dst), imm),
+                .riscv64 => try self.asmPtr().movImm64(abi.toRV64Reg(dst), imm),
             }
         }
 
@@ -311,6 +436,7 @@ pub fn MasmFor(comptime backend: Backend) type {
             switch (backend) {
                 .x86_64 => try self.asmPtr().movRegImm32(abi.toX64Reg(dst), imm),
                 .aarch64 => try self.asmPtr().movImm32(abi.toA64Reg(dst), imm),
+                .riscv64 => try self.asmPtr().movImmU32(abi.toRV64Reg(dst), imm),
             }
         }
 
@@ -321,6 +447,7 @@ pub fn MasmFor(comptime backend: Backend) type {
                     try self.asmPtr().xorRegReg(reg, reg);
                 },
                 .aarch64 => try self.asmPtr().movz(true, abi.toA64Reg(dst), 0, 0),
+                .riscv64 => try self.asmPtr().addi(abi.toRV64Reg(dst), .zero, 0),
             }
         }
 
@@ -331,6 +458,7 @@ pub fn MasmFor(comptime backend: Backend) type {
                     try self.asmPtr().xorReg32Reg32(reg, reg);
                 },
                 .aarch64 => try self.asmPtr().movz(false, abi.toA64Reg(dst), 0, 0),
+                .riscv64 => try self.asmPtr().addi(abi.toRV64Reg(dst), .zero, 0),
             }
         }
 
@@ -338,6 +466,7 @@ pub fn MasmFor(comptime backend: Backend) type {
             switch (backend) {
                 .x86_64 => try self.asmPtr().lea(abi.toX64Reg(dst), abi.toX64Reg(base), disp),
                 .aarch64 => try self.asmPtr().addImmAny64(abi.toA64Reg(dst), abi.toA64Reg(base), disp),
+                .riscv64 => try self.asmPtr().addImmAny64(abi.toRV64Reg(dst), abi.toRV64Reg(base), disp),
             }
         }
 
@@ -349,6 +478,7 @@ pub fn MasmFor(comptime backend: Backend) type {
             switch (backend) {
                 .x86_64 => try self.asmPtr().movRegMem(abi.toX64Reg(dst), abi.toX64Reg(base), disp),
                 .aarch64 => try self.asmPtr().load64(abi.toA64Reg(dst), abi.toA64Reg(base), disp),
+                .riscv64 => try self.asmPtr().load64(abi.toRV64Reg(dst), abi.toRV64Reg(base), disp),
             }
         }
 
@@ -356,6 +486,7 @@ pub fn MasmFor(comptime backend: Backend) type {
             switch (backend) {
                 .x86_64 => try self.asmPtr().movMemReg(abi.toX64Reg(base), disp, abi.toX64Reg(src)),
                 .aarch64 => try self.asmPtr().store64(abi.toA64Reg(base), disp, abi.toA64Reg(src)),
+                .riscv64 => try self.asmPtr().store64(abi.toRV64Reg(base), disp, abi.toRV64Reg(src)),
             }
         }
 
@@ -363,6 +494,7 @@ pub fn MasmFor(comptime backend: Backend) type {
             switch (backend) {
                 .x86_64 => try self.asmPtr().movReg32Mem(abi.toX64Reg(dst), abi.toX64Reg(base), disp),
                 .aarch64 => try self.asmPtr().load32(abi.toA64Reg(dst), abi.toA64Reg(base), disp),
+                .riscv64 => try self.asmPtr().load32ZeroExt(abi.toRV64Reg(dst), abi.toRV64Reg(base), disp),
             }
         }
 
@@ -370,6 +502,7 @@ pub fn MasmFor(comptime backend: Backend) type {
             switch (backend) {
                 .x86_64 => try self.asmPtr().movMem32Reg(abi.toX64Reg(base), disp, abi.toX64Reg(src)),
                 .aarch64 => try self.asmPtr().store32(abi.toA64Reg(base), disp, abi.toA64Reg(src)),
+                .riscv64 => try self.asmPtr().store32(abi.toRV64Reg(base), disp, abi.toRV64Reg(src)),
             }
         }
 
@@ -377,6 +510,7 @@ pub fn MasmFor(comptime backend: Backend) type {
             switch (backend) {
                 .x86_64 => try self.asmPtr().movMem16Reg(abi.toX64Reg(base), disp, abi.toX64Reg(src)),
                 .aarch64 => try self.asmPtr().store16(abi.toA64Reg(base), disp, abi.toA64Reg(src)),
+                .riscv64 => try self.asmPtr().store16(abi.toRV64Reg(base), disp, abi.toRV64Reg(src)),
             }
         }
 
@@ -384,6 +518,7 @@ pub fn MasmFor(comptime backend: Backend) type {
             switch (backend) {
                 .x86_64 => try self.asmPtr().movzxReg64Mem8(abi.toX64Reg(dst), abi.toX64Reg(base), disp),
                 .aarch64 => try self.asmPtr().load8z(abi.toA64Reg(dst), abi.toA64Reg(base), disp),
+                .riscv64 => try self.asmPtr().load8ZeroExt(abi.toRV64Reg(dst), abi.toRV64Reg(base), disp),
             }
         }
 
@@ -391,6 +526,7 @@ pub fn MasmFor(comptime backend: Backend) type {
             switch (backend) {
                 .x86_64 => try self.asmPtr().movzxReg64Mem16(abi.toX64Reg(dst), abi.toX64Reg(base), disp),
                 .aarch64 => try self.asmPtr().load16z(abi.toA64Reg(dst), abi.toA64Reg(base), disp),
+                .riscv64 => try self.asmPtr().load16ZeroExt(abi.toRV64Reg(dst), abi.toRV64Reg(base), disp),
             }
         }
 
@@ -398,6 +534,7 @@ pub fn MasmFor(comptime backend: Backend) type {
             switch (backend) {
                 .x86_64 => try self.asmPtr().movzxReg64Reg8(abi.toX64Reg(dst), abi.toX64Reg(src)),
                 .aarch64 => try self.asmPtr().uxtb(abi.toA64Reg(dst), abi.toA64Reg(src)),
+                .riscv64 => try self.asmPtr().andi(abi.toRV64Reg(dst), abi.toRV64Reg(src), 0xFF),
             }
         }
 
@@ -412,6 +549,12 @@ pub fn MasmFor(comptime backend: Backend) type {
                         try a.addImmAny64(.ip0, abi.toA64Reg(base), disp);
                         try a.ldr64Reg(abi.toA64Reg(dst), .ip0, abi.toA64Reg(index), true);
                     }
+                },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    try a.slli(.t2, abi.toRV64Reg(index), 3);
+                    try a.add(.t2, abi.toRV64Reg(base), .t2);
+                    try a.load64(abi.toRV64Reg(dst), .t2, disp);
                 },
             }
         }
@@ -428,6 +571,12 @@ pub fn MasmFor(comptime backend: Backend) type {
                         try a.str64Reg(abi.toA64Reg(src), .ip0, abi.toA64Reg(index), true);
                     }
                 },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    try a.slli(.t2, abi.toRV64Reg(index), 3);
+                    try a.add(.t2, abi.toRV64Reg(base), .t2);
+                    try a.store64(.t2, disp, abi.toRV64Reg(src));
+                },
             }
         }
 
@@ -442,6 +591,12 @@ pub fn MasmFor(comptime backend: Backend) type {
                         try a.addImmAny64(.ip0, abi.toA64Reg(base), disp);
                         try a.ldr32Reg(abi.toA64Reg(dst), .ip0, abi.toA64Reg(index), true);
                     }
+                },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    try a.slli(.t2, abi.toRV64Reg(index), 2);
+                    try a.add(.t2, abi.toRV64Reg(base), .t2);
+                    try a.load32ZeroExt(abi.toRV64Reg(dst), .t2, disp);
                 },
             }
         }
@@ -458,6 +613,12 @@ pub fn MasmFor(comptime backend: Backend) type {
                         try a.str32Reg(abi.toA64Reg(src), .ip0, abi.toA64Reg(index), true);
                     }
                 },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    try a.slli(.t2, abi.toRV64Reg(index), 2);
+                    try a.add(.t2, abi.toRV64Reg(base), .t2);
+                    try a.store32(.t2, disp, abi.toRV64Reg(src));
+                },
             }
         }
 
@@ -473,6 +634,11 @@ pub fn MasmFor(comptime backend: Backend) type {
                         try a.ldrbReg(abi.toA64Reg(dst), .ip0, abi.toA64Reg(index));
                     }
                 },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    try a.add(.t2, abi.toRV64Reg(base), abi.toRV64Reg(index));
+                    try a.load8ZeroExt(abi.toRV64Reg(dst), .t2, disp);
+                },
             }
         }
 
@@ -487,6 +653,11 @@ pub fn MasmFor(comptime backend: Backend) type {
                         try a.addImmAny64(.ip0, abi.toA64Reg(base), disp);
                         try a.strbReg(abi.toA64Reg(src), .ip0, abi.toA64Reg(index));
                     }
+                },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    try a.add(.t2, abi.toRV64Reg(base), abi.toRV64Reg(index));
+                    try a.store8(.t2, disp, abi.toRV64Reg(src));
                 },
             }
         }
@@ -508,6 +679,14 @@ pub fn MasmFor(comptime backend: Backend) type {
                         try self.asmPtr().addReg(true, true, d, d, s);
                     }
                 },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    const d = abi.toRV64Reg(dst);
+                    try a.add(d, d, abi.toRV64Reg(src));
+                    try a.mv(.t3, d);
+                    try a.addi(.t4, .zero, 0);
+                    self.rv_cmp_kind = .cmp64;
+                },
             }
         }
 
@@ -517,6 +696,10 @@ pub fn MasmFor(comptime backend: Backend) type {
                 .x86_64 => try self.asmPtr().addRegImm32(abi.toX64Reg(dst), imm),
                 .aarch64 => {
                     const d = abi.toA64Reg(dst);
+                    try self.asmPtr().addImmAny64(d, d, imm);
+                },
+                .riscv64 => {
+                    const d = abi.toRV64Reg(dst);
                     try self.asmPtr().addImmAny64(d, d, imm);
                 },
             }
@@ -530,6 +713,14 @@ pub fn MasmFor(comptime backend: Backend) type {
                     const d = abi.toA64Reg(dst);
                     try self.asmPtr().subReg(true, true, d, d, abi.toA64Reg(src));
                 },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    const d = abi.toRV64Reg(dst);
+                    try a.sub(d, d, abi.toRV64Reg(src));
+                    try a.mv(.t3, d);
+                    try a.addi(.t4, .zero, 0);
+                    self.rv_cmp_kind = .cmp64;
+                },
             }
         }
 
@@ -539,6 +730,10 @@ pub fn MasmFor(comptime backend: Backend) type {
                 .x86_64 => try self.asmPtr().subRegImm32(abi.toX64Reg(dst), imm),
                 .aarch64 => {
                     const d = abi.toA64Reg(dst);
+                    try self.asmPtr().addImmAny64(d, d, -imm);
+                },
+                .riscv64 => {
+                    const d = abi.toRV64Reg(dst);
                     try self.asmPtr().addImmAny64(d, d, -imm);
                 },
             }
@@ -552,6 +747,14 @@ pub fn MasmFor(comptime backend: Backend) type {
                     const d = abi.toA64Reg(dst);
                     try self.asmPtr().addImm(true, true, d, d, 1, false);
                 },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    const d = abi.toRV64Reg(dst);
+                    try a.addi(d, d, 1);
+                    try a.mv(.t3, d);
+                    try a.addi(.t4, .zero, 0);
+                    self.rv_cmp_kind = .cmp64;
+                },
             }
         }
 
@@ -562,6 +765,14 @@ pub fn MasmFor(comptime backend: Backend) type {
                 .aarch64 => {
                     const d = abi.toA64Reg(dst);
                     try self.asmPtr().subImm(true, true, d, d, 1, false);
+                },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    const d = abi.toRV64Reg(dst);
+                    try a.addi(d, d, -1);
+                    try a.mv(.t3, d);
+                    try a.addi(.t4, .zero, 0);
+                    self.rv_cmp_kind = .cmp64;
                 },
             }
         }
@@ -576,6 +787,13 @@ pub fn MasmFor(comptime backend: Backend) type {
                     try a.addImm(true, false, .ip0, .ip0, 1, false);
                     try a.store64(b, disp, .ip0);
                 },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    const b = abi.toRV64Reg(base);
+                    try a.load64(.t2, b, disp);
+                    try a.addi(.t2, .t2, 1);
+                    try a.store64(b, disp, .t2);
+                },
             }
         }
 
@@ -585,6 +803,10 @@ pub fn MasmFor(comptime backend: Backend) type {
                 .aarch64 => {
                     const d = abi.toA64Reg(dst);
                     try self.asmPtr().andReg(true, false, d, d, abi.toA64Reg(src));
+                },
+                .riscv64 => {
+                    const d = abi.toRV64Reg(dst);
+                    try self.asmPtr().and_(d, d, abi.toRV64Reg(src));
                 },
             }
         }
@@ -599,6 +821,10 @@ pub fn MasmFor(comptime backend: Backend) type {
                     try a.movImm64(.ip0, @bitCast(@as(i64, imm)));
                     try a.andReg(true, false, d, d, .ip0);
                 },
+                .riscv64 => {
+                    const d = abi.toRV64Reg(dst);
+                    try self.asmPtr().andi(d, d, @intCast(imm));
+                },
             }
         }
 
@@ -608,6 +834,10 @@ pub fn MasmFor(comptime backend: Backend) type {
                 .aarch64 => {
                     const d = abi.toA64Reg(dst);
                     try self.asmPtr().eorReg(true, d, d, abi.toA64Reg(src));
+                },
+                .riscv64 => {
+                    const d = abi.toRV64Reg(dst);
+                    try self.asmPtr().xor_(d, d, abi.toRV64Reg(src));
                 },
             }
         }
@@ -621,6 +851,12 @@ pub fn MasmFor(comptime backend: Backend) type {
                     const d = abi.toA64Reg(dst);
                     try self.asmPtr().lsrImm64(d, d, s);
                 },
+                .riscv64 => {
+                    const s: u6 = @intCast(shift & 63);
+                    if (s == 0) return;
+                    const d = abi.toRV64Reg(dst);
+                    try self.asmPtr().srli(d, d, s);
+                },
             }
         }
 
@@ -632,6 +868,12 @@ pub fn MasmFor(comptime backend: Backend) type {
                     if (s == 0) return;
                     const d = abi.toA64Reg(dst);
                     try self.asmPtr().lslImm64(d, d, s);
+                },
+                .riscv64 => {
+                    const s: u6 = @intCast(shift & 63);
+                    if (s == 0) return;
+                    const d = abi.toRV64Reg(dst);
+                    try self.asmPtr().slli(d, d, s);
                 },
             }
         }
@@ -651,6 +893,13 @@ pub fn MasmFor(comptime backend: Backend) type {
                     try a.msub(true, .x2, .ip0, div_r, .x0);
                     try a.movReg64(.x0, .ip0);
                 },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    const div_r = abi.toRV64Reg(divisor);
+                    try a.divu(.t1, .a0, div_r);
+                    try a.remu(.a2, .a0, div_r);
+                    try a.mv(.a0, .t1);
+                },
             }
         }
 
@@ -669,6 +918,14 @@ pub fn MasmFor(comptime backend: Backend) type {
                     try a.msub(false, .x2, .ip0, div_r, .x0);
                     try a.movReg32(.x0, .ip0);
                 },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    const div_r = abi.toRV64Reg(divisor);
+                    try a.divuw(.t1, .a0, div_r);
+                    try a.remuw(.a2, .a0, div_r);
+                    try rvZext32(a, .a0, .t1);
+                    try rvZext32(a, .a2, .a2);
+                },
             }
         }
 
@@ -679,6 +936,11 @@ pub fn MasmFor(comptime backend: Backend) type {
                     const a = self.asmPtr();
                     try a.movImm64(.ip0, @bitCast(@as(i64, imm)));
                     try a.mul(true, abi.toA64Reg(dst), abi.toA64Reg(src), .ip0);
+                },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    try a.movImmS32(.t1, imm);
+                    try a.mul(abi.toRV64Reg(dst), abi.toRV64Reg(src), .t1);
                 },
             }
         }
@@ -691,6 +953,19 @@ pub fn MasmFor(comptime backend: Backend) type {
                     const d = abi.toA64Reg(dst);
                     try self.asmPtr().addReg(false, true, d, d, abi.toA64Reg(src));
                 },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    const d = abi.toRV64Reg(dst);
+                    const s = abi.toRV64Reg(src);
+                    try a.sextW(.t1, d);
+                    try a.sextW(.t2, s);
+                    try a.add(.t1, .t1, .t2);
+                    try a.addw(.t3, d, s);
+                    try a.xor_(.t5, .t1, .t3);
+                    try rvZext32(a, d, .t3);
+                    try a.addi(.t4, .zero, 0);
+                    self.rv_cmp_kind = .arith32;
+                },
             }
         }
 
@@ -701,6 +976,19 @@ pub fn MasmFor(comptime backend: Backend) type {
                 .aarch64 => {
                     const d = abi.toA64Reg(dst);
                     try self.asmPtr().subReg(false, true, d, d, abi.toA64Reg(src));
+                },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    const d = abi.toRV64Reg(dst);
+                    const s = abi.toRV64Reg(src);
+                    try a.sextW(.t1, d);
+                    try a.sextW(.t2, s);
+                    try a.sub(.t1, .t1, .t2);
+                    try a.subw(.t3, d, s);
+                    try a.xor_(.t5, .t1, .t3);
+                    try rvZext32(a, d, .t3);
+                    try a.addi(.t4, .zero, 0);
+                    self.rv_cmp_kind = .arith32;
                 },
             }
         }
@@ -719,6 +1007,19 @@ pub fn MasmFor(comptime backend: Backend) type {
                     try a.cmpExtSxtw64(.ip0, .ip0);
                     try a.ccmpImm64(.xzr, 0, 0b0001, .eq);
                 },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    const d = abi.toRV64Reg(dst);
+                    const s = abi.toRV64Reg(src);
+                    try a.sextW(.t1, d);
+                    try a.sextW(.t2, s);
+                    try a.mul(.t1, .t1, .t2);
+                    try a.sextW(.t3, .t1);
+                    try a.xor_(.t5, .t1, .t3);
+                    try rvZext32(a, d, .t3);
+                    try a.addi(.t4, .zero, 0);
+                    self.rv_cmp_kind = .arith32;
+                },
             }
         }
 
@@ -735,6 +1036,19 @@ pub fn MasmFor(comptime backend: Backend) type {
                     try a.movReg32(d, .ip0);
                     try a.cmpExtSxtw64(.ip0, .ip0);
                     try a.ccmpImm64(.xzr, 0, 0b0001, .eq);
+                },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    const d = abi.toRV64Reg(dst);
+                    const s = abi.toRV64Reg(src);
+                    try a.sextW(.t1, s);
+                    try a.movImmS32(.t2, imm);
+                    try a.mul(.t1, .t1, .t2);
+                    try a.sextW(.t3, .t1);
+                    try a.xor_(.t5, .t1, .t3);
+                    try rvZext32(a, d, .t3);
+                    try a.addi(.t4, .zero, 0);
+                    self.rv_cmp_kind = .arith32;
                 },
             }
         }
@@ -755,6 +1069,18 @@ pub fn MasmFor(comptime backend: Backend) type {
                         try a.addReg(false, true, d, d, .ip0);
                     }
                 },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    const d = abi.toRV64Reg(dst);
+                    try a.sextW(.t1, d);
+                    try a.movImmS32(.t2, imm);
+                    try a.add(.t1, .t1, .t2);
+                    try a.sextW(.t3, .t1);
+                    try a.xor_(.t5, .t1, .t3);
+                    try rvZext32(a, d, .t3);
+                    try a.addi(.t4, .zero, 0);
+                    self.rv_cmp_kind = .arith32;
+                },
             }
         }
 
@@ -774,6 +1100,18 @@ pub fn MasmFor(comptime backend: Backend) type {
                         try a.subReg(false, true, d, d, .ip0);
                     }
                 },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    const d = abi.toRV64Reg(dst);
+                    try a.sextW(.t1, d);
+                    try a.movImmS32(.t2, imm);
+                    try a.sub(.t1, .t1, .t2);
+                    try a.sextW(.t3, .t1);
+                    try a.xor_(.t5, .t1, .t3);
+                    try rvZext32(a, d, .t3);
+                    try a.addi(.t4, .zero, 0);
+                    self.rv_cmp_kind = .arith32;
+                },
             }
         }
 
@@ -783,6 +1121,12 @@ pub fn MasmFor(comptime backend: Backend) type {
                 .aarch64 => {
                     const d = abi.toA64Reg(dst);
                     try self.asmPtr().andReg(false, false, d, d, abi.toA64Reg(src));
+                },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    const d = abi.toRV64Reg(dst);
+                    try a.and_(d, d, abi.toRV64Reg(src));
+                    try rvZext32(a, d, d);
                 },
             }
         }
@@ -796,6 +1140,13 @@ pub fn MasmFor(comptime backend: Backend) type {
                     try a.movImm32(.ip0, @bitCast(imm));
                     try a.andReg(false, false, d, d, .ip0);
                 },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    const d = abi.toRV64Reg(dst);
+                    try a.movImmU32(.t1, @bitCast(imm));
+                    try a.and_(d, d, .t1);
+                    try rvZext32(a, d, d);
+                },
             }
         }
 
@@ -805,6 +1156,12 @@ pub fn MasmFor(comptime backend: Backend) type {
                 .aarch64 => {
                     const d = abi.toA64Reg(dst);
                     try self.asmPtr().orrReg(false, d, d, abi.toA64Reg(src));
+                },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    const d = abi.toRV64Reg(dst);
+                    try a.or_(d, d, abi.toRV64Reg(src));
+                    try rvZext32(a, d, d);
                 },
             }
         }
@@ -818,6 +1175,13 @@ pub fn MasmFor(comptime backend: Backend) type {
                     try a.movImm32(.ip0, @bitCast(imm));
                     try a.orrReg(false, d, d, .ip0);
                 },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    const d = abi.toRV64Reg(dst);
+                    try a.movImmU32(.t1, @bitCast(imm));
+                    try a.or_(d, d, .t1);
+                    try rvZext32(a, d, d);
+                },
             }
         }
 
@@ -827,6 +1191,12 @@ pub fn MasmFor(comptime backend: Backend) type {
                 .aarch64 => {
                     const d = abi.toA64Reg(dst);
                     try self.asmPtr().eorReg(false, d, d, abi.toA64Reg(src));
+                },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    const d = abi.toRV64Reg(dst);
+                    try a.xor_(d, d, abi.toRV64Reg(src));
+                    try rvZext32(a, d, d);
                 },
             }
         }
@@ -840,6 +1210,13 @@ pub fn MasmFor(comptime backend: Backend) type {
                     try a.movImm32(.ip0, @bitCast(imm));
                     try a.eorReg(false, d, d, .ip0);
                 },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    const d = abi.toRV64Reg(dst);
+                    try a.movImmU32(.t1, @bitCast(imm));
+                    try a.xor_(d, d, .t1);
+                    try rvZext32(a, d, d);
+                },
             }
         }
 
@@ -850,6 +1227,12 @@ pub fn MasmFor(comptime backend: Backend) type {
                     const d = abi.toA64Reg(dst);
                     try self.asmPtr().mvnReg(false, d, d);
                 },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    const d = abi.toRV64Reg(dst);
+                    try a.not_(d, d);
+                    try rvZext32(a, d, d);
+                },
             }
         }
 
@@ -859,6 +1242,12 @@ pub fn MasmFor(comptime backend: Backend) type {
                 .aarch64 => {
                     const d = abi.toA64Reg(dst);
                     try self.asmPtr().lslImm32(d, d, @intCast(shift & 31));
+                },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    const d = abi.toRV64Reg(dst);
+                    try a.slliw(d, d, @intCast(shift & 31));
+                    try rvZext32(a, d, d);
                 },
             }
         }
@@ -875,6 +1264,12 @@ pub fn MasmFor(comptime backend: Backend) type {
                         try self.asmPtr().lsrImm32(d, d, s);
                     }
                 },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    const d = abi.toRV64Reg(dst);
+                    try a.srliw(d, d, @intCast(shift & 31));
+                    try rvZext32(a, d, d);
+                },
             }
         }
 
@@ -889,6 +1284,12 @@ pub fn MasmFor(comptime backend: Backend) type {
                     } else {
                         try self.asmPtr().asrImm32(d, d, s);
                     }
+                },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    const d = abi.toRV64Reg(dst);
+                    try a.sraiw(d, d, @intCast(shift & 31));
+                    try rvZext32(a, d, d);
                 },
             }
         }
@@ -906,6 +1307,12 @@ pub fn MasmFor(comptime backend: Backend) type {
                     // 0 - bit: borrow (C=0 => CC / .u_lt) iff bit == 1
                     try a.subReg(true, true, .xzr, .xzr, .ip0);
                 },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    try a.srl(.t3, abi.toRV64Reg(base), abi.toRV64Reg(bit));
+                    try a.andi(.t3, .t3, 1);
+                    self.rv_cmp_kind = .bt;
+                },
             }
         }
 
@@ -920,6 +1327,14 @@ pub fn MasmFor(comptime backend: Backend) type {
                     try a.lslv(true, .ip0, .ip0, abi.toA64Reg(bit));
                     try a.bicReg(true, d, d, .ip0);
                 },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    const d = abi.toRV64Reg(dst);
+                    try a.addi(.t1, .zero, 1);
+                    try a.sll(.t1, .t1, abi.toRV64Reg(bit));
+                    try a.not_(.t1, .t1);
+                    try a.and_(d, d, .t1);
+                },
             }
         }
 
@@ -931,6 +1346,12 @@ pub fn MasmFor(comptime backend: Backend) type {
                     const d = abi.toA64Reg(dst);
                     try self.asmPtr().lslv(false, d, d, abi.toA64Reg(.r1));
                 },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    const d = abi.toRV64Reg(dst);
+                    try a.sllw(d, d, abi.toRV64Reg(.r1));
+                    try rvZext32(a, d, d);
+                },
             }
         }
 
@@ -940,6 +1361,12 @@ pub fn MasmFor(comptime backend: Backend) type {
                 .aarch64 => {
                     const d = abi.toA64Reg(dst);
                     try self.asmPtr().asrv(false, d, d, abi.toA64Reg(.r1));
+                },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    const d = abi.toRV64Reg(dst);
+                    try a.sraw(d, d, abi.toRV64Reg(.r1));
+                    try rvZext32(a, d, d);
                 },
             }
         }
@@ -951,6 +1378,12 @@ pub fn MasmFor(comptime backend: Backend) type {
                     const d = abi.toA64Reg(dst);
                     try self.asmPtr().lsrv(false, d, d, abi.toA64Reg(.r1));
                 },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    const d = abi.toRV64Reg(dst);
+                    try a.srlw(d, d, abi.toRV64Reg(.r1));
+                    try rvZext32(a, d, d);
+                },
             }
         }
 
@@ -961,6 +1394,17 @@ pub fn MasmFor(comptime backend: Backend) type {
                     const d = abi.toA64Reg(dst);
                     try self.asmPtr().csel(true, d, abi.toA64Reg(src), d, .vs);
                 },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    const d = abi.toRV64Reg(dst);
+                    const s = abi.toRV64Reg(src);
+                    if (d == s) return;
+                    // Unordered iff (t3 | t4 | t5) == 0.
+                    try a.or_(.t1, .t3, .t4);
+                    try a.or_(.t1, .t1, .t5);
+                    try a.bCondShort(.ne, .t1, .zero, 8);
+                    try a.mv(d, s);
+                },
             }
         }
 
@@ -970,6 +1414,13 @@ pub fn MasmFor(comptime backend: Backend) type {
                 .aarch64 => {
                     const d = abi.toA64Reg(dst);
                     try self.asmPtr().csel(false, d, abi.toA64Reg(src), d, toA64IntCond(cond));
+                },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    const skip = try a.createLabel();
+                    try self.rvEmitBranch(cond, skip, true);
+                    try rvZext32(a, abi.toRV64Reg(dst), abi.toRV64Reg(src));
+                    a.bindLabel(skip);
                 },
             }
         }
@@ -983,6 +1434,12 @@ pub fn MasmFor(comptime backend: Backend) type {
             switch (backend) {
                 .x86_64 => try self.asmPtr().cmpRegReg(abi.toX64Reg(lhs), abi.toX64Reg(rhs)),
                 .aarch64 => try self.asmPtr().cmpReg(true, abi.toA64Reg(lhs), abi.toA64Reg(rhs)),
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    try a.mv(.t3, abi.toRV64Reg(lhs));
+                    try a.mv(.t4, abi.toRV64Reg(rhs));
+                    self.rv_cmp_kind = .cmp64;
+                },
             }
         }
 
@@ -1002,6 +1459,12 @@ pub fn MasmFor(comptime backend: Backend) type {
                         try a.cmpReg(true, l, .ip0);
                     }
                 },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    try a.mv(.t3, abi.toRV64Reg(lhs));
+                    try a.movImmS32(.t4, imm);
+                    self.rv_cmp_kind = .cmp64;
+                },
             }
         }
 
@@ -1014,6 +1477,12 @@ pub fn MasmFor(comptime backend: Backend) type {
                     try a.load64(.ip0, abi.toA64Reg(base), disp);
                     try a.cmpReg(true, abi.toA64Reg(lhs), .ip0);
                 },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    try a.mv(.t3, abi.toRV64Reg(lhs));
+                    try a.load64(.t4, abi.toRV64Reg(base), disp);
+                    self.rv_cmp_kind = .cmp64;
+                },
             }
         }
 
@@ -1022,6 +1491,12 @@ pub fn MasmFor(comptime backend: Backend) type {
             switch (backend) {
                 .x86_64 => try self.asmPtr().cmpReg32Reg32(abi.toX64Reg(lhs), abi.toX64Reg(rhs)),
                 .aarch64 => try self.asmPtr().cmpReg(false, abi.toA64Reg(lhs), abi.toA64Reg(rhs)),
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    try a.sextW(.t3, abi.toRV64Reg(lhs));
+                    try a.sextW(.t4, abi.toRV64Reg(rhs));
+                    self.rv_cmp_kind = .cmp32;
+                },
             }
         }
 
@@ -1041,6 +1516,12 @@ pub fn MasmFor(comptime backend: Backend) type {
                         try a.cmpReg(false, l, .ip0);
                     }
                 },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    try a.sextW(.t3, abi.toRV64Reg(lhs));
+                    try a.movImmS32(.t4, imm);
+                    self.rv_cmp_kind = .cmp32;
+                },
             }
         }
 
@@ -1049,6 +1530,12 @@ pub fn MasmFor(comptime backend: Backend) type {
             switch (backend) {
                 .x86_64 => try self.asmPtr().testRegReg(abi.toX64Reg(a_reg), abi.toX64Reg(b_reg)),
                 .aarch64 => try self.asmPtr().tstReg(true, abi.toA64Reg(a_reg), abi.toA64Reg(b_reg)),
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    try a.and_(.t3, abi.toRV64Reg(a_reg), abi.toRV64Reg(b_reg));
+                    try a.addi(.t4, .zero, 0);
+                    self.rv_cmp_kind = .cmp64;
+                },
             }
         }
 
@@ -1057,6 +1544,13 @@ pub fn MasmFor(comptime backend: Backend) type {
             switch (backend) {
                 .x86_64 => try self.asmPtr().testReg32Reg32(abi.toX64Reg(a_reg), abi.toX64Reg(b_reg)),
                 .aarch64 => try self.asmPtr().tstReg(false, abi.toA64Reg(a_reg), abi.toA64Reg(b_reg)),
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    try a.and_(.t3, abi.toRV64Reg(a_reg), abi.toRV64Reg(b_reg));
+                    try a.sextW(.t3, .t3);
+                    try a.addi(.t4, .zero, 0);
+                    self.rv_cmp_kind = .cmp32;
+                },
             }
         }
 
@@ -1070,6 +1564,15 @@ pub fn MasmFor(comptime backend: Backend) type {
                     try a.movImm32(.ip1, imm);
                     try a.tstReg(false, .ip0, .ip1);
                 },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    try a.load32ZeroExt(.t3, abi.toRV64Reg(base), disp);
+                    try a.movImmU32(.t2, imm);
+                    try a.and_(.t3, .t3, .t2);
+                    try a.sextW(.t3, .t3);
+                    try a.addi(.t4, .zero, 0);
+                    self.rv_cmp_kind = .cmp32;
+                },
             }
         }
 
@@ -1081,6 +1584,7 @@ pub fn MasmFor(comptime backend: Backend) type {
             switch (backend) {
                 .x86_64 => try self.asmPtr().movqXmmReg(abi.toX64Xmm(dst), abi.toX64Reg(src)),
                 .aarch64 => try self.asmPtr().fmovGprToFpr(abi.toA64VReg(dst), abi.toA64Reg(src)),
+                .riscv64 => try self.asmPtr().fmvDX(abi.toRV64FReg(dst), abi.toRV64Reg(src)),
             }
         }
 
@@ -1088,6 +1592,7 @@ pub fn MasmFor(comptime backend: Backend) type {
             switch (backend) {
                 .x86_64 => try self.asmPtr().movqRegXmm(abi.toX64Reg(dst), abi.toX64Xmm(src)),
                 .aarch64 => try self.asmPtr().fmovFprToGpr(abi.toA64Reg(dst), abi.toA64VReg(src)),
+                .riscv64 => try self.asmPtr().fmvXD(abi.toRV64Reg(dst), abi.toRV64FReg(src)),
             }
         }
 
@@ -1096,6 +1601,7 @@ pub fn MasmFor(comptime backend: Backend) type {
             switch (backend) {
                 .x86_64 => try self.asmPtr().movsdXmmXmm(abi.toX64Xmm(dst), abi.toX64Xmm(src)),
                 .aarch64 => try self.asmPtr().fmovF64(abi.toA64VReg(dst), abi.toA64VReg(src)),
+                .riscv64 => try self.asmPtr().fmvD(abi.toRV64FReg(dst), abi.toRV64FReg(src)),
             }
         }
 
@@ -1103,6 +1609,7 @@ pub fn MasmFor(comptime backend: Backend) type {
             switch (backend) {
                 .x86_64 => try self.asmPtr().movsdXmmMem(abi.toX64Xmm(dst), abi.toX64Reg(base), disp),
                 .aarch64 => try self.asmPtr().loadF64(abi.toA64VReg(dst), abi.toA64Reg(base), disp),
+                .riscv64 => try self.asmPtr().loadF64(abi.toRV64FReg(dst), abi.toRV64Reg(base), disp),
             }
         }
 
@@ -1110,6 +1617,7 @@ pub fn MasmFor(comptime backend: Backend) type {
             switch (backend) {
                 .x86_64 => try self.asmPtr().movsdMemXmm(abi.toX64Reg(base), disp, abi.toX64Xmm(src)),
                 .aarch64 => try self.asmPtr().storeF64(abi.toA64Reg(base), disp, abi.toA64VReg(src)),
+                .riscv64 => try self.asmPtr().storeF64(abi.toRV64Reg(base), disp, abi.toRV64FReg(src)),
             }
         }
 
@@ -1124,6 +1632,12 @@ pub fn MasmFor(comptime backend: Backend) type {
                         try a.addImmAny64(.ip0, abi.toA64Reg(base), disp);
                         try a.ldrF64Reg(abi.toA64VReg(dst), .ip0, abi.toA64Reg(index), true);
                     }
+                },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    try a.slli(.t2, abi.toRV64Reg(index), 3);
+                    try a.add(.t2, abi.toRV64Reg(base), .t2);
+                    try a.loadF64(abi.toRV64FReg(dst), .t2, disp);
                 },
             }
         }
@@ -1140,6 +1654,12 @@ pub fn MasmFor(comptime backend: Backend) type {
                         try a.strF64Reg(abi.toA64VReg(src), .ip0, abi.toA64Reg(index), true);
                     }
                 },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    try a.slli(.t2, abi.toRV64Reg(index), 3);
+                    try a.add(.t2, abi.toRV64Reg(base), .t2);
+                    try a.storeF64(.t2, disp, abi.toRV64FReg(src));
+                },
             }
         }
 
@@ -1153,6 +1673,7 @@ pub fn MasmFor(comptime backend: Backend) type {
                     const v = abi.toA64VReg(dst);
                     try self.asmPtr().eorV8B(v, v, v);
                 },
+                .riscv64 => try self.asmPtr().fmvDX(abi.toRV64FReg(dst), .zero),
             }
         }
 
@@ -1162,6 +1683,14 @@ pub fn MasmFor(comptime backend: Backend) type {
                 .aarch64 => {
                     const d = abi.toA64VReg(dst);
                     try self.asmPtr().eorV8B(d, d, abi.toA64VReg(src));
+                },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    const d = abi.toRV64FReg(dst);
+                    try a.fmvXD(.t1, d);
+                    try a.fmvXD(.t2, abi.toRV64FReg(src));
+                    try a.xor_(.t1, .t1, .t2);
+                    try a.fmvDX(d, .t1);
                 },
             }
         }
@@ -1173,6 +1702,14 @@ pub fn MasmFor(comptime backend: Backend) type {
                     const d = abi.toA64VReg(dst);
                     try self.asmPtr().andV8B(d, d, abi.toA64VReg(src));
                 },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    const d = abi.toRV64FReg(dst);
+                    try a.fmvXD(.t1, d);
+                    try a.fmvXD(.t2, abi.toRV64FReg(src));
+                    try a.and_(.t1, .t1, .t2);
+                    try a.fmvDX(d, .t1);
+                },
             }
         }
 
@@ -1182,6 +1719,14 @@ pub fn MasmFor(comptime backend: Backend) type {
                 .aarch64 => {
                     const d = abi.toA64VReg(dst);
                     try self.asmPtr().orrV8B(d, d, abi.toA64VReg(src));
+                },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    const d = abi.toRV64FReg(dst);
+                    try a.fmvXD(.t1, d);
+                    try a.fmvXD(.t2, abi.toRV64FReg(src));
+                    try a.or_(.t1, .t1, .t2);
+                    try a.fmvDX(d, .t1);
                 },
             }
         }
@@ -1193,6 +1738,10 @@ pub fn MasmFor(comptime backend: Backend) type {
                     const d = abi.toA64VReg(dst);
                     try self.asmPtr().fminF64(d, d, abi.toA64VReg(src));
                 },
+                .riscv64 => {
+                    const d = abi.toRV64FReg(dst);
+                    try self.asmPtr().fminD(d, d, abi.toRV64FReg(src));
+                },
             }
         }
 
@@ -1202,6 +1751,10 @@ pub fn MasmFor(comptime backend: Backend) type {
                 .aarch64 => {
                     const d = abi.toA64VReg(dst);
                     try self.asmPtr().fmaxF64(d, d, abi.toA64VReg(src));
+                },
+                .riscv64 => {
+                    const d = abi.toRV64FReg(dst);
+                    try self.asmPtr().fmaxD(d, d, abi.toRV64FReg(src));
                 },
             }
         }
@@ -1218,6 +1771,35 @@ pub fn MasmFor(comptime backend: Backend) type {
                         .trunc => try self.asmPtr().frintzF64(d, s),
                     }
                 },
+                .riscv64 => {
+                    // Exact IEEE-754 floor/ceil/trunc in base RV64GC (preserves NaN, ±Inf, ±0.0, |x|>=2^52).
+                    const a = self.asmPtr();
+                    const d = abi.toRV64FReg(dst);
+                    const s = abi.toRV64FReg(src);
+                    const rv_rm: rv64_asm.RoundMode = switch (mode) {
+                        .floor => .rdn,
+                        .ceil => .rup,
+                        .trunc => .rtz,
+                    };
+                    const passthrough = try a.createLabel();
+                    try a.fabsD(.ft0, s);
+                    try a.movImm64(.t1, 0x4330_0000_0000_0000); // 2^52
+                    try a.fmvDX(.ft1, .t1);
+                    try a.fltD(.t1, .ft0, .ft1);
+                    try a.bCond(.eq, .t1, .zero, passthrough);
+                    try a.fcvtLD(.t2, s, rv_rm);
+                    try a.fcvtDL(d, .t2);
+                    try a.fsgnjD(d, d, s);
+                    if (d != s) {
+                        const done_lbl = try a.createLabel();
+                        try a.j(done_lbl);
+                        a.bindLabel(passthrough);
+                        try a.fmvD(d, s);
+                        a.bindLabel(done_lbl);
+                    } else {
+                        a.bindLabel(passthrough);
+                    }
+                },
             }
         }
 
@@ -1227,6 +1809,10 @@ pub fn MasmFor(comptime backend: Backend) type {
                 .aarch64 => {
                     const d = abi.toA64VReg(dst);
                     try self.asmPtr().faddF64(d, d, abi.toA64VReg(src));
+                },
+                .riscv64 => {
+                    const d = abi.toRV64FReg(dst);
+                    try self.asmPtr().faddD(d, d, abi.toRV64FReg(src));
                 },
             }
         }
@@ -1238,6 +1824,10 @@ pub fn MasmFor(comptime backend: Backend) type {
                     const d = abi.toA64VReg(dst);
                     try self.asmPtr().fsubF64(d, d, abi.toA64VReg(src));
                 },
+                .riscv64 => {
+                    const d = abi.toRV64FReg(dst);
+                    try self.asmPtr().fsubD(d, d, abi.toRV64FReg(src));
+                },
             }
         }
 
@@ -1247,6 +1837,10 @@ pub fn MasmFor(comptime backend: Backend) type {
                 .aarch64 => {
                     const d = abi.toA64VReg(dst);
                     try self.asmPtr().fmulF64(d, d, abi.toA64VReg(src));
+                },
+                .riscv64 => {
+                    const d = abi.toRV64FReg(dst);
+                    try self.asmPtr().fmulD(d, d, abi.toRV64FReg(src));
                 },
             }
         }
@@ -1258,6 +1852,10 @@ pub fn MasmFor(comptime backend: Backend) type {
                     const d = abi.toA64VReg(dst);
                     try self.asmPtr().fdivF64(d, d, abi.toA64VReg(src));
                 },
+                .riscv64 => {
+                    const d = abi.toRV64FReg(dst);
+                    try self.asmPtr().fdivD(d, d, abi.toRV64FReg(src));
+                },
             }
         }
 
@@ -1265,6 +1863,7 @@ pub fn MasmFor(comptime backend: Backend) type {
             switch (backend) {
                 .x86_64 => try self.asmPtr().sqrtsd(abi.toX64Xmm(dst), abi.toX64Xmm(src)),
                 .aarch64 => try self.asmPtr().fsqrtF64(abi.toA64VReg(dst), abi.toA64VReg(src)),
+                .riscv64 => try self.asmPtr().fsqrtD(abi.toRV64FReg(dst), abi.toRV64FReg(src)),
             }
         }
 
@@ -1273,6 +1872,15 @@ pub fn MasmFor(comptime backend: Backend) type {
             switch (backend) {
                 .x86_64 => try self.asmPtr().ucomisd(abi.toX64Xmm(lhs), abi.toX64Xmm(rhs)),
                 .aarch64 => try self.asmPtr().fcmpF64(abi.toA64VReg(lhs), abi.toA64VReg(rhs)),
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    const l = abi.toRV64FReg(lhs);
+                    const r = abi.toRV64FReg(rhs);
+                    try a.feqD(.t3, l, r);
+                    try a.fltD(.t4, l, r);
+                    try a.fltD(.t5, r, l);
+                    self.rv_cmp_kind = .fp;
+                },
             }
         }
 
@@ -1293,6 +1901,19 @@ pub fn MasmFor(comptime backend: Backend) type {
                     try a.fcmpF64(s, s);
                     try a.csel(false, d, .ip1, d, .vs);
                     self.last_cmp_was_fp = true;
+                },
+                .riscv64 => {
+                    // On RV64, FCVT.L.D saturates NaN/+Inf/>=2^63 to 0x7FFF_FFFF_FFFF_FFFF
+                    // and -Inf/<-2^63 to 0x8000_0000_0000_0000, so t1 != sextW(t1) holds
+                    // for EVERY NaN, ±Inf, and out-of-i32-range value.
+                    const a = self.asmPtr();
+                    const d = abi.toRV64Reg(dst);
+                    const s = abi.toRV64FReg(src);
+                    try a.fcvtLD(.t1, s, .rtz);
+                    try a.sextW(.t2, .t1);
+                    try a.bCondShort(.eq, .t1, .t2, 8);
+                    try a.lui(.t2, 0x80000); // MIN_I32
+                    try rvZext32(a, d, .t2);
                 },
             }
         }
@@ -1318,6 +1939,19 @@ pub fn MasmFor(comptime backend: Backend) type {
                     try a.csel(true, d, .ip0, d, .vs);
                     self.last_cmp_was_fp = true;
                 },
+                .riscv64 => {
+                    // On RV64, FCVT.L.D maps NaN, +Inf, and >= 2^63 to 0x7FFF_FFFF_FFFF_FFFF.
+                    // Since no finite f64 equals 2^63-1, (d + 1) == MIN_I64 (negative!) iff
+                    // FCVT.L.D saturated positively or saw NaN (provided d >= 0).
+                    const a = self.asmPtr();
+                    const d = abi.toRV64Reg(dst);
+                    const s = abi.toRV64FReg(src);
+                    try a.fcvtLD(d, s, .rtz);
+                    try a.addi(.t1, d, 1);
+                    try a.bCondShort(.lt, d, .zero, 12); // already negative (valid neg or -Inf/MIN_I64)
+                    try a.bCondShort(.ge, .t1, .zero, 8); // did not wrap from MAX_I64 to MIN_I64
+                    try a.mv(d, .t1); // 0x8000_0000_0000_0000 (MIN_I64)
+                },
             }
         }
 
@@ -1325,6 +1959,7 @@ pub fn MasmFor(comptime backend: Backend) type {
             switch (backend) {
                 .x86_64 => try self.asmPtr().cvtsi2sdXmmReg32(abi.toX64Xmm(dst), abi.toX64Reg(src)),
                 .aarch64 => try self.asmPtr().scvtf32(abi.toA64VReg(dst), abi.toA64Reg(src)),
+                .riscv64 => try self.asmPtr().fcvtDW(abi.toRV64FReg(dst), abi.toRV64Reg(src)),
             }
         }
 
@@ -1332,6 +1967,7 @@ pub fn MasmFor(comptime backend: Backend) type {
             switch (backend) {
                 .x86_64 => try self.asmPtr().cvtsi2sdqXmmReg64(abi.toX64Xmm(dst), abi.toX64Reg(src)),
                 .aarch64 => try self.asmPtr().scvtf64(abi.toA64VReg(dst), abi.toA64Reg(src)),
+                .riscv64 => try self.asmPtr().fcvtDL(abi.toRV64FReg(dst), abi.toRV64Reg(src)),
             }
         }
 
@@ -1412,6 +2048,27 @@ pub fn MasmFor(comptime backend: Backend) type {
                     }
                     return saved_bytes;
                 },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    const saved_bytes: i12 = if (save_fp) 80 else 16;
+                    try a.addi(.sp, .sp, -saved_bytes);
+                    if (save_fp) {
+                        try a.fsd(.sp, .fs0, 0);
+                        try a.fsd(.sp, .fs1, 8);
+                        try a.fsd(.sp, .fs2, 16);
+                        try a.fsd(.sp, .fs3, 24);
+                        try a.fsd(.sp, .fs4, 32);
+                        try a.fsd(.sp, .fs5, 40);
+                        try a.fsd(.sp, .fs6, 48);
+                        try a.fsd(.sp, .fs7, 56);
+                        try a.sd(.sp, .fp, 64);
+                        try a.sd(.sp, .ra, 72);
+                    } else {
+                        try a.sd(.sp, .fp, 0);
+                        try a.sd(.sp, .ra, 8);
+                    }
+                    return @as(i32, saved_bytes);
+                },
             }
         }
 
@@ -1442,6 +2099,26 @@ pub fn MasmFor(comptime backend: Backend) type {
                     }
                     try a.ldp64Post(.fp, .lr, .sp, 16);
                 },
+                .riscv64 => {
+                    const a = self.asmPtr();
+                    const saved_bytes: i12 = if (save_fp) 80 else 16;
+                    if (save_fp) {
+                        try a.fld(.fs0, .sp, 0);
+                        try a.fld(.fs1, .sp, 8);
+                        try a.fld(.fs2, .sp, 16);
+                        try a.fld(.fs3, .sp, 24);
+                        try a.fld(.fs4, .sp, 32);
+                        try a.fld(.fs5, .sp, 40);
+                        try a.fld(.fs6, .sp, 48);
+                        try a.fld(.fs7, .sp, 56);
+                        try a.ld(.fp, .sp, 64);
+                        try a.ld(.ra, .sp, 72);
+                    } else {
+                        try a.ld(.fp, .sp, 0);
+                        try a.ld(.ra, .sp, 8);
+                    }
+                    try a.addi(.sp, .sp, saved_bytes);
+                },
             }
         }
 
@@ -1452,6 +2129,7 @@ pub fn MasmFor(comptime backend: Backend) type {
             const eff_abi: abi.TargetAbi = switch (backend) {
                 .x86_64 => if (abi.host_abi == .win64_x64) .win64_x64 else .sysv_x64,
                 .aarch64 => if (abi.host_abi == .apple_arm64) .apple_arm64 else .aapcs64,
+                .riscv64 => .riscv64_lp64d,
             };
             if (abi.entryArgGpr(eff_abi, arg_idx)) |src_gpr| {
                 try self.mov64(dst, src_gpr);
@@ -1501,7 +2179,106 @@ pub fn MasmFor(comptime backend: Backend) type {
             switch (backend) {
                 .x86_64 => try self.callCX64(target, args, align_stack),
                 .aarch64 => try self.callCA64(target, args),
+                .riscv64 => try self.callCRV64(target, args),
             }
+        }
+
+        fn callCRV64(self: *Self, target: CallTarget, args: []const CArg) !void {
+            const a = self.asmPtr();
+            const phys_target_opt: ?rv64_asm.Reg = switch (target) {
+                .addr => null,
+                .reg => |g| abi.toRV64Reg(g),
+            };
+
+            // Detect register clobber conflicts among a0..a5 (and indirect target).
+            var has_reg_conflict = false;
+            var target_conflicts = false;
+            for (0..args.len) |i| {
+                const dst_i = abi.rv64ArgReg(i).?;
+                if (phys_target_opt != null and phys_target_opt.? == dst_i) {
+                    has_reg_conflict = true;
+                    target_conflicts = true;
+                }
+                for (i + 1 .. args.len) |j| {
+                    switch (args[j]) {
+                        .gpr => |g| if (abi.toRV64Reg(g) == dst_i) {
+                            has_reg_conflict = true;
+                        },
+                        .addr => |m| if (abi.toRV64Reg(m.base) == dst_i) {
+                            has_reg_conflict = true;
+                        },
+                        else => {},
+                    }
+                }
+            }
+
+            var call_reg: rv64_asm.Reg = .t6;
+            if (has_reg_conflict) {
+                const spill_slots = args.len + @as(usize, if (target_conflicts) 1 else 0);
+                const spill_bytes: i32 = @intCast(std.mem.alignForward(usize, spill_slots * 8, 16));
+                try a.addImmAny64(.sp, .sp, -spill_bytes);
+                for (0..args.len) |i| {
+                    const off: i32 = @intCast(i * 8);
+                    switch (args[i]) {
+                        .gpr => |g| try a.store64(.sp, off, abi.toRV64Reg(g)),
+                        .fpr_bits => |f| {
+                            try a.fmvXD(.t2, abi.toRV64FReg(f));
+                            try a.store64(.sp, off, .t2);
+                        },
+                        .imm32 => |v| {
+                            try a.movImmU32(.t2, v);
+                            try a.store64(.sp, off, .t2);
+                        },
+                        .imm64 => |v| {
+                            try a.movImm64(.t2, v);
+                            try a.store64(.sp, off, .t2);
+                        },
+                        .addr => |m| {
+                            const eff_disp = if (m.base == .sp) m.disp + spill_bytes else m.disp;
+                            try a.addImmAny64(.t2, abi.toRV64Reg(m.base), eff_disp);
+                            try a.store64(.sp, off, .t2);
+                        },
+                    }
+                }
+                if (target_conflicts) {
+                    try a.store64(.sp, @intCast(args.len * 8), phys_target_opt.?);
+                }
+                for (0..args.len) |i| {
+                    const dst = abi.rv64ArgReg(i).?;
+                    try a.load64(dst, .sp, @intCast(i * 8));
+                }
+                if (target_conflicts) {
+                    try a.load64(.t6, .sp, @intCast(args.len * 8));
+                    call_reg = .t6;
+                } else if (phys_target_opt) |pt| {
+                    call_reg = pt;
+                }
+                try a.addImmAny64(.sp, .sp, spill_bytes);
+            } else {
+                for (0..args.len) |i| {
+                    const dst = abi.rv64ArgReg(i).?;
+                    switch (args[i]) {
+                        .gpr => |g| try a.mv(dst, abi.toRV64Reg(g)),
+                        .fpr_bits => |f| try a.fmvXD(dst, abi.toRV64FReg(f)),
+                        .imm32 => |v| try a.movImmU32(dst, v),
+                        .imm64 => |v| try a.movImm64(dst, v),
+                        .addr => |m| try a.addImmAny64(dst, abi.toRV64Reg(m.base), m.disp),
+                    }
+                }
+                if (phys_target_opt) |pt| {
+                    call_reg = pt;
+                }
+            }
+
+            switch (target) {
+                .addr => |addr| {
+                    try a.movImm64(.t6, addr);
+                    try a.callReg(.t6);
+                },
+                .reg => try a.callReg(call_reg),
+            }
+            self.last_cmp_was_fp = false;
+            self.rv_cmp_kind = .cmp64;
         }
 
         fn callCA64(self: *Self, target: CallTarget, args: []const CArg) !void {
@@ -1787,6 +2564,7 @@ pub fn MasmFor(comptime backend: Backend) type {
 
 pub const MasmX64 = MasmFor(.x86_64);
 pub const MasmA64 = MasmFor(.aarch64);
+pub const MasmRV64 = MasmFor(.riscv64);
 pub const Masm = MasmFor(host_backend);
 pub const Label = Masm.Label;
 
@@ -1910,4 +2688,51 @@ test "MasmA64 lowering compiles and emits valid AArch64 instructions on any host
     // Every AArch64 instruction is 4 bytes and at least 20 instructions were emitted.
     try std.testing.expect((m.asmPtr().code.items.len % 4) == 0);
     try std.testing.expect(m.asmPtr().code.items.len >= 80);
+}
+
+test "MasmRV64 lowering compiles and emits valid RV64GC instructions on any host" {
+    var m = MasmRV64.init(std.testing.allocator);
+    defer m.deinit();
+
+    const bail = try m.createLabel();
+    const sub = try m.createLabel();
+
+    _ = try m.saveAbiCalleeSaved(true);
+    try m.loadEntryArg(abi.REG_REGS, 0, 80);
+    try m.loadEntryArg(abi.REG_CTX, 1, 80);
+    try m.movImm64(abi.REG_BASE_TAG, JSValue.BASE_TAG);
+    try m.loadJsSlot(.r0, 0);
+    try m.branchIfNotNumber(.r0, bail);
+    try m.bitcastGprToFpr(.fp0, .r0);
+    try m.roundF64(.fp0, .fp0, .floor);
+    try m.truncF64ToI32(.r1, .fp0);
+    try m.truncF64ToI64(.r0, .fp0);
+    try m.imul32(.r0, .r1);
+    try m.branch(.overflow, bail);
+    try m.cmpF64(.fp0, .fp1);
+    try m.branch(.u_gt, bail);
+    try m.bt64(.r8, .r1);
+    try m.branch(.u_lt, bail);
+    try m.btr64(.r2, .r1);
+    try m.udiv64(.r1);
+    try m.callCIndirect(.r0, &.{
+        .{ .gpr = .r1 },
+        .{ .gpr = .r0 }, // intentional conflict with a0
+        .{ .fpr_bits = .fp0 },
+        .{ .addr = .{ .base = .sp, .disp = 16 } },
+    }, false);
+    try m.callLabel(sub);
+
+    m.bindLabel(bail);
+    try m.restoreAbiCalleeSaved(true);
+    try m.ret();
+
+    m.bindLabel(sub);
+    try m.enterSubroutine();
+    try m.returnSubroutine();
+
+    try m.asmPtr().patchFixups();
+    // Every RV64GC instruction is 4 bytes and at least 30 instructions were emitted.
+    try std.testing.expect((m.asmPtr().code.items.len % 4) == 0);
+    try std.testing.expect(m.asmPtr().code.items.len >= 120);
 }

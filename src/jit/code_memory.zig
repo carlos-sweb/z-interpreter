@@ -453,3 +453,31 @@ test "code_memory executes AArch64 W^X slab and I-cache flush" {
     freeExecutable(a2);
     try std.testing.expectEqual(before_slabs, activeSlabCount());
 }
+
+test "code_memory executes RISC-V 64 W^X slab and fence.i flush" {
+    if (!comptime (builtin.cpu.arch == .riscv64 and builtin.os.tag == .linux)) return;
+
+    const before_slabs = activeSlabCount();
+    // RV64 little-endian:
+    //   addi a0, zero, 7  (0x00700513); ret (0x00008067)
+    //   addi a0, zero, 42 (0x02A00513); ret (0x00008067)
+    const fn1_bytes = [_]u8{ 0x13, 0x05, 0x70, 0x00, 0x67, 0x80, 0x00, 0x00 };
+    const fn2_bytes = [_]u8{ 0x13, 0x05, 0xA0, 0x02, 0x67, 0x80, 0x00, 0x00 };
+
+    const a1 = try allocExecutable(&fn1_bytes);
+    const a2 = try allocExecutable(&fn2_bytes);
+    try std.testing.expectEqual(a1.slab_idx, a2.slab_idx);
+    try std.testing.expect(a1.slab_idx != CodeAllocation.DEDICATED);
+    try std.testing.expectEqual(before_slabs + 1, activeSlabCount());
+
+    const Fn = *const fn () callconv(.c) u32;
+    const f1: Fn = @ptrCast(a1.ptr);
+    const f2: Fn = @ptrCast(a2.ptr);
+    try std.testing.expectEqual(@as(u32, 7), f1());
+    try std.testing.expectEqual(@as(u32, 42), f2());
+
+    freeExecutable(a1);
+    try std.testing.expectEqual(before_slabs + 1, activeSlabCount());
+    freeExecutable(a2);
+    try std.testing.expectEqual(before_slabs, activeSlabCount());
+}

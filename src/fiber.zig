@@ -18,7 +18,7 @@ const iofiber = std.Io.fiber;
 const Allocator = std.mem.Allocator;
 
 pub const supported = switch (builtin.cpu.arch) {
-    .x86_64, .aarch64 => true,
+    .x86_64, .aarch64, .riscv64 => true,
     else => false,
 };
 
@@ -63,7 +63,7 @@ pub const Fiber = struct {
         self.* = .{
             .resume_ctx = switch (builtin.cpu.arch) {
                 .x86_64 => .{ .rsp = self_addr - 8, .rbp = 0, .rip = @intFromPtr(&trampoline) },
-                .aarch64 => .{ .sp = self_addr, .fp = 0, .pc = @intFromPtr(&trampoline) },
+                .aarch64, .riscv64 => .{ .sp = self_addr, .fp = 0, .pc = @intFromPtr(&trampoline) },
                 else => comptime unreachable,
             },
             .return_ctx = undefined,
@@ -125,6 +125,13 @@ pub const Fiber = struct {
                 \\ mov x0, sp
                 \\ mov x30, #0
                 \\ b %[call]
+                :
+                : [call] "X" (&start),
+            ),
+            .riscv64 => asm volatile (
+                \\ mv a0, sp
+                \\ li ra, 0
+                \\ tail %[call]
                 :
                 : [call] "X" (&start),
             ),

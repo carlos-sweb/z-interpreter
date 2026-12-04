@@ -579,6 +579,10 @@ pub const Assembler = struct {
         try self.emitInsn(encodeS(0b0100011, 0b010, base.enc(), src.enc(), imm12));
     }
 
+    pub noinline fn sh(self: *Assembler, base: Reg, src: Reg, imm12: i12) !void {
+        try self.emitInsn(encodeS(0b0100011, 0b001, base.enc(), src.enc(), imm12));
+    }
+
     pub noinline fn sb(self: *Assembler, base: Reg, src: Reg, imm12: i12) !void {
         try self.emitInsn(encodeS(0b0100011, 0b000, base.enc(), src.enc(), imm12));
     }
@@ -634,6 +638,15 @@ pub const Assembler = struct {
         } else {
             try self.addImmAny64(.t1, base, disp);
             try self.sw(.t1, src, 0);
+        }
+    }
+
+    pub noinline fn store16(self: *Assembler, base: Reg, disp: i32, src: Reg) !void {
+        if (disp >= -2048 and disp <= 2047) {
+            try self.sh(base, src, @intCast(disp));
+        } else {
+            try self.addImmAny64(.t1, base, disp);
+            try self.sh(.t1, src, 0);
         }
     }
 
