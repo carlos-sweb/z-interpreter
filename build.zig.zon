@@ -1,6 +1,6 @@
 .{
     .name = .zinterpreter,
-    .version = "0.4.23",
+    .version = "0.4.24",
     .minimum_zig_version = "0.17.0",
     .fingerprint = 0x6e1d38a16b4567c5,
     .description = "A minimal tree-walking interpreter for the z-* ECMAScript engine",
@@ -42,8 +42,8 @@
             .hash = "zmath-0.1.0-Jp7-TqptAABCbOk5rAylx9riLtEhDwrRJOaIIAL5kqrN",
         },
         .zjson = .{
-            .url = "https://github.com/carlos-sweb/z-json/archive/refs/tags/v0.1.13.tar.gz",
-            .hash = "zjson-0.1.0-HTnR7xXAAAARnMpKsC0M_G-lQYHnTF4NerYrLfEH4Ax5",
+            .url = "https://github.com/carlos-sweb/z-json/archive/refs/tags/v0.2.0.tar.gz",
+            .hash = "zjson-0.2.0-HTnR770lBAD_bsMZtQsljgrb5vSE2owpA9pLRmJBfAPh",
         },
         .zstring = .{
             .url = "https://github.com/carlos-sweb/z-string/archive/refs/tags/v0.4.5.tar.gz",
