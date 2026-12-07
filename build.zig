@@ -5,10 +5,12 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const temporal_intl = b.option(bool, "temporal-intl", "Enable ICU calendars in z-temporal") orelse false;
     const enable_toml = b.option(bool, "toml", "Enable native TOML global (TOML.parse/stringify)") orelse false;
+    const enable_yaml = b.option(bool, "yaml", "Enable native YAML global (YAML.parse/parseAll/stringify)") orelse false;
     const test_filter = b.option([]const u8, "filter", "Filter unit tests by substring");
 
     const build_options = b.addOptions();
     build_options.addOption(bool, "enable_toml", enable_toml);
+    build_options.addOption(bool, "enable_yaml", enable_yaml);
     const build_options_module = build_options.createModule();
 
     const zparser_dep = b.dependency("zparser", .{ .target = target, .optimize = optimize });
@@ -83,11 +85,20 @@ pub fn build(b: *std.Build) void {
     else
         null;
 
+    const zyaml_module: ?*std.Build.Module = if (enable_yaml)
+        if (b.lazyDependency("zyaml", .{ .target = target, .optimize = optimize })) |dep|
+            dep.module("zyaml")
+        else
+            null
+    else
+        null;
+
     const zinterpreter_module = b.addModule("zinterpreter", .{
         .root_source_file = b.path("src/zinterpreter.zig"),
     });
     zinterpreter_module.addImport("build_options", build_options_module);
     if (ztoml_module) |m| zinterpreter_module.addImport("ztoml", m);
+    if (zyaml_module) |m| zinterpreter_module.addImport("zyaml", m);
     zinterpreter_module.addImport("zparser", zparser_module);
     zinterpreter_module.addImport("zstatements", zstatements_module);
     zinterpreter_module.addImport("zfunctions", zfunctions_module);
@@ -178,6 +189,7 @@ pub fn build(b: *std.Build) void {
         "tests/toprimitive_test.zig",
         "tests/bytecode_vm_test.zig",
         "tests/toml_test.zig",
+        "tests/yaml_test.zig",
     };
 
     inline for (test_files) |test_file| {
@@ -192,6 +204,7 @@ pub fn build(b: *std.Build) void {
         unit_tests.root_module.addImport("zinterpreter", zinterpreter_module);
         unit_tests.root_module.addImport("build_options", build_options_module);
         if (ztoml_module) |m| unit_tests.root_module.addImport("ztoml", m);
+        if (zyaml_module) |m| unit_tests.root_module.addImport("zyaml", m);
         unit_tests.root_module.addImport("zparser", zparser_module);
         unit_tests.root_module.addImport("zstatements", zstatements_module);
         unit_tests.root_module.addImport("zfunctions", zfunctions_module);
@@ -218,6 +231,7 @@ pub fn build(b: *std.Build) void {
     });
     src_tests.root_module.addImport("build_options", build_options_module);
     if (ztoml_module) |m| src_tests.root_module.addImport("ztoml", m);
+    if (zyaml_module) |m| src_tests.root_module.addImport("zyaml", m);
     src_tests.root_module.addImport("zparser", zparser_module);
     src_tests.root_module.addImport("zstatements", zstatements_module);
     src_tests.root_module.addImport("zfunctions", zfunctions_module);
