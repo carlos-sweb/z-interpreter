@@ -197,6 +197,14 @@ defer result.deinit();
 // allocating.written() == "Hello World\n"
 ```
 
+## Optional Built-ins
+
+Non-ECMA-262 host utilities can be enabled at build time (all default `false` so standard builds and Test262 stay 100% pure ECMA-262, with `.lazy = true` dependencies in `build.zig.zon`):
+
+- **`-Dtoml=true`** — `TOML.parse` / `TOML.stringify` (TOML 1.0.0 via `z-toml`).
+- **`-Dyaml=true`** — `YAML.parse` / `YAML.parseAll` / `YAML.stringify` (YAML 1.2 via `z-yaml`).
+- **`-Dargs=true`** — `ParseArgs` class/namespace covering all 4 tiers of `z-args` (Simple, Builder, Schema, Commands). See [docs/PARSE_ARGS.md](docs/PARSE_ARGS.md) for the full specification and examples.
+
 ## Testing
 
 Requires Zig 0.17.0. Dependencies are fetched from GitHub releases with pinned
