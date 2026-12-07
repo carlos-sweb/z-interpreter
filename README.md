@@ -204,6 +204,7 @@ Non-ECMA-262 host utilities can be enabled at build time (all default `false` so
 - **`-Dtoml=true`** — `TOML.parse` / `TOML.stringify` (TOML 1.0.0 via `z-toml`).
 - **`-Dyaml=true`** — `YAML.parse` / `YAML.parseAll` / `YAML.stringify` (YAML 1.2 via `z-yaml`).
 - **`-Dargs=true`** — `ParseArgs` class/namespace covering all 4 tiers of `z-args` (Simple, Builder, Schema, Commands). See [docs/PARSE_ARGS.md](docs/PARSE_ARGS.md) for the full specification and examples.
+- **`-Dvoca=true`** — `Voca` namespace (68 string utilities across all 10 `voca.js` chapters + `Voca.chain()` + `Voca.version`, powered by `z-voca` v0.2.0).
 
 Want to add your own native Zig functions, namespace objects, or constructable JS classes? See [docs/NATIVE_EXTENSIONS.md](docs/NATIVE_EXTENSIONS.md).
 
