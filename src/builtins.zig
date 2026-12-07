@@ -114,6 +114,7 @@ pub const BoundCtx = function_builtins.BoundCtx;
 // "Loose globals" grab-bag section, not next to Boolean.prototype).
 const math_builtins = @import("math_builtins.zig");
 const json_builtins = @import("json_builtins.zig");
+const toml_builtins = @import("toml_builtins.zig");
 const boolean_builtins = @import("boolean_builtins.zig");
 const bigint_builtins = @import("bigint_builtins.zig");
 const proxy_builtins = @import("proxy_builtins.zig");
@@ -274,6 +275,7 @@ pub fn setupGlobals(self: *Interpreter) !void {
 
     try boolean_builtins.install(self);
     try bigint_builtins.install(self);
+    try toml_builtins.install(self);
 
     // Materialize every builtin prototype as a real object (own methods with
     // descriptors, chained to Object.prototype) now that all constructors
@@ -294,4 +296,3 @@ pub fn setupGlobals(self: *Interpreter) !void {
     // see Interpreter.global_builtin_names' doc comment.
     for (g.bindings.items) |binding| try self.global_builtin_names.put(arena, binding.name, {});
 }
-
