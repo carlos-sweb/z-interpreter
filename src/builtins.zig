@@ -212,6 +212,7 @@ const error_builtins = @import("error_builtins.zig");
 // instead of through builtins.zig.
 const globals_builtins = @import("globals_builtins.zig");
 const yaml_builtins = @import("yaml_builtins.zig");
+const args_builtins = @import("args_builtins.zig");
 
 // ===== Globals =====
 
@@ -278,6 +279,7 @@ pub fn setupGlobals(self: *Interpreter) !void {
     try bigint_builtins.install(self);
     try toml_builtins.install(self);
     try yaml_builtins.install(self);
+    try args_builtins.install(self);
 
     // Materialize every builtin prototype as a real object (own methods with
     // descriptors, chained to Object.prototype) now that all constructors

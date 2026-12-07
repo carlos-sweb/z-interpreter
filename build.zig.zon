@@ -1,6 +1,6 @@
 .{
     .name = .zinterpreter,
-    .version = "0.4.26",
+    .version = "0.4.27",
     .minimum_zig_version = "0.17.0",
     .fingerprint = 0x6e1d38a16b4567c5,
     .description = "A minimal tree-walking interpreter for the z-* ECMAScript engine",
@@ -101,6 +101,11 @@
         .zyaml = .{
             .url = "https://github.com/carlos-sweb/z-yaml/archive/refs/tags/v0.3.0.tar.gz",
             .hash = "zyaml-0.3.0-XOM84i7yBAD6f5-zxtmkGEtxBvx635emQueoWc5io4Ki",
+            .lazy = true,
+        },
+        .zargs = .{
+            .url = "https://github.com/carlos-sweb/z-args/archive/refs/tags/v0.2.0.tar.gz",
+            .hash = "zargs-0.2.0-PvR7OCadAQAKGyKmu9oOkm134SD6-Htay7GMct7ab1lu",
             .lazy = true,
         },
     },
