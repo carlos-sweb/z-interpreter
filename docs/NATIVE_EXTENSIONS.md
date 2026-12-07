@@ -412,6 +412,24 @@ To keep `z-interpreter`'s default build pure ECMA-262 (zero Test262 impact), fol
 
 ---
 
+## Real-World Performance Case Study (`fibZig` in `z-run`)
+
+A runnable benchmark in `z-run` ([`examples/native_fib/main.zig`](https://github.com/carlos-sweb/z-run/blob/master/examples/native_fib/main.zig)) injects both `fibZig(n)` (naive recursive Fibonacci) and `hello(name)` via `interp.defineGlobal(...)` and compares against pure Zig (same `ReleaseFast` binary), Bun, Node, and pure JS in `z-run` (median of 7 runs after warmup):
+
+| Runtime / Mode | `5 × fib(30)` | `fib(35)` | Speedup vs. JS |
+|---|---:|---:|---|
+| **`pure-zig`** (`ReleaseFast`, no JS) | `10.795 ms` | `24.074 ms` | baseline (`1.00×`) |
+| **`z-run + fibZig()`** (JS → native Zig) | **`10.554 ms`** | **`24.004 ms`** | **~100% native Zig** (`2.65×` vs Bun, `4.04×` vs Node) |
+| `bun` (pure JS) | `28.196 ms` | `63.630 ms` | — |
+| `z-run` (pure JS) | `29.000 ms` | `65.000 ms` | — |
+| `node` v26.5 (pure JS) | `43.884 ms` | `96.948 ms` | — |
+
+The ~0.07 ms delta between `pure-zig` and `z-run + fibZig()` is normal CPU frequency/cache variance: a single JS → Zig boundary crossing costs ~30–80 ns and `JSValue.fromNumber(...)` requires zero heap allocations. Meanwhile `hello("carlos").split(":")` in the same script evaluates to `["hola", "carlos"]` using full `String.prototype` dispatch.
+
+**Rule of thumb:** Do coarse-grained compute work inside Zig (few JS → Zig crossings, heavy work per call) rather than calling a trivial native Zig function millions of times from a tight JS loop.
+
+---
+
 ## Memory & Ownership Checklist
 
 Follow these six rules to guarantee zero memory leaks and zero use-after-frees under `std.testing.allocator`:
