@@ -229,7 +229,7 @@ const SpeciesResult = struct {
 
 fn arraySpeciesCreate(self: *Interpreter, allocator: Allocator, original: JSValue, len: usize) anyerror!SpeciesResult {
     // Fast path for ordinary arrays without own "constructor" or altered prototype/Array[@@species]
-    if (original.tag() == .array and self.array_props.get(@intFromPtr(original.asArray())) == null and self.proto_refs.get(@intFromPtr(original.asArray())) == null) {
+    if (self.current_realm == self.root_realm and original.tag() == .array and self.array_props.get(@intFromPtr(original.asArray())) == null and self.proto_refs.get(@intFromPtr(original.asArray())) == null) {
         if (self.global_env.get("Array")) |array_ctor| {
             const proto_ctor = self.protos.array.asObject().value.getOwn("constructor");
             if (proto_ctor != null and zvalue.equality.strictEquals(proto_ctor.?, array_ctor)) {
@@ -239,9 +239,6 @@ fn arraySpeciesCreate(self: *Interpreter, allocator: Allocator, original: JSValu
                     if (array_ctor.asFunction().value.statics) |bag| {
                         if (bag.asObject().value.getOwnRecord(skey)) |rec| {
                             if (rec.isAccessor() and rec.getter != null) {
-                                // Check if species getter was overridden? Just fall through if overridden, or check fast.
-                                // Actually calling species only takes 1 check; let's fall through to full path only if needed,
-                                // or check if rec.getter.?.asFunction().value.ctx == @ptrCast(self) (default speciesGetter!).
                                 if (rec.getter.?.asFunction().value.ctx == @as(*anyopaque, @ptrCast(self))) {
                                     return .{ .arr = try self.gcNewArray(), .is_default = true };
                                 }
@@ -258,6 +255,19 @@ fn arraySpeciesCreate(self: *Interpreter, allocator: Allocator, original: JSValu
     }
     var ctor = try self.getProperty(original, "constructor");
     defer ctor.deinit();
+    // ECMA-262 9.4.2.3 step 6: if IsConstructor(C) and C is another realm's %Array%,
+    // reset C to undefined so the current realm's Array is constructed.
+    if (self.realms.items.len > 1 and self.isConstructor(ctor)) {
+        const realm_c = try self.getFunctionRealm(ctor);
+        if (realm_c != self.current_realm and ctor.isFunction()) {
+            if (self.ctor_intrinsics.get(@intFromPtr(ctor.asFunction()))) |kind| {
+                if (kind == .array) {
+                    ctor.deinit();
+                    ctor = JSValue.UNDEFINED;
+                }
+            }
+        }
+    }
     if (builtin_helpers.isObjectLike(ctor)) {
         const skey = try @import("regex_builtins.zig").wellKnownKey(self, "species");
         defer allocator.free(skey);
@@ -705,7 +715,7 @@ fn liveElem(ctx: *anyopaque, allocator: Allocator, array: JSValue, i: usize) any
             if (bag.asObject().value.getOwnRecord(key)) |rec| {
                 if (!rec.isAccessor()) return rec.value.retain();
                 const g = rec.getter orelse return JSValue.UNDEFINED;
-                return try g.asFunction().value.call(g.asFunction().value.ctx, self.gc_allocator, array, &.{});
+                return try self.invokeFunction(g, array, &.{});
             }
         }
     }
@@ -721,7 +731,7 @@ fn liveElem(ctx: *anyopaque, allocator: Allocator, array: JSValue, i: usize) any
             }
             return null;
         }
-        if (try self.getFromProto(array, self.protos.array, key)) |v| return v;
+        if (try self.getFromProto(array, self.rootProtos().array, key)) |v| return v;
         return null;
     }
     return arr.get(i).retain();
@@ -741,7 +751,7 @@ fn arrayMap(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []
     var i: usize = 0;
     while (i < len) : (i += 1) {
         if (try arrayLikeElem(ctx, allocator, obj, i)) |item| {
-            const v = try callCallbackWithThis(cb, allocator, this_arg, item, i, obj);
+            const v = try callCallbackWithThis(self, cb, allocator, this_arg, item, i, obj);
             if (sp.is_default) {
                 _ = try result.asArray().value.push(v);
             } else {
@@ -769,7 +779,7 @@ fn arrayFilter(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args:
     var i: usize = 0;
     while (i < len) : (i += 1) {
         const item = try arrayLikeElem(ctx, allocator, obj, i) orelse continue;
-        if (coercion.isTruthy(try callCallbackWithThis(cb, allocator, this_arg, item, i, obj))) {
+        if (coercion.isTruthy(try callCallbackWithThis(self, cb, allocator, this_arg, item, i, obj))) {
             if (sp.is_default) {
                 _ = try result.asArray().value.push(item.retain());
             } else {
@@ -790,7 +800,7 @@ fn arrayForEach(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args
     var i: usize = 0;
     while (i < len) : (i += 1) {
         const item = try arrayLikeElem(ctx, allocator, obj, i) orelse continue;
-        _ = try callCallbackWithThis(cb, allocator, this_arg, item, i, obj);
+        _ = try callCallbackWithThis(interp(ctx), cb, allocator, this_arg, item, i, obj);
     }
     return JSValue.UNDEFINED;
 }
@@ -811,7 +821,7 @@ fn arrayReduce(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args:
             have = true;
             continue;
         }
-        acc = try cb.asFunction().value.call(cb.asFunction().value.ctx, allocator, JSValue.UNDEFINED, &.{
+        acc = try interp(ctx).invokeFunctionAlloc(cb, allocator, JSValue.UNDEFINED, &.{
             acc, item, JSValue.fromNumber(@floatFromInt(i)), obj,
         });
     }
@@ -828,7 +838,7 @@ fn arrayFind(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: [
     var i: usize = 0;
     while (i < len) : (i += 1) {
         const item = (try arrayLikeElem(ctx, allocator, obj, i)) orelse JSValue.UNDEFINED;
-        if (coercion.isTruthy(try callCallbackWithThis(cb, allocator, this_arg, item, i, obj))) return item.retain();
+        if (coercion.isTruthy(try callCallbackWithThis(interp(ctx), cb, allocator, this_arg, item, i, obj))) return item.retain();
     }
     return JSValue.UNDEFINED;
 }
@@ -842,7 +852,7 @@ fn arraySome(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: [
     var i: usize = 0;
     while (i < len) : (i += 1) {
         const item = try arrayLikeElem(ctx, allocator, obj, i) orelse continue;
-        if (coercion.isTruthy(try callCallbackWithThis(cb, allocator, this_arg, item, i, obj))) return JSValue.fromBool(true);
+        if (coercion.isTruthy(try callCallbackWithThis(interp(ctx), cb, allocator, this_arg, item, i, obj))) return JSValue.fromBool(true);
     }
     return JSValue.fromBool(false);
 }
@@ -856,7 +866,7 @@ fn arrayEvery(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: 
     var i: usize = 0;
     while (i < len) : (i += 1) {
         const item = try arrayLikeElem(ctx, allocator, obj, i) orelse continue;
-        if (!coercion.isTruthy(try callCallbackWithThis(cb, allocator, this_arg, item, i, obj))) return JSValue.fromBool(false);
+        if (!coercion.isTruthy(try callCallbackWithThis(interp(ctx), cb, allocator, this_arg, item, i, obj))) return JSValue.fromBool(false);
     }
     return JSValue.fromBool(true);
 }
@@ -1062,7 +1072,7 @@ fn arrayFindIndex(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, ar
     var i: usize = 0;
     while (i < len) : (i += 1) {
         const item = (try arrayLikeElem(ctx, allocator, obj, i)) orelse JSValue.UNDEFINED;
-        if (coercion.isTruthy(try callCallbackWithThis(cb, allocator, this_arg, item, i, obj))) return JSValue.fromNumber(@floatFromInt(i));
+        if (coercion.isTruthy(try callCallbackWithThis(interp(ctx), cb, allocator, this_arg, item, i, obj))) return JSValue.fromNumber(@floatFromInt(i));
     }
     return JSValue.fromNumber(-1);
 }
@@ -1076,7 +1086,7 @@ fn arrayFindLast(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, arg
     while (i > 0) {
         i -= 1;
         const item = (try arrayLikeElem(ctx, allocator, obj, i)) orelse JSValue.UNDEFINED;
-        if (coercion.isTruthy(try callCallbackWithThis(cb, allocator, this_arg, item, i, obj))) return item.retain();
+        if (coercion.isTruthy(try callCallbackWithThis(interp(ctx), cb, allocator, this_arg, item, i, obj))) return item.retain();
     }
     return JSValue.UNDEFINED;
 }
@@ -1090,7 +1100,7 @@ fn arrayFindLastIndex(ctx: *anyopaque, allocator: Allocator, this_value: JSValue
     while (i > 0) {
         i -= 1;
         const item = (try arrayLikeElem(ctx, allocator, obj, i)) orelse JSValue.UNDEFINED;
-        if (coercion.isTruthy(try callCallbackWithThis(cb, allocator, this_arg, item, i, obj))) return JSValue.fromNumber(@floatFromInt(i));
+        if (coercion.isTruthy(try callCallbackWithThis(interp(ctx), cb, allocator, this_arg, item, i, obj))) return JSValue.fromNumber(@floatFromInt(i));
     }
     return JSValue.fromNumber(-1);
 }
@@ -1111,7 +1121,7 @@ fn arrayReduceRight(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, 
             have = true;
             continue;
         }
-        acc = try cb.asFunction().value.call(cb.asFunction().value.ctx, allocator, JSValue.UNDEFINED, &.{ acc, item, JSValue.fromNumber(@floatFromInt(i)), obj });
+        acc = try interp(ctx).invokeFunctionAlloc(cb, allocator, JSValue.UNDEFINED, &.{ acc, item, JSValue.fromNumber(@floatFromInt(i)), obj });
     }
     if (!have) return interp(ctx).throwError(.type_error, "Reduce of empty array with no initial value", .{});
     return acc;
@@ -1131,7 +1141,7 @@ fn arrayFlatMap(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args
     var i: usize = 0;
     while (i < len) : (i += 1) {
         const item = try arrayLikeElem(ctx, allocator, obj, i) orelse continue;
-        const v = try callCallbackWithThis(cb, allocator, this_arg, item, i, obj);
+        const v = try callCallbackWithThis(self, cb, allocator, this_arg, item, i, obj);
         if (try isArrayValue(self, v)) {
             const vlen = try arrayLikeLength(ctx, v);
             var j: usize = 0;
@@ -1607,7 +1617,7 @@ fn sortLess(self: *Interpreter, allocator: Allocator, cmp: JSValue, a: JSValue, 
     if (a.tag() == .undefined) return false;
     if (b.tag() == .undefined) return true;
     if (cmp.tag() == .function) {
-        const r = try cmp.asFunction().value.call(cmp.asFunction().value.ctx, allocator, JSValue.UNDEFINED, &.{ a, b });
+        const r = try self.invokeFunctionAlloc(cmp, allocator, JSValue.UNDEFINED, &.{ a, b });
         return (try self.toNumberJS(r)) < 0;
     }
     const sa = try self.toDisplayStringJS(allocator, a);

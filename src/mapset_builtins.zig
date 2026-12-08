@@ -183,7 +183,7 @@ fn mapForEach(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: 
         defer k.deinit();
         const v = m.asMap().value.values()[i].retain();
         defer v.deinit();
-        const res = try cb.asFunction().value.call(cb.asFunction().value.ctx, allocator, this_arg, &.{ v, k, m });
+        const res = try self.invokeFunctionAlloc(cb, allocator, this_arg, &.{ v, k, m });
         res.deinit();
     }
     return JSValue.UNDEFINED;
@@ -216,7 +216,7 @@ fn mapGetOrInsertComputed(ctx: *anyopaque, allocator: Allocator, this_value: JSV
     if (m.asMap().value.get(key)) |existing| {
         return existing.retain();
     }
-    const val = try cb.asFunction().value.call(cb.asFunction().value.ctx, allocator, JSValue.UNDEFINED, &.{key});
+    const val = try interp(ctx).invokeFunctionAlloc(cb, allocator, JSValue.UNDEFINED, &.{key});
     try m.mapSet(key.retain(), val.retain());
     return val;
 }
@@ -301,7 +301,7 @@ const KeysIterator = struct {
 };
 
 fn getKeysIterator(self: *Interpreter, allocator: Allocator, rec: SetRecord) anyerror!KeysIterator {
-    const iter = try rec.keys_fn.asFunction().value.call(rec.keys_fn.asFunction().value.ctx, allocator, rec.obj, &.{});
+    const iter = try self.invokeFunctionAlloc(rec.keys_fn, allocator, rec.obj, &.{});
     errdefer iter.deinit();
     if (!builtin_helpers.isObjectLike(iter)) {
         return self.throwError(.type_error, "Set-like .keys() did not return an object", .{});
@@ -315,7 +315,7 @@ fn getKeysIterator(self: *Interpreter, allocator: Allocator, rec: SetRecord) any
 }
 
 fn stepKeysIterator(self: *Interpreter, allocator: Allocator, it: KeysIterator) anyerror!?JSValue {
-    const step = try it.next_fn.asFunction().value.call(it.next_fn.asFunction().value.ctx, allocator, it.iter, &.{});
+    const step = try self.invokeFunctionAlloc(it.next_fn, allocator, it.iter, &.{});
     defer step.deinit();
     if (!builtin_helpers.isObjectLike(step)) {
         return self.throwError(.type_error, "Iterator result is not an object", .{});
@@ -328,8 +328,8 @@ fn stepKeysIterator(self: *Interpreter, allocator: Allocator, it: KeysIterator) 
     return canonicalizeKey(val);
 }
 
-fn callSetRecordHas(allocator: Allocator, rec: SetRecord, val: JSValue) anyerror!bool {
-    const res = try rec.has_fn.asFunction().value.call(rec.has_fn.asFunction().value.ctx, allocator, rec.obj, &.{val});
+fn callSetRecordHas(self: *Interpreter, allocator: Allocator, rec: SetRecord, val: JSValue) anyerror!bool {
+    const res = try self.invokeFunctionAlloc(rec.has_fn, allocator, rec.obj, &.{val});
     defer res.deinit();
     return coercion.isTruthy(res);
 }
@@ -367,7 +367,7 @@ fn setIntersection(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, a
         while (i < s.asSet().value.values().len) : (i += 1) {
             const e = canonicalizeKey(s.asSet().value.values()[i]).retain();
             defer e.deinit();
-            if (try callSetRecordHas(allocator, other_rec, e)) {
+            if (try callSetRecordHas(self, allocator, other_rec, e)) {
                 try result.setAdd(e.retain());
             }
         }
@@ -403,7 +403,7 @@ fn setDifference(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, arg
         for (vs, 0..) |v, i| snap[i] = v.retain();
         defer for (snap) |v| v.deinit();
         for (snap) |e| {
-            if (try callSetRecordHas(allocator, other_rec, e)) {
+            if (try callSetRecordHas(self, allocator, other_rec, e)) {
                 _ = result.setDelete(e);
             }
         }
@@ -465,7 +465,7 @@ fn setIsSubsetOf(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, arg
     while (i < s.asSet().value.values().len) : (i += 1) {
         const e = canonicalizeKey(s.asSet().value.values()[i]).retain();
         defer e.deinit();
-        if (!(try callSetRecordHas(allocator, other_rec, e))) {
+        if (!(try callSetRecordHas(self, allocator, other_rec, e))) {
             return JSValue.fromBool(false);
         }
     }
@@ -504,7 +504,7 @@ fn setIsDisjointFrom(ctx: *anyopaque, allocator: Allocator, this_value: JSValue,
         while (i < s.asSet().value.values().len) : (i += 1) {
             const e = canonicalizeKey(s.asSet().value.values()[i]).retain();
             defer e.deinit();
-            if (try callSetRecordHas(allocator, other_rec, e)) {
+            if (try callSetRecordHas(self, allocator, other_rec, e)) {
                 return JSValue.fromBool(false);
             }
         }
@@ -584,7 +584,7 @@ fn setForEach(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: 
         cursor.index += 1;
         const v = s.asSet().value.values()[i].retain();
         defer v.deinit();
-        const res = try cb.asFunction().value.call(cb.asFunction().value.ctx, allocator, this_arg, &.{ v, v, s });
+        const res = try self.invokeFunctionAlloc(cb, allocator, this_arg, &.{ v, v, s });
         res.deinit();
     }
     return JSValue.UNDEFINED;

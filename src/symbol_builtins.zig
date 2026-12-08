@@ -109,22 +109,36 @@ pub fn install(self: *Interpreter) !void {
     // symbols owned by the interpreter (identity = Rc box).
     const symbol_ctor = try self.gcNewFunction(.{ .ctx = self, .name = "Symbol", .arity = 0, .call = symbolConstructor, .constructable = true });
     const symbol_statics = try self.functionStatics(symbol_ctor);
-    inline for (.{ "iterator", "asyncIterator", "hasInstance", "toPrimitive", "toStringTag", "species", "isConcatSpreadable", "match", "matchAll", "replace", "search", "split", "unscopables", "dispose", "asyncDispose" }) |wk| {
-        const sym = try self.gcNewSymbol("Symbol." ++ wk);
+    inline for (.{ "iterator", "asyncIterator", "hasInstance", "toPrimitive", "toStringTag", "species", "isConcatSpreadable", "match", "matchAll", "replace", "search", "split", "unscopables", "dispose", "asyncDispose" }, 0..) |wk, idx| {
+        const sym = if (self.well_known_symbols[idx]) |existing| existing else blk: {
+            const fresh = try self.gcNewSymbol("Symbol." ++ wk);
+            self.well_known_symbols[idx] = fresh;
+            break :blk fresh;
+        };
         try dneConst(symbol_statics, wk, sym.retain());
-        // These interpreter fields need their OWN retained reference --
-        // they must not be an unretained alias of whatever else holds
-        // `sym` (the Symbol.<wk> static property here), since that other
-        // holder can independently release its copy (e.g. a reassignable
-        // global binding losing its old value -- see the identical fix
-        // for eval_fn/global_object just below).
-        if (comptime std.mem.eql(u8, wk, "iterator")) self.symbol_iterator = sym.retain();
-        if (comptime std.mem.eql(u8, wk, "asyncIterator")) self.symbol_async_iterator = sym.retain();
-        if (comptime std.mem.eql(u8, wk, "toStringTag")) self.symbol_to_string_tag = sym.retain();
-        if (comptime std.mem.eql(u8, wk, "toPrimitive")) self.symbol_to_primitive = sym.retain();
-        if (comptime std.mem.eql(u8, wk, "hasInstance")) self.symbol_has_instance = sym.retain();
-        if (comptime std.mem.eql(u8, wk, "dispose")) self.symbol_dispose = sym.retain();
-        if (comptime std.mem.eql(u8, wk, "asyncDispose")) self.symbol_async_dispose = sym.retain();
+        // Agent-wide well-known symbols (ECMA-262 6.1.5.1): set once on first realm,
+        // reused identically across all subsequent realms.
+        if (comptime std.mem.eql(u8, wk, "iterator")) if (self.symbol_iterator == null) {
+            self.symbol_iterator = sym.retain();
+        };
+        if (comptime std.mem.eql(u8, wk, "asyncIterator")) if (self.symbol_async_iterator == null) {
+            self.symbol_async_iterator = sym.retain();
+        };
+        if (comptime std.mem.eql(u8, wk, "toStringTag")) if (self.symbol_to_string_tag == null) {
+            self.symbol_to_string_tag = sym.retain();
+        };
+        if (comptime std.mem.eql(u8, wk, "toPrimitive")) if (self.symbol_to_primitive == null) {
+            self.symbol_to_primitive = sym.retain();
+        };
+        if (comptime std.mem.eql(u8, wk, "hasInstance")) if (self.symbol_has_instance == null) {
+            self.symbol_has_instance = sym.retain();
+        };
+        if (comptime std.mem.eql(u8, wk, "dispose")) if (self.symbol_dispose == null) {
+            self.symbol_dispose = sym.retain();
+        };
+        if (comptime std.mem.eql(u8, wk, "asyncDispose")) if (self.symbol_async_dispose == null) {
+            self.symbol_async_dispose = sym.retain();
+        };
     }
     try dneMethod(symbol_statics, "for", try native(self, "for", 1, symbolFor));
     try dneMethod(symbol_statics, "keyFor", try native(self, "keyFor", 1, symbolKeyFor));

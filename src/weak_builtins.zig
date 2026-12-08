@@ -261,7 +261,7 @@ const method_attrs = zvalue.PropertyDescriptor{ .writable = true, .enumerable = 
 
 /// A constructor global, its `.prototype` (chained to Object.prototype,
 /// non-enumerable `constructor`, @@toStringTag) and its methods.
-fn installClass(self: *Interpreter, comptime name: []const u8, comptime arity: usize, comptime call: NativeFn, methods: anytype, tag_key: []const u8) !void {
+fn installClass(self: *Interpreter, comptime name: []const u8, comptime arity: usize, comptime call: NativeFn, methods: anytype, tag_key: []const u8, comptime proto_field: []const u8, comptime kind: interpreter_mod.IntrinsicProto) !void {
     const ctor = try installBuiltin(self, .{ .name = name, .ctor = .{ .arity = arity, .call = call, .constructable = true } });
     const proto = try self.functionPrototype(ctor);
     try proto.asObject().value.defineProperty("constructor", ctor.retain(), method_attrs);
@@ -269,6 +269,8 @@ fn installClass(self: *Interpreter, comptime name: []const u8, comptime arity: u
         try proto.asObject().value.defineProperty(m[0], try native(self, m[0], m[1], m[2]), method_attrs);
     }
     try proto.asObject().value.defineProperty(tag_key, try self.gcNewString(name), .{ .writable = false, .enumerable = false, .configurable = true });
+    @field(self.protos, proto_field) = proto;
+    try self.registerIntrinsicCtor(ctor, kind);
     // The constructor's `prototype` is non-writable, non-enumerable,
     // non-configurable; this engine keeps it on the Callable itself.
 }
@@ -284,17 +286,17 @@ pub fn install(self: *Interpreter) !void {
         .{ "getOrInsertComputed", 2, weakMapGetOrInsertComputed },
         .{ "has", 1, weakHas(.weak_map, "WeakMap.prototype.has") },
         .{ "set", 2, weakMapSet },
-    }, tag_key);
+    }, tag_key, "weak_map", .weak_map);
     try installClass(self, "WeakSet", 0, weakCollectionConstructor(false), .{
         .{ "add", 1, weakSetAdd },
         .{ "delete", 1, weakDelete(.weak_set, "WeakSet.prototype.delete") },
         .{ "has", 1, weakHas(.weak_set, "WeakSet.prototype.has") },
-    }, tag_key);
+    }, tag_key, "weak_set", .weak_set);
     try installClass(self, "WeakRef", 1, weakRefConstructor, .{
         .{ "deref", 0, weakRefDeref },
-    }, tag_key);
+    }, tag_key, "weak_ref", .weak_ref);
     try installClass(self, "FinalizationRegistry", 1, finRegConstructor, .{
         .{ "register", 2, finRegRegister },
         .{ "unregister", 1, finRegUnregister },
-    }, tag_key);
+    }, tag_key, "finalization_registry", .finalization_registry);
 }

@@ -516,15 +516,15 @@ pub fn evalInstanceof(self: *Interpreter, l: JSValue, r: JSValue) anyerror!JSVal
         const handler = try self.getProperty(r, hi_key);
         defer handler.deinit();
         if (!handler.isUndefined() and !handler.isNull()) {
-            if (!property_desc.isCallable(handler)) {
+            if (!property_desc.isCallableWithInterp(self, handler)) {
                 return self.throwError(.type_error, "Symbol.hasInstance property is not callable", .{});
             }
-            const res = try handler.asFunction().value.call(handler.asFunction().value.ctx, self.gc_allocator, r, &.{l});
+            const res = try self.callValue(handler, r, &.{l}, "Symbol.hasInstance");
             defer res.deinit();
             return JSValue.fromBool(coercion.isTruthy(res));
         }
     }
-    if (!property_desc.isCallable(r)) {
+    if (!property_desc.isCallableWithInterp(self, r)) {
         return self.throwError(.type_error, "Right-hand side of 'instanceof' is not callable", .{});
     }
     return JSValue.fromBool(try @import("function_builtins.zig").ordinaryHasInstance(self, self.gc_allocator, r, l));
@@ -544,11 +544,9 @@ pub fn evalIn(self: *Interpreter, l: JSValue, r: JSValue) anyerror!JSValue {
     defer arena.free(key);
     return switch (r.unpack()) {
         .object => |box| blk: {
-            if (self.global_object) |go| {
-                if (r.asObject() == go.asObject()) {
-                    if (self.global_var_names.contains(key) or self.eval_var_names.contains(key) or self.global_env.declaresLocally(key)) {
-                        break :blk JSValue.fromBool(true);
-                    }
+            if (self.realmOfGlobalObject(r)) |gr| {
+                if (gr.global_var_names.contains(key) or gr.eval_var_names.contains(key) or gr.global_env.declaresLocally(key)) {
+                    break :blk JSValue.fromBool(true);
                 }
             }
             var current: ?*const @TypeOf(box.value) = &box.value;
@@ -556,7 +554,7 @@ pub fn evalIn(self: *Interpreter, l: JSValue, r: JSValue) anyerror!JSValue {
                 if (o.hasOwnProperty(key)) break :blk JSValue.fromBool(true);
                 const Box = @TypeOf(r.asObject().*);
                 const cur_box: *const Box = @fieldParentPtr("value", o);
-                if (zvalue.equality.strictEquals(JSValue.fromObject(@constCast(cur_box)), self.protos.array) and std.mem.eql(u8, key, "length")) {
+                if (self.isArrayPrototype(JSValue.fromObject(@constCast(cur_box))) and std.mem.eql(u8, key, "length")) {
                     break :blk JSValue.fromBool(true);
                 }
                 if (self.proto_refs.get(@intFromPtr(cur_box))) |ext_proto| {
@@ -579,7 +577,8 @@ pub fn evalIn(self: *Interpreter, l: JSValue, r: JSValue) anyerror!JSValue {
                 if (!ext_proto.isNull()) break :blk try self.evalIn(l, ext_proto);
                 break :blk JSValue.fromBool(false);
             }
-            const arr_proto = if (self.arguments_arrays.contains(@intFromPtr(box))) self.protos.object else self.protos.array;
+            const rp = self.rootProtos();
+            const arr_proto = if (self.arguments_arrays.contains(@intFromPtr(box))) rp.object else rp.array;
             break :blk JSValue.fromBool(arr_proto.asObject().value.has(key));
         },
         // `key` is the raw `\x00S<ptr>` encoding when `l` is a symbol --
@@ -618,11 +617,20 @@ pub fn evalIn(self: *Interpreter, l: JSValue, r: JSValue) anyerror!JSValue {
         },
         // A RegExp's own `lastIndex`, or anything on RegExp.prototype's
         // chain (source, flags, global, ... are accessors there).
-        .regex => JSValue.fromBool(std.mem.eql(u8, key, "lastIndex") or
-            (if (self.regexProps(r)) |bag| bag.asObject().value.hasOwnProperty(key) else false) or
-            self.protos.regex.asObject().value.has(key)),
-        .temporal => |box| JSValue.fromBool((if (self.temporal_props.get(@intFromPtr(box))) |bag| bag.asObject().value.hasOwnProperty(key) else false) or
-            self.protos.temporalProtoFor(box.value).asObject().value.has(key)),
+        .regex => |box| blk: {
+            if (std.mem.eql(u8, key, "lastIndex")) break :blk JSValue.fromBool(true);
+            if (self.regexProps(r)) |bag| if (bag.asObject().value.hasOwnProperty(key)) break :blk JSValue.fromBool(true);
+            const p = self.proto_refs.get(@intFromPtr(box)) orelse self.rootProtos().regex;
+            if (p.isObject()) break :blk JSValue.fromBool(p.asObject().value.has(key));
+            if (!p.isNull()) break :blk try self.evalIn(l, p);
+            break :blk JSValue.fromBool(false);
+        },
+        .temporal => |box| blk: {
+            if (self.temporal_props.get(@intFromPtr(box))) |bag| if (bag.asObject().value.hasOwnProperty(key)) break :blk JSValue.fromBool(true);
+            const p = self.temporalPrototype(r);
+            if (p.isObject()) break :blk JSValue.fromBool(p.asObject().value.has(key));
+            break :blk JSValue.fromBool(false);
+        },
         .typed_array => |box| blk: {
             switch (@import("interpreter_props.zig").canonicalNumericIndex(self.gc_allocator, key, box.value.length())) {
                 .valid_index => break :blk JSValue.fromBool(!box.value.isOutOfBounds()),
@@ -646,21 +654,61 @@ pub fn evalIn(self: *Interpreter, l: JSValue, r: JSValue) anyerror!JSValue {
             if (std.mem.eql(u8, key, "length") and !deleted.length) break :blk JSValue.fromBool(true);
             if (std.mem.eql(u8, key, "name") and !deleted.name) break :blk JSValue.fromBool(true);
             if (std.mem.eql(u8, key, "prototype") and !property_desc.isProxyConstructor(self, r) and function_builtins.boundContext(r) == null and (box.value.prototype != null or box.value.constructable)) break :blk JSValue.fromBool(true);
-            break :blk JSValue.fromBool(self.protos.function.asObject().value.has(key));
+            const fp = self.proto_refs.get(@intFromPtr(box)) orelse self.defaultFunctionProto(r);
+            if (fp.isObject()) break :blk JSValue.fromBool(fp.asObject().value.has(key));
+            if (!fp.isNull()) break :blk try self.evalIn(l, fp);
+            break :blk JSValue.fromBool(false);
         },
-        .array_buffer => |box| JSValue.fromBool((if (self.extraProps(r)) |bag| bag.asObject().value.hasOwnProperty(key) else false) or
-            self.arrayBufferProto(box.value.is_shared).asObject().value.has(key)),
-        .data_view => JSValue.fromBool((if (self.extraProps(r)) |bag| bag.asObject().value.hasOwnProperty(key) else false) or
-            self.protos.data_view.asObject().value.has(key)),
-        .@"error" => JSValue.fromBool(std.mem.eql(u8, key, "name") or
-            std.mem.eql(u8, key, "message") or
-            std.mem.eql(u8, key, "constructor") or
-            (if (self.extraProps(r)) |bag| bag.asObject().value.hasOwnProperty(key) else false) or
-            self.protos.@"error".asObject().value.has(key)),
-        .date => JSValue.fromBool((if (self.extraProps(r)) |bag| bag.asObject().value.hasOwnProperty(key) else false) or self.protos.date.asObject().value.has(key)),
-        .promise => JSValue.fromBool((if (self.extraProps(r)) |bag| bag.asObject().value.hasOwnProperty(key) else false) or self.protos.promise.asObject().value.has(key)),
-        .map => JSValue.fromBool((if (self.extraProps(r)) |bag| bag.asObject().value.hasOwnProperty(key) else false) or self.protos.map.asObject().value.has(key)),
-        .set => JSValue.fromBool((if (self.extraProps(r)) |bag| bag.asObject().value.hasOwnProperty(key) else false) or self.protos.set.asObject().value.has(key)),
+        .array_buffer => |box| blk: {
+            if (self.extraProps(r)) |bag| if (bag.asObject().value.hasOwnProperty(key)) break :blk JSValue.fromBool(true);
+            const p = self.proto_refs.get(@intFromPtr(box)) orelse (if (box.value.is_shared) self.rootProtos().shared_array_buffer else self.rootProtos().array_buffer);
+            if (p.isObject()) break :blk JSValue.fromBool(p.asObject().value.has(key));
+            if (!p.isNull()) break :blk try self.evalIn(l, p);
+            break :blk JSValue.fromBool(false);
+        },
+        .data_view => |box| blk: {
+            if (self.extraProps(r)) |bag| if (bag.asObject().value.hasOwnProperty(key)) break :blk JSValue.fromBool(true);
+            const p = self.proto_refs.get(@intFromPtr(box)) orelse self.rootProtos().data_view;
+            if (p.isObject()) break :blk JSValue.fromBool(p.asObject().value.has(key));
+            if (!p.isNull()) break :blk try self.evalIn(l, p);
+            break :blk JSValue.fromBool(false);
+        },
+        .@"error" => |box| blk: {
+            if (std.mem.eql(u8, key, "name") or std.mem.eql(u8, key, "message") or std.mem.eql(u8, key, "constructor")) break :blk JSValue.fromBool(true);
+            if (self.extraProps(r)) |bag| if (bag.asObject().value.hasOwnProperty(key)) break :blk JSValue.fromBool(true);
+            const p = self.proto_refs.get(@intFromPtr(box)) orelse self.rootProtos().errorProtoFor(box.value.kind);
+            if (p.isObject()) break :blk JSValue.fromBool(p.asObject().value.has(key));
+            if (!p.isNull()) break :blk try self.evalIn(l, p);
+            break :blk JSValue.fromBool(false);
+        },
+        .date => |box| blk: {
+            if (self.extraProps(r)) |bag| if (bag.asObject().value.hasOwnProperty(key)) break :blk JSValue.fromBool(true);
+            const p = self.proto_refs.get(@intFromPtr(box)) orelse self.rootProtos().date;
+            if (p.isObject()) break :blk JSValue.fromBool(p.asObject().value.has(key));
+            if (!p.isNull()) break :blk try self.evalIn(l, p);
+            break :blk JSValue.fromBool(false);
+        },
+        .promise => |box| blk: {
+            if (self.extraProps(r)) |bag| if (bag.asObject().value.hasOwnProperty(key)) break :blk JSValue.fromBool(true);
+            const p = self.proto_refs.get(@intFromPtr(box)) orelse self.rootProtos().promise;
+            if (p.isObject()) break :blk JSValue.fromBool(p.asObject().value.has(key));
+            if (!p.isNull()) break :blk try self.evalIn(l, p);
+            break :blk JSValue.fromBool(false);
+        },
+        .map => |box| blk: {
+            if (self.extraProps(r)) |bag| if (bag.asObject().value.hasOwnProperty(key)) break :blk JSValue.fromBool(true);
+            const p = self.proto_refs.get(@intFromPtr(box)) orelse self.rootProtos().map;
+            if (p.isObject()) break :blk JSValue.fromBool(p.asObject().value.has(key));
+            if (!p.isNull()) break :blk try self.evalIn(l, p);
+            break :blk JSValue.fromBool(false);
+        },
+        .set => |box| blk: {
+            if (self.extraProps(r)) |bag| if (bag.asObject().value.hasOwnProperty(key)) break :blk JSValue.fromBool(true);
+            const p = self.proto_refs.get(@intFromPtr(box)) orelse self.rootProtos().set;
+            if (p.isObject()) break :blk JSValue.fromBool(p.asObject().value.has(key));
+            if (!p.isNull()) break :blk try self.evalIn(l, p);
+            break :blk JSValue.fromBool(false);
+        },
         // Symbol / BigInt are primitives: real TypeError.
         .symbol => self.throwError(.type_error, "Cannot use 'in' operator to search for '{s}' in a Symbol", .{key}),
         .bigint => self.throwError(.type_error, "Cannot use 'in' operator to search for '{s}' in a BigInt", .{key}),
@@ -709,14 +757,14 @@ pub fn evalUnary(self: *Interpreter, env: *Environment, u: anytype) anyerror!JSV
             if (op_node.data == .identifier) {
                 const name = op_node.data.identifier;
                 switch (env.lookup(name)) {
-                    .value => |v| return try self.gcNewString(if (zvalue.equality.strictEquals(v, self.protos.function)) "function" else v.typeOf()),
+                    .value => |v| return try self.gcNewString(if (self.isFunctionPrototype(v)) "function" else v.typeOf()),
                     .tdz => return self.throwError(.reference_error, "Cannot access '{s}' before initialization", .{name}),
                     .not_found => {
                         if (self.global_object) |go| {
                             if (go.asObject().value.has(name)) {
                                 const v = try self.getProperty(go, name);
                                 defer v.deinit();
-                                return try self.gcNewString(if (zvalue.equality.strictEquals(v, self.protos.function)) "function" else v.typeOf());
+                                return try self.gcNewString(if (self.isFunctionPrototype(v)) "function" else v.typeOf());
                             }
                         }
                         return try self.gcNewString("undefined");
@@ -725,7 +773,7 @@ pub fn evalUnary(self: *Interpreter, env: *Environment, u: anytype) anyerror!JSV
             }
             const v = try self.evalExpression(env, u.operand);
             defer v.deinit();
-            return try self.gcNewString(if (zvalue.equality.strictEquals(v, self.protos.function)) "function" else v.typeOf());
+            return try self.gcNewString(if (self.isFunctionPrototype(v)) "function" else v.typeOf());
         },
         .void_op => {
             (try self.evalExpression(env, u.operand)).deinit();
@@ -1283,7 +1331,7 @@ pub fn evalCall(self: *Interpreter, env: *Environment, c: anytype) anyerror!JSVa
         const this_v = if (this_env) |te| (te.this_value orelse JSValue.UNDEFINED).retain() else env.resolveThis();
         defer this_v.deinit();
         const result = if (sctor.isFunction())
-            try sctor.asFunction().value.call(sctor.asFunction().value.ctx, arena, this_v, args)
+            try self.invokeFunctionAlloc(sctor, arena, this_v, args)
         else
             try self.constructValue(sctor, args, "super");
         if (this_env) |te| {
@@ -1405,7 +1453,7 @@ pub fn evalCall(self: *Interpreter, env: *Environment, c: anytype) anyerror!JSVa
         .member => |m| if (!m.computed and m.property.data == .identifier) m.property.data.identifier else "expression",
         else => "expression",
     };
-    if (!callee_val.isFunction() and !callee_val.isProxy() and !zvalue.equality.strictEquals(callee_val, self.protos.function)) {
+    if (!callee_val.isFunction() and !callee_val.isProxy() and !self.isFunctionPrototype(callee_val)) {
         return self.throwError(.type_error, "{s} is not a function", .{callee_name});
     }
 
@@ -1521,7 +1569,7 @@ fn evalTaggedTemplate(self: *Interpreter, env: *Environment, node: *zparser.Node
         .member => |m| if (!m.computed and m.property.data == .identifier) m.property.data.identifier else "expression",
         else => "expression",
     };
-    if (!callee_val.isFunction() and !callee_val.isProxy() and !zvalue.equality.strictEquals(callee_val, self.protos.function)) {
+    if (!callee_val.isFunction() and !callee_val.isProxy() and !self.isFunctionPrototype(callee_val)) {
         return self.throwError(.type_error, "{s} is not a function", .{callee_name});
     }
     return try self.callValue(callee_val, this_value, args, callee_name);
@@ -1553,9 +1601,9 @@ pub fn callValue(self: *Interpreter, callee: JSValue, this_value: JSValue, args:
         }
         return self.callValue(box.value.target, this_value, args, callee_name);
     }
-    if (zvalue.equality.strictEquals(callee, self.protos.function)) return JSValue.UNDEFINED;
+    if (self.isFunctionPrototype(callee)) return JSValue.UNDEFINED;
     if (!callee.isFunction()) return self.throwError(.type_error, "{s} is not a function", .{callee_name});
-    return try callee.asFunction().value.call(callee.asFunction().value.ctx, self.gc_allocator, this_value, args);
+    return try self.invokeFunction(callee, this_value, args);
 }
 
 pub const CallArgs = struct {
@@ -1718,6 +1766,13 @@ pub fn constructValueWithNewTarget(self: *Interpreter, target: JSValue, args: []
         return self.constructValueWithNewTarget(bound.target, combined, effective_new_target, callee_name);
     }
 
+    // Switch to the target constructor's realm (ECMA-262 10.2.2 / 10.3.2):
+    // both pre-validation errors and GetPrototypeFromConstructor execute with
+    // target.[[Realm]] active.
+    const target_realm = self.fnRealm(target);
+    const prev_realm = self.switchRealm(target_realm);
+    defer self.restoreRealm(prev_realm);
+
     // Pre-prototype validation for builtins that validate arguments before OrdinaryCreateFromConstructor:
     var dv_pre: ?arraybuffer_builtins.DataViewPrevalidated = null;
     var ab_pre: ?arraybuffer_builtins.ArrayBufferPrevalidated = null;
@@ -1743,25 +1798,18 @@ pub fn constructValueWithNewTarget(self: *Interpreter, target: JSValue, args: []
     const observed_proto = try self.getProperty(new_target, "prototype");
     defer observed_proto.deinit();
     const has_custom_proto = @import("builtin_helpers.zig").isObjectLike(observed_proto);
+    var nt_realm = target_realm;
     if (!has_custom_proto) {
-        var nt_cur = new_target;
-        var nt_depth: usize = 0;
-        while (nt_depth < 256) : (nt_depth += 1) {
-            if (function_builtins.boundContext(nt_cur)) |bc| {
-                nt_cur = bc.target;
-                continue;
-            }
-            if (nt_cur.isProxy()) {
-                if (nt_cur.asProxy().value.handler.isNull()) {
-                    return self.throwError(.type_error, "Cannot perform 'GetFunctionRealm' on a proxy that has been revoked", .{});
-                }
-                nt_cur = nt_cur.asProxy().value.target;
-                continue;
-            }
-            break;
-        }
+        nt_realm = try self.getFunctionRealm(new_target);
     }
-    const proto = if (has_custom_proto) observed_proto else try self.functionPrototype(target);
+    const proto: JSValue = if (has_custom_proto)
+        observed_proto
+    else if (self.ctor_intrinsics.get(@intFromPtr(target.asFunction()))) |kind|
+        self.protoForRealm(nt_realm, kind)
+    else if (nt_realm) |nr|
+        self.realmProtos(nr).object
+    else
+        self.protos.object;
 
     const instance = try self.gcNewObject();
     errdefer instance.deinit();
@@ -1780,7 +1828,7 @@ pub fn constructValueWithNewTarget(self: *Interpreter, target: JSValue, args: []
     const prev_ab_max = self.pending_ab_max;
     self.construct_target = target.asFunction().value.ctx;
     self.construct_new_target = new_target.retain();
-    self.construct_proto = if (has_custom_proto) observed_proto.retain() else null;
+    self.construct_proto = if (has_custom_proto or nt_realm != target_realm) proto.retain() else null;
     if (dv_pre) |dvp| {
         self.pending_dataview_offset = dvp.byte_offset;
         self.pending_dataview_has_len = true;

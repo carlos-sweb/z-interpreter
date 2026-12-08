@@ -1349,7 +1349,7 @@ pub fn runPendingJob(self: *Interpreter) anyerror!void {
         }
         return;
     };
-    const result = handler.asFunction().value.call(handler.asFunction().value.ctx, arena, JSValue.UNDEFINED, &.{job.argument}) catch |err0| {
+    const result = self.invokeFunctionAlloc(handler, arena, JSValue.UNDEFINED, &.{job.argument}) catch |err0| {
         const err = self.throwIfGap(err0);
         if (err != error.JsThrow) return err;
         const ex = self.pending_exception.?;
@@ -1370,7 +1370,7 @@ fn thenableJobCall(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, a
     try self.gcTrackPromiseCapCtx(cap);
     const resolve_fn = try self.gcNewFunction(.{ .ctx = cap, .name = "", .arity = 1, .call = builtins.capResolve });
     const reject_fn = try self.gcNewFunction(.{ .ctx = cap, .name = "", .arity = 1, .call = builtins.capReject });
-    const res = c.handler.asFunction().value.call(c.handler.asFunction().value.ctx, allocator, thenable, &.{ resolve_fn, reject_fn }) catch |err0| {
+    const res = self.invokeFunctionAlloc(c.handler, allocator, thenable, &.{ resolve_fn, reject_fn }) catch |err0| {
         const err = self.throwIfGap(err0);
         if (err != error.JsThrow) return err;
         const ex = self.pending_exception.?;
@@ -1805,7 +1805,7 @@ fn asyncCloseOnError(self: *Interpreter, fs: *FiberState, iter: JSValue) void {
     };
     defer ret_fn.deinit();
     if (ret_fn.isFunction()) {
-        const res = ret_fn.asFunction().value.call(ret_fn.asFunction().value.ctx, self.gc_allocator, iter, &.{}) catch {
+        const res = self.invokeFunction(ret_fn, iter, &.{}) catch {
             if (self.pending_exception) |ie| ie.deinit();
             self.pending_exception = null;
             return;
@@ -2154,7 +2154,7 @@ pub fn runEventLoop(self: *Interpreter) anyerror!void {
             if (self.timers.items[earliest].due_ms <= now_ms) {
                 const timer = self.timers.items[earliest];
                 _ = self.timers.swapRemove(earliest);
-                _ = timer.callback.asFunction().value.call(timer.callback.asFunction().value.ctx, arena, JSValue.UNDEFINED, &.{}) catch |err0| {
+                _ = self.invokeFunctionAlloc(timer.callback, arena, JSValue.UNDEFINED, &.{}) catch |err0| {
                     const err = self.throwIfGap(err0);
                     if (err != error.JsThrow) return err;
                     return error.UncaughtException;

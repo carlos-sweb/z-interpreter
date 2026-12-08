@@ -55,7 +55,7 @@ pub fn isCallableWithInterp(self: *const Interpreter, v: JSValue) bool {
     return switch (v.unpack()) {
         .function => true,
         .proxy => |box| isCallableWithInterp(self, box.value.target),
-        .object => zvalue.equality.strictEquals(v, self.protos.function),
+        .object => self.isFunctionPrototype(v),
         else => false,
     };
 }
@@ -80,17 +80,15 @@ pub fn displayKey(key: []const u8) []const u8 {
 }
 
 pub fn isProxyConstructor(self: *Interpreter, v: JSValue) bool {
-    const proxy_ctor = self.global_env.get("Proxy") orelse return false;
-    return zvalue.equality.strictEquals(v, proxy_ctor);
+    _ = self;
+    return v.isFunction() and v.asFunction().value.call == @import("proxy_builtins.zig").proxyConstructor;
 }
 
 pub fn hasProperty(self: *Interpreter, v: JSValue, key: []const u8) anyerror!bool {
     switch (v.unpack()) {
         .object => |box| {
-            if (self.global_object) |go| {
-                if (v.asObject() == go.asObject()) {
-                    if (self.global_var_names.contains(key) or self.global_env.declaresLocally(key) or box.value.hasOwnProperty(key)) return true;
-                }
+            if (self.realmOfGlobalObject(v)) |gr| {
+                if (gr.global_var_names.contains(key) or gr.eval_var_names.contains(key) or gr.global_env.declaresLocally(key) or box.value.hasOwnProperty(key)) return true;
             }
             if (box.value.has(key)) return true;
             var last_obj: *const @TypeOf(box.value) = &box.value;
@@ -136,33 +134,35 @@ pub fn hasProperty(self: *Interpreter, v: JSValue, key: []const u8) anyerror!boo
                 if (self.array_props.get(@intFromPtr(box))) |bag| {
                     if (bag.asObject().value.hasOwnProperty(key)) return true;
                 }
-                const next = self.protos.array.retain();
+                const rp = self.rootProtos();
+                const def_arr = if (self.arguments_arrays.contains(@intFromPtr(box))) rp.object else rp.array;
+                const next = (self.proto_refs.get(@intFromPtr(box)) orelse def_arr).retain();
                 cur.deinit();
                 cur = next;
             },
-            .regex => {
+            .regex => |box| {
                 if (std.mem.eql(u8, key, "lastIndex")) return true;
                 if (self.regexProps(cur)) |bag| {
                     if (bag.asObject().value.hasOwnProperty(key)) return true;
                 }
-                const next = self.protos.regex.retain();
+                const next = (self.proto_refs.get(@intFromPtr(box)) orelse self.rootProtos().regex).retain();
                 cur.deinit();
                 cur = next;
             },
-            .temporal => |box| {
+            .temporal => {
                 if (self.temporalProps(cur)) |bag| {
                     if (bag.asObject().value.hasOwnProperty(key)) return true;
                 }
-                const next = self.protos.temporalProtoFor(box.value).retain();
+                const next = self.temporalPrototype(cur).retain();
                 cur.deinit();
                 cur = next;
             },
-            .@"error" => {
+            .@"error" => |box| {
                 if (std.mem.eql(u8, key, "name") or std.mem.eql(u8, key, "message") or std.mem.eql(u8, key, "constructor")) return true;
                 if (self.extraProps(cur)) |bag| {
                     if (bag.asObject().value.hasOwnProperty(key)) return true;
                 }
-                const next = self.protos.@"error".retain();
+                const next = (self.proto_refs.get(@intFromPtr(box)) orelse self.rootProtos().errorProtoFor(box.value.kind)).retain();
                 cur.deinit();
                 cur = next;
             },
@@ -170,15 +170,17 @@ pub fn hasProperty(self: *Interpreter, v: JSValue, key: []const u8) anyerror!boo
                 if (self.extraProps(cur)) |bag| {
                     if (bag.asObject().value.hasOwnProperty(key)) return true;
                 }
-                const proto = switch (cur.tag()) {
-                    .date => self.protos.date,
-                    .map => self.protos.map,
-                    .set => self.protos.set,
-                    .promise => self.protos.promise,
-                    .array_buffer => self.arrayBufferProto(cur.asArrayBuffer().value.is_shared),
-                    .data_view => self.protos.data_view,
+                const rp = self.rootProtos();
+                const def_proto = switch (cur.tag()) {
+                    .date => rp.date,
+                    .map => rp.map,
+                    .set => rp.set,
+                    .promise => rp.promise,
+                    .array_buffer => if (cur.asArrayBuffer().value.is_shared) rp.shared_array_buffer else rp.array_buffer,
+                    .data_view => rp.data_view,
                     else => unreachable,
                 };
+                const proto = if (Interpreter.heapBoxAddress(cur)) |addr| (self.proto_refs.get(addr) orelse def_proto) else def_proto;
                 const next = proto.retain();
                 cur.deinit();
                 cur = next;
@@ -192,15 +194,15 @@ pub fn hasProperty(self: *Interpreter, v: JSValue, key: []const u8) anyerror!boo
                 if (self.extraProps(cur)) |bag| {
                     if (bag.asObject().value.hasOwnProperty(key)) return true;
                 }
-                const next = self.typedArrayProto(box.value.kind).retain();
+                const next = @import("interpreter_props.zig").typedArrayInstanceProto(self, cur).retain();
                 cur.deinit();
                 cur = next;
             },
-            .function => {
-                if (cur.asFunction().value.statics) |bag| {
+            .function => |box| {
+                if (box.value.statics) |bag| {
                     if (bag.asObject().value.hasOwnProperty(key)) return true;
                 }
-                const next = self.protos.function.retain();
+                const next = (self.proto_refs.get(@intFromPtr(box)) orelse self.defaultFunctionProto(cur)).retain();
                 cur.deinit();
                 cur = next;
             },
@@ -402,57 +404,55 @@ pub fn syncFnPrototypeSlot(f: JSValue) void {
 }
 
 pub fn materializeGlobalVirtual(self: *Interpreter, obj: JSValue, key: []const u8) anyerror!void {
-    const go = self.global_object orelse return;
-    if (!obj.isObject() or obj.asObject() != go.asObject()) return;
+    const gr = self.realmOfGlobalObject(obj) orelse return;
     if (obj.asObject().value.hasOwnProperty(key)) return;
     const interned = try self.internPropKey(key);
-    if (self.global_var_names.contains(key)) {
-        const env = self.global_var_env orelse self.global_env;
+    if (gr.global_var_names.contains(key)) {
+        const env = gr.global_var_env orelse gr.global_env;
         if (env.getLocalBinding(key)) |v| {
             try bagInsertRaw(obj, interned, v.retain(), .{ .writable = true, .enumerable = true, .configurable = false });
             return;
         }
     }
-    if (self.eval_var_names.contains(key)) {
-        const env = self.global_var_env orelse self.global_env;
+    if (gr.eval_var_names.contains(key)) {
+        const env = gr.global_var_env orelse gr.global_env;
         if (env.getLocalBinding(key)) |v| {
             try bagInsertRaw(obj, interned, v.retain(), .{ .writable = true, .enumerable = true, .configurable = true });
             return;
         }
     }
     if (std.mem.eql(u8, key, "undefined") or std.mem.eql(u8, key, "NaN") or std.mem.eql(u8, key, "Infinity")) {
-        if (self.global_env.getLocalBinding(key)) |v| {
+        if (gr.global_env.getLocalBinding(key)) |v| {
             try bagInsertRaw(obj, interned, v.retain(), .{ .writable = false, .enumerable = false, .configurable = false });
             return;
         }
     }
-    if (self.global_env.getLocalBinding(key)) |v| {
-        const is_builtin = self.global_builtin_names.contains(key);
+    if (gr.global_env.getLocalBinding(key)) |v| {
+        const is_builtin = gr.global_builtin_names.contains(key);
         try bagInsertRaw(obj, interned, v.retain(), .{ .writable = true, .enumerable = !is_builtin, .configurable = true });
     }
 }
 
 pub fn syncGlobalVirtual(self: *Interpreter, obj: JSValue, key: []const u8) anyerror!void {
-    const go = self.global_object orelse return;
-    if (!obj.isObject() or obj.asObject() != go.asObject()) return;
+    const gr = self.realmOfGlobalObject(obj) orelse return;
     const rec = obj.asObject().value.getOwnRecord(key) orelse return;
     if (rec.isAccessor()) return;
-    if (self.global_var_names.contains(key) or self.eval_var_names.contains(key)) {
-        const env = self.global_var_env orelse self.global_env;
+    if (gr.global_var_names.contains(key) or gr.eval_var_names.contains(key)) {
+        const env = gr.global_var_env orelse gr.global_env;
         if (env.containsBinding(key)) {
             try env.define(self.gc_allocator, key, rec.value.retain());
             return;
         }
     }
-    if (self.global_env.containsBinding(key)) {
-        try self.global_env.define(self.gc_allocator, key, rec.value.retain());
+    if (gr.global_env.containsBinding(key)) {
+        try gr.global_env.define(self.gc_allocator, key, rec.value.retain());
     }
 }
 
 pub fn defineOwnProperty(self: *Interpreter, obj: JSValue, key: []const u8, d: *const ParsedDesc) anyerror!bool {
     switch (obj.unpack()) {
         .object => {
-            if (zvalue.equality.strictEquals(obj, self.protos.array) and std.mem.eql(u8, key, "length")) {
+            if (self.isArrayPrototype(obj) and std.mem.eql(u8, key, "length")) {
                 if (d.has_configurable and d.configurable) return false;
                 if (d.has_enumerable and d.enumerable) return false;
                 if (d.isAccessor()) return false;
@@ -506,7 +506,7 @@ pub fn defineOwnProperty(self: *Interpreter, obj: JSValue, key: []const u8, d: *
                 defer key_val.deinit();
                 const desc_obj = try fromParsedDesc(self, d);
                 defer desc_obj.deinit();
-                const result = try trap_fn.asFunction().value.call(trap_fn.asFunction().value.ctx, self.gc_allocator, box.value.handler, &.{ box.value.target, key_val, desc_obj });
+                const result = try self.invokeFunction(trap_fn, box.value.handler, &.{ box.value.target, key_val, desc_obj });
                 defer result.deinit();
                 if (!coercion.isTruthy(result)) return false;
                 const object_builtins = @import("object_builtins.zig");

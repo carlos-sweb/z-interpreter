@@ -232,6 +232,7 @@ pub fn install(self: *Interpreter) !void {
         try proto.asObject().value.defineProperty(tag_key, try self.gcNewString("DisposableStack"), tag_attrs);
     }
     self.protos.disposable_stack = proto;
+    try self.registerIntrinsicCtor(ctor, .disposable_stack);
 
     try installAsync(self);
 }
@@ -576,4 +577,5 @@ fn installAsync(self: *Interpreter) !void {
         try proto.asObject().value.defineProperty(tag_key, try self.gcNewString("AsyncDisposableStack"), tag_attrs);
     }
     self.protos.async_disposable_stack = proto;
+    try self.registerIntrinsicCtor(ctor, .async_disposable_stack);
 }

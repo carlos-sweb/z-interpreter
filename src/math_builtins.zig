@@ -140,7 +140,7 @@ fn closeIterator(self: *Interpreter, allocator: Allocator, iter: JSValue) void {
     const return_fn = self.getProperty(iter, "return") catch return;
     defer return_fn.deinit();
     if (!return_fn.isFunction()) return;
-    const result = return_fn.asFunction().value.call(return_fn.asFunction().value.ctx, allocator, iter, &.{}) catch return;
+    const result = self.invokeFunctionAlloc(return_fn, allocator, iter, &.{}) catch return;
     result.deinit();
 }
 
@@ -176,7 +176,7 @@ fn mathSumPrecise(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, ar
     var count: f64 = 0;
 
     while (true) {
-        const step = try next_fn.asFunction().value.call(next_fn.asFunction().value.ctx, allocator, iter, &.{});
+        const step = try self.invokeFunctionAlloc(next_fn, allocator, iter, &.{});
         if (!step.isObject()) return self.throwError(.type_error, "Iterator result {s} is not an object", .{step.typeOf()});
         if (coercion.isTruthy(try self.getProperty(step, "done"))) break;
         const value = try self.getProperty(step, "value");

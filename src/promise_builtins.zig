@@ -84,6 +84,9 @@ fn promiseConstructor(ctx: *anyopaque, allocator: Allocator, this_value: JSValue
         return self.throwError(.type_error, "Promise resolver {s} is not a function", .{executor.typeOf()});
     }
     const p = try interp(ctx).gcNewPromise();
+    if (self.construct_proto) |cp| {
+        try self.setOwnedPrototype(p, cp);
+    }
 
     const cap = try allocator.create(PromiseCapCtx);
     cap.* = .{ .interp = self, .promise = p.retain() };
@@ -91,7 +94,7 @@ fn promiseConstructor(ctx: *anyopaque, allocator: Allocator, this_value: JSValue
     const resolve_fn = try interp(ctx).gcNewFunction(.{ .ctx = cap, .name = "", .arity = 1, .call = capResolve });
     const reject_fn = try interp(ctx).gcNewFunction(.{ .ctx = cap, .name = "", .arity = 1, .call = capReject });
 
-    _ = executor.asFunction().value.call(executor.asFunction().value.ctx, allocator, JSValue.UNDEFINED, &.{ resolve_fn, reject_fn }) catch |err0| {
+    _ = self.invokeFunctionAlloc(executor, allocator, JSValue.UNDEFINED, &.{ resolve_fn, reject_fn }) catch |err0| {
         const err = self.throwIfGap(err0);
         if (err != error.JsThrow) return err;
         const ex = self.pending_exception.?;
@@ -414,7 +417,7 @@ fn promiseTryStatic(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, 
     const cb = arg(args, 0);
     const call_args = if (args.len > 1) args[1..] else &[_]JSValue{};
     const call_res: anyerror!JSValue = if (cb.isFunction())
-        cb.asFunction().value.call(cb.asFunction().value.ctx, allocator, JSValue.UNDEFINED, call_args)
+        self.invokeFunctionAlloc(cb, allocator, JSValue.UNDEFINED, call_args)
     else
         self.throwError(.type_error, "Promise.try callback is not a function", .{});
     if (call_res) |val| {
@@ -454,7 +457,7 @@ pub const AllCtx = struct {
             const err = try error_builtins.newAggregateError(c.interp, "All promises were rejected", c.results);
             defer err.deinit();
             if (c.reject_fn.isFunction()) {
-                const r = try c.reject_fn.asFunction().value.call(c.reject_fn.asFunction().value.ctx, c.interp.gc_allocator, JSValue.UNDEFINED, &.{err});
+                const r = try c.interp.invokeFunction(c.reject_fn, JSValue.UNDEFINED, &.{err});
                 r.deinit();
             } else {
                 try c.interp.rejectPromiseValue(c.derived, err);
@@ -476,7 +479,7 @@ pub const AllCtx = struct {
         };
         if (c.resolve_fn.isFunction()) {
             defer out_val.deinit();
-            const r = try c.resolve_fn.asFunction().value.call(c.resolve_fn.asFunction().value.ctx, c.interp.gc_allocator, JSValue.UNDEFINED, &.{out_val});
+            const r = try c.interp.invokeFunction(c.resolve_fn, JSValue.UNDEFINED, &.{out_val});
             r.deinit();
         } else {
             try c.interp.resolvePromise(c.derived, out_val);
@@ -510,7 +513,7 @@ fn allRejected(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args:
     if (c.settled) return JSValue.UNDEFINED;
     c.settled = true;
     if (c.reject_fn.isFunction()) {
-        const r = try c.reject_fn.asFunction().value.call(c.reject_fn.asFunction().value.ctx, allocator, JSValue.UNDEFINED, &.{arg(args, 0)});
+        const r = try c.interp.invokeFunctionAlloc(c.reject_fn, allocator, JSValue.UNDEFINED, &.{arg(args, 0)});
         r.deinit();
     } else {
         try c.interp.rejectPromiseValue(c.derived, arg(args, 0));
@@ -555,7 +558,7 @@ fn anyFulfilled(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args
     if (c.settled) return JSValue.UNDEFINED;
     c.settled = true;
     if (c.resolve_fn.isFunction()) {
-        const r = try c.resolve_fn.asFunction().value.call(c.resolve_fn.asFunction().value.ctx, allocator, JSValue.UNDEFINED, &.{arg(args, 0)});
+        const r = try c.interp.invokeFunctionAlloc(c.resolve_fn, allocator, JSValue.UNDEFINED, &.{arg(args, 0)});
         r.deinit();
     } else {
         try c.interp.resolvePromise(c.derived, arg(args, 0));
@@ -576,7 +579,7 @@ fn raceFulfilled(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, arg
     _ = this_value;
     const c: *RaceCtx = @ptrCast(@alignCast(ctx));
     if (c.resolve_fn.isFunction()) {
-        const r = try c.resolve_fn.asFunction().value.call(c.resolve_fn.asFunction().value.ctx, allocator, JSValue.UNDEFINED, &.{arg(args, 0)});
+        const r = try c.interp.invokeFunctionAlloc(c.resolve_fn, allocator, JSValue.UNDEFINED, &.{arg(args, 0)});
         r.deinit();
     } else {
         try c.interp.resolvePromise(c.derived, arg(args, 0));
@@ -588,7 +591,7 @@ fn raceRejected(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args
     _ = this_value;
     const c: *RaceCtx = @ptrCast(@alignCast(ctx));
     if (c.reject_fn.isFunction()) {
-        const r = try c.reject_fn.asFunction().value.call(c.reject_fn.asFunction().value.ctx, allocator, JSValue.UNDEFINED, &.{arg(args, 0)});
+        const r = try c.interp.invokeFunctionAlloc(c.reject_fn, allocator, JSValue.UNDEFINED, &.{arg(args, 0)});
         r.deinit();
     } else {
         try c.interp.rejectPromiseValue(c.derived, arg(args, 0));
@@ -639,7 +642,7 @@ fn getIteratorStrict(self: *Interpreter, allocator: Allocator, iterable: JSValue
     if (!method.isFunction()) {
         return self.throwError(.type_error, "{s} is not iterable", .{iterable.typeOf()});
     }
-    const iter = try method.asFunction().value.call(method.asFunction().value.ctx, allocator, iterable, &.{});
+    const iter = try self.invokeFunctionAlloc(method, allocator, iterable, &.{});
     errdefer iter.deinit();
     if (!builtin_helpers.isObjectLike(iter)) {
         return self.throwError(.type_error, "Result of the Symbol.iterator method is not an object", .{});
@@ -688,7 +691,7 @@ fn performCombinatorInner(
             cap.reject;
 
         while (true) {
-            const step = try it_rec.next_fn.asFunction().value.call(it_rec.next_fn.asFunction().value.ctx, allocator, it_rec.iter, &.{});
+            const step = try self.invokeFunctionAlloc(it_rec.next_fn, allocator, it_rec.iter, &.{});
             defer step.deinit();
             if (!builtin_helpers.isObjectLike(step)) {
                 return self.throwError(.type_error, "Iterator result {s} is not an object", .{step.typeOf()});
@@ -702,14 +705,14 @@ fn performCombinatorInner(
             defer next_val.deinit();
 
             errdefer closeIteratorPreservingThrow(self, it_rec.iter);
-            const next_promise = try promise_resolve.asFunction().value.call(promise_resolve.asFunction().value.ctx, allocator, ctor, &.{next_val});
+            const next_promise = try self.invokeFunctionAlloc(promise_resolve, allocator, ctor, &.{next_val});
             defer next_promise.deinit();
             const then_fn = try self.getProperty(next_promise, "then");
             defer then_fn.deinit();
             if (!then_fn.isFunction()) {
                 return self.throwError(.type_error, "then is not a function", .{});
             }
-            const then_res = try then_fn.asFunction().value.call(then_fn.asFunction().value.ctx, allocator, next_promise, &.{ on_f, on_r });
+            const then_res = try self.invokeFunctionAlloc(then_fn, allocator, next_promise, &.{ on_f, on_r });
             then_res.deinit();
         }
     }
@@ -743,7 +746,7 @@ fn performCombinatorInner(
 
     var index: usize = 0;
     while (true) : (index += 1) {
-        const step = try it_rec.next_fn.asFunction().value.call(it_rec.next_fn.asFunction().value.ctx, allocator, it_rec.iter, &.{});
+        const step = try self.invokeFunctionAlloc(it_rec.next_fn, allocator, it_rec.iter, &.{});
         defer step.deinit();
         if (!builtin_helpers.isObjectLike(step)) {
             return self.throwError(.type_error, "Iterator result {s} is not an object", .{step.typeOf()});
@@ -786,14 +789,14 @@ fn performCombinatorInner(
             .call = settleElem(false),
         });
 
-        const next_promise = try promise_resolve.asFunction().value.call(promise_resolve.asFunction().value.ctx, allocator, ctor, &.{next_val});
+        const next_promise = try self.invokeFunctionAlloc(promise_resolve, allocator, ctor, &.{next_val});
         defer next_promise.deinit();
         const then_fn = try self.getProperty(next_promise, "then");
         defer then_fn.deinit();
         if (!then_fn.isFunction()) {
             return self.throwError(.type_error, "then is not a function", .{});
         }
-        const then_res = try then_fn.asFunction().value.call(then_fn.asFunction().value.ctx, allocator, next_promise, &.{ on_f, on_r });
+        const then_res = try self.invokeFunctionAlloc(then_fn, allocator, next_promise, &.{ on_f, on_r });
         then_res.deinit();
     }
 }

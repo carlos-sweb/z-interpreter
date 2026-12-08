@@ -217,10 +217,8 @@ pub fn objHasOwnProperty(ctx: *anyopaque, allocator: Allocator, this_value: JSVa
     }
     return switch (this_value.unpack()) {
         .object => |box| blk: {
-            if (self.global_object) |go| {
-                if (this_value.asObject() == go.asObject()) {
-                    break :blk JSValue.fromBool(self.global_var_names.contains(key) or self.eval_var_names.contains(key) or self.global_env.declaresLocally(key) or box.value.hasOwnProperty(key));
-                }
+            if (self.realmOfGlobalObject(this_value)) |gr| {
+                break :blk JSValue.fromBool(gr.global_var_names.contains(key) or gr.eval_var_names.contains(key) or gr.global_env.declaresLocally(key) or box.value.hasOwnProperty(key));
             }
             break :blk JSValue.fromBool(box.value.hasOwnProperty(key));
         },
@@ -370,7 +368,7 @@ pub fn objToString(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, a
                 };
             }
             if (obj.asObject().value.is_error_data) break :blk_obj "Error";
-            if (zvalue.equality.strictEquals(obj, self.protos.function)) break :blk_obj "Function";
+            if (self.isFunctionPrototype(obj)) break :blk_obj "Function";
             break :blk_obj "Object";
         },
         else => "Object",
@@ -446,7 +444,7 @@ pub fn objectConstructor(ctx: *anyopaque, allocator: Allocator, this_value: JSVa
     if (self.construct_target == ctx) {
         self.construct_target = null;
         if (self.construct_new_target) |nt| {
-            if (self.global_env.get("Object")) |obj_ctor| {
+            if (self.object_ctor orelse self.global_env.get("Object")) |obj_ctor| {
                 if (!zvalue.equality.strictEquals(nt, obj_ctor) and this_value.isObject()) {
                     return this_value.retain();
                 }
@@ -583,44 +581,30 @@ fn objectDefineProperties(ctx: *anyopaque, allocator: Allocator, this_value: JSV
 /// property bag (see interpreter_props.zig's getProperty/
 /// setPropertyOnValue), so reflective APIs need the same redirect.
 fn isGlobalObject(self: *Interpreter, obj: JSValue) bool {
-    const go = self.global_object orelse return false;
-    return obj.isObject() and obj.asObject() == go.asObject();
+    return self.isAnyGlobalObject(obj);
 }
 
-/// `Object.getOwnPropertyDescriptor(globalThis, key)` for a name that
-/// lives in the global environment rather than a real property bag --
-/// null if `key` isn't one of these (falls through to the normal bag
-/// lookup). Attributes confirmed against real Node: top-level `var`/
-/// function declarations are enumerable but non-configurable
-/// (CreateGlobalVarBinding); `undefined`/`NaN`/`Infinity` are fully
-/// locked down; an original builtin (isNaN, Boolean, Math, ...) is
-/// writable and configurable but non-enumerable, while a later ad-hoc
-/// `globalThis.foo = 1` write is writable, enumerable, AND configurable
-/// (distinguished via global_builtin_names -- see its doc comment).
-/// Mirrors getProperty's own precedence (global-env binding shadows a
-/// same-named bag record).
-fn globalPropertyDescriptor(self: *Interpreter, key: []const u8) !?JSValue {
-    if (self.global_object) |go| {
-        if (go.asObject().value.getOwnRecord(key)) |rec| {
-            return try descFromRecord(self, rec);
-        }
+fn globalPropertyDescriptor(self: *Interpreter, obj: JSValue, key: []const u8) !?JSValue {
+    const gr = self.realmOfGlobalObject(obj) orelse return null;
+    if (obj.asObject().value.getOwnRecord(key)) |rec| {
+        return try descFromRecord(self, rec);
     }
-    if (self.global_var_names.contains(key)) {
-        const env = self.global_var_env orelse self.global_env;
+    if (gr.global_var_names.contains(key)) {
+        const env = gr.global_var_env orelse gr.global_env;
         if (env.getLocalBinding(key)) |v| return try dataDescObj(self, v.retain(), true, true, false);
         return null;
     }
-    if (self.eval_var_names.contains(key)) {
-        const env = self.global_var_env orelse self.global_env;
+    if (gr.eval_var_names.contains(key)) {
+        const env = gr.global_var_env orelse gr.global_env;
         if (env.getLocalBinding(key)) |v| return try dataDescObj(self, v.retain(), true, true, true);
         return null;
     }
     if (std.mem.eql(u8, key, "undefined") or std.mem.eql(u8, key, "NaN") or std.mem.eql(u8, key, "Infinity")) {
-        if (self.global_env.getLocalBinding(key)) |v| return try dataDescObj(self, v.retain(), false, false, false);
+        if (gr.global_env.getLocalBinding(key)) |v| return try dataDescObj(self, v.retain(), false, false, false);
         return null;
     }
-    if (self.global_env.getLocalBinding(key)) |v| {
-        const is_builtin = self.global_builtin_names.contains(key);
+    if (gr.global_env.getLocalBinding(key)) |v| {
+        const is_builtin = gr.global_builtin_names.contains(key);
         return try dataDescObj(self, v.retain(), true, !is_builtin, true);
     }
     return null;
@@ -658,7 +642,7 @@ pub fn objectGetOwnPropertyDescriptor(ctx: *anyopaque, allocator: Allocator, thi
     switch (obj.unpack()) {
         .object => {
             if (isGlobalObject(self, obj)) {
-                if (try globalPropertyDescriptor(self, key)) |d| return d;
+                if (try globalPropertyDescriptor(self, obj, key)) |d| return d;
             }
             const rec = obj.asObject().value.getOwnRecord(key) orelse return JSValue.UNDEFINED;
             return descFromRecord(self, rec);
@@ -935,16 +919,16 @@ pub fn objectGetOwnPropertyNames(ctx: *anyopaque, allocator: Allocator, this_val
         .object => {
             var seen: std.StringHashMapUnmanaged(void) = .empty;
             defer seen.deinit(allocator);
-            if (isGlobalObject(self, o)) {
-                if (self.global_var_env) |gve| {
+            if (self.realmOfGlobalObject(o)) |gr| {
+                if (gr.global_var_env) |gve| {
                     for (gve.bindings.items) |binding| {
-                        if (!self.global_var_names.contains(binding.name) and !self.eval_var_names.contains(binding.name)) continue;
+                        if (!gr.global_var_names.contains(binding.name) and !gr.eval_var_names.contains(binding.name)) continue;
                         if (seen.contains(binding.name)) continue;
                         try seen.put(allocator, binding.name, {});
                         _ = try result.asArray().value.push(try interp(ctx).gcNewString(binding.name));
                     }
                 }
-                for (self.global_env.bindings.items) |binding| {
+                for (gr.global_env.bindings.items) |binding| {
                     if (seen.contains(binding.name)) continue;
                     try seen.put(allocator, binding.name, {});
                     _ = try result.asArray().value.push(try interp(ctx).gcNewString(binding.name));
@@ -1276,7 +1260,7 @@ pub fn preventExtensionsInternal(self: *Interpreter, obj: JSValue) anyerror!bool
         const box = obj.asProxy();
         if (try self.proxyTrap(box, "preventExtensions")) |trap_fn| {
             defer trap_fn.deinit();
-            const res = try trap_fn.asFunction().value.call(trap_fn.asFunction().value.ctx, self.gc_allocator, box.value.handler, &.{box.value.target});
+            const res = try self.invokeFunction(trap_fn, box.value.handler, &.{box.value.target});
             defer res.deinit();
             const boolean_trap_result = coercion.isTruthy(res);
             if (boolean_trap_result) {
@@ -1306,7 +1290,7 @@ pub fn isExtensibleInternal(self: *Interpreter, obj: JSValue) anyerror!bool {
         const box = obj.asProxy();
         if (try self.proxyTrap(box, "isExtensible")) |trap_fn| {
             defer trap_fn.deinit();
-            const res = try trap_fn.asFunction().value.call(trap_fn.asFunction().value.ctx, self.gc_allocator, box.value.handler, &.{box.value.target});
+            const res = try self.invokeFunction(trap_fn, box.value.handler, &.{box.value.target});
             defer res.deinit();
             const boolean_trap_result = coercion.isTruthy(res);
             const target_result = try isExtensibleInternal(self, box.value.target);
@@ -1342,14 +1326,14 @@ fn objectIsExtensible(ctx: *anyopaque, allocator: Allocator, this_value: JSValue
 }
 
 pub fn setPrototypeOfInternal(self: *Interpreter, obj: JSValue, proto: JSValue) anyerror!bool {
-    if (self.protos.object.isObject() and zvalue.equality.strictEquals(obj, self.protos.object)) {
+    if (self.isObjectPrototype(obj)) {
         return proto.isNull();
     }
     if (obj.isProxy()) {
         const box = obj.asProxy();
         if (try self.proxyTrap(box, "setPrototypeOf")) |trap_fn| {
             defer trap_fn.deinit();
-            const result = try trap_fn.asFunction().value.call(trap_fn.asFunction().value.ctx, self.gc_allocator, box.value.handler, &.{ box.value.target, proto });
+            const result = try self.invokeFunction(trap_fn, box.value.handler, &.{ box.value.target, proto });
             defer result.deinit();
             if (!coercion.isTruthy(result)) return false;
             const ext = try objectIsExtensible(self, self.gc_allocator, JSValue.UNDEFINED, &.{box.value.target});
@@ -1615,7 +1599,7 @@ fn objectGroupBy(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, arg
 
     const addGroup = struct {
         fn go(s: *Interpreter, alloc: Allocator, res: *JSValue, cb_fn: JSValue, val: JSValue, k_idx: usize) anyerror!void {
-            const key_val = try cb_fn.asFunction().value.call(cb_fn.asFunction().value.ctx, alloc, JSValue.UNDEFINED, &.{ val, JSValue.fromNumber(@floatFromInt(k_idx)) });
+            const key_val = try s.invokeFunctionAlloc(cb_fn, alloc, JSValue.UNDEFINED, &.{ val, JSValue.fromNumber(@floatFromInt(k_idx)) });
             defer key_val.deinit();
             const key = try s.encodeKey(key_val);
             defer s.gc_allocator.free(key);
@@ -1690,60 +1674,30 @@ pub fn objectGetPrototypeOf(ctx: *anyopaque, allocator: Allocator, this_value: J
             const box: *Box = @fieldParentPtr("value", p);
             break :blk (JSValue.fromObject(box)).retain();
         },
-        .array => |box| if (self.arguments_arrays.contains(@intFromPtr(box))) self.protos.object.retain() else self.protos.array.retain(),
+        .array => |box| blk: {
+            const rp = self.rootProtos();
+            break :blk if (self.arguments_arrays.contains(@intFromPtr(box))) rp.object.retain() else rp.array.retain();
+        },
         .string => self.protos.string.retain(),
         .number => self.protos.number.retain(),
         .boolean => self.protos.boolean.retain(),
-        .function => |box| blk: {
-            const iclass = @import("interpreter_class.zig");
-            if (box.value.call == iclass.classConstructorCall) {
-                const cctx: *interpreter_mod.ClassCtx = @ptrCast(@alignCast(box.value.ctx));
-                if (cctx.super_ctor) |sc| break :blk sc.retain();
-            }
-            if (@import("error_builtins.zig").isErrorSubclassConstructor(box.value.call)) {
-                if (self.global_env.get("Error")) |ector| break :blk ector.retain();
-            }
-            if (function_builtins.isFunctionSubclassConstructor(box.value.call)) {
-                if (self.global_env.get("Function")) |fctor| break :blk fctor.retain();
-            }
-            if (box.value.call == iclass.closureCall) {
-                const cctx: *interpreter_mod.ClosureCtx = @ptrCast(@alignCast(box.value.ctx));
-                if (cctx.function_node.is_generator and cctx.function_node.is_async and self.protos.async_generator_function_proto.isObject()) {
-                    break :blk self.protos.async_generator_function_proto.retain();
-                }
-                if (cctx.function_node.is_generator and !cctx.function_node.is_async and self.protos.generator_function_proto.isObject()) {
-                    break :blk self.protos.generator_function_proto.retain();
-                }
-                if (!cctx.function_node.is_generator and cctx.function_node.is_async and self.protos.async_function_proto.isObject()) {
-                    break :blk self.protos.async_function_proto.retain();
-                }
-            }
-            break :blk self.protos.function.retain();
-        },
-        .date => self.protos.date.retain(),
-        .regex => self.protos.regex.retain(),
-        .@"error" => blk: {
-            const kind_name = obj.asError().value.kind.name();
-            if (!std.mem.eql(u8, kind_name, "Error")) {
-                if (self.global_env.get(kind_name)) |ctor| {
-                    if (self.functionPrototype(ctor)) |ep| break :blk ep.retain() else |_| {}
-                }
-            }
-            break :blk self.protos.@"error".retain();
-        },
-        .map => self.protos.map.retain(),
-        .set => self.protos.set.retain(),
+        .function => self.defaultFunctionProto(obj).retain(),
+        .date => self.rootProtos().date.retain(),
+        .regex => self.rootProtos().regex.retain(),
+        .@"error" => |box| self.rootProtos().errorProtoFor(box.value.kind).retain(),
+        .map => self.rootProtos().map.retain(),
+        .set => self.rootProtos().set.retain(),
         .symbol => self.protos.symbol.retain(),
-        .promise => self.protos.promise.retain(),
+        .promise => self.rootProtos().promise.retain(),
         .bigint => self.protos.bigint.retain(),
-        .array_buffer => |box| self.arrayBufferProto(box.value.is_shared).retain(),
-        .data_view => self.protos.data_view.retain(),
-        .typed_array => |box| self.typedArrayProto(box.value.kind).retain(),
+        .array_buffer => |box| (if (box.value.is_shared) self.rootProtos().shared_array_buffer else self.rootProtos().array_buffer).retain(),
+        .data_view => self.rootProtos().data_view.retain(),
+        .typed_array => @import("interpreter_props.zig").typedArrayInstanceProto(self, obj).retain(),
         .temporal => self.temporalPrototype(obj).retain(),
         .proxy => |box| blk: {
             if (try self.proxyTrap(box, "getPrototypeOf")) |trap_fn| {
                 defer trap_fn.deinit();
-                const handler_proto = try trap_fn.asFunction().value.call(trap_fn.asFunction().value.ctx, allocator, box.value.handler, &.{box.value.target});
+                const handler_proto = try self.invokeFunctionAlloc(trap_fn, allocator, box.value.handler, &.{box.value.target});
                 errdefer handler_proto.deinit();
                 if (!builtin_helpers.isObjectLike(handler_proto) and !handler_proto.isNull()) {
                     return self.throwError(.type_error, "'getPrototypeOf' on proxy: trap returned neither object nor null", .{});

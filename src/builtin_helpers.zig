@@ -147,14 +147,14 @@ pub fn requireCallback(ctx: *anyopaque, args: []const JSValue) anyerror!JSValue 
     return cb;
 }
 
-pub fn callCallback(cb: JSValue, allocator: Allocator, item: JSValue, index: usize, receiver: JSValue) anyerror!JSValue {
-    return cb.asFunction().value.call(cb.asFunction().value.ctx, allocator, JSValue.UNDEFINED, &.{
+pub fn callCallback(self: *Interpreter, cb: JSValue, allocator: Allocator, item: JSValue, index: usize, receiver: JSValue) anyerror!JSValue {
+    return self.invokeFunctionAlloc(cb, allocator, JSValue.UNDEFINED, &.{
         item, JSValue.fromNumber(@floatFromInt(index)), receiver,
     });
 }
 
-pub fn callCallbackWithThis(cb: JSValue, allocator: Allocator, this_arg: JSValue, item: JSValue, index: usize, receiver: JSValue) anyerror!JSValue {
-    return cb.asFunction().value.call(cb.asFunction().value.ctx, allocator, this_arg, &.{
+pub fn callCallbackWithThis(self: *Interpreter, cb: JSValue, allocator: Allocator, this_arg: JSValue, item: JSValue, index: usize, receiver: JSValue) anyerror!JSValue {
+    return self.invokeFunctionAlloc(cb, allocator, this_arg, &.{
         item, JSValue.fromNumber(@floatFromInt(index)), receiver,
     });
 }

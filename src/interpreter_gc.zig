@@ -318,6 +318,7 @@ pub fn deinit(self: *Interpreter) void {
     }
 
     self.tearing_down = true;
+    self.syncCurrentRealm();
 
     var bcit = self.compiled_bytecode.valueIterator();
     while (bcit.next()) |maybe_cb| {
@@ -331,15 +332,25 @@ pub fn deinit(self: *Interpreter) void {
     self.freeAllGcNodes();
     self.gc_registry.deinit(self.gc_allocator);
 
-    var mcit = self.method_cache.keyIterator();
-    while (mcit.next()) |k| self.gc_allocator.free(k.*);
-    self.method_cache.deinit(self.gc_allocator);
+    if (self.realms.items.len > 0) {
+        for (self.realms.items) |r| {
+            r.deinitStorage(self.gc_allocator);
+            self.gc_allocator.destroy(r);
+        }
+        self.realms.deinit(self.gc_allocator);
+    } else {
+        var mcit = self.method_cache.keyIterator();
+        while (mcit.next()) |k| self.gc_allocator.free(k.*);
+        self.method_cache.deinit(self.gc_allocator);
+        self.global_var_names.deinit(self.gc_allocator);
+        self.eval_var_names.deinit(self.gc_allocator);
+        self.global_builtin_names.deinit(self.gc_allocator);
+    }
+    self.fn_realms.deinit(self.gc_allocator);
+    self.global_object_realms.deinit(self.gc_allocator);
+    self.ctor_intrinsics.deinit(self.gc_allocator);
     self.template_objects.deinit(self.gc_allocator);
     self.iter_slots.deinit(self.gc_allocator);
-
-    self.global_var_names.deinit(self.gc_allocator);
-    self.eval_var_names.deinit(self.gc_allocator);
-    self.global_builtin_names.deinit(self.gc_allocator);
 
     var skit = self.symbol_keys.keyIterator();
     while (skit.next()) |k| self.gc_allocator.free(k.*);
@@ -445,6 +456,9 @@ pub fn gcOnBoxDestroyed(ctx: *anyopaque, box: *anyopaque) void {
         if (!self.tearing_down) kv.value.deinit();
     }
     _ = self.deleted_fn_props.remove(@intFromPtr(box));
+    _ = self.fn_realms.remove(@intFromPtr(box));
+    _ = self.ctor_intrinsics.remove(@intFromPtr(box));
+    _ = self.global_object_realms.remove(@intFromPtr(box));
     _ = self.generator_fibers.remove(@intFromPtr(box));
     _ = self.raw_json_objects.remove(@intFromPtr(box));
     _ = self.immutable_array_buffers.remove(@intFromPtr(box));
@@ -528,6 +542,9 @@ pub fn gcAdoptTree(self: *Interpreter, v: JSValue) !void {
         },
         .array => |box| {
             try self.gcTrack(v);
+            if (self.current_realm != self.root_realm and self.protos.array.isObject()) {
+                try self.setOwnedPrototype(v, self.protos.array);
+            }
             for (box.value.toSliceMut()) |child| try self.gcAdoptTree(child);
         },
         .string => try self.gcTrack(v),
@@ -599,42 +616,66 @@ pub fn gcNewArray(self: *Interpreter) !JSValue {
     const v = try JSValue.newArray(self.gc_allocator);
     errdefer v.deinit();
     try self.gcTrack(v);
+    if (self.current_realm != self.root_realm and self.protos.array.isObject()) {
+        try self.setOwnedPrototype(v, self.protos.array);
+    }
     return v;
 }
 pub fn gcNewMap(self: *Interpreter) !JSValue {
     const v = try JSValue.newMap(self.gc_allocator);
     errdefer v.deinit();
     try self.gcTrack(v);
+    if (self.current_realm != self.root_realm and self.protos.map.isObject()) {
+        try self.setOwnedPrototype(v, self.protos.map);
+    }
     return v;
 }
 pub fn gcNewSet(self: *Interpreter) !JSValue {
     const v = try JSValue.newSet(self.gc_allocator);
     errdefer v.deinit();
     try self.gcTrack(v);
+    if (self.current_realm != self.root_realm and self.protos.set.isObject()) {
+        try self.setOwnedPrototype(v, self.protos.set);
+    }
     return v;
 }
 pub fn gcNewFunction(self: *Interpreter, callable: zvalue.Callable) !JSValue {
     const v = try JSValue.newFunction(self.gc_allocator, callable);
     errdefer v.deinit();
     try self.gcTrack(v);
+    if (self.current_realm != self.root_realm) {
+        if (self.current_realm) |cr| {
+            try self.fn_realms.put(self.gc_allocator, @intFromPtr(v.asFunction()), cr);
+        }
+    }
     return v;
 }
 pub fn gcNewPromise(self: *Interpreter) !JSValue {
     const v = try JSValue.newPromise(self.gc_allocator);
     errdefer v.deinit();
     try self.gcTrack(v);
+    if (self.current_realm != self.root_realm and self.protos.promise.isObject()) {
+        try self.setOwnedPrototype(v, self.protos.promise);
+    }
     return v;
 }
 pub fn gcNewError(self: *Interpreter, kind: zvalue.ErrorKind, message: []const u8) !JSValue {
     const v = try JSValue.newError(self.gc_allocator, kind, message);
     errdefer v.deinit();
     try self.gcTrack(v);
+    if (self.current_realm != self.root_realm) {
+        const ep = self.protos.errorProtoFor(kind);
+        if (ep.isObject()) try self.setOwnedPrototype(v, ep);
+    }
     return v;
 }
 pub fn gcNewAggregateError(self: *Interpreter, message: []const u8, errs: []const JSValue) !JSValue {
     const v = try JSValue.newAggregateError(self.gc_allocator, message, errs);
     errdefer v.deinit();
     try self.gcTrack(v);
+    if (self.current_realm != self.root_realm and self.protos.aggregate_error.isObject()) {
+        try self.setOwnedPrototype(v, self.protos.aggregate_error);
+    }
     return v;
 }
 pub fn gcNewSymbol(self: *Interpreter, description: ?[]const u8) !JSValue {
@@ -653,12 +694,19 @@ pub fn gcNewDate(self: *Interpreter, ms: i64) !JSValue {
     const v = try JSValue.newDate(self.gc_allocator, ms);
     errdefer v.deinit();
     try self.gcTrack(v);
+    if (self.current_realm != self.root_realm and self.protos.date.isObject()) {
+        try self.setOwnedPrototype(v, self.protos.date);
+    }
     return v;
 }
 pub fn gcNewTemporal(self: *Interpreter, value: zvalue.TemporalValue) !JSValue {
     const v = try JSValue.newTemporal(self.gc_allocator, value);
     errdefer v.deinit();
     try self.gcTrack(v);
+    if (self.current_realm != self.root_realm) {
+        const tp = self.protos.temporalProtoFor(value);
+        if (tp.isObject()) try self.setTemporalPrototype(v, tp);
+    }
     return v;
 }
 pub fn gcNewBigInt(self: *Interpreter, raw_digit_text: []const u8) !JSValue {
@@ -685,24 +733,36 @@ pub fn gcNewArrayBuffer(self: *Interpreter, byte_length: usize) !JSValue {
     const v = try JSValue.newArrayBuffer(self.gc_allocator, byte_length);
     errdefer v.deinit();
     try self.gcTrack(v);
+    if (self.current_realm != self.root_realm and self.protos.array_buffer.isObject()) {
+        try self.setOwnedPrototype(v, self.protos.array_buffer);
+    }
     return v;
 }
 pub fn gcNewResizableArrayBuffer(self: *Interpreter, byte_length: usize, max_byte_length: usize) !JSValue {
     const v = try JSValue.newResizableArrayBuffer(self.gc_allocator, byte_length, max_byte_length);
     errdefer v.deinit();
     try self.gcTrack(v);
+    if (self.current_realm != self.root_realm and self.protos.array_buffer.isObject()) {
+        try self.setOwnedPrototype(v, self.protos.array_buffer);
+    }
     return v;
 }
 pub fn gcNewSharedArrayBuffer(self: *Interpreter, byte_length: usize) !JSValue {
     const v = try JSValue.newSharedArrayBuffer(self.gc_allocator, byte_length);
     errdefer v.deinit();
     try self.gcTrack(v);
+    if (self.current_realm != self.root_realm and self.protos.shared_array_buffer.isObject()) {
+        try self.setOwnedPrototype(v, self.protos.shared_array_buffer);
+    }
     return v;
 }
 pub fn gcNewGrowableSharedArrayBuffer(self: *Interpreter, byte_length: usize, max_byte_length: usize) !JSValue {
     const v = try JSValue.newGrowableSharedArrayBuffer(self.gc_allocator, byte_length, max_byte_length);
     errdefer v.deinit();
     try self.gcTrack(v);
+    if (self.current_realm != self.root_realm and self.protos.shared_array_buffer.isObject()) {
+        try self.setOwnedPrototype(v, self.protos.shared_array_buffer);
+    }
     return v;
 }
 /// For an `ArrayBuffer` already computed by an operation (e.g.
@@ -719,6 +779,10 @@ pub fn gcNewArrayBufferFromValue(self: *Interpreter, v: zbuffer.ArrayBuffer) !JS
     const jv: JSValue = JSValue.fromArrayBuffer(box);
     errdefer jv.deinit();
     try self.gcTrack(jv);
+    if (self.current_realm != self.root_realm) {
+        const p = self.arrayBufferProto(box.value.is_shared);
+        if (p.isObject()) try self.setOwnedPrototype(jv, p);
+    }
     return jv;
 }
 /// `owner` must already be a retained `.array_buffer` JSValue handed
@@ -729,6 +793,9 @@ pub fn gcNewDataView(self: *Interpreter, owner: JSValue, byte_offset: usize, byt
     const v = try JSValue.newDataView(self.gc_allocator, owner, byte_offset, byte_length);
     errdefer v.deinit();
     try self.gcTrack(v);
+    if (self.current_realm != self.root_realm and self.protos.data_view.isObject()) {
+        self.setOwnedPrototype(v, self.protos.data_view) catch return error.OutOfMemory;
+    }
     return v;
 }
 /// `owner` must already be a retained `.array_buffer` JSValue (see
@@ -737,6 +804,10 @@ pub fn gcNewTypedArray(self: *Interpreter, owner: JSValue, byte_offset: usize, l
     const v = try JSValue.newTypedArray(self.gc_allocator, owner, byte_offset, len, kind);
     errdefer v.deinit();
     try self.gcTrack(v);
+    if (self.current_realm != self.root_realm) {
+        const tp = self.typedArrayProto(kind);
+        if (tp.isObject()) self.setOwnedPrototype(v, tp) catch return error.OutOfMemory;
+    }
     return v;
 }
 
@@ -848,8 +919,28 @@ pub fn traceValueChildren(self: *Interpreter, v: JSValue, visitor: anytype) void
 /// GC prep (phase 4): the root set. Everything reachable from here
 /// (via traceChildren/traceValueChildren) survives a sweep.
 pub fn markRoots(self: *Interpreter, marker: *Marker) void {
-    marker.environment(self.global_env);
-    if (self.script_env) |se| marker.environment(se);
+    self.syncCurrentRealm();
+    if (self.realms.items.len > 0) {
+        for (self.realms.items) |r| r.mark(marker);
+    } else {
+        marker.environment(self.global_env);
+        if (self.script_env) |se| marker.environment(se);
+        var mcit = self.method_cache.valueIterator();
+        while (mcit.next()) |v| marker.value(v.*);
+        if (self.global_object) |v| marker.value(v);
+        if (self.eval_fn) |v| marker.value(v);
+        if (self.regexp_ctor) |v| marker.value(v);
+        if (self.regexp_string_iterator_proto) |v| marker.value(v);
+        if (self.iterator_prototype) |v| marker.value(v);
+        if (self.iterator_ctor) |v| marker.value(v);
+        if (self.iterator_helper_proto) |v| marker.value(v);
+        if (self.wrap_for_valid_iterator_proto) |v| marker.value(v);
+        if (self.throw_type_error) |v| marker.value(v);
+        if (self.object_ctor) |v| marker.value(v);
+        if (self.error_ctor) |v| marker.value(v);
+        if (self.function_ctor) |v| marker.value(v);
+        inline for (@typeInfo(Protos).@"struct".field_names) |name| marker.value(@field(self.protos, name));
+    }
     if (self.pending_exception) |ex| marker.value(ex);
     if (self.construct_new_target) |target| marker.value(target);
     if (self.construct_proto) |proto| marker.value(proto);
@@ -867,52 +958,19 @@ pub fn markRoots(self: *Interpreter, marker: *Marker) void {
             for (cluster.broadcast_sabs.items) |sab| marker.value(sab);
         }
     }
-    // Deliberately NOT "every unfinished fiber is a root": a
-    // suspended-mid-await FiberState is already reachable through
-    // normal graph tracing -- awaitOnFulfilled/awaitOnRejected's ctx
-    // is `fs`, and that native sits in the reactions list of
-    // whatever promise it's awaiting (traced by traceValueChildren's
-    // `.promise` case), and THAT promise is reachable through
-    // whatever real root keeps it pending (pending_jobs/timers above,
-    // or another live object holding it). A generator/async object
-    // that's genuinely unreachable (nothing references it, nothing
-    // will ever call .next()/resume it) should be collectible -- an
-    // abandoned generator is exactly the leak roadmap item 15 set
-    // out to fix, not a case to protect from collection.
     var mit = self.modules.valueIterator();
     while (mit.next()) |m| marker.value(m.*.exports);
-    // Side-tables not reachable through the normal object graph
-    // (symbol values behind an encoded string key, the globalThis/
-    // eval/well-known-symbol/prototype singletons -- most of these
-    // ARE also reachable transitively through global_env already,
-    // but marking them directly is harmless and removes any doubt).
     var skit = self.symbol_keys.valueIterator();
     while (skit.next()) |v| marker.value(v.*);
     var srit = self.symbol_registry.valueIterator();
     while (srit.next()) |v| marker.value(v.*);
-    // array_props and primitive_wrapper_data are NOT roots: their values
-    // are edges of the array/wrapper box they belong to (see
-    // traceValueChildren), so they live exactly as long as that box.
-    // A live RegExp's lastIndex and own-property bag (released by the
-    // RegExp's destroy hook, so marking them here is always safe).
     var rsit = self.regex_state.valueIterator();
     while (rsit.next()) |st| {
         marker.value(st.last_index);
         if (st.props) |bag| marker.value(bag);
     }
-    var mcit = self.method_cache.valueIterator();
-    while (mcit.next()) |v| marker.value(v.*);
     var toit = self.template_objects.valueIterator();
     while (toit.next()) |v| marker.value(v.*);
-    if (self.global_object) |v| marker.value(v);
-    if (self.eval_fn) |v| marker.value(v);
-    if (self.symbol_iterator) |v| marker.value(v);
-    if (self.regexp_ctor) |v| marker.value(v);
-    if (self.regexp_string_iterator_proto) |v| marker.value(v);
-    if (self.iterator_prototype) |v| marker.value(v);
-    if (self.iterator_ctor) |v| marker.value(v);
-    if (self.iterator_helper_proto) |v| marker.value(v);
-    if (self.wrap_for_valid_iterator_proto) |v| marker.value(v);
     var osi = self.object_slots.valueIterator();
     while (osi.next()) |slots| slots.eachValue(marker, markValue);
     var rsi = self.regexp_string_iters.valueIterator();
@@ -920,13 +978,16 @@ pub fn markRoots(self: *Interpreter, marker: *Marker) void {
         marker.value(st.r);
         marker.value(st.s);
     }
+    for (self.well_known_symbols) |maybe_sym| {
+        if (maybe_sym) |v| marker.value(v);
+    }
+    if (self.symbol_iterator) |v| marker.value(v);
     if (self.symbol_async_iterator) |v| marker.value(v);
+    if (self.symbol_to_string_tag) |v| marker.value(v);
     if (self.symbol_to_primitive) |v| marker.value(v);
     if (self.symbol_has_instance) |v| marker.value(v);
-    if (self.throw_type_error) |v| marker.value(v);
     if (self.symbol_dispose) |v| marker.value(v);
     if (self.symbol_async_dispose) |v| marker.value(v);
-    inline for (@typeInfo(Protos).@"struct".field_names) |name| marker.value(@field(self.protos, name));
 }
 
 /// GC prep (phase 4): tears down one node already determined to be
@@ -966,6 +1027,7 @@ pub fn freeGarbageNode(self: *Interpreter, node: GcNode, sweeper: *Sweeper) void
             // the hook doesn't release it a second time.
             if (self.proto_refs.fetchRemove(@intFromPtr(box))) |kv| sweeper.value(kv.value);
             if (self.primitive_wrapper_data.fetchRemove(@intFromPtr(box))) |kv| sweeper.value(kv.value);
+            _ = self.global_object_realms.remove(@intFromPtr(box));
             box.value.deinit();
             box.destroy();
         },
@@ -1009,9 +1071,11 @@ pub fn freeGarbageNode(self: *Interpreter, node: GcNode, sweeper: *Sweeper) void
             if (box.value.statics) |s| sweeper.value(s);
             if (self.proto_refs.fetchRemove(@intFromPtr(box))) |kv| sweeper.value(kv.value);
             _ = self.deleted_fn_props.remove(@intFromPtr(box));
-    _ = self.generator_fibers.remove(@intFromPtr(box));
-    _ = self.raw_json_objects.remove(@intFromPtr(box));
-    _ = self.immutable_array_buffers.remove(@intFromPtr(box));
+            _ = self.fn_realms.remove(@intFromPtr(box));
+            _ = self.ctor_intrinsics.remove(@intFromPtr(box));
+            _ = self.generator_fibers.remove(@intFromPtr(box));
+            _ = self.raw_json_objects.remove(@intFromPtr(box));
+            _ = self.immutable_array_buffers.remove(@intFromPtr(box));
             // A ClosureCtx/FiberState/ClassCtx `ctx` is its OWN
             // registry entry, torn down on its own turn in this same
             // sweep pass -- nothing further to do with it here.
@@ -1320,27 +1384,38 @@ pub fn freeAllGcNodes(self: *Interpreter) void {
     while (tprotit2.next()) |v| sweeper.value(v.*);
     var pwit2 = self.primitive_wrapper_data.valueIterator();
     while (pwit2.next()) |v| sweeper.value(v.*);
-    var mcit2 = self.method_cache.valueIterator();
-    while (mcit2.next()) |v| sweeper.value(v.*);
     var toit2 = self.template_objects.valueIterator();
     while (toit2.next()) |v| sweeper.value(v.*);
     if (self.pending_exception) |v| sweeper.value(v);
-    if (self.global_object) |v| sweeper.value(v);
-    if (self.eval_fn) |v| sweeper.value(v);
+    if (self.realms.items.len > 0) {
+        for (self.realms.items) |r| r.sweep(&sweeper);
+    } else {
+        var mcit2 = self.method_cache.valueIterator();
+        while (mcit2.next()) |v| sweeper.value(v.*);
+        if (self.global_object) |v| sweeper.value(v);
+        if (self.eval_fn) |v| sweeper.value(v);
+        if (self.regexp_ctor) |v| sweeper.value(v);
+        if (self.regexp_string_iterator_proto) |v| sweeper.value(v);
+        if (self.iterator_prototype) |v| sweeper.value(v);
+        if (self.iterator_ctor) |v| sweeper.value(v);
+        if (self.iterator_helper_proto) |v| sweeper.value(v);
+        if (self.wrap_for_valid_iterator_proto) |v| sweeper.value(v);
+        if (self.throw_type_error) |v| sweeper.value(v);
+        if (self.object_ctor) |v| sweeper.value(v);
+        if (self.error_ctor) |v| sweeper.value(v);
+        if (self.function_ctor) |v| sweeper.value(v);
+        inline for (@typeInfo(Protos).@"struct".field_names) |name| sweeper.value(@field(self.protos, name));
+    }
+    for (self.well_known_symbols) |maybe_sym| {
+        if (maybe_sym) |v| sweeper.value(v);
+    }
     if (self.symbol_iterator) |v| sweeper.value(v);
-    if (self.regexp_ctor) |v| sweeper.value(v);
-    if (self.regexp_string_iterator_proto) |v| sweeper.value(v);
-    if (self.iterator_prototype) |v| sweeper.value(v);
-    if (self.iterator_ctor) |v| sweeper.value(v);
-    if (self.iterator_helper_proto) |v| sweeper.value(v);
-    if (self.wrap_for_valid_iterator_proto) |v| sweeper.value(v);
     if (self.symbol_async_iterator) |v| sweeper.value(v);
+    if (self.symbol_to_string_tag) |v| sweeper.value(v);
     if (self.symbol_to_primitive) |v| sweeper.value(v);
     if (self.symbol_has_instance) |v| sweeper.value(v);
-    if (self.throw_type_error) |v| sweeper.value(v);
     if (self.symbol_dispose) |v| sweeper.value(v);
     if (self.symbol_async_dispose) |v| sweeper.value(v);
-    inline for (@typeInfo(Protos).@"struct".field_names) |name| sweeper.value(@field(self.protos, name));
 }
 
 // ===== Exception machinery =====

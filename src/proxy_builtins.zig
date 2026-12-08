@@ -33,7 +33,7 @@ fn proxyCreate(self: *Interpreter, target: JSValue, handler: JSValue) anyerror!J
     return self.gcNewProxy(target.retain(), handler.retain());
 }
 
-fn proxyConstructor(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
+pub fn proxyConstructor(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
     _ = allocator;
     _ = this_value;
     const self = interp(ctx);

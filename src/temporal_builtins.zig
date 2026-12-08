@@ -3340,6 +3340,22 @@ pub fn install(self: *Interpreter) !void {
     try installDuration(self, temporal_ns);
     try installZonedDateTime(self, temporal_ns);
 
+    const IntrinsicProto = @import("interpreter.zig").IntrinsicProto;
+    inline for (.{
+        .{ "PlainDate", IntrinsicProto.temporal_plain_date },
+        .{ "PlainTime", IntrinsicProto.temporal_plain_time },
+        .{ "PlainDateTime", IntrinsicProto.temporal_plain_date_time },
+        .{ "PlainYearMonth", IntrinsicProto.temporal_plain_year_month },
+        .{ "PlainMonthDay", IntrinsicProto.temporal_plain_month_day },
+        .{ "Instant", IntrinsicProto.temporal_instant },
+        .{ "Duration", IntrinsicProto.temporal_duration },
+        .{ "ZonedDateTime", IntrinsicProto.temporal_zoned_date_time },
+    }) |entry| {
+        if (temporal_ns.asObject().value.get(entry[0])) |ctor| {
+            try self.registerIntrinsicCtor(ctor, entry[1]);
+        }
+    }
+
     // `Temporal.Now` -- real spec name is capital-N `Now` (this engine
     // previously defined lowercase `now`, silently never matching any
     // real code or test that reads `Temporal.Now`).

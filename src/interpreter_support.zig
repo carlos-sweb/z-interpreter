@@ -140,6 +140,9 @@ pub fn makeRegex(self: *Interpreter, pattern: []const u8, flags: []const u8) any
     errdefer value.deinit();
     try self.gcTrack(value);
     try self.regex_state.put(arena, @intFromPtr(value.asRegex()), c.state);
+    if (self.current_realm != self.root_realm and self.protos.regex.isObject()) {
+        try self.setOwnedPrototype(value, self.protos.regex);
+    }
     return value;
 }
 

@@ -449,7 +449,7 @@ pub fn getDestructureItems(self: *Interpreter, arena: std.mem.Allocator, value: 
         var done = false;
         while (!done) {
             if (!has_rest and list.items.len >= count) break;
-            const step = try next_fn.asFunction().value.call(next_fn.asFunction().value.ctx, arena, iter, &.{});
+            const step = try self.invokeFunctionAlloc(next_fn, arena, iter, &.{});
             if (!step.isObject()) return self.throwError(.type_error, "Iterator result {s} is not an object", .{step.typeOf()});
             done = coercion.isTruthy(try self.getProperty(step, "done"));
             if (done) break;
@@ -541,7 +541,6 @@ pub fn copyDataProperties(self: *Interpreter, arena: std.mem.Allocator, target: 
 }
 
 pub fn bindPattern(self: *Interpreter, env: *Environment, pattern: *const zstatements.BindingPattern, value: JSValue, mode: BindMode) anyerror!void {
-
     const arena = self.gc_allocator;
     switch (pattern.*) {
         .identifier => |id| {
@@ -1564,22 +1563,20 @@ pub fn evalForIn(self: *Interpreter, env: *Environment, head: anytype, body: *zs
             // globals aren't backed by a real ZObject record, so the
             // bag walk below would miss them entirely -- same gap as
             // ownEnumerableKeys (see its global_builtin_names comment).
-            if (self.global_object) |go| {
-                if (target.asObject() == go.asObject()) {
-                    is_global = true;
-                    if (self.global_var_env) |gve| {
-                        for (gve.bindings.items) |binding| {
-                            if (seen.contains(binding.name)) continue;
-                            try seen.put(arena, binding.name, {});
-                            try keys_list.append(arena, binding.name);
-                        }
-                    }
-                    for (self.global_env.bindings.items) |binding| {
-                        if (self.global_builtin_names.contains(binding.name)) continue;
+            if (self.realmOfGlobalObject(target)) |gr| {
+                is_global = true;
+                if (gr.global_var_env) |gve| {
+                    for (gve.bindings.items) |binding| {
                         if (seen.contains(binding.name)) continue;
                         try seen.put(arena, binding.name, {});
                         try keys_list.append(arena, binding.name);
                     }
+                }
+                for (gr.global_env.bindings.items) |binding| {
+                    if (gr.global_builtin_names.contains(binding.name)) continue;
+                    if (seen.contains(binding.name)) continue;
+                    try seen.put(arena, binding.name, {});
+                    try keys_list.append(arena, binding.name);
                 }
             }
             var current: ?*const @TypeOf(box.value) = &box.value;
@@ -1834,4 +1831,3 @@ pub fn evalForIn(self: *Interpreter, env: *Environment, head: anytype, body: *zs
     }
     return .{ .type = .normal, .value = last_value };
 }
-

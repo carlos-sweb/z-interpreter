@@ -950,7 +950,7 @@ fn taForEach(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: [
     const self = interp(ctx);
     const len = taLen(this_value);
     var i: usize = 0;
-    while (i < len) : (i += 1) _ = try callCallbackWithThis(cb, allocator, this_arg, try taGet(self, this_value, i), i, this_value);
+    while (i < len) : (i += 1) _ = try callCallbackWithThis(self, cb, allocator, this_arg, try taGet(self, this_value, i), i, this_value);
     return JSValue.UNDEFINED;
 }
 
@@ -964,7 +964,7 @@ fn taMap(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []con
     errdefer result.deinit();
     var i: usize = 0;
     while (i < len) : (i += 1) {
-        const v = try callCallbackWithThis(cb, allocator, this_arg, try taGet(self, this_value, i), i, this_value);
+        const v = try callCallbackWithThis(self, cb, allocator, this_arg, try taGet(self, this_value, i), i, this_value);
         defer v.deinit();
         try taWrite(self, result, i, v);
     }
@@ -985,7 +985,7 @@ fn taFilter(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []
     var i: usize = 0;
     while (i < len) : (i += 1) {
         const item = try taGet(self, this_value, i);
-        if (coercion.isTruthy(try callCallbackWithThis(cb, allocator, this_arg, item, i, this_value))) {
+        if (coercion.isTruthy(try callCallbackWithThis(self, cb, allocator, this_arg, item, i, this_value))) {
             try kept.append(allocator, item);
         } else {
             item.deinit();
@@ -1006,7 +1006,7 @@ fn taFind(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []co
     var i: usize = 0;
     while (i < len) : (i += 1) {
         const item = try taGet(self, this_value, i);
-        if (coercion.isTruthy(try callCallbackWithThis(cb, allocator, this_arg, item, i, this_value))) return item;
+        if (coercion.isTruthy(try callCallbackWithThis(self, cb, allocator, this_arg, item, i, this_value))) return item;
     }
     return JSValue.UNDEFINED;
 }
@@ -1019,7 +1019,7 @@ fn taFindIndex(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args:
     const len = taLen(this_value);
     var i: usize = 0;
     while (i < len) : (i += 1) {
-        if (coercion.isTruthy(try callCallbackWithThis(cb, allocator, this_arg, try taGet(self, this_value, i), i, this_value))) return JSValue.fromNumber(@floatFromInt(i));
+        if (coercion.isTruthy(try callCallbackWithThis(self, cb, allocator, this_arg, try taGet(self, this_value, i), i, this_value))) return JSValue.fromNumber(@floatFromInt(i));
     }
     return JSValue.fromNumber(-1);
 }
@@ -1033,7 +1033,7 @@ fn taFindLast(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: 
     while (i > 0) {
         i -= 1;
         const item = try taGet(self, this_value, i);
-        if (coercion.isTruthy(try callCallbackWithThis(cb, allocator, this_arg, item, i, this_value))) return item;
+        if (coercion.isTruthy(try callCallbackWithThis(self, cb, allocator, this_arg, item, i, this_value))) return item;
     }
     return JSValue.UNDEFINED;
 }
@@ -1046,7 +1046,7 @@ fn taFindLastIndex(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, a
     var i = taLen(this_value);
     while (i > 0) {
         i -= 1;
-        if (coercion.isTruthy(try callCallbackWithThis(cb, allocator, this_arg, try taGet(self, this_value, i), i, this_value))) return JSValue.fromNumber(@floatFromInt(i));
+        if (coercion.isTruthy(try callCallbackWithThis(self, cb, allocator, this_arg, try taGet(self, this_value, i), i, this_value))) return JSValue.fromNumber(@floatFromInt(i));
     }
     return JSValue.fromNumber(-1);
 }
@@ -1059,7 +1059,7 @@ fn taSome(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []co
     const len = taLen(this_value);
     var i: usize = 0;
     while (i < len) : (i += 1) {
-        if (coercion.isTruthy(try callCallbackWithThis(cb, allocator, this_arg, try taGet(self, this_value, i), i, this_value))) return JSValue.fromBool(true);
+        if (coercion.isTruthy(try callCallbackWithThis(self, cb, allocator, this_arg, try taGet(self, this_value, i), i, this_value))) return JSValue.fromBool(true);
     }
     return JSValue.fromBool(false);
 }
@@ -1072,7 +1072,7 @@ fn taEvery(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []c
     const len = taLen(this_value);
     var i: usize = 0;
     while (i < len) : (i += 1) {
-        if (!coercion.isTruthy(try callCallbackWithThis(cb, allocator, this_arg, try taGet(self, this_value, i), i, this_value))) return JSValue.fromBool(false);
+        if (!coercion.isTruthy(try callCallbackWithThis(self, cb, allocator, this_arg, try taGet(self, this_value, i), i, this_value))) return JSValue.fromBool(false);
     }
     return JSValue.fromBool(true);
 }
@@ -1095,7 +1095,7 @@ fn taReduce(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []
     while (i < len) : (i += 1) {
         const item = try taGet(self, this_value, i);
         defer item.deinit();
-        const next_acc = try cb.asFunction().value.call(cb.asFunction().value.ctx, allocator, JSValue.UNDEFINED, &.{ acc, item, JSValue.fromNumber(@floatFromInt(i)), this_value });
+        const next_acc = try self.invokeFunctionAlloc(cb, allocator, JSValue.UNDEFINED, &.{ acc, item, JSValue.fromNumber(@floatFromInt(i)), this_value });
         acc.deinit();
         acc = next_acc;
     }
@@ -1120,7 +1120,7 @@ fn taReduceRight(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, arg
             continue;
         }
         defer item.deinit();
-        const next_acc = try cb.asFunction().value.call(cb.asFunction().value.ctx, allocator, JSValue.UNDEFINED, &.{ acc, item, JSValue.fromNumber(@floatFromInt(i)), this_value });
+        const next_acc = try self.invokeFunctionAlloc(cb, allocator, JSValue.UNDEFINED, &.{ acc, item, JSValue.fromNumber(@floatFromInt(i)), this_value });
         acc.deinit();
         acc = next_acc;
     }
@@ -1335,7 +1335,7 @@ fn taReverse(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: [
 /// sorting last (real spec's SortCompare); BigInt kinds compare exactly.
 fn taSortLess(self: *Interpreter, allocator: Allocator, cmp: JSValue, kind: zvalue.TypedKind, a: JSValue, b: JSValue) anyerror!bool {
     if (cmp.tag() == .function) {
-        const r = try cmp.asFunction().value.call(cmp.asFunction().value.ctx, allocator, JSValue.UNDEFINED, &.{ a, b });
+        const r = try self.invokeFunctionAlloc(cmp, allocator, JSValue.UNDEFINED, &.{ a, b });
         defer r.deinit();
         return (try toNumberStrict(self, r)) < 0;
     }
@@ -1717,7 +1717,7 @@ fn typedArrayFrom(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, ar
         errdefer target_obj.deinit();
         for (values, 0..) |k_val, k| {
             const mapped = if (mapping)
-                try mapfn.asFunction().value.call(mapfn.asFunction().value.ctx, allocator, this_arg, &.{ k_val, JSValue.fromNumber(@floatFromInt(k)) })
+                try self.invokeFunctionAlloc(mapfn, allocator, this_arg, &.{ k_val, JSValue.fromNumber(@floatFromInt(k)) })
             else
                 k_val.retain();
             defer mapped.deinit();
@@ -1738,7 +1738,7 @@ fn typedArrayFrom(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, ar
         const k_val = try self.getProperty(source, pk);
         defer k_val.deinit();
         const mapped = if (mapping)
-            try mapfn.asFunction().value.call(mapfn.asFunction().value.ctx, allocator, this_arg, &.{ k_val, JSValue.fromNumber(@floatFromInt(k)) })
+            try self.invokeFunctionAlloc(mapfn, allocator, this_arg, &.{ k_val, JSValue.fromNumber(@floatFromInt(k)) })
         else
             k_val.retain();
         defer mapped.deinit();
@@ -2003,6 +2003,21 @@ fn hostEvalScript(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, ar
     return @import("interpreter_runtime.zig").evalScriptSource(self, str);
 }
 
+fn hostCreateRealm(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
+    _ = allocator;
+    _ = this_value;
+    _ = args;
+    return interp(ctx).createRealm();
+}
+
+fn hostGc(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
+    _ = allocator;
+    _ = this_value;
+    _ = args;
+    interp(ctx).collectGarbage();
+    return JSValue.UNDEFINED;
+}
+
 const agent_cluster_mod = @import("agent_cluster.zig");
 
 fn hostAgentStart(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
@@ -2169,6 +2184,8 @@ pub fn install(self: *Interpreter) !void {
     const dollar262 = try self.ordinaryObject();
     try builtin_helpers.dneMethod(dollar262, "detachArrayBuffer", try native(self, "detachArrayBuffer", 1, hostDetachArrayBuffer));
     try builtin_helpers.dneMethod(dollar262, "evalScript", try native(self, "evalScript", 1, hostEvalScript));
+    try builtin_helpers.dneMethod(dollar262, "createRealm", try native(self, "createRealm", 0, hostCreateRealm));
+    try builtin_helpers.dneMethod(dollar262, "gc", try native(self, "gc", 0, hostGc));
 
     const agent_obj = try self.ordinaryObject();
     try builtin_helpers.dneMethod(agent_obj, "start", try native(self, "start", 1, hostAgentStart));

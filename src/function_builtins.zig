@@ -180,7 +180,7 @@ fn fnToString(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: 
         }
         return self.gcNewString("function () { [native code] }");
     }
-    if (zvalue.equality.strictEquals(this_value, self.protos.function)) {
+    if (self.isFunctionPrototype(this_value)) {
         return self.gcNewString("function () { [native code] }");
     }
     if (!this_value.isFunction()) {
@@ -358,17 +358,12 @@ fn fnBind(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []co
 }
 
 pub fn ordinaryHasInstance(self: *Interpreter, allocator: Allocator, ctor: JSValue, obj: JSValue) anyerror!bool {
-    const is_callable = property_desc.isCallable(ctor) or zvalue.equality.strictEquals(ctor, self.protos.function);
+    const is_callable = property_desc.isCallableWithInterp(self, ctor);
     if (!is_callable) return false;
     if (boundContext(ctor)) |bc| {
         return ordinaryHasInstance(self, allocator, bc.target, obj);
     }
     if (!builtin_helpers.isObjectLike(obj)) return false;
-    if (obj.isError()) {
-        if (self.global_env.get(obj.asError().value.kind.name())) |own_ctor| {
-            if (zvalue.equality.strictEquals(own_ctor, ctor)) return true;
-        }
-    }
     const proto = try self.getProperty(ctor, "prototype");
     defer proto.deinit();
     if (!builtin_helpers.isObjectLike(proto)) {

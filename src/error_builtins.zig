@@ -78,9 +78,7 @@ fn installErrorCause(self: *Interpreter, o: JSValue, options: JSValue) anyerror!
 }
 
 fn nativeErrorProto(self: *Interpreter, kind: zvalue.ErrorKind) !JSValue {
-    if (kind == .generic) return self.protos.@"error";
-    const ctor = self.global_env.get(kind.name()) orelse return self.protos.@"error";
-    return try self.functionPrototype(ctor);
+    return self.protos.errorProtoFor(kind);
 }
 
 /// Comptime factory: one native per ErrorKind. Produces an ordinary
@@ -245,24 +243,28 @@ pub fn isErrorSubclassConstructor(call: NativeFn) bool {
 pub fn installAggregate(self: *Interpreter) !void {
     const eproto = self.protos.@"error";
     const ector = self.global_env.get("Error").?;
+    self.error_ctor = ector.retain();
+    try self.registerIntrinsicCtor(ector, .@"error");
     try eproto.asObject().value.defineProperty("constructor", ector.retain(), hidden);
     try eproto.asObject().value.defineProperty("name", try self.gcNewString("Error"), hidden);
     try eproto.asObject().value.defineProperty("message", try self.gcNewString(""), hidden);
 
     inline for (.{
-        "EvalError",
-        "RangeError",
-        "ReferenceError",
-        "SyntaxError",
-        "TypeError",
-        "URIError",
-    }) |name| {
-        const nctor = self.global_env.get(name).?;
+        .{ "EvalError", "eval_error", interpreter_mod.IntrinsicProto.eval_error },
+        .{ "RangeError", "range_error", interpreter_mod.IntrinsicProto.range_error },
+        .{ "ReferenceError", "reference_error", interpreter_mod.IntrinsicProto.reference_error },
+        .{ "SyntaxError", "syntax_error", interpreter_mod.IntrinsicProto.syntax_error },
+        .{ "TypeError", "type_error", interpreter_mod.IntrinsicProto.type_error },
+        .{ "URIError", "uri_error", interpreter_mod.IntrinsicProto.uri_error },
+    }) |entry| {
+        const nctor = self.global_env.get(entry[0]).?;
         const nproto = try self.functionPrototype(nctor);
         try nproto.asObject().value.setPrototype(&self.protos.@"error".asObject().value);
         try nproto.asObject().value.defineProperty("constructor", nctor.retain(), hidden);
-        try nproto.asObject().value.defineProperty("name", try self.gcNewString(name), hidden);
+        try nproto.asObject().value.defineProperty("name", try self.gcNewString(entry[0]), hidden);
         try nproto.asObject().value.defineProperty("message", try self.gcNewString(""), hidden);
+        @field(self.protos, entry[1]) = nproto;
+        try self.registerIntrinsicCtor(nctor, entry[2]);
     }
 
     const ctor = try builtin_helpers.installBuiltin(self, .{ .name = "AggregateError", .ctor = .{ .arity = 2, .call = aggregateErrorConstructor, .constructable = true } });
@@ -272,6 +274,7 @@ pub fn installAggregate(self: *Interpreter) !void {
     try proto.asObject().value.defineProperty("name", try self.gcNewString("AggregateError"), hidden);
     try proto.asObject().value.defineProperty("message", try self.gcNewString(""), hidden);
     self.protos.aggregate_error = proto;
+    try self.registerIntrinsicCtor(ctor, .aggregate_error);
 
     const sctor = try builtin_helpers.installBuiltin(self, .{ .name = "SuppressedError", .ctor = .{ .arity = 3, .call = suppressedErrorConstructor, .constructable = true } });
     const sproto = try self.functionPrototype(sctor);
@@ -280,4 +283,5 @@ pub fn installAggregate(self: *Interpreter) !void {
     try sproto.asObject().value.defineProperty("name", try self.gcNewString("SuppressedError"), hidden);
     try sproto.asObject().value.defineProperty("message", try self.gcNewString(""), hidden);
     self.protos.suppressed_error = sproto;
+    try self.registerIntrinsicCtor(sctor, .suppressed_error);
 }

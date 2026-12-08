@@ -220,6 +220,7 @@ const voca_builtins = @import("voca_builtins.zig");
 /// Installs every global binding. Called lazily from `run()` (never from
 /// init) so `self: *Interpreter` is a stable address for native ctx.
 pub fn setupGlobals(self: *Interpreter) !void {
+    try self.ensureRootRealm();
     const arena = self.gc_allocator;
     const g = self.global_env;
 
@@ -296,9 +297,18 @@ pub fn setupGlobals(self: *Interpreter) !void {
     // own retained reference, independent of the (reassignable)
     // `globalThis` global binding.
     self.global_object = global_this.retain();
+    if (self.current_realm) |cr| {
+        try self.global_object_realms.put(arena, @intFromPtr(global_this.asObject()), cr);
+    }
+    if (g.get("$262")) |dollar262| {
+        if (dollar262.isObject()) {
+            try dollar262.asObject().value.defineProperty("global", global_this.retain(), .{ .writable = true, .enumerable = true, .configurable = true });
+        }
+    }
     try g.define(arena, "globalThis", global_this);
 
     // Snapshot every builtin name now, before any user script runs --
     // see Interpreter.global_builtin_names' doc comment.
     for (g.bindings.items) |binding| try self.global_builtin_names.put(arena, binding.name, {});
+    self.syncCurrentRealm();
 }

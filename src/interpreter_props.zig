@@ -73,7 +73,20 @@ pub fn typedArrayInstanceProto(self: *Interpreter, obj: JSValue) JSValue {
     if (Interpreter.heapBoxAddress(obj)) |addr| {
         if (self.proto_refs.get(addr)) |p| return p;
     }
-    return self.typedArrayProto(obj.asTypedArray().value.kind);
+    const rp = self.rootProtos();
+    return switch (obj.asTypedArray().value.kind) {
+        .i8 => rp.int8_array,
+        .u8 => rp.uint8_array,
+        .u8_clamped => rp.uint8_clamped_array,
+        .i16 => rp.int16_array,
+        .u16 => rp.uint16_array,
+        .i32 => rp.int32_array,
+        .u32 => rp.uint32_array,
+        .f32 => rp.float32_array,
+        .f64 => rp.float64_array,
+        .i64 => rp.bigint64_array,
+        .u64 => rp.biguint64_array,
+    };
 }
 
 pub fn getExtraPropsOrProto(self: *Interpreter, obj: JSValue, default_proto: JSValue, key: []const u8) anyerror!JSValue {
@@ -85,7 +98,7 @@ pub fn getExtraPropsOrProtoWithReceiver(self: *Interpreter, obj: JSValue, receiv
         if (bag.asObject().value.getOwnRecord(key)) |rec| {
             if (!rec.isAccessor()) return rec.value.retain();
             const g = rec.getter orelse return JSValue.UNDEFINED;
-            return try g.asFunction().value.call(g.asFunction().value.ctx, self.gc_allocator, receiver, &.{});
+            return try self.invokeFunction(g, receiver, &.{});
         }
     }
     const proto = if (Interpreter.heapBoxAddress(obj)) |addr| (self.proto_refs.get(addr) orelse default_proto) else default_proto;
@@ -118,15 +131,13 @@ pub fn getPropertyWithReceiver(self: *Interpreter, obj: JSValue, key: []const u8
             // would be invisible through globalThis (confirmed against
             // real Node this must resolve, e.g. `var x=1; globalThis.x
             // === 1`).
-            if (self.global_object) |go| {
-                if (obj.asObject() == go.asObject()) {
-                    if (box.value.getOwnRecord(key) == null) {
-                        if (self.global_var_names.contains(key) or self.eval_var_names.contains(key)) {
-                            const gve = self.global_var_env orelse self.global_env;
-                            if (gve.getLocalBinding(key)) |v| break :blk v.retain();
-                        }
-                        if (self.global_env.getLocalBinding(key)) |v| break :blk v.retain();
+            if (self.realmOfGlobalObject(obj)) |gr| {
+                if (box.value.getOwnRecord(key) == null) {
+                    if (gr.global_var_names.contains(key) or gr.eval_var_names.contains(key)) {
+                        const gve = gr.global_var_env orelse gr.global_env;
+                        if (gve.getLocalBinding(key)) |v| break :blk v.retain();
                     }
+                    if (gr.global_env.getLocalBinding(key)) |v| break :blk v.retain();
                 }
             }
             var last_obj: *const @TypeOf(box.value) = &box.value;
@@ -136,7 +147,7 @@ pub fn getPropertyWithReceiver(self: *Interpreter, obj: JSValue, key: []const u8
                 const rec = o.getOwnRecord(key) orelse continue;
                 if (rec.isAccessor()) {
                     const g = rec.getter orelse break :blk JSValue.UNDEFINED;
-                    break :blk try g.asFunction().value.call(g.asFunction().value.ctx, arena, receiver, &.{});
+                    break :blk try self.invokeFunctionAlloc(g, arena, receiver, &.{});
                 }
                 break :blk rec.value.retain();
             }
@@ -172,11 +183,12 @@ pub fn getPropertyWithReceiver(self: *Interpreter, obj: JSValue, key: []const u8
                 if (bag.asObject().value.getOwnRecord(key)) |rec| {
                     if (!rec.isAccessor()) break :blk rec.value.retain();
                     const g = rec.getter orelse break :blk JSValue.UNDEFINED;
-                    break :blk try g.asFunction().value.call(g.asFunction().value.ctx, self.gc_allocator, receiver, &.{});
+                    break :blk try self.invokeFunction(g, receiver, &.{});
                 }
             }
             if (std.mem.eql(u8, key, "length") and !self.deleted_arguments_length.contains(@intFromPtr(box))) break :blk JSValue.fromNumber(@floatFromInt(box.value.length()));
-            const default_arr_proto = if (self.arguments_arrays.contains(@intFromPtr(box))) self.protos.object else self.protos.array;
+            const rp = self.rootProtos();
+            const default_arr_proto = if (self.arguments_arrays.contains(@intFromPtr(box))) rp.object else rp.array;
             const arr_proto = self.proto_refs.get(@intFromPtr(box)) orelse default_arr_proto;
             const idx = zarray.CanonicalNumericIndexString(key) orelse {
                 if (try self.getFromProto(receiver, arr_proto, key)) |m| break :blk m;
@@ -204,15 +216,13 @@ pub fn getPropertyWithReceiver(self: *Interpreter, obj: JSValue, key: []const u8
                 if (bag.asObject().value.getOwnRecord(key)) |rec| {
                     if (!rec.isAccessor()) break :blk rec.value.retain();
                     const g = rec.getter orelse break :blk JSValue.UNDEFINED;
-                    break :blk try g.asFunction().value.call(g.asFunction().value.ctx, self.gc_allocator, receiver, &.{});
+                    break :blk try self.invokeFunction(g, receiver, &.{});
                 }
             }
             if (std.mem.eql(u8, key, "name")) break :blk try self.gcNewString(box.value.kind.name());
             if (std.mem.eql(u8, key, "message")) break :blk try self.gcNewString(box.value.message);
-            if (std.mem.eql(u8, key, "constructor")) {
-                break :blk (self.global_env.get(box.value.kind.name()) orelse JSValue.UNDEFINED).retain();
-            }
-            if (try self.getFromProto(receiver, self.protos.@"error", key)) |m| break :blk m;
+            const err_proto = self.proto_refs.get(@intFromPtr(box)) orelse self.rootProtos().errorProtoFor(box.value.kind);
+            if (try self.getFromProto(receiver, err_proto, key)) |m| break :blk m;
             break :blk JSValue.UNDEFINED;
         },
         .function => |box| blk: {
@@ -235,32 +245,12 @@ pub fn getPropertyWithReceiver(self: *Interpreter, obj: JSValue, key: []const u8
             const deleted = self.deletedFnProps(obj);
             if (std.mem.eql(u8, key, "name") and !deleted.name) break :blk try self.gcNewString(box.value.name);
             if (std.mem.eql(u8, key, "length") and !deleted.length) break :blk JSValue.fromNumber(@floatFromInt(box.value.arity));
-            const fn_proto = self.proto_refs.get(@intFromPtr(box)) orelse blk_fp: {
-                const iclass = @import("interpreter_class.zig");
-                if (error_builtins.isErrorSubclassConstructor(box.value.call)) {
-                    if (self.global_env.get("Error")) |ector| break :blk_fp ector;
-                }
-                if (function_builtins.isFunctionSubclassConstructor(box.value.call)) {
-                    if (self.global_env.get("Function")) |fctor| break :blk_fp fctor;
-                }
-                if (box.value.call == iclass.closureCall) {
-                    const cctx: *interpreter_mod.ClosureCtx = @ptrCast(@alignCast(box.value.ctx));
-                    if (cctx.function_node.is_generator and cctx.function_node.is_async and self.protos.async_generator_function_proto.isObject()) {
-                        break :blk_fp self.protos.async_generator_function_proto;
-                    }
-                    if (cctx.function_node.is_generator and !cctx.function_node.is_async and self.protos.generator_function_proto.isObject()) {
-                        break :blk_fp self.protos.generator_function_proto;
-                    }
-                    if (!cctx.function_node.is_generator and cctx.function_node.is_async and self.protos.async_function_proto.isObject()) {
-                        break :blk_fp self.protos.async_function_proto;
-                    }
-                }
-                break :blk_fp self.protos.function;
-            };
+            const fn_proto = self.proto_refs.get(@intFromPtr(box)) orelse self.defaultFunctionProto(obj);
             if (!fn_proto.isNull()) {
                 if (try self.getFromProto(receiver, fn_proto, key)) |m| break :blk m;
                 if (fn_proto.isFunction()) {
-                    if (try self.getFromProto(receiver, self.protos.function, key)) |m| break :blk m;
+                    const fp2 = self.defaultFunctionProto(fn_proto);
+                    if (try self.getFromProto(receiver, fp2, key)) |m| break :blk m;
                 }
             }
             break :blk JSValue.UNDEFINED;
@@ -273,7 +263,7 @@ pub fn getPropertyWithReceiver(self: *Interpreter, obj: JSValue, key: []const u8
             if (try self.getFromProto(receiver, self.protos.boolean, key)) |m| break :blk m;
             break :blk JSValue.UNDEFINED;
         },
-        .date => try self.getExtraPropsOrProtoWithReceiver(obj, receiver, self.protos.date, key),
+        .date => try self.getExtraPropsOrProtoWithReceiver(obj, receiver, self.rootProtos().date, key),
         .bigint => blk: {
             if (try self.getFromProto(receiver, self.protos.bigint, key)) |m| break :blk m;
             break :blk JSValue.UNDEFINED;
@@ -283,7 +273,7 @@ pub fn getPropertyWithReceiver(self: *Interpreter, obj: JSValue, key: []const u8
                 if (bag.asObject().value.getOwnRecord(key)) |rec| {
                     if (!rec.isAccessor()) break :blk rec.value.retain();
                     const getter = rec.getter orelse break :blk JSValue.UNDEFINED;
-                    break :blk try getter.asFunction().value.call(getter.asFunction().value.ctx, self.gc_allocator, receiver, &.{});
+                    break :blk try self.invokeFunction(getter, receiver, &.{});
                 }
             }
             const proto = self.temporalPrototype(obj);
@@ -326,11 +316,11 @@ pub fn getPropertyWithReceiver(self: *Interpreter, obj: JSValue, key: []const u8
             }
             break :blk try self.getPropertyWithReceiver(box.value.target, key, receiver);
         },
-        .promise => |box| try self.getExtraPropsOrProtoWithReceiver(obj, receiver, self.proto_refs.get(@intFromPtr(box)) orelse self.protos.promise, key),
-        .map => |box| try self.getExtraPropsOrProtoWithReceiver(obj, receiver, self.proto_refs.get(@intFromPtr(box)) orelse self.protos.map, key),
-        .set => |box| try self.getExtraPropsOrProtoWithReceiver(obj, receiver, self.proto_refs.get(@intFromPtr(box)) orelse self.protos.set, key),
-        .array_buffer => |box| try self.getExtraPropsOrProtoWithReceiver(obj, receiver, self.arrayBufferProto(box.value.is_shared), key),
-        .data_view => try self.getExtraPropsOrProtoWithReceiver(obj, receiver, self.protos.data_view, key),
+        .promise => |box| try self.getExtraPropsOrProtoWithReceiver(obj, receiver, self.proto_refs.get(@intFromPtr(box)) orelse self.rootProtos().promise, key),
+        .map => |box| try self.getExtraPropsOrProtoWithReceiver(obj, receiver, self.proto_refs.get(@intFromPtr(box)) orelse self.rootProtos().map, key),
+        .set => |box| try self.getExtraPropsOrProtoWithReceiver(obj, receiver, self.proto_refs.get(@intFromPtr(box)) orelse self.rootProtos().set, key),
+        .array_buffer => |box| try self.getExtraPropsOrProtoWithReceiver(obj, receiver, if (box.value.is_shared) self.rootProtos().shared_array_buffer else self.rootProtos().array_buffer, key),
+        .data_view => try self.getExtraPropsOrProtoWithReceiver(obj, receiver, self.rootProtos().data_view, key),
         .typed_array => |box| blk: {
             switch (canonicalNumericIndex(self.gc_allocator, key, box.value.length())) {
                 .valid_index => |idx| break :blk try builtin_helpers.typedElemGetBox(self, &box.value, idx),
@@ -347,7 +337,7 @@ pub fn getPropertyWithReceiver(self: *Interpreter, obj: JSValue, key: []const u8
             if (self.regexProps(obj)) |bag| {
                 if (try self.getFromProto(receiver, bag, key)) |m| break :blk m;
             }
-            const rx_proto = self.proto_refs.get(@intFromPtr(box)) orelse self.protos.regex;
+            const rx_proto = self.proto_refs.get(@intFromPtr(box)) orelse self.rootProtos().regex;
             if (try self.getFromProto(receiver, rx_proto, key)) |m| break :blk m;
             break :blk JSValue.UNDEFINED;
         },
@@ -390,14 +380,15 @@ pub fn setArrayProperty(self: *Interpreter, obj: JSValue, key: []const u8, value
             if (bag.asObject().value.getOwnRecord(key)) |rec| {
                 if (rec.isAccessor()) {
                     const s = rec.setter orelse return self.throwError(.type_error, "Cannot set property {s} of array which has only a getter", .{key});
-                    _ = try s.asFunction().value.call(s.asFunction().value.ctx, self.gc_allocator, obj, &.{value});
+                    _ = try self.invokeFunction(s, obj, &.{value});
                     return;
                 }
                 return self.setObjectProperty(bag, key, value);
             }
         }
+        const rp = self.rootProtos();
         const arr_proto = self.proto_refs.get(@intFromPtr(obj.asArray())) orelse
-            if (self.arguments_arrays.contains(@intFromPtr(obj.asArray()))) self.protos.object else self.protos.array;
+            if (self.arguments_arrays.contains(@intFromPtr(obj.asArray()))) rp.object else rp.array;
         if (arr_proto.isObject()) {
             var last_obj: *const @TypeOf(arr_proto.asObject().value) = &arr_proto.asObject().value;
             var current: ?*const @TypeOf(arr_proto.asObject().value) = &arr_proto.asObject().value;
@@ -408,7 +399,7 @@ pub fn setArrayProperty(self: *Interpreter, obj: JSValue, key: []const u8, value
                 found = true;
                 if (rec.isAccessor()) {
                     const s = rec.setter orelse return self.throwError(.type_error, "Cannot set property {s} of array which has only a getter", .{key});
-                    _ = try s.asFunction().value.call(s.asFunction().value.ctx, self.gc_allocator, obj, &.{value});
+                    _ = try self.invokeFunction(s, obj, &.{value});
                     return;
                 }
                 if (!rec.descriptor.writable) {
@@ -438,8 +429,9 @@ pub fn setArrayProperty(self: *Interpreter, obj: JSValue, key: []const u8, value
     };
     const has_own_elem = idx < arr.length() and !arr.isHole(idx);
     if (!has_own_elem) {
+        const rp = self.rootProtos();
         const arr_proto = self.proto_refs.get(@intFromPtr(obj.asArray())) orelse
-            if (self.arguments_arrays.contains(@intFromPtr(obj.asArray()))) self.protos.object else self.protos.array;
+            if (self.arguments_arrays.contains(@intFromPtr(obj.asArray()))) rp.object else rp.array;
         if (arr_proto.isTypedArray() and (arr_proto.asTypedArray().value.isOutOfBounds() or idx >= arr_proto.asTypedArray().value.length())) {
             return;
         }
@@ -453,7 +445,7 @@ pub fn setArrayProperty(self: *Interpreter, obj: JSValue, key: []const u8, value
                 found = true;
                 if (rec.isAccessor()) {
                     const s = rec.setter orelse return self.throwError(.type_error, "Cannot set property {s} of array which has only a getter", .{key});
-                    _ = try s.asFunction().value.call(s.asFunction().value.ctx, self.gc_allocator, obj, &.{value});
+                    _ = try self.invokeFunction(s, obj, &.{value});
                     return;
                 }
                 if (!rec.descriptor.writable) {
@@ -487,7 +479,7 @@ pub fn setArrayProperty(self: *Interpreter, obj: JSValue, key: []const u8, value
         if (bag.asObject().value.getOwnRecordMut(key)) |rec| {
             if (rec.isAccessor()) {
                 const s = rec.setter orelse return self.throwError(.type_error, "Cannot set property {s} of array which has only a getter", .{key});
-                _ = try s.asFunction().value.call(s.asFunction().value.ctx, self.gc_allocator, obj, &.{value});
+                _ = try self.invokeFunction(s, obj, &.{value});
                 return;
             }
             if (!rec.descriptor.writable) {
@@ -533,7 +525,7 @@ pub fn setTypedArrayProperty(self: *Interpreter, obj: JSValue, key: []const u8, 
                 if (bag.asObject().value.getOwnRecord(key)) |rec| {
                     if (rec.isAccessor()) {
                         const setter = rec.setter orelse return self.throwError(.type_error, "Cannot set property {s} of TypedArray which has only a getter", .{key});
-                        _ = try setter.asFunction().value.call(setter.asFunction().value.ctx, self.gc_allocator, obj, &.{value});
+                        _ = try self.invokeFunction(setter, obj, &.{value});
                         return;
                     }
                     return self.setObjectProperty(bag, key, value);
@@ -546,7 +538,7 @@ pub fn setTypedArrayProperty(self: *Interpreter, obj: JSValue, key: []const u8, 
                     const rec = o.getOwnRecord(key) orelse continue;
                     if (rec.isAccessor()) {
                         const setter = rec.setter orelse return self.throwError(.type_error, "Cannot set property {s} of TypedArray which has only a getter", .{key});
-                        _ = try setter.asFunction().value.call(setter.asFunction().value.ctx, self.gc_allocator, obj, &.{value});
+                        _ = try self.invokeFunction(setter, obj, &.{value});
                         return;
                     }
                     if (!rec.descriptor.writable) {
@@ -579,7 +571,7 @@ pub fn setObjectProperty(self: *Interpreter, obj: JSValue, key: []const u8, valu
         found = true;
         if (rec.isAccessor()) {
             const s = rec.setter orelse return self.throwError(.type_error, "Cannot set property {s} of #<Object> which has only a getter", .{key});
-            _ = try s.asFunction().value.call(s.asFunction().value.ctx, self.gc_allocator, obj, &.{value});
+            _ = try self.invokeFunction(s, obj, &.{value});
             return;
         }
         if (current != &obj.asObject().value and !rec.descriptor.writable) {
@@ -600,7 +592,7 @@ pub fn setObjectProperty(self: *Interpreter, obj: JSValue, key: []const u8, valu
                             if (bag.asObject().value.getOwnRecord(key)) |rec| {
                                 if (rec.isAccessor()) {
                                     const s = rec.setter orelse return self.throwError(.type_error, "Cannot set property {s} of #<Object> which has only a getter", .{key});
-                                    _ = try s.asFunction().value.call(s.asFunction().value.ctx, self.gc_allocator, obj, &.{value});
+                                    _ = try self.invokeFunction(s, obj, &.{value});
                                     return;
                                 }
                                 if (!rec.descriptor.writable) {
@@ -615,7 +607,7 @@ pub fn setObjectProperty(self: *Interpreter, obj: JSValue, key: []const u8, valu
                                 const rec = p.getOwnRecord(key) orelse continue;
                                 if (rec.isAccessor()) {
                                     const s = rec.setter orelse return self.throwError(.type_error, "Cannot set property {s} of #<Object> which has only a getter", .{key});
-                                    _ = try s.asFunction().value.call(s.asFunction().value.ctx, self.gc_allocator, obj, &.{value});
+                                    _ = try self.invokeFunction(s, obj, &.{value});
                                     return;
                                 }
                                 if (!rec.descriptor.writable) {
@@ -778,7 +770,7 @@ pub fn setPropertyWithReceiver(self: *Interpreter, obj: JSValue, key: []const u8
                         if (bag.asObject().value.getOwnRecord(key)) |rec| {
                             if (rec.isAccessor()) {
                                 const setter = rec.setter orelse return false;
-                                const res = try setter.asFunction().value.call(setter.asFunction().value.ctx, self.gc_allocator, receiver, &.{value});
+                                const res = try self.invokeFunction(setter, receiver, &.{value});
                                 res.deinit();
                                 return true;
                             }
@@ -793,7 +785,7 @@ pub fn setPropertyWithReceiver(self: *Interpreter, obj: JSValue, key: []const u8
                             const rec = o.getOwnRecord(key) orelse continue;
                             if (rec.isAccessor()) {
                                 const setter = rec.setter orelse return false;
-                                const res = try setter.asFunction().value.call(setter.asFunction().value.ctx, self.gc_allocator, receiver, &.{value});
+                                const res = try self.invokeFunction(setter, receiver, &.{value});
                                 res.deinit();
                                 return true;
                             }
@@ -816,7 +808,7 @@ pub fn setPropertyWithReceiver(self: *Interpreter, obj: JSValue, key: []const u8
                     found = true;
                     if (rec.isAccessor()) {
                         const s = rec.setter orelse return false;
-                        const res = try s.asFunction().value.call(s.asFunction().value.ctx, self.gc_allocator, receiver, &.{value});
+                        const res = try self.invokeFunction(s, receiver, &.{value});
                         res.deinit();
                         return true;
                     }
@@ -888,7 +880,7 @@ pub fn setPropertyWithReceiver(self: *Interpreter, obj: JSValue, key: []const u8
                 if (bag.asObject().value.getOwnRecord(key)) |rec| {
                     if (rec.isAccessor()) {
                         const s = rec.setter orelse return false;
-                        const res = try s.asFunction().value.call(s.asFunction().value.ctx, self.gc_allocator, receiver, &.{value});
+                        const res = try self.invokeFunction(s, receiver, &.{value});
                         res.deinit();
                         return true;
                     }
@@ -896,14 +888,14 @@ pub fn setPropertyWithReceiver(self: *Interpreter, obj: JSValue, key: []const u8
                     return setOnReceiver(self, receiver, key, value);
                 }
             }
-            const rx_proto = self.proto_refs.get(@intFromPtr(box)) orelse self.protos.regex;
+            const rx_proto = self.proto_refs.get(@intFromPtr(box)) orelse self.rootProtos().regex;
             if (rx_proto.isObject()) {
                 var current: ?*const @TypeOf(rx_proto.asObject().value) = &rx_proto.asObject().value;
                 while (current) |o| : (current = o.getPrototype()) {
                     const rec = o.getOwnRecord(key) orelse continue;
                     if (rec.isAccessor()) {
                         const s = rec.setter orelse return false;
-                        const res = try s.asFunction().value.call(s.asFunction().value.ctx, self.gc_allocator, receiver, &.{value});
+                        const res = try self.invokeFunction(s, receiver, &.{value});
                         res.deinit();
                         return true;
                     }
@@ -966,22 +958,24 @@ pub fn setPropertyOnValue(self: *Interpreter, obj: JSValue, key: []const u8, val
         if (bag.asObject().value.getOwnRecord(key)) |rec| {
             if (rec.isAccessor()) {
                 const setter = rec.setter orelse return self.throwError(.type_error, "Cannot set getter-only Temporal property {s}", .{key});
-                const result = try setter.asFunction().value.call(setter.asFunction().value.ctx, self.gc_allocator, obj, &.{value});
+                const result = try self.invokeFunction(setter, obj, &.{value});
                 result.deinit();
                 return;
             }
         } else {
-            const proto = self.protos.temporalProtoFor(obj.asTemporal().value);
-            var current: ?*const @TypeOf(proto.asObject().value) = &proto.asObject().value;
-            while (current) |p| : (current = p.getPrototype()) {
-                const rec = p.getOwnRecord(key) orelse continue;
-                if (rec.isAccessor()) {
-                    const setter = rec.setter orelse return self.throwError(.type_error, "Cannot set getter-only Temporal property {s}", .{key});
-                    const result = try setter.asFunction().value.call(setter.asFunction().value.ctx, self.gc_allocator, obj, &.{value});
-                    result.deinit();
-                    return;
+            const proto = self.temporalPrototype(obj);
+            if (proto.isObject()) {
+                var current: ?*const @TypeOf(proto.asObject().value) = &proto.asObject().value;
+                while (current) |p| : (current = p.getPrototype()) {
+                    const rec = p.getOwnRecord(key) orelse continue;
+                    if (rec.isAccessor()) {
+                        const setter = rec.setter orelse return self.throwError(.type_error, "Cannot set getter-only Temporal property {s}", .{key});
+                        const result = try self.invokeFunction(setter, obj, &.{value});
+                        result.deinit();
+                        return;
+                    }
+                    break;
                 }
-                break;
             }
         }
         return self.setObjectProperty(bag, key, value);
@@ -1038,17 +1032,18 @@ pub fn setPropertyOnValue(self: *Interpreter, obj: JSValue, key: []const u8, val
         // applied to the function's own prototype chain (getProperty's
         // `.function` case reads from this same `self.protos.function`
         // chain for inherited lookups).
-        var current: ?*const @TypeOf(self.protos.function.asObject().value) = &self.protos.function.asObject().value;
-        while (current) |o| : (current = o.getPrototype()) {
-            const rec = o.getOwnRecord(key) orelse continue;
-            if (rec.isAccessor()) {
-                // Getter-only: always-strict [[Set]] failure -- TypeError,
-                // same reasoning as `setObjectProperty` above.
-                const s = rec.setter orelse return self.throwError(.type_error, "Cannot set property {s} of #<Function> which has only a getter", .{key});
-                _ = try s.asFunction().value.call(s.asFunction().value.ctx, self.gc_allocator, obj, &.{value});
-                return;
+        const fn_proto = self.proto_refs.get(@intFromPtr(obj.asFunction())) orelse self.defaultFunctionProto(obj);
+        if (fn_proto.isObject()) {
+            var current: ?*const @TypeOf(fn_proto.asObject().value) = &fn_proto.asObject().value;
+            while (current) |o| : (current = o.getPrototype()) {
+                const rec = o.getOwnRecord(key) orelse continue;
+                if (rec.isAccessor()) {
+                    const s = rec.setter orelse return self.throwError(.type_error, "Cannot set property {s} of #<Function> which has only a getter", .{key});
+                    _ = try self.invokeFunction(s, obj, &.{value});
+                    return;
+                }
+                break;
             }
-            break;
         }
         const bag = try self.functionStatics(obj);
         return self.setObjectProperty(bag, key, value);
@@ -1068,33 +1063,32 @@ pub fn setPropertyOnValue(self: *Interpreter, obj: JSValue, key: []const u8, val
             if (bag.asObject().value.getOwnRecord(key)) |rec| {
                 if (rec.isAccessor()) {
                     const setter = rec.setter orelse return self.throwError(.type_error, "Cannot set getter-only property {s}", .{key});
-                    const res = try setter.asFunction().value.call(setter.asFunction().value.ctx, self.gc_allocator, obj, &.{value});
+                    const res = try self.invokeFunction(setter, obj, &.{value});
                     res.deinit();
                     return;
                 }
                 return self.setObjectProperty(bag, key, value);
             }
         }
-        const proto = switch (obj.tag()) {
-            .array_buffer => blk: {
-                const box = obj.asArrayBuffer();
-                break :blk self.arrayBufferProto(box.value.is_shared);
-            },
-            .data_view => self.protos.data_view,
-            .date => self.protos.date,
-            .promise => self.protos.promise,
-            .map => self.protos.map,
-            .set => self.protos.set,
-            .@"error" => self.protos.@"error",
+        const rp = self.rootProtos();
+        const default_proto = switch (obj.tag()) {
+            .array_buffer => if (obj.asArrayBuffer().value.is_shared) rp.shared_array_buffer else rp.array_buffer,
+            .data_view => rp.data_view,
+            .date => rp.date,
+            .promise => rp.promise,
+            .map => rp.map,
+            .set => rp.set,
+            .@"error" => rp.errorProtoFor(obj.asError().value.kind),
             else => unreachable,
         };
+        const proto = if (Interpreter.heapBoxAddress(obj)) |addr| (self.proto_refs.get(addr) orelse default_proto) else default_proto;
         if (proto.isObject()) {
             var current: ?*const @TypeOf(proto.asObject().value) = &proto.asObject().value;
             while (current) |p| : (current = p.getPrototype()) {
                 const rec = p.getOwnRecord(key) orelse continue;
                 if (rec.isAccessor()) {
                     const setter = rec.setter orelse return self.throwError(.type_error, "Cannot set getter-only property {s}", .{key});
-                    const res = try setter.asFunction().value.call(setter.asFunction().value.ctx, self.gc_allocator, obj, &.{value});
+                    const res = try self.invokeFunction(setter, obj, &.{value});
                     res.deinit();
                     return;
                 }
@@ -1107,44 +1101,29 @@ pub fn setPropertyOnValue(self: *Interpreter, obj: JSValue, key: []const u8, val
     }
     if (obj.isRegex()) {
         if (std.mem.eql(u8, key, "lastIndex")) {
-            // A real, plain data property: confirmed against Node that
-            // `r.lastIndex = {valueOf(){...}}` stores the raw object,
-            // never calling valueOf -- no coercion at write time at all
-            // (ToLength happens lazily inside exec/test's own read).
-            // This used to eagerly coerce to a `usize` here instead, a
-            // real architectural difference (not just a missing
-            // ToPrimitive call) that made `re.lastIndex = "x"` silently
-            // become `0` -- found via test262 literals/regexp/
-            // lastIndex.js's verifyProperty, which does a real write-
-            // probe, not just a descriptor read.
             return regex_builtins.setLastIndex(self, obj, value.retain());
         }
-        // An own property (the bag): an own accessor runs with the RegExp
-        // as `this`; an own data property is written with its writable /
-        // frozen checks.
         if (self.regexProps(obj)) |bag| {
             if (bag.asObject().value.getOwnRecord(key)) |rec| {
                 if (rec.isAccessor()) {
                     const setter = rec.setter orelse return self.throwError(.type_error, "Cannot set property {s} of [object RegExp] which has only a getter", .{key});
-                    _ = try setter.asFunction().value.call(setter.asFunction().value.ctx, self.gc_allocator, obj, &.{value});
+                    _ = try self.invokeFunction(setter, obj, &.{value});
                     return;
                 }
                 return self.setObjectProperty(bag, key, value);
             }
         }
-        // An inherited accessor (source, flags, global, ... or a user
-        // one on RegExp.prototype): its setter runs; a getter-only one is
-        // a TypeError (always-strict [[Set]] failure).
-        var current: ?*const @TypeOf(self.protos.regex.asObject().value) = &self.protos.regex.asObject().value;
-        while (current) |o| : (current = o.getPrototype()) {
-            const rec = o.getOwnRecord(key) orelse continue;
-            if (!rec.isAccessor()) break;
-            const setter = rec.setter orelse return self.throwError(.type_error, "Cannot set property {s} of [object RegExp] which has only a getter", .{key});
-            _ = try setter.asFunction().value.call(setter.asFunction().value.ctx, self.gc_allocator, obj, &.{value});
-            return;
+        const rx_proto = self.proto_refs.get(@intFromPtr(obj.asRegex())) orelse self.rootProtos().regex;
+        if (rx_proto.isObject()) {
+            var current: ?*const @TypeOf(rx_proto.asObject().value) = &rx_proto.asObject().value;
+            while (current) |o| : (current = o.getPrototype()) {
+                const rec = o.getOwnRecord(key) orelse continue;
+                if (!rec.isAccessor()) break;
+                const setter = rec.setter orelse return self.throwError(.type_error, "Cannot set property {s} of [object RegExp] which has only a getter", .{key});
+                _ = try self.invokeFunction(setter, obj, &.{value});
+                return;
+            }
         }
-        // Otherwise a new own data property (`re.exec = f` shadows the
-        // inherited method).
         return self.setObjectProperty(try self.regexPropsObject(obj), key, value);
     }
     if (obj.isProxy()) {
@@ -1195,54 +1174,46 @@ pub fn setPropertyOnValue(self: *Interpreter, obj: JSValue, key: []const u8, val
     // Blindly `define`-ing over an existing binding was a real bug:
     // `globalThis.undefined = 5` silently succeeded (test262
     // built-ins/undefined+NaN+Infinity/prop-desc.js).
-    if (self.global_object) |go| {
-        if (obj.asObject() == go.asObject()) {
-            const go_obj = &go.asObject().value;
-            if (go_obj.getOwnRecord(key) != null) {
-                try self.setObjectProperty(obj, key, value);
-                if (go_obj.getOwnRecord(key)) |rec| {
-                    if (!rec.isAccessor()) {
-                        if (self.global_var_names.contains(key) or self.eval_var_names.contains(key)) {
-                            const gve = self.global_var_env orelse self.global_env;
-                            if (gve.containsBinding(key)) {
-                                try gve.define(self.gc_allocator, key, rec.value.retain());
-                            }
-                        } else if (self.global_env.containsBinding(key)) {
-                            try self.global_env.define(self.gc_allocator, key, rec.value.retain());
+    if (self.realmOfGlobalObject(obj)) |gr| {
+        const go_obj = &obj.asObject().value;
+        if (go_obj.getOwnRecord(key) != null) {
+            try self.setObjectProperty(obj, key, value);
+            if (go_obj.getOwnRecord(key)) |rec| {
+                if (!rec.isAccessor()) {
+                    if (gr.global_var_names.contains(key) or gr.eval_var_names.contains(key)) {
+                        const gve = gr.global_var_env orelse gr.global_env;
+                        if (gve.containsBinding(key)) {
+                            try gve.define(self.gc_allocator, key, rec.value.retain());
                         }
+                    } else if (gr.global_env.containsBinding(key)) {
+                        try gr.global_env.define(self.gc_allocator, key, rec.value.retain());
                     }
                 }
-                return;
             }
-            if (self.global_var_names.contains(key) or self.eval_var_names.contains(key)) {
-                const gve = self.global_var_env orelse self.global_env;
-                if (gve.containsBinding(key)) {
-                    gve.assign(key, value.retain()) catch |e| switch (e) {
-                        error.ImmutableBinding => return self.throwError(.type_error, "Cannot assign to read only property '{s}' of object '#<Object>'", .{key}),
-                        else => return e,
-                    };
-                    return;
-                }
-            }
-            if (self.global_env.containsBinding(key)) {
-                self.global_env.assign(key, value.retain()) catch |e| switch (e) {
+            return;
+        }
+        if (gr.global_var_names.contains(key) or gr.eval_var_names.contains(key)) {
+            const gve = gr.global_var_env orelse gr.global_env;
+            if (gve.containsBinding(key)) {
+                gve.assign(key, value.retain()) catch |e| switch (e) {
                     error.ImmutableBinding => return self.throwError(.type_error, "Cannot assign to read only property '{s}' of object '#<Object>'", .{key}),
                     else => return e,
                 };
                 return;
             }
-            if (!go_obj.is_extensible) {
-                return self.throwError(.type_error, "Cannot add property {s}, object is not extensible", .{key});
-            }
-            // `Environment.define` stores `key` BY REFERENCE (never
-            // dupes -- every other call site passes an AST-borrowed,
-            // forever-valid name). `key` here can be a caller-owned
-            // slice (`globalThis[computed] = x`, or any Reflect.set
-            // caller's own buffer) -- dupe defensively so the new
-            // global binding's name always outlives it.
-            try self.global_env.define(self.gc_allocator, try self.arena_state.allocator().dupe(u8, key), value.retain());
+        }
+        if (gr.global_env.containsBinding(key)) {
+            gr.global_env.assign(key, value.retain()) catch |e| switch (e) {
+                error.ImmutableBinding => return self.throwError(.type_error, "Cannot assign to read only property '{s}' of object '#<Object>'", .{key}),
+                else => return e,
+            };
             return;
         }
+        if (!go_obj.is_extensible) {
+            return self.throwError(.type_error, "Cannot add property {s}, object is not extensible", .{key});
+        }
+        try gr.global_env.define(self.gc_allocator, try self.arena_state.allocator().dupe(u8, key), value.retain());
+        return;
     }
     try self.setObjectProperty(obj, key, value);
 }
@@ -1330,27 +1301,27 @@ pub fn deletePropertyOnValue(self: *Interpreter, obj: JSValue, key: []const u8) 
     // being always-strict); every other global (builtins, ad-hoc
     // `globalThis.x = 1` writes) is configurable and actually removed.
     if (obj.isObject()) {
-        if (self.global_object) |go| {
-            if (obj.asObject() == go.asObject()) {
-                if (std.mem.eql(u8, key, "undefined") or std.mem.eql(u8, key, "NaN") or std.mem.eql(u8, key, "Infinity") or self.global_var_names.contains(key)) {
-                    return false;
+        if (self.realmOfGlobalObject(obj)) |gr| {
+            if (std.mem.eql(u8, key, "undefined") or std.mem.eql(u8, key, "NaN") or std.mem.eql(u8, key, "Infinity") or gr.global_var_names.contains(key)) {
+                return false;
+            }
+            const go_obj = &obj.asObject().value;
+            if (go_obj.getOwnRecord(key)) |rec| {
+                if (!rec.descriptor.configurable) return false;
+                _ = try self.deleteObjectProperty(obj, key);
+            }
+            const removed_eval = if (gr == self.current_realm) self.eval_var_names.remove(key) else gr.eval_var_names.remove(key);
+            if (removed_eval) {
+                if (gr == self.current_realm) gr.eval_var_names = self.eval_var_names;
+                if (gr.global_var_env) |gve| {
+                    if (gve.removeBinding(key)) |binding| binding.value.deinit();
                 }
-                const go_obj = &go.asObject().value;
-                if (go_obj.getOwnRecord(key)) |rec| {
-                    if (!rec.descriptor.configurable) return false;
-                    _ = try self.deleteObjectProperty(obj, key);
-                }
-                if (self.eval_var_names.remove(key)) {
-                    if (self.global_var_env) |gve| {
-                        if (gve.removeBinding(key)) |binding| binding.value.deinit();
-                    }
-                }
-                if (self.global_env.removeBinding(key)) |binding| {
-                    binding.value.deinit();
-                    return true;
-                }
+            }
+            if (gr.global_env.removeBinding(key)) |binding| {
+                binding.value.deinit();
                 return true;
             }
+            return true;
         }
     }
     // Same bug class as the `.function` fix above, now reachable for
@@ -1424,26 +1395,27 @@ pub fn functionStatics(self: *Interpreter, fn_val: JSValue) anyerror!JSValue {
 /// `F.prototype.constructor === F` behavior). Chains to Object.prototype
 /// once it exists (every ordinary object's [[Prototype]]).
 pub fn functionPrototype(self: *Interpreter, fn_val: JSValue) anyerror!JSValue {
+    const fn_protos = self.fnRealmProtos(fn_val);
     if (fn_val.asFunction().value.prototype) |p| {
         if (@import("builtin_helpers.zig").isObjectLike(p)) return p;
-        return self.protos.object;
+        return fn_protos.object;
     }
     var proto = try self.gcNewObject();
     const iclass = @import("interpreter_class.zig");
     if (fn_val.asFunction().value.call == iclass.closureCall) {
         const cctx: *interpreter_mod.ClosureCtx = @ptrCast(@alignCast(fn_val.asFunction().value.ctx));
-        if (cctx.function_node.is_generator and cctx.function_node.is_async and self.protos.async_generator_proto.isObject()) {
-            try proto.asObject().value.setPrototype(&self.protos.async_generator_proto.asObject().value);
+        if (cctx.function_node.is_generator and cctx.function_node.is_async and fn_protos.async_generator_proto.isObject()) {
+            try proto.asObject().value.setPrototype(&fn_protos.async_generator_proto.asObject().value);
             fn_val.asFunction().value.prototype = proto;
             return proto;
         }
-        if (cctx.function_node.is_generator and !cctx.function_node.is_async and self.protos.generator_proto.isObject()) {
-            try proto.asObject().value.setPrototype(&self.protos.generator_proto.asObject().value);
+        if (cctx.function_node.is_generator and !cctx.function_node.is_async and fn_protos.generator_proto.isObject()) {
+            try proto.asObject().value.setPrototype(&fn_protos.generator_proto.asObject().value);
             fn_val.asFunction().value.prototype = proto;
             return proto;
         }
     }
-    if (self.protos.object.isObject()) try proto.asObject().value.setPrototype(&self.protos.object.asObject().value);
+    if (fn_protos.object.isObject()) try proto.asObject().value.setPrototype(&fn_protos.object.asObject().value);
     try proto.asObject().value.defineProperty("constructor", fn_val.retain(), .{ .writable = true, .enumerable = false, .configurable = true });
     fn_val.asFunction().value.prototype = proto;
     return proto;
@@ -1498,7 +1470,7 @@ pub fn getFromProto(self: *Interpreter, receiver: JSValue, proto: JSValue, key: 
             if (proto.asFunction().value.statics) |bag| {
                 if (try self.getFromProto(receiver, bag, key)) |m| return m;
             }
-            const fp = self.proto_refs.get(@intFromPtr(proto.asFunction())) orelse self.protos.function;
+            const fp = self.proto_refs.get(@intFromPtr(proto.asFunction())) orelse self.defaultFunctionProto(proto);
             return self.getFromProto(receiver, fp, key);
         }
         const v = try self.getPropertyWithReceiver(proto, key, receiver);
@@ -1514,7 +1486,7 @@ pub fn getFromProto(self: *Interpreter, receiver: JSValue, proto: JSValue, key: 
         const rec = o.getOwnRecord(key) orelse continue;
         if (rec.isAccessor()) {
             const gtr = rec.getter orelse return JSValue.UNDEFINED;
-            return try gtr.asFunction().value.call(gtr.asFunction().value.ctx, arena, receiver, &.{});
+            return try self.invokeFunctionAlloc(gtr, arena, receiver, &.{});
         }
         return rec.value.retain();
     }
@@ -1569,28 +1541,32 @@ pub fn materializeProtos(self: *Interpreter) !void {
     const g = self.global_env;
 
     const object_ctor = g.get("Object").?;
+    self.object_ctor = object_ctor.retain();
+    try self.registerIntrinsicCtor(object_ctor, .object);
     const object_proto = try self.functionPrototype(object_ctor);
     self.protos.object = object_proto;
     try self.installProto(object_proto, "object", builtins.object_methods, object_ctor);
 
     inline for (.{
-        .{ "array", "Array", builtins.array_methods },
-        .{ "string", "String", builtins.string_methods },
-        .{ "date", "Date", builtins.date_methods },
-        .{ "function", "Function", builtins.function_methods },
-        .{ "regex", "RegExp", builtins.regex_methods },
-        .{ "map", "Map", builtins.map_methods },
-        .{ "set", "Set", builtins.set_methods },
-        .{ "symbol", "Symbol", builtins.symbol_methods },
-        .{ "promise", "Promise", builtins.promise_methods },
-        .{ "number", "Number", builtins.number_methods },
-        .{ "boolean", "Boolean", builtins.boolean_methods },
-        .{ "bigint", "BigInt", builtins.bigint_methods },
-        .{ "array_buffer", "ArrayBuffer", builtins.array_buffer_methods },
-        .{ "shared_array_buffer", "SharedArrayBuffer", builtins.shared_array_buffer_methods },
-        .{ "data_view", "DataView", builtins.dataview_methods },
+        .{ "array", "Array", builtins.array_methods, interpreter_mod.IntrinsicProto.array },
+        .{ "string", "String", builtins.string_methods, interpreter_mod.IntrinsicProto.string },
+        .{ "date", "Date", builtins.date_methods, interpreter_mod.IntrinsicProto.date },
+        .{ "function", "Function", builtins.function_methods, interpreter_mod.IntrinsicProto.function },
+        .{ "regex", "RegExp", builtins.regex_methods, interpreter_mod.IntrinsicProto.regex },
+        .{ "map", "Map", builtins.map_methods, interpreter_mod.IntrinsicProto.map },
+        .{ "set", "Set", builtins.set_methods, interpreter_mod.IntrinsicProto.set },
+        .{ "symbol", "Symbol", builtins.symbol_methods, interpreter_mod.IntrinsicProto.symbol },
+        .{ "promise", "Promise", builtins.promise_methods, interpreter_mod.IntrinsicProto.promise },
+        .{ "number", "Number", builtins.number_methods, interpreter_mod.IntrinsicProto.number },
+        .{ "boolean", "Boolean", builtins.boolean_methods, interpreter_mod.IntrinsicProto.boolean },
+        .{ "bigint", "BigInt", builtins.bigint_methods, interpreter_mod.IntrinsicProto.bigint },
+        .{ "array_buffer", "ArrayBuffer", builtins.array_buffer_methods, interpreter_mod.IntrinsicProto.array_buffer },
+        .{ "shared_array_buffer", "SharedArrayBuffer", builtins.shared_array_buffer_methods, interpreter_mod.IntrinsicProto.shared_array_buffer },
+        .{ "data_view", "DataView", builtins.dataview_methods, interpreter_mod.IntrinsicProto.data_view },
     }) |e| {
         const ctor = g.get(e[1]).?;
+        try self.registerIntrinsicCtor(ctor, e[3]);
+        if (comptime std.mem.eql(u8, e[0], "function")) self.function_ctor = ctor.retain();
         const proto = try self.functionPrototype(ctor);
         try proto.asObject().value.setPrototype(&object_proto.asObject().value);
         if (comptime std.mem.eql(u8, e[0], "function")) {
@@ -1761,19 +1737,20 @@ pub fn materializeProtos(self: *Interpreter) !void {
     try self.aliasSymbolIterator(typed_array_base, "typed_array", builtins.typed_array_methods, "values");
     const bpe_attrs = zvalue.PropertyDescriptor{ .writable = false, .enumerable = false, .configurable = false };
     inline for (.{
-        .{ "int8_array", "Int8Array", 1 },
-        .{ "uint8_array", "Uint8Array", 1 },
-        .{ "uint8_clamped_array", "Uint8ClampedArray", 1 },
-        .{ "int16_array", "Int16Array", 2 },
-        .{ "uint16_array", "Uint16Array", 2 },
-        .{ "int32_array", "Int32Array", 4 },
-        .{ "uint32_array", "Uint32Array", 4 },
-        .{ "float32_array", "Float32Array", 4 },
-        .{ "float64_array", "Float64Array", 8 },
-        .{ "bigint64_array", "BigInt64Array", 8 },
-        .{ "biguint64_array", "BigUint64Array", 8 },
+        .{ "int8_array", "Int8Array", 1, interpreter_mod.IntrinsicProto.int8_array },
+        .{ "uint8_array", "Uint8Array", 1, interpreter_mod.IntrinsicProto.uint8_array },
+        .{ "uint8_clamped_array", "Uint8ClampedArray", 1, interpreter_mod.IntrinsicProto.uint8_clamped_array },
+        .{ "int16_array", "Int16Array", 2, interpreter_mod.IntrinsicProto.int16_array },
+        .{ "uint16_array", "Uint16Array", 2, interpreter_mod.IntrinsicProto.uint16_array },
+        .{ "int32_array", "Int32Array", 4, interpreter_mod.IntrinsicProto.int32_array },
+        .{ "uint32_array", "Uint32Array", 4, interpreter_mod.IntrinsicProto.uint32_array },
+        .{ "float32_array", "Float32Array", 4, interpreter_mod.IntrinsicProto.float32_array },
+        .{ "float64_array", "Float64Array", 8, interpreter_mod.IntrinsicProto.float64_array },
+        .{ "bigint64_array", "BigInt64Array", 8, interpreter_mod.IntrinsicProto.bigint64_array },
+        .{ "biguint64_array", "BigUint64Array", 8, interpreter_mod.IntrinsicProto.biguint64_array },
     }) |e| {
         const ctor = g.get(e[1]).?;
+        try self.registerIntrinsicCtor(ctor, e[3]);
         const proto = try self.functionPrototype(ctor);
         // functionPrototype() defaulted this to Object.prototype --
         // re-parent to the shared base instead.

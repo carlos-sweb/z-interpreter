@@ -127,8 +127,7 @@ fn getIteratorFlattenable(self: *Interpreter, obj: JSValue, comptime allow_strin
             break :blk try builtin_helpers.makeArrayIterator(self, self.gc_allocator, arr, .values);
         }
         break :blk obj.retain();
-    } else
-        try self.callValue(method, obj, &.{}, "[Symbol.iterator]");
+    } else try self.callValue(method, obj, &.{}, "[Symbol.iterator]");
     defer iterator.deinit();
     if (!isObjectLike(iterator)) return self.throwError(.type_error, "Result of the Symbol.iterator method is not an object", .{});
     return getIteratorDirect(self, iterator);
@@ -1093,6 +1092,7 @@ pub fn install(self: *Interpreter) !void {
     } });
     ctor.asFunction().value.prototype = proto.retain();
     self.iterator_ctor = ctor.retain();
+    try self.registerIntrinsicCtor(ctor, .iterator);
 
     // `constructor` and @@toStringTag are accessors (ES2025), so that
     // assigning them on a subclass instance doesn't hit Iterator.prototype.
@@ -1175,6 +1175,7 @@ pub fn install(self: *Interpreter) !void {
         .constructable = true,
     });
     gen_fn_ctor.asFunction().value.prototype = gen_fn_proto.retain();
+    try self.registerIntrinsicCtor(gen_fn_ctor, .generator_function);
     try gen_fn_proto.asObject().value.defineProperty("constructor", gen_fn_ctor, ro_cfg);
     try gen_fn_proto.asObject().value.defineProperty("prototype", gen_proto.retain(), ro_cfg);
     try gen_fn_proto.asObject().value.defineProperty(tag_key, try self.gcNewString("GeneratorFunction"), ro_cfg);
@@ -1200,6 +1201,7 @@ pub fn install(self: *Interpreter) !void {
         .constructable = true,
     });
     async_gen_fn_ctor.asFunction().value.prototype = async_gen_fn_proto.retain();
+    try self.registerIntrinsicCtor(async_gen_fn_ctor, .async_generator_function);
     try async_gen_fn_proto.asObject().value.defineProperty("constructor", async_gen_fn_ctor, ro_cfg);
     try async_gen_fn_proto.asObject().value.defineProperty("prototype", async_gen_proto.retain(), ro_cfg);
     try async_gen_fn_proto.asObject().value.defineProperty(tag_key, try self.gcNewString("AsyncGeneratorFunction"), ro_cfg);
@@ -1218,6 +1220,7 @@ pub fn install(self: *Interpreter) !void {
         .constructable = true,
     });
     async_fn_ctor.asFunction().value.prototype = async_fn_proto.retain();
+    try self.registerIntrinsicCtor(async_fn_ctor, .async_function);
     try async_fn_proto.asObject().value.defineProperty("constructor", async_fn_ctor, ro_cfg);
     try async_fn_proto.asObject().value.defineProperty(tag_key, try self.gcNewString("AsyncFunction"), ro_cfg);
     self.protos.async_function_proto = async_fn_proto;

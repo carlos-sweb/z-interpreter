@@ -200,7 +200,7 @@ noinline fn deinitSlotSlow(v: *JSValue) void {
 fn callFallback(frame: *CallFrame, allocator: Allocator, callee: JSValue, this_value: JSValue, args_slice: []const JSValue) !JSValue {
     if (!callee.isFunction()) {
         if (frame.interp) |it| {
-            if (zvalue.equality.strictEquals(callee, it.protos.function)) return JSValue.UNDEFINED;
+            if (it.isFunctionPrototype(callee)) return JSValue.UNDEFINED;
             return it.throwError(.type_error, "{s} is not a function", .{callee.typeOf()});
         }
         return error.UnsupportedOpcode;
@@ -216,6 +216,7 @@ fn callFallback(frame: *CallFrame, allocator: Allocator, callee: JSValue, this_v
         if (is_heap) allocator.free(call_args);
     }
     for (call_args, args_slice) |*dest, src| dest.* = src.retain();
+    if (frame.interp) |it| return try it.invokeFunctionAlloc(callee, allocator, this_value, call_args);
     return try callee.asFunction().value.call(callee.asFunction().value.ctx, allocator, this_value, call_args);
 }
 
@@ -255,10 +256,8 @@ fn isCanonicalArrayIndexKey(key: []const u8) bool {
 
 fn getProp(frame: *CallFrame, allocator: Allocator, obj: JSValue, key: []const u8) !JSValue {
     if (frame.interp) |it| {
-        if (it.global_object) |go| {
-            if (obj.isObject() and obj.asObject() == go.asObject()) {
-                return it.getProperty(obj, key);
-            }
+        if (it.isAnyGlobalObject(obj)) {
+            return it.getProperty(obj, key);
         }
     }
     if (obj.isObject()) {
@@ -328,10 +327,8 @@ fn setProp(frame: *CallFrame, allocator: Allocator, obj: JSValue, key: []const u
         if (std.mem.eql(u8, key, "__proto__")) {
             return it.setPropertyOnValue(obj, key, val);
         }
-        if (it.global_object) |go| {
-            if (obj.isObject() and obj.asObject() == go.asObject()) {
-                return it.setPropertyOnValue(obj, key, val);
-            }
+        if (it.isAnyGlobalObject(obj)) {
+            return it.setPropertyOnValue(obj, key, val);
         }
     }
     if (obj.isObject()) {
@@ -574,7 +571,7 @@ noinline fn newArraySlow(allocator: Allocator, frame: *CallFrame, frame_regs: []
 
 noinline fn getPropSlow(allocator: Allocator, frame: *CallFrame, frame_regs: []JSValue, op: codeblock.Op, op_pc: u32, obj: JSValue, key: []const u8, ic: *PropIC) !void {
     @branchHint(.cold);
-    const is_global = if (frame.interp) |it| (if (it.global_object) |go| (obj.isObject() and obj.asObject() == go.asObject()) else false) else false;
+    const is_global = if (frame.interp) |it| it.isAnyGlobalObject(obj) else false;
     if (obj.isObject() and !is_global) {
         const box = obj.asObject();
         if (box.value.properties.getIndex(key)) |slot_idx| {
@@ -609,7 +606,7 @@ noinline fn setPropSlow(allocator: Allocator, frame: *CallFrame, op: codeblock.O
     if (std.mem.eql(u8, key, "__proto__")) {
         if (frame.interp) |it| return it.setPropertyOnValue(obj, key, val);
     }
-    const is_global = if (frame.interp) |it| (if (it.global_object) |go| (obj.isObject() and obj.asObject() == go.asObject()) else false) else false;
+    const is_global = if (frame.interp) |it| it.isAnyGlobalObject(obj) else false;
     if (obj.isObject() and !is_global) {
         const box = obj.asObject();
         if (ic.block == frame.block and ic.pc == op_pc and ic.shape_id == box.value.shape_id and ic.key_ptr == key.ptr) {
@@ -1326,7 +1323,7 @@ pub noinline fn jitPrepareHoistedTypedArray(ctx: *codeblock.OsrContext, box_addr
     const frame: *CallFrame = @ptrCast(@alignCast(ctx.frame_ptr));
     const box: *zvalue.Rc(zvalue.TypedArrayBox) = @ptrFromInt(box_addr);
     const ta = &box.value;
-    if (@intFromEnum(ta.kind) != expected_kind) return 1;
+    if (@backingInt(ta.kind) != expected_kind) return 1;
     if (!ta.owner.isArrayBuffer()) return 1;
     const ab = &ta.owner.asArrayBuffer().value;
     if (ab.isDetached() or !ab.isFixedLength() or ta.is_length_tracking) return 1;
@@ -1873,9 +1870,7 @@ pub fn jitSetProp(ctx: *codeblock.OsrContext, regs: [*]JSValue, packed_info: u64
     if (!obj.isObject()) return 1;
     const box = obj.asObject();
     if (frame.interp) |it| {
-        if (it.global_object) |go| {
-            if (box == go.asObject()) return 1;
-        }
+        if (it.isAnyGlobalObject(obj)) return 1;
     }
     const val = regs[val_reg];
     const ic = &prop_ic[ic_idx];
@@ -1933,9 +1928,7 @@ pub fn jitGetProp(ctx: *codeblock.OsrContext, regs: [*]JSValue, packed_info: u64
     if (!obj.isObject()) return 1;
     const box = obj.asObject();
     if (frame.interp) |it| {
-        if (it.global_object) |go| {
-            if (box == go.asObject()) return 1;
-        }
+        if (it.isAnyGlobalObject(obj)) return 1;
     }
     const ic = &prop_ic[ic_idx];
     if (ic.block == frame.block and ic.pc == op_pc and ic.shape_id == box.value.shape_id and ic.key_ptr == key_ptr and ic.slot_idx < box.value.properties.count()) {
@@ -2268,7 +2261,7 @@ noinline fn vmExecLoop(
             const ic = &prop_ic[ic_idx];
             if (obj.isObject()) {
                 const box = obj.asObject();
-                const is_global = if (frame.interp) |it| (if (it.global_object) |go| box == go.asObject() else false) else false;
+                const is_global = if (frame.interp) |it| it.isAnyGlobalObject(obj) else false;
                 if (!is_global and ic.block == frame.block and ic.pc == op_pc and ic.shape_id == box.value.shape_id and ic.key_ptr == key.ptr and ic.slot_idx < box.value.properties.count()) {
                     const rec = &box.value.properties.entries.items(.value)[ic.slot_idx];
                     if (!rec.isAccessor()) {
@@ -2298,7 +2291,7 @@ noinline fn vmExecLoop(
             const ic = &prop_ic[ic_idx];
             if (obj.isObject()) {
                 const box = obj.asObject();
-                const is_global = if (frame.interp) |it| (if (it.global_object) |go| box == go.asObject() else false) else false;
+                const is_global = if (frame.interp) |it| it.isAnyGlobalObject(obj) else false;
                 if (!is_global and ic.block == frame.block and ic.pc == op_pc and ic.shape_id == box.value.shape_id and ic.key_ptr == key.ptr and ic.next_shape == 0 and ic.slot_idx < box.value.properties.count()) {
                     const rec = &box.value.properties.entries.items(.value)[ic.slot_idx];
                     if (!rec.isAccessor() and rec.descriptor.writable and !box.value.is_frozen) {
@@ -2329,7 +2322,7 @@ noinline fn vmExecLoop(
             const ic = &prop_ic[ic_idx];
             if (obj.isObject()) {
                 const box = obj.asObject();
-                const is_global = if (frame.interp) |it| (if (it.global_object) |go| box == go.asObject() else false) else false;
+                const is_global = if (frame.interp) |it| it.isAnyGlobalObject(obj) else false;
                 const slot = ic.slot_idx;
                 if (!is_global and
                     ic.block == frame.block and
@@ -2816,7 +2809,7 @@ noinline fn vmExecLoop(
         .typeof => {
             const op = code[ip];
             const src = try getRegister(frame_regs, op.b);
-            const t_str = if (frame.interp) |it| (if (zvalue.equality.strictEquals(src, it.protos.function)) "function" else src.typeOf()) else src.typeOf();
+            const t_str = if (frame.interp) |it| (if (it.isFunctionPrototype(src)) "function" else src.typeOf()) else src.typeOf();
             const str = try JSValue.newString(allocator, t_str);
             try setRegTracked(frame, frame_regs, op.a, str);
             ip += 1;
@@ -3245,7 +3238,7 @@ noinline fn typeofGlobal(allocator: Allocator, frame: *CallFrame, frame_regs: []
     if (frame.closure_env) |env| {
         switch (env.lookup(name)) {
             .value => |v| {
-                const t_str = if (frame.interp) |it| (if (zvalue.equality.strictEquals(v, it.protos.function)) "function" else v.typeOf()) else v.typeOf();
+                const t_str = if (frame.interp) |it| (if (it.isFunctionPrototype(v)) "function" else v.typeOf()) else v.typeOf();
                 const str = try JSValue.newString(allocator, t_str);
                 try setRegTracked(frame, frame_regs, op.a, str);
                 return;

@@ -1180,7 +1180,7 @@ pub fn privateGet(self: *Interpreter, env: *Environment, obj: JSValue, name: []c
         if (rec.isAccessor()) {
             const g = rec.getter orelse
                 return self.throwError(.type_error, "'{s}' was defined without a getter", .{name});
-            return try g.asFunction().value.call(g.asFunction().value.ctx, self.gc_allocator, obj, &.{});
+            return try self.invokeFunction(g, obj, &.{});
         }
         return rec.value.retain();
     }
@@ -1199,7 +1199,7 @@ pub fn privateSet(self: *Interpreter, env: *Environment, obj: JSValue, name: []c
         if (rec.isAccessor()) {
             const s = rec.setter orelse
                 return self.throwError(.type_error, "'{s}' was defined without a setter", .{name});
-            _ = try s.asFunction().value.call(s.asFunction().value.ctx, self.gc_allocator, obj, &.{value});
+            _ = try self.invokeFunction(s, obj, &.{value});
             return;
         }
         if (isPrivateMethodKey(ctx, key)) {
@@ -1739,6 +1739,9 @@ pub fn prepareCallEnv(
         var arguments = try self.gcNewArray();
         for (args) |a| _ = try arguments.asArray().value.push(a.retain());
         try self.arguments_arrays.put(self.gc_allocator, @intFromPtr(arguments.asArray()), {});
+        if (self.current_realm != self.root_realm and self.protos.object.isObject()) {
+            try self.setOwnedPrototype(arguments, self.protos.object);
+        }
         const bag = self.array_props.get(@intFromPtr(arguments.asArray())) orelse blk: {
             const b = try self.gcNewObject();
             try self.array_props.put(self.gc_allocator, @intFromPtr(arguments.asArray()), b);
@@ -2018,7 +2021,7 @@ pub fn classConstructorCall(ctx: *anyopaque, allocator: Allocator, this_value: J
         self.construct_target = if (parent.isFunction()) parent.asFunction().value.ctx else null;
         defer self.construct_target = null;
         const parent_result = if (parent.isFunction())
-            try parent.asFunction().value.call(parent.asFunction().value.ctx, allocator, this_value, args)
+            try self.invokeFunctionAlloc(parent, allocator, this_value, args)
         else
             try self.constructValue(parent, args, "super");
         const parent_is_js = parent.isProxy() or (parent.isFunction() and (parent.asFunction().value.call == closureCall or parent.asFunction().value.call == classConstructorCall));

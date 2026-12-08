@@ -28,6 +28,9 @@ const zdate = @import("zdate");
 const zbigint = @import("zbigint");
 const zbuffer = @import("zbuffer");
 const bytecode_emitter = @import("bytecode/emitter.zig");
+const realm_mod = @import("realm.zig");
+pub const Realm = realm_mod.Realm;
+pub const IntrinsicProto = realm_mod.IntrinsicProto;
 
 /// The materialized builtin prototype objects (see `Interpreter.protos`).
 /// Each is a real `.object` JSValue; `.undefined` until setupGlobals runs.
@@ -41,10 +44,20 @@ pub const Protos = struct {
     date: JSValue = JSValue.UNDEFINED,
     regex: JSValue = JSValue.UNDEFINED,
     @"error": JSValue = JSValue.UNDEFINED,
+    eval_error: JSValue = JSValue.UNDEFINED,
+    range_error: JSValue = JSValue.UNDEFINED,
+    reference_error: JSValue = JSValue.UNDEFINED,
+    syntax_error: JSValue = JSValue.UNDEFINED,
+    type_error: JSValue = JSValue.UNDEFINED,
+    uri_error: JSValue = JSValue.UNDEFINED,
     /// AggregateError.prototype (its instances are `.object`s chained
     /// to it, and it to Error.prototype -- see error_builtins).
     aggregate_error: JSValue = JSValue.UNDEFINED,
     suppressed_error: JSValue = JSValue.UNDEFINED,
+    weak_map: JSValue = JSValue.UNDEFINED,
+    weak_set: JSValue = JSValue.UNDEFINED,
+    weak_ref: JSValue = JSValue.UNDEFINED,
+    finalization_registry: JSValue = JSValue.UNDEFINED,
     disposable_stack: JSValue = JSValue.UNDEFINED,
     async_disposable_stack: JSValue = JSValue.UNDEFINED,
     async_iterator_proto: JSValue = JSValue.UNDEFINED,
@@ -110,6 +123,20 @@ pub const Protos = struct {
             .duration => self.temporal_duration,
             .zoned_date_time => self.temporal_zoned_date_time,
         };
+    }
+
+    pub fn errorProtoFor(self: *const Protos, kind: zvalue.ErrorKind) JSValue {
+        const p = switch (kind) {
+            .generic => self.@"error",
+            .eval_error => self.eval_error,
+            .range_error => self.range_error,
+            .reference_error => self.reference_error,
+            .syntax_error => self.syntax_error,
+            .type_error => self.type_error,
+            .uri_error => self.uri_error,
+            .aggregate_error => self.aggregate_error,
+        };
+        return if (p.isObject()) p else self.@"error";
     }
 };
 
@@ -967,6 +994,25 @@ pub const Interpreter = struct {
     symbol_has_instance: ?JSValue = null,
     /// Single realm-wide %ThrowTypeError% intrinsic (frozen, length 0, name "").
     throw_type_error: ?JSValue = null,
+    /// Per-realm intrinsic constructors (immune to global binding mutation).
+    object_ctor: ?JSValue = null,
+    error_ctor: ?JSValue = null,
+    function_ctor: ?JSValue = null,
+    /// Agent-wide well-known symbols shared across all realms (ECMA-262 6.1.5.1).
+    well_known_symbols: [15]?JSValue = @splat(null),
+    /// Multi-realm state (active-realm swap architecture: zero overhead when
+    /// only the root realm exists).
+    realms: std.ArrayListUnmanaged(*Realm) = .empty,
+    root_realm: ?*Realm = null,
+    current_realm: ?*Realm = null,
+    /// Function box address -> owning `*Realm`. Only populated for functions
+    /// created outside `root_realm` (absent key means `root_realm`).
+    fn_realms: std.AutoHashMapUnmanaged(usize, *Realm) = .empty,
+    /// Global object box address -> owning `*Realm`.
+    global_object_realms: std.AutoHashMapUnmanaged(usize, *Realm) = .empty,
+    /// Builtin constructor box address -> `IntrinsicProto` for O(1)
+    /// `GetPrototypeFromConstructor` resolution across realms.
+    ctor_intrinsics: std.AutoHashMapUnmanaged(usize, IntrinsicProto) = .empty,
     symbol_dispose: ?JSValue = null,
     symbol_async_dispose: ?JSValue = null,
     /// The real builtin prototype objects (`Object.prototype`,
@@ -1090,6 +1136,342 @@ pub const Interpreter = struct {
         }
     }
 
+    // ===== Multi-Realm Management =====
+
+    pub fn ensureRootRealm(self: *Interpreter) !void {
+        if (self.root_realm != null) return;
+        const r = try self.gc_allocator.create(Realm);
+        r.* = .{ .global_env = self.global_env };
+        try self.realms.append(self.gc_allocator, r);
+        self.root_realm = r;
+        self.current_realm = r;
+        self.syncCurrentRealm();
+    }
+
+    pub fn syncCurrentRealm(self: *Interpreter) void {
+        const r = self.current_realm orelse return;
+        r.global_env = self.global_env;
+        r.script_env = self.script_env;
+        r.global_var_env = self.global_var_env;
+        r.global_var_names = self.global_var_names;
+        r.eval_var_names = self.eval_var_names;
+        r.global_builtin_names = self.global_builtin_names;
+        r.global_object = self.global_object;
+        r.eval_fn = self.eval_fn;
+        r.protos = self.protos;
+        r.method_cache = self.method_cache;
+        r.regexp_ctor = self.regexp_ctor;
+        r.regexp_string_iterator_proto = self.regexp_string_iterator_proto;
+        r.iterator_prototype = self.iterator_prototype;
+        r.iterator_ctor = self.iterator_ctor;
+        r.iterator_helper_proto = self.iterator_helper_proto;
+        r.wrap_for_valid_iterator_proto = self.wrap_for_valid_iterator_proto;
+        r.throw_type_error = self.throw_type_error;
+        r.object_ctor = self.object_ctor;
+        r.error_ctor = self.error_ctor;
+        r.function_ctor = self.function_ctor;
+    }
+
+    fn loadRealm(self: *Interpreter, r: *Realm) void {
+        self.current_realm = r;
+        self.global_env = r.global_env;
+        self.script_env = r.script_env;
+        self.global_var_env = r.global_var_env;
+        self.global_var_names = r.global_var_names;
+        self.eval_var_names = r.eval_var_names;
+        self.global_builtin_names = r.global_builtin_names;
+        self.global_object = r.global_object;
+        self.eval_fn = r.eval_fn;
+        self.protos = r.protos;
+        self.method_cache = r.method_cache;
+        self.regexp_ctor = r.regexp_ctor;
+        self.regexp_string_iterator_proto = r.regexp_string_iterator_proto;
+        self.iterator_prototype = r.iterator_prototype;
+        self.iterator_ctor = r.iterator_ctor;
+        self.iterator_helper_proto = r.iterator_helper_proto;
+        self.wrap_for_valid_iterator_proto = r.wrap_for_valid_iterator_proto;
+        self.throw_type_error = r.throw_type_error;
+        self.object_ctor = r.object_ctor;
+        self.error_ctor = r.error_ctor;
+        self.function_ctor = r.function_ctor;
+    }
+
+    pub inline fn switchRealm(self: *Interpreter, target: ?*Realm) ?*Realm {
+        const prev = self.current_realm;
+        const dst = target orelse return prev;
+        if (prev == dst) return prev;
+        self.syncCurrentRealm();
+        self.loadRealm(dst);
+        return prev;
+    }
+
+    pub inline fn restoreRealm(self: *Interpreter, prev: ?*Realm) void {
+        const dst = prev orelse return;
+        if (self.current_realm == dst) return;
+        self.syncCurrentRealm();
+        self.loadRealm(dst);
+    }
+
+    pub inline fn rootProtos(self: *const Interpreter) *const Protos {
+        if (self.root_realm) |rr| {
+            if (self.current_realm != rr) return &rr.protos;
+        }
+        return &self.protos;
+    }
+
+    pub inline fn realmProtos(self: *const Interpreter, r: *const Realm) *const Protos {
+        if (self.current_realm == r) return &self.protos;
+        return &r.protos;
+    }
+
+    pub inline fn fnRealm(self: *const Interpreter, fn_val: JSValue) ?*Realm {
+        if (self.realms.items.len <= 1) return self.current_realm;
+        if (!fn_val.isFunction()) return self.current_realm;
+        return self.fn_realms.get(@intFromPtr(fn_val.asFunction())) orelse self.root_realm;
+    }
+
+    pub inline fn fnRealmProtos(self: *const Interpreter, fn_val: JSValue) *const Protos {
+        const r = self.fnRealm(fn_val) orelse return &self.protos;
+        return self.realmProtos(r);
+    }
+
+    pub fn isFunctionPrototype(self: *const Interpreter, v: JSValue) bool {
+        if (!v.isObject()) return false;
+        if (zvalue.equality.strictEquals(v, self.protos.function)) return true;
+        if (self.realms.items.len <= 1) return false;
+        for (self.realms.items) |r| {
+            if (r == self.current_realm) continue;
+            if (zvalue.equality.strictEquals(v, r.protos.function)) return true;
+        }
+        return false;
+    }
+
+    pub fn realmOfFunctionPrototype(self: *const Interpreter, v: JSValue) ?*Realm {
+        if (!v.isObject()) return null;
+        if (zvalue.equality.strictEquals(v, self.protos.function)) return self.current_realm;
+        if (self.realms.items.len <= 1) return null;
+        for (self.realms.items) |r| {
+            if (r == self.current_realm) continue;
+            if (zvalue.equality.strictEquals(v, r.protos.function)) return r;
+        }
+        return null;
+    }
+
+    pub fn isArrayPrototype(self: *const Interpreter, v: JSValue) bool {
+        if (!v.isObject()) return false;
+        if (zvalue.equality.strictEquals(v, self.protos.array)) return true;
+        if (self.realms.items.len <= 1) return false;
+        for (self.realms.items) |r| {
+            if (r == self.current_realm) continue;
+            if (zvalue.equality.strictEquals(v, r.protos.array)) return true;
+        }
+        return false;
+    }
+
+    pub fn isObjectPrototype(self: *const Interpreter, v: JSValue) bool {
+        if (!v.isObject()) return false;
+        if (self.protos.object.isObject() and zvalue.equality.strictEquals(v, self.protos.object)) return true;
+        if (self.realms.items.len <= 1) return false;
+        for (self.realms.items) |r| {
+            if (r == self.current_realm) continue;
+            if (r.protos.object.isObject() and zvalue.equality.strictEquals(v, r.protos.object)) return true;
+        }
+        return false;
+    }
+
+    pub inline fn isAnyGlobalObject(self: *const Interpreter, obj: JSValue) bool {
+        if (!obj.isObject()) return false;
+        if (self.global_object) |go| {
+            if (obj.asObject() == go.asObject()) return true;
+        }
+        if (self.realms.items.len <= 1) return false;
+        return self.global_object_realms.contains(@intFromPtr(obj.asObject()));
+    }
+
+    pub fn protoForRealm(self: *const Interpreter, r: ?*const Realm, kind: IntrinsicProto) JSValue {
+        const realm = r orelse return self.currentProtoFor(kind);
+        if (self.current_realm == realm) return self.currentProtoFor(kind);
+        return realm.protoFor(kind);
+    }
+
+    pub fn currentProtoFor(self: *const Interpreter, kind: IntrinsicProto) JSValue {
+        return switch (kind) {
+            .object => self.protos.object,
+            .function => self.protos.function,
+            .array => self.protos.array,
+            .string => self.protos.string,
+            .number => self.protos.number,
+            .boolean => self.protos.boolean,
+            .date => self.protos.date,
+            .regex => self.protos.regex,
+            .@"error" => self.protos.@"error",
+            .eval_error => self.protos.eval_error,
+            .range_error => self.protos.range_error,
+            .reference_error => self.protos.reference_error,
+            .syntax_error => self.protos.syntax_error,
+            .type_error => self.protos.type_error,
+            .uri_error => self.protos.uri_error,
+            .aggregate_error => self.protos.aggregate_error,
+            .suppressed_error => self.protos.suppressed_error,
+            .disposable_stack => self.protos.disposable_stack,
+            .async_disposable_stack => self.protos.async_disposable_stack,
+            .generator_function => self.protos.generator_function_proto,
+            .async_generator_function => self.protos.async_generator_function_proto,
+            .async_function => self.protos.async_function_proto,
+            .map => self.protos.map,
+            .set => self.protos.set,
+            .symbol => self.protos.symbol,
+            .promise => self.protos.promise,
+            .bigint => self.protos.bigint,
+            .array_buffer => self.protos.array_buffer,
+            .shared_array_buffer => self.protos.shared_array_buffer,
+            .data_view => self.protos.data_view,
+            .int8_array => self.protos.int8_array,
+            .uint8_array => self.protos.uint8_array,
+            .uint8_clamped_array => self.protos.uint8_clamped_array,
+            .int16_array => self.protos.int16_array,
+            .uint16_array => self.protos.uint16_array,
+            .int32_array => self.protos.int32_array,
+            .uint32_array => self.protos.uint32_array,
+            .float32_array => self.protos.float32_array,
+            .float64_array => self.protos.float64_array,
+            .bigint64_array => self.protos.bigint64_array,
+            .biguint64_array => self.protos.biguint64_array,
+            .weak_map => self.protos.weak_map,
+            .weak_set => self.protos.weak_set,
+            .weak_ref => self.protos.weak_ref,
+            .finalization_registry => self.protos.finalization_registry,
+            .iterator => self.iterator_prototype orelse self.protos.object,
+            .temporal_plain_date => self.protos.temporal_plain_date,
+            .temporal_plain_time => self.protos.temporal_plain_time,
+            .temporal_plain_date_time => self.protos.temporal_plain_date_time,
+            .temporal_plain_year_month => self.protos.temporal_plain_year_month,
+            .temporal_plain_month_day => self.protos.temporal_plain_month_day,
+            .temporal_instant => self.protos.temporal_instant,
+            .temporal_duration => self.protos.temporal_duration,
+            .temporal_zoned_date_time => self.protos.temporal_zoned_date_time,
+        };
+    }
+
+    pub fn realmOfGlobalObject(self: *Interpreter, obj: JSValue) ?*Realm {
+        if (!obj.isObject()) return null;
+        if (self.global_object) |go| {
+            if (obj.asObject() == go.asObject()) {
+                self.syncCurrentRealm();
+                return self.current_realm;
+            }
+        }
+        if (self.realms.items.len <= 1) return null;
+        return self.global_object_realms.get(@intFromPtr(obj.asObject()));
+    }
+
+    pub fn getFunctionRealm(self: *Interpreter, obj: JSValue) anyerror!?*Realm {
+        var cur = obj;
+        var depth: usize = 0;
+        while (depth < 256) : (depth += 1) {
+            if (cur.isProxy()) {
+                const box = cur.asProxy();
+                if (box.value.handler.isNull()) {
+                    return self.throwError(.type_error, "Cannot perform 'GetFunctionRealm' on a proxy that has been revoked", .{});
+                }
+                cur = box.value.target;
+                continue;
+            }
+            if (@import("function_builtins.zig").boundContext(cur)) |bc| {
+                cur = bc.target;
+                continue;
+            }
+            if (cur.isFunction()) {
+                return self.fnRealm(cur);
+            }
+            if (self.isFunctionPrototype(cur)) {
+                return self.realmOfFunctionPrototype(cur);
+            }
+            break;
+        }
+        return self.current_realm;
+    }
+
+    pub fn defaultFunctionProto(self: *const Interpreter, fn_val: JSValue) JSValue {
+        const box = fn_val.asFunction();
+        const r = self.fnRealm(fn_val);
+        const r_protos = if (r) |realm| self.realmProtos(realm) else &self.protos;
+        if (box.value.call == interpreter_class.classConstructorCall) {
+            const cctx: *ClassCtx = @ptrCast(@alignCast(box.value.ctx));
+            if (cctx.super_ctor) |sc| return sc;
+        }
+        if (@import("error_builtins.zig").isErrorSubclassConstructor(box.value.call)) {
+            const ec = if (r) |realm| (if (self.current_realm == realm) self.error_ctor else realm.error_ctor) else self.error_ctor;
+            if (ec) |ector| return ector;
+            if (r) |realm| if (realm.global_env.get("Error")) |ector| return ector;
+        }
+        if (@import("function_builtins.zig").isFunctionSubclassConstructor(box.value.call)) {
+            const fc = if (r) |realm| (if (self.current_realm == realm) self.function_ctor else realm.function_ctor) else self.function_ctor;
+            if (fc) |fctor| return fctor;
+            if (r) |realm| if (realm.global_env.get("Function")) |fctor| return fctor;
+        }
+        if (box.value.call == interpreter_class.closureCall) {
+            const cctx: *ClosureCtx = @ptrCast(@alignCast(box.value.ctx));
+            if (cctx.function_node.is_generator and cctx.function_node.is_async and r_protos.async_generator_function_proto.isObject()) {
+                return r_protos.async_generator_function_proto;
+            }
+            if (cctx.function_node.is_generator and !cctx.function_node.is_async and r_protos.generator_function_proto.isObject()) {
+                return r_protos.generator_function_proto;
+            }
+            if (!cctx.function_node.is_generator and cctx.function_node.is_async and r_protos.async_function_proto.isObject()) {
+                return r_protos.async_function_proto;
+            }
+        }
+        return r_protos.function;
+    }
+
+    pub fn registerIntrinsicCtor(self: *Interpreter, ctor: JSValue, kind: IntrinsicProto) !void {
+        if (!ctor.isFunction()) return;
+        try self.ctor_intrinsics.put(self.gc_allocator, @intFromPtr(ctor.asFunction()), kind);
+    }
+
+    pub fn createRealm(self: *Interpreter) anyerror!JSValue {
+        try self.ensureRootRealm();
+        const new_global_env = try self.gc_allocator.create(Environment);
+        new_global_env.* = .{ .parent = null };
+        try self.gcTrackEnvironment(new_global_env);
+
+        const r = try self.gc_allocator.create(Realm);
+        r.* = .{ .global_env = new_global_env };
+        try self.realms.append(self.gc_allocator, r);
+
+        const prev = self.switchRealm(r);
+        defer self.restoreRealm(prev);
+
+        try builtins.setupGlobals(self);
+        const se = try self.gcChildEnv(self.global_env);
+        if (self.global_object) |go| se.this_value = go.retain();
+        self.script_env = se;
+        self.global_var_env = se;
+        self.syncCurrentRealm();
+
+        const dollar262 = self.global_env.get("$262") orelse return self.throwError(.type_error, "$262 not initialized in realm", .{});
+        return dollar262.retain();
+    }
+
+    pub inline fn invokeFunction(self: *Interpreter, fn_val: JSValue, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
+        return self.invokeFunctionAlloc(fn_val, self.gc_allocator, this_value, args);
+    }
+
+    pub inline fn invokeFunctionAlloc(self: *Interpreter, fn_val: JSValue, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
+        if (self.realms.items.len <= 1) {
+            return fn_val.asFunction().value.call(fn_val.asFunction().value.ctx, allocator, this_value, args);
+        }
+        return self.invokeFunctionMultiRealm(fn_val, allocator, this_value, args);
+    }
+
+    fn invokeFunctionMultiRealm(self: *Interpreter, fn_val: JSValue, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
+        const target_realm = self.fnRealm(fn_val);
+        const prev = self.switchRealm(target_realm);
+        defer self.restoreRealm(prev);
+        return fn_val.asFunction().value.call(fn_val.asFunction().value.ctx, allocator, this_value, args);
+    }
+
     /// Native-stack budget assumed for the main thread (typical ulimit
     /// is 8 MiB; leave headroom for panic handling and the host below
     /// run()'s frame).
@@ -1188,7 +1570,7 @@ pub const Interpreter = struct {
     pub fn temporalPrototype(self: *const Interpreter, value: JSValue) JSValue {
         std.debug.assert(value.tag() == .temporal);
         return self.temporal_protos.get(@intFromPtr(value.asTemporal())) orelse
-            self.protos.temporalProtoFor(value.asTemporal().value);
+            self.rootProtos().temporalProtoFor(value.asTemporal().value);
     }
 
     /// Installs an explicit Temporal [[Prototype]] override. The map owns its
@@ -5856,4 +6238,3 @@ test "Fase B3: Atomics.waitAsync, WaiterList FIFO, and multi-thread $262.agent" 
     defer after.deinit();
     try testing.expect(after.isBool() and after.asBool());
 }
-
