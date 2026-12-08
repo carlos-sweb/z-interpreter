@@ -1228,6 +1228,31 @@ pub fn setPropertyOnValue(self: *Interpreter, obj: JSValue, key: []const u8, val
             };
             return;
         }
+        var last_obj: *const @TypeOf(go_obj.*) = go_obj;
+        var proto_cur: ?*const @TypeOf(go_obj.*) = go_obj.getPrototype();
+        while (proto_cur) |p| : (proto_cur = p.getPrototype()) {
+            last_obj = p;
+            const rec = p.getOwnRecord(key) orelse continue;
+            if (rec.isAccessor()) {
+                return self.setObjectProperty(obj, key, value);
+            }
+            if (!rec.descriptor.writable) {
+                return self.throwError(.type_error, "Cannot assign to read only property '{s}' of object", .{key});
+            }
+            break;
+        }
+        if (proto_cur == null) {
+            const Box = @TypeOf(obj.asObject().*);
+            const last_box: *const Box = @fieldParentPtr("value", last_obj);
+            if (self.proto_refs.get(@intFromPtr(last_box))) |ext_proto| {
+                if (!ext_proto.isObject() and !ext_proto.isNull()) {
+                    if (!try self.setPropertyWithReceiver(ext_proto, key, value, obj)) {
+                        return self.throwError(.type_error, "Cannot set property '{s}' of object", .{property_desc.displayKey(key)});
+                    }
+                    return;
+                }
+            }
+        }
         if (!go_obj.is_extensible) {
             return self.throwError(.type_error, "Cannot add property {s}, object is not extensible", .{key});
         }
@@ -1799,4 +1824,5 @@ pub fn materializeProtos(self: *Interpreter) !void {
     try weak_builtins.install(self);
     try iterator_builtins.install(self);
     try disposable_builtins.install(self);
+    try @import("shadowrealm_builtins.zig").install(self);
 }

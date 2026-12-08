@@ -119,6 +119,7 @@ const GcNode = union(enum) {
     /// A Proxy.revocable revoke function's proxy (null once revoked).
     revoke_ctx: *builtins.RevokeCtx,
     array_iter_ctx: *builtins.ArrayIterCtx,
+    wrapped_fn_ctx: *interpreter_mod.WrappedFnCtx,
 
     /// The registry key: the node's own address, regardless of kind.
     fn address(self: GcNode) usize {
@@ -246,6 +247,7 @@ const Marker = struct {
                 self.value(c.source);
                 for (c.items) |item| self.value(item);
             },
+            .wrapped_fn_ctx => |c| self.value(c.target),
             else => {},
         }
     }
@@ -595,6 +597,9 @@ pub fn gcTrackRevokeCtx(self: *Interpreter, c: *builtins.RevokeCtx) !void {
 }
 pub fn gcTrackArrayIterCtx(self: *Interpreter, c: *builtins.ArrayIterCtx) !void {
     try self.gcTrackNode(.{ .array_iter_ctx = c });
+}
+pub fn gcTrackWrappedFnCtx(self: *Interpreter, c: *interpreter_mod.WrappedFnCtx) !void {
+    try self.gcTrackNode(.{ .wrapped_fn_ctx = c });
 }
 
 /// `Environment.child()` over `gc_allocator`, tracked. Every call site
@@ -1258,6 +1263,10 @@ pub fn freeGarbageNode(self: *Interpreter, node: GcNode, sweeper: *Sweeper) void
             sweeper.value(c.source);
             for (c.items) |v| sweeper.value(v);
             if (c.items.len > 0) self.gc_allocator.free(c.items);
+            self.gc_allocator.destroy(c);
+        },
+        .wrapped_fn_ctx => |c| {
+            sweeper.value(c.target);
             self.gc_allocator.destroy(c);
         },
     }

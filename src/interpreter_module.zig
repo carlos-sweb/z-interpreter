@@ -73,7 +73,11 @@ pub fn loadModule(self: *Interpreter, specifier: []const u8, referrer: ?[]const 
         return self.throwError(.syntax_error, "Cannot use import statement outside a module", .{});
     const loaded = (try loader.load(loader.ctx, ast_arena, specifier, referrer)) orelse
         return self.throwError(.generic, "Cannot find module '{s}' imported from {s}", .{ specifier, referrer orelse "<entry>" });
-    if (self.modules.get(loaded.path)) |rec| {
+    const cache_key = if (self.current_realm != null and self.current_realm != self.root_realm)
+        try std.fmt.allocPrint(ast_arena, "{x}\x00{s}", .{ @intFromPtr(self.current_realm.?), loaded.path })
+    else
+        loaded.path;
+    if (self.modules.get(cache_key)) |rec| {
         if (rec.state == .loading) {
             return self.throwError(.generic, "Circular dependency detected: '{s}' (live bindings are not supported)", .{loaded.path});
         }
@@ -81,7 +85,18 @@ pub fn loadModule(self: *Interpreter, specifier: []const u8, referrer: ?[]const 
     }
     const rec = try gc.create(ModuleRecord);
     rec.* = .{ .path = loaded.path, .exports = try self.gcNewObject(), .state = .loading };
-    try self.modules.put(gc, loaded.path, rec);
+    try self.modules.put(gc, cache_key, rec);
+    errdefer if (rec.state == .loading) {
+        _ = self.modules.remove(cache_key);
+        rec.exports.deinit();
+        gc.destroy(rec);
+    };
+    if (referrer == null and self.entry_module_path == null) {
+        self.entry_module_path = loaded.path;
+    }
+    const prev_mod_path = self.current_module_path;
+    self.current_module_path = rec.path;
+    defer self.current_module_path = prev_mod_path;
 
     const parsed = try @import("interpreter_class.zig").parseProgramWithAsi(ast_arena, loaded.source, self.stack_limit, null);
     const program = parsed.program;
@@ -93,7 +108,9 @@ pub fn loadModule(self: *Interpreter, specifier: []const u8, referrer: ?[]const 
         }
     }
     const is_strict = referrer != null or has_module_syntax or @import("bytecode/codeblock.zig").hasUseStrict(program);
+    const prev_strict = self.strict_mode;
     self.strict_mode = true;
+    defer self.strict_mode = prev_strict;
     try interpreter_mod.normalizePrivateInProgramMode(ast_arena, parsed.source, program, is_strict);
     const module_env = try self.gcChildEnv(self.global_env);
     if (referrer == null and self.global_var_env == null) {

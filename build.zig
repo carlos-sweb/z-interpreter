@@ -215,6 +215,7 @@ pub fn build(b: *std.Build) void {
         "tests/args_test.zig",
         "tests/voca_test.zig",
         "tests/realm_test.zig",
+        "tests/shadowrealm_test.zig",
     };
 
     inline for (test_files) |test_file| {

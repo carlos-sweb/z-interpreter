@@ -75,6 +75,7 @@ pub const IntrinsicProto = enum {
     temporal_instant,
     temporal_duration,
     temporal_zoned_date_time,
+    shadow_realm,
 };
 
 pub const Realm = struct {
@@ -155,6 +156,7 @@ pub const Realm = struct {
             .temporal_instant => self.protos.temporal_instant,
             .temporal_duration => self.protos.temporal_duration,
             .temporal_zoned_date_time => self.protos.temporal_zoned_date_time,
+            .shadow_realm => self.protos.shadow_realm,
         };
     }
 

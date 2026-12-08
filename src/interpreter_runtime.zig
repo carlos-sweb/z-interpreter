@@ -752,6 +752,156 @@ pub fn evalSourceIndirect(self: *Interpreter, scope: *Environment, src: []const 
     return evalSourceImpl(self, scope, src, false);
 }
 
+fn evalIndirectParsed(self: *Interpreter, scope: *Environment, program: []const *zstatements.Statement, is_eval_strict: bool) anyerror!JSValue {
+    const prev_strict = self.strict_mode;
+    const prev_sloppy_eval = self.in_sloppy_eval;
+    self.strict_mode = is_eval_strict;
+    self.in_sloppy_eval = !is_eval_strict;
+    defer {
+        self.strict_mode = prev_strict;
+        self.in_sloppy_eval = prev_sloppy_eval;
+    }
+
+    const var_env = self.global_var_env orelse self.script_env orelse scope;
+    if (!is_eval_strict) {
+        try evalValidateGlobalDecls(self, var_env, program);
+        try evalHoistVarScope(self, var_env, program);
+        // Hoist top-level function declarations onto global var_env (CreateGlobalFunctionBinding(fn, V, true))
+        for (program) |stmt| {
+            if (stmt.data == .function_declaration) {
+                const fnode = zfunctions.asFunctionNode(stmt.data.function_declaration);
+                const name = fnode.kind.function_decl.name;
+                const value = try self.makeClosure(var_env, fnode);
+                try evalCreateGlobalFunctionBinding(self, var_env, name, value);
+            }
+        }
+        const lex_scope = try self.gcChildEnv(var_env);
+        // Hoist only lexical declarations (let/const/class) in lex_scope
+        for (program) |stmt| {
+            switch (stmt.data) {
+                .variable => |v| if (v.kind != .@"var") {
+                    for (v.declarators) |decl| try self.markPatternTDZ(lex_scope, decl.pattern);
+                    if (v.kind == .@"const" or v.kind == .using or v.kind == .await_using) {
+                        for (v.declarators) |decl| try self.markPatternConst(lex_scope, decl.pattern);
+                    }
+                },
+                .class_declaration => |ptr| {
+                    const cnode = zfunctions.asClassNode(ptr);
+                    const name = cnode.name.?;
+                    if (lex_scope.declaresLocally(name)) {
+                        return self.throwError(.syntax_error, "Identifier '{s}' has already been declared", .{name});
+                    }
+                    try lex_scope.markTDZ(self.gc_allocator, name);
+                },
+                else => {},
+            }
+        }
+        var last: JSValue = JSValue.UNDEFINED;
+        errdefer last.deinit();
+        for (program) |stmt| {
+            if (stmt.data == .function_declaration) continue;
+            const c = try self.evalStatement(lex_scope, stmt);
+            if (c.type != .normal) {
+                last.deinit();
+                return c.value;
+            }
+            if (!c.empty and stmt.data != .variable and stmt.data != .empty and stmt.data != .class_declaration) {
+                last.deinit();
+                last = c.value;
+            } else {
+                c.value.deinit();
+            }
+        }
+        return last;
+    }
+    const eval_scope = try self.gcChildEnv(var_env);
+    const c = try self.evalBody(eval_scope, program);
+    return c.value;
+}
+
+/// PerformShadowRealmEval (ECMA-262 ShadowRealm Stage 3):
+/// Phase 1 (parse & early errors) throws `SyntaxError` in `caller_realm`.
+/// Phase 2 (evaluation in `target_realm`) catches any abrupt completion and
+/// throws a fresh `TypeError` in `caller_realm`.
+pub fn evalShadowRealmSource(
+    self: *Interpreter,
+    target_realm: *interpreter_mod.Realm,
+    caller_realm: *interpreter_mod.Realm,
+    src: []const u8,
+) anyerror!JSValue {
+    const ast_arena = self.arena_state.allocator();
+    const owned_src = try ast_arena.dupe(u8, src);
+    const prev_source = self.current_source;
+    defer self.current_source = prev_source;
+
+    // Phase 1: parse & early-error validation in caller_realm.
+    const prev_caller = self.switchRealm(caller_realm);
+    defer self.restoreRealm(prev_caller);
+
+    const parsed = @import("interpreter_class.zig").parseProgramWithAsi(
+        ast_arena,
+        owned_src,
+        self.stack_limit,
+        false,
+    ) catch |err| switch (err) {
+        error.MaxNestingDepthExceeded => return self.throwError(.range_error, "Maximum call stack size exceeded", .{}),
+        else => return self.throwError(.syntax_error, "Invalid or unexpected token in ShadowRealm.prototype.evaluate", .{}),
+    };
+    self.current_source = parsed.source;
+    const program = parsed.program;
+    const is_eval_strict = codeblock.hasUseStrict(program);
+
+    interpreter_mod.normalizePrivateInProgramMode(ast_arena, parsed.source, program, is_eval_strict) catch |err| switch (err) {
+        error.InvalidOctalLiteral => return self.throwError(.syntax_error, "Octal literals are not allowed in strict mode", .{}),
+        error.InvalidStrictAssignment => return self.throwError(.syntax_error, "Unexpected eval or arguments in strict mode", .{}),
+        else => return err,
+    };
+    {
+        var declared_privates: std.StringHashMapUnmanaged(void) = .empty;
+        defer declared_privates.deinit(ast_arena);
+        for (program) |stmt| {
+            if (!try @import("interpreter_class.zig").validatePrivateInStatement(ast_arena, stmt, &declared_privates)) {
+                return self.throwError(.syntax_error, "Private field must be declared in an enclosing class", .{});
+            }
+        }
+    }
+    for (program) |stmt| {
+        validateTopLevelFlow(stmt, false, false) catch {
+            return self.throwError(.syntax_error, "Illegal return, break, or continue statement in ShadowRealm.prototype.evaluate", .{});
+        };
+    }
+    const flags = EvalValidFlags{
+        .allow_arguments = true,
+        .allow_super_call = false,
+        .allow_super_property = false,
+    };
+    for (program) |stmt| {
+        validateEvalStatement(stmt, flags) catch |err| switch (err) {
+            error.InvalidArguments => return self.throwError(.syntax_error, "'arguments' is not allowed here", .{}),
+            error.InvalidSuperCall => return self.throwError(.syntax_error, "'super' call unexpected here", .{}),
+            error.InvalidSuperProperty => return self.throwError(.syntax_error, "'super' keyword unexpected here", .{}),
+        };
+    }
+
+    // Phase 2: evaluate inside target_realm; any abrupt completion becomes caller_realm.TypeError.
+    const prev_target = self.switchRealm(target_realm);
+    const scope = self.global_var_env orelse self.script_env orelse self.global_env;
+    const result = evalIndirectParsed(self, scope, program, is_eval_strict) catch |err0| {
+        self.restoreRealm(prev_target);
+        const err = self.throwIfGap(err0);
+        if (err == error.JsThrow) {
+            if (self.pending_exception) |ex| {
+                ex.deinit();
+                self.pending_exception = null;
+            }
+            return self.throwError(.type_error, "ShadowRealm evaluation threw an error", .{});
+        }
+        return err;
+    };
+    self.restoreRealm(prev_target);
+    return result;
+}
+
 fn evalSourceImpl(self: *Interpreter, scope: *Environment, src: []const u8, is_direct: bool) anyerror!JSValue {
     const ast_arena = self.arena_state.allocator();
     // The AST points into its source text (identifiers, string bodies),
@@ -816,71 +966,7 @@ fn evalSourceImpl(self: *Interpreter, scope: *Environment, src: []const u8, is_d
         }
     }
     if (!is_direct) {
-        const is_eval_strict = codeblock.hasUseStrict(program);
-        const prev_strict = self.strict_mode;
-        const prev_sloppy_eval = self.in_sloppy_eval;
-        self.strict_mode = is_eval_strict;
-        self.in_sloppy_eval = !is_eval_strict;
-        defer {
-            self.strict_mode = prev_strict;
-            self.in_sloppy_eval = prev_sloppy_eval;
-        }
-
-        const var_env = self.global_var_env orelse self.script_env orelse scope;
-        if (!is_eval_strict) {
-            try evalValidateGlobalDecls(self, var_env, program);
-            try evalHoistVarScope(self, var_env, program);
-            // Hoist top-level function declarations onto global var_env (CreateGlobalFunctionBinding(fn, V, true))
-            for (program) |stmt| {
-                if (stmt.data == .function_declaration) {
-                    const fnode = zfunctions.asFunctionNode(stmt.data.function_declaration);
-                    const name = fnode.kind.function_decl.name;
-                    const value = try self.makeClosure(var_env, fnode);
-                    try evalCreateGlobalFunctionBinding(self, var_env, name, value);
-                }
-            }
-            const lex_scope = try self.gcChildEnv(var_env);
-            // Hoist only lexical declarations (let/const/class) in lex_scope
-            for (program) |stmt| {
-                switch (stmt.data) {
-                    .variable => |v| if (v.kind != .@"var") {
-                        for (v.declarators) |decl| try self.markPatternTDZ(lex_scope, decl.pattern);
-                        if (v.kind == .@"const" or v.kind == .using or v.kind == .await_using) {
-                            for (v.declarators) |decl| try self.markPatternConst(lex_scope, decl.pattern);
-                        }
-                    },
-                    .class_declaration => |ptr| {
-                        const cnode = zfunctions.asClassNode(ptr);
-                        const name = cnode.name.?;
-                        if (lex_scope.declaresLocally(name)) {
-                            return self.throwError(.syntax_error, "Identifier '{s}' has already been declared", .{name});
-                        }
-                        try lex_scope.markTDZ(self.gc_allocator, name);
-                    },
-                    else => {},
-                }
-            }
-            var last: JSValue = JSValue.UNDEFINED;
-            errdefer last.deinit();
-            for (program) |stmt| {
-                if (stmt.data == .function_declaration) continue;
-                const c = try self.evalStatement(lex_scope, stmt);
-                if (c.type != .normal) {
-                    last.deinit();
-                    return c.value;
-                }
-                if (!c.empty and stmt.data != .variable and stmt.data != .empty and stmt.data != .class_declaration) {
-                    last.deinit();
-                    last = c.value;
-                } else {
-                    c.value.deinit();
-                }
-            }
-            return last;
-        }
-        const eval_scope = try self.gcChildEnv(var_env);
-        const c = try self.evalBody(eval_scope, program);
-        return c.value;
+        return evalIndirectParsed(self, scope, program, codeblock.hasUseStrict(program));
     }
     const eval_scope = try self.gcChildEnv(scope);
     const c = try self.evalBody(eval_scope, program);

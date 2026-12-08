@@ -106,6 +106,7 @@ pub const Protos = struct {
     temporal_instant: JSValue = JSValue.UNDEFINED,
     temporal_duration: JSValue = JSValue.UNDEFINED,
     temporal_zoned_date_time: JSValue = JSValue.UNDEFINED,
+    shadow_realm: JSValue = JSValue.UNDEFINED,
 
     /// Picks the right one of the 8 prototypes above for a given
     /// `TemporalValue`'s inner tag -- the single dispatch point every
@@ -264,6 +265,12 @@ pub const AsyncDisposeRunner = struct {
 /// JSValue tag of its own (WeakMap, WeakSet, WeakRef,
 /// FinalizationRegistry, Iterator helpers, Iterator.from's wrappers);
 /// keyed by the box address in `object_slots`.
+pub const WrappedFnCtx = struct {
+    interp: *Interpreter,
+    caller_realm: *Realm,
+    target: JSValue,
+};
+
 pub const ObjectSlots = union(enum) {
     weak_map: WeakTable,
     weak_set: WeakTable,
@@ -275,6 +282,7 @@ pub const ObjectSlots = union(enum) {
     disposable_stack: *DisposableStackState,
     async_disposable_stack: *DisposableStackState,
     async_dispose_runner: *AsyncDisposeRunner,
+    shadow_realm: *Realm,
 
     /// Every JSValue the slots hold (GC marking and release).
     pub fn eachValue(self: *const ObjectSlots, ctx: anytype, comptime f: fn (@TypeOf(ctx), JSValue) void) void {
@@ -329,6 +337,7 @@ pub const ObjectSlots = union(enum) {
                     f(ctx, c.token);
                 }
             },
+            .shadow_realm => {},
         }
     }
 
@@ -353,7 +362,7 @@ pub const ObjectSlots = union(enum) {
                 r.entries.deinit(allocator);
                 allocator.destroy(r);
             },
-            .weak_ref, .wrapped_iterator => {},
+            .weak_ref, .wrapped_iterator, .shadow_realm => {},
         }
     }
 };
@@ -958,6 +967,8 @@ pub const Interpreter = struct {
     /// Module cache keyed by the loader-resolved path: each module
     /// parses and evaluates exactly once.
     modules: std.StringHashMapUnmanaged(*ModuleRecord) = .empty,
+    current_module_path: ?[]const u8 = null,
+    entry_module_path: ?[]const u8 = null,
     /// Symbol-keyed properties are stored in ZObject (string-keyed only)
     /// under an encoded reserved key (`\x00S<ptr>`). This maps the
     /// encoded key back to the symbol JSValue -- for
@@ -1353,6 +1364,7 @@ pub const Interpreter = struct {
             .temporal_instant => self.protos.temporal_instant,
             .temporal_duration => self.protos.temporal_duration,
             .temporal_zoned_date_time => self.protos.temporal_zoned_date_time,
+            .shadow_realm => self.protos.shadow_realm,
         };
     }
 
@@ -1433,7 +1445,7 @@ pub const Interpreter = struct {
         try self.ctor_intrinsics.put(self.gc_allocator, @intFromPtr(ctor.asFunction()), kind);
     }
 
-    pub fn createRealm(self: *Interpreter) anyerror!JSValue {
+    pub fn createRealmRecord(self: *Interpreter) anyerror!*Realm {
         try self.ensureRootRealm();
         const new_global_env = try self.gc_allocator.create(Environment);
         new_global_env.* = .{ .parent = null };
@@ -1452,8 +1464,12 @@ pub const Interpreter = struct {
         self.script_env = se;
         self.global_var_env = se;
         self.syncCurrentRealm();
+        return r;
+    }
 
-        const dollar262 = self.global_env.get("$262") orelse return self.throwError(.type_error, "$262 not initialized in realm", .{});
+    pub fn createRealm(self: *Interpreter) anyerror!JSValue {
+        const r = try self.createRealmRecord();
+        const dollar262 = r.global_env.get("$262") orelse return self.throwError(.type_error, "$262 not initialized in realm", .{});
         return dollar262.retain();
     }
 
@@ -1513,6 +1529,7 @@ pub const Interpreter = struct {
     pub const gcTrackRaceCtx = interpreter_gc.gcTrackRaceCtx;
     pub const gcTrackRevokeCtx = interpreter_gc.gcTrackRevokeCtx;
     pub const gcTrackArrayIterCtx = interpreter_gc.gcTrackArrayIterCtx;
+    pub const gcTrackWrappedFnCtx = interpreter_gc.gcTrackWrappedFnCtx;
     pub const gcChildEnv = interpreter_gc.gcChildEnv;
     pub const gcNewObject = interpreter_gc.gcNewObject;
     pub const gcNewArray = interpreter_gc.gcNewArray;
@@ -1545,6 +1562,7 @@ pub const Interpreter = struct {
     pub const run = interpreter_runtime.run;
     pub const evalSource = interpreter_runtime.evalSource;
     pub const evalSourceIndirect = interpreter_runtime.evalSourceIndirect;
+    pub const evalShadowRealmSource = interpreter_runtime.evalShadowRealmSource;
     pub const defineGlobal = interpreter_runtime.defineGlobal;
     pub const hasPendingJobs = interpreter_runtime.hasPendingJobs;
     pub const runPendingJob = interpreter_runtime.runPendingJob;
