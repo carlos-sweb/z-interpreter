@@ -19,6 +19,11 @@ pub const Binding = struct {
     value: JSValue,
 };
 
+pub const IndirectBinding = struct {
+    target_env: *Environment,
+    target_name: []const u8,
+};
+
 pub const DisposableHint = enum {
     sync,
     async_method,
@@ -92,6 +97,12 @@ pub const Environment = struct {
     /// LIFO stack of resources registered via `using` / `await using` in this
     /// lexical scope (ECMA-262 EnvironmentRecord.[[DisposeCapability]]).
     disposables: std.ArrayListUnmanaged(DisposableResource) = .empty,
+    /// Live import bindings (`import { x } from './dep'`) pointing directly
+    /// to the exporting module's `ModuleEnvironment` and local binding name.
+    indirect_bindings: std.StringHashMapUnmanaged(IndirectBinding) = .empty,
+    /// Owning `*ModuleRecord` (opaque) for `ModuleEnvironment`s so
+    /// `import.meta` resolves lexically via chain walk.
+    module_record: ?*anyopaque = null,
 
     pub fn destroy(self: *Environment, allocator: Allocator) void {
         env_struct_version +%= 1;
@@ -111,6 +122,7 @@ pub const Environment = struct {
             d.method.deinit();
         }
         self.disposables.deinit(allocator);
+        self.indirect_bindings.deinit(allocator);
         self.tdz.deinit(allocator);
         self.consts.deinit(allocator);
         allocator.destroy(self);
@@ -185,10 +197,15 @@ pub const Environment = struct {
         try self.consts.put(arena, name, {});
     }
 
+    pub fn defineIndirect(self: *Environment, arena: Allocator, local_name: []const u8, target_env: *Environment, target_name: []const u8) !void {
+        env_struct_version +%= 1;
+        try self.indirect_bindings.put(arena, local_name, .{ .target_env = target_env, .target_name = target_name });
+    }
+
     /// True when this environment itself already declares the name (as a
-    /// live binding or a TDZ mark) -- the redeclaration check.
+    /// live binding, an indirect import binding, or a TDZ mark) -- the redeclaration check.
     pub fn declaresLocally(self: *Environment, name: []const u8) bool {
-        return self.containsBinding(name) or self.tdz.contains(name);
+        return self.containsBinding(name) or self.tdz.contains(name) or self.indirect_bindings.contains(name);
     }
 
     /// Walks the parent chain. Returns null if the name isn't bound
@@ -199,8 +216,37 @@ pub const Environment = struct {
         var env: ?*Environment = self;
         while (env) |e| : (env = e.parent) {
             if (e.getLocalBinding(name)) |v| return v;
+            if (e.indirect_bindings.count() > 0) {
+                if (e.indirect_bindings.get(name)) |ib| {
+                    return switch (ib.target_env.lookupLocal(ib.target_name)) {
+                        .value => |v| v,
+                        else => null,
+                    };
+                }
+            }
         }
         return null;
+    }
+
+    /// Resolves a binding strictly in `self` (following indirect import links
+    /// without walking `parent` lexical scopes), preserving TDZ semantics.
+    pub fn lookupLocal(self: *const Environment, name: []const u8) Lookup {
+        var cur: *const Environment = self;
+        var cur_name = name;
+        var depth: usize = 0;
+        while (depth < 64) : (depth += 1) {
+            if (cur.tdz.contains(cur_name)) return .tdz;
+            if (cur.getLocalBinding(cur_name)) |v| return .{ .value = v };
+            if (cur.indirect_bindings.count() > 0) {
+                if (cur.indirect_bindings.get(cur_name)) |ib| {
+                    cur = ib.target_env;
+                    cur_name = ib.target_name;
+                    continue;
+                }
+            }
+            return .not_found;
+        }
+        return .not_found;
     }
 
     /// Chain lookup with TDZ awareness. The TDZ mark is consulted BEFORE
@@ -213,6 +259,11 @@ pub const Environment = struct {
         while (env) |e| : (env = e.parent) {
             if (e.tdz.contains(name)) return .tdz;
             if (e.getLocalBinding(name)) |v| return .{ .value = v };
+            if (e.indirect_bindings.count() > 0) {
+                if (e.indirect_bindings.get(name)) |ib| {
+                    return ib.target_env.lookupLocal(ib.target_name);
+                }
+            }
         }
         return .not_found;
     }
@@ -231,6 +282,9 @@ pub const Environment = struct {
         var env: ?*Environment = self;
         while (env) |e| : (env = e.parent) {
             if (e.tdz.contains(name)) return AssignError.BeforeInitialization;
+            if (e.indirect_bindings.count() > 0 and e.indirect_bindings.contains(name)) {
+                return AssignError.ImmutableBinding;
+            }
             if (e.getLocalBindingPtr(name)) |slot| {
                 if (e.consts.contains(name)) return AssignError.ImmutableBinding;
                 slot.deinit();
@@ -363,6 +417,14 @@ pub const Environment = struct {
         return false;
     }
 
+    pub fn resolveModuleRecord(self: *const Environment) ?*anyopaque {
+        var env: ?*const Environment = self;
+        while (env) |e| : (env = e.parent) {
+            if (e.module_record) |mr| return mr;
+        }
+        return null;
+    }
+
     /// GC prep (roadmap item 15, phase 2): enumerates every node directly
     /// reachable from this environment, for a future mark-phase to recurse
     /// through. `visitor` is duck-typed with `value(JSValue) void` (a
@@ -386,6 +448,10 @@ pub const Environment = struct {
         for (self.disposables.items) |d| {
             visitor.value(d.value);
             visitor.value(d.method);
+        }
+        if (self.indirect_bindings.count() > 0) {
+            var ib_it = self.indirect_bindings.valueIterator();
+            while (ib_it.next()) |ib| visitor.environment(ib.target_env);
         }
     }
 };

@@ -736,7 +736,7 @@ fn validateEvalNode(node: *const zparser.Node, flags: EvalValidFlags) EvalValidE
         .function_like => |ptr| try validateEvalFunction(zfunctions.asFunctionNode(ptr), flags, false, false),
         .class_like => |ptr| try validateEvalClass(zfunctions.asClassNode(ptr), flags),
         .yield_expr => |y| if (y.argument) |a| try validateEvalNode(a, flags),
-        .number_literal, .bigint_literal, .string_literal, .boolean_literal, .null_literal, .regex_literal, .this_expr, .new_target => {},
+        .number_literal, .bigint_literal, .string_literal, .boolean_literal, .null_literal, .regex_literal, .this_expr, .new_target, .import_meta => {},
     }
 }
 

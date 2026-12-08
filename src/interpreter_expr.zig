@@ -414,6 +414,7 @@ pub fn evalExpression(self: *Interpreter, env: *Environment, node: *zparser.Node
         // there's nothing to resolve).
         .super_expr => return self.throwError(.syntax_error, "'super' keyword unexpected here", .{}),
         .new_target => return env.resolveNewTarget(),
+        .import_meta => return @import("interpreter_module.zig").evalImportMeta(self, env),
         .new_expr => |n| return self.evalNew(env, n),
         .regex_literal => |r| return self.makeRegex(r.pattern, r.flags),
         .bigint_literal => |raw| return self.gcNewBigInt(raw),
@@ -544,6 +545,9 @@ pub fn evalIn(self: *Interpreter, l: JSValue, r: JSValue) anyerror!JSValue {
     defer arena.free(key);
     return switch (r.unpack()) {
         .object => |box| blk: {
+            if (@import("module_namespace.zig").record(self, r)) |ns_rec| {
+                break :blk JSValue.fromBool(@import("module_namespace.zig").has(self, ns_rec, key));
+            }
             if (self.realmOfGlobalObject(r)) |gr| {
                 if (gr.global_var_names.contains(key) or gr.eval_var_names.contains(key) or gr.global_env.declaresLocally(key)) {
                     break :blk JSValue.fromBool(true);
@@ -1129,6 +1133,13 @@ fn assignSuperProperty(self: *Interpreter, sproto: JSValue, receiver: JSValue, k
                 break;
             }
         }
+    }
+    if (@import("module_namespace.zig").record(self, receiver)) |ns_rec| {
+        if (@import("module_namespace.zig").has(self, ns_rec, key)) {
+            const existing = try @import("module_namespace.zig").getExportValue(self, ns_rec, key);
+            if (existing) |v| v.deinit();
+        }
+        return self.throwError(.type_error, "Cannot assign to read only property '{s}' of module namespace", .{key});
     }
     try self.setPropertyOnValue(receiver, key, value);
 }

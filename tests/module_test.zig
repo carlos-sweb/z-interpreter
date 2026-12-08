@@ -46,17 +46,19 @@ fn expectModuleStdout(fs: *const MockFs, entry: []const u8, expected: []const u8
 test "named/renamed/default/namespace imports across a dependency chain" {
     const fs = MockFs.initComptime(.{
         .{ "util", "export function doblar(n) { return n * 2; } export const PI2 = 6.28;" },
-        .{ "lib",
-        \\import { doblar } from 'util';
-        \\export function cuadruplicar(n) { return doblar(doblar(n)); }
-        \\export { doblar as x2 } from 'util';
-        \\export default 'soy lib';
+        .{
+            "lib",
+            \\import { doblar } from 'util';
+            \\export function cuadruplicar(n) { return doblar(doblar(n)); }
+            \\export { doblar as x2 } from 'util';
+            \\export default 'soy lib';
         },
-        .{ "main",
-        \\import etiqueta, { cuadruplicar, x2 } from 'lib';
-        \\import * as util from 'util';
-        \\console.log(etiqueta);
-        \\console.log(cuadruplicar(5), x2(3), util.PI2);
+        .{
+            "main",
+            \\import etiqueta, { cuadruplicar, x2 } from 'lib';
+            \\import * as util from 'util';
+            \\console.log(etiqueta);
+            \\console.log(cuadruplicar(5), x2(3), util.PI2);
         },
     });
     try expectModuleStdout(&fs, "main", "soy lib\n20 6 6.28\n");
@@ -92,9 +94,10 @@ test "export * re-exports everything except default" {
     const fs = MockFs.initComptime(.{
         .{ "base", "export const a = 1; export const b = 2; export default 'D';" },
         .{ "hub", "export * from 'base';" },
-        .{ "main",
-        \\import * as hub from 'hub';
-        \\console.log(hub.a, hub.b, hub.default);
+        .{
+            "main",
+            \\import * as hub from 'hub';
+            \\console.log(hub.a, hub.b, hub.default);
         },
     });
     try expectModuleStdout(&fs, "main", "1 2 undefined\n");
@@ -119,27 +122,42 @@ test "missing module and missing export are catchable with Node-style messages" 
     try testing.expectEqualStrings("The requested module 'm2' does not provide an export named 'zeta'", ex2.asError().value.message);
 }
 
-test "import cycles are the documented catchable error" {
+test "import cycles with live bindings and hoisted functions" {
     const fs = MockFs.initComptime(.{
-        .{ "a", "import { b } from 'b'; export const a = 1;" },
-        .{ "b", "import { a } from 'a'; export const b = 2;" },
+        .{
+            "a",
+            \\import { b, getB } from 'b';
+            \\export let a = 1;
+            \\export function getA() { return a; }
+            \\console.log('a_sees_b:' + b + ':' + getB());
+            \\a = 10;
+            \\console.log('after_update:' + getB());
+        },
+        .{
+            "b",
+            \\import { getA } from 'a';
+            \\export let b = 2;
+            \\export function getB() { return b; }
+            \\let tdz = false;
+            \\try { getA(); } catch (e) { tdz = e instanceof ReferenceError; }
+            \\console.log('b_tdz:' + tdz);
+            \\b = 20;
+        },
     });
-    var r = try Run.init(&fs);
-    defer r.deinit();
-    try testing.expectError(error.UncaughtException, r.interp.runModule("a"));
-    const ex = r.interp.pending_exception.?;
-    try testing.expect(std.mem.startsWith(u8, ex.asError().value.message, "Circular dependency detected"));
+    try expectModuleStdout(&fs, "a", "b_tdz:true\na_sees_b:20:20\nafter_update:20\n");
 }
 
 test "async work inside modules drains through runModule's loop" {
     const fs = MockFs.initComptime(.{
-        .{ "m",
-        \\export async function tarde(v) { await new Promise(res => setTimeout(res, 3)); return v; }
+        .{
+            "m",
+            \\export async function tarde(v) { await new Promise(res => setTimeout(res, 3)); return v; }
         },
-        .{ "main",
-        \\import { tarde } from 'm';
-        \\tarde('llego').then(v => console.log(v));
-        \\console.log('sync');
+        .{
+            "main",
+            \\import { tarde } from 'm';
+            \\tarde('llego').then(v => console.log(v));
+            \\console.log('sync');
         },
     });
     try expectModuleStdout(&fs, "main", "sync\nllego\n");
@@ -154,14 +172,13 @@ test "import in a classic run() without a loader is a catchable SyntaxError" {
     try testing.expectEqualStrings("Cannot use import statement outside a module", interp.pending_exception.?.asError().value.message);
 }
 
-/// Refcount of the object module `module` exports as `name`, after
-/// `entry` ran.
+/// Refcount of the object module `module` binds as `name`, after `entry` ran.
 fn exportRefcountAfter(fs: *const MockFs, entry: []const u8, module: []const u8, name: []const u8) !usize {
     var r = try Run.init(fs);
     defer r.deinit();
     _ = try r.interp.runModule(entry);
     const rec = r.interp.modules.get(module).?;
-    const v = rec.exports.asObject().value.get(name).?;
+    const v = rec.env.?.getLocalBinding(name).?;
     try testing.expect(v.isObject());
     return v.asObject().refCount();
 }
@@ -186,9 +203,62 @@ test "a named re-export over an `export *` name releases the re-exported value" 
 }
 
 test "export default holds exactly one reference to its value" {
-    // `default` and `y` hold the same object, with no binding of their
-    // own (unlike `export const y = o`): each export is one reference.
+    // `default` and `y` hold the same object: `*default*` holds 1 ref, while
+    // `export { o as y }` is a pure metadata entry pointing to `o`.
     const with_default = MockFs.initComptime(.{.{ "dep", "const o = {}; export const x = o; export default o;" }});
     const with_named = MockFs.initComptime(.{.{ "dep", "const o = {}; export const x = o; export { o as y };" }});
-    try testing.expectEqual(try exportRefcountAfter(&with_named, "dep", "dep", "x"), try exportRefcountAfter(&with_default, "dep", "dep", "x"));
+    try testing.expectEqual(try exportRefcountAfter(&with_named, "dep", "dep", "x") + 1, try exportRefcountAfter(&with_default, "dep", "dep", "x"));
+}
+
+test "Module Namespace Exotic Object, export * as ns, ambiguous exports, and import.meta" {
+    const fs = MockFs.initComptime(.{
+        .{ "sub1", "export let x = 1; export const dup = 'a'; export function inc() { x++; } export const m = import.meta;" },
+        .{ "sub2", "export const dup = 'b'; export const y = 2;" },
+        .{ "ambig", "export * from 'sub1'; export * from 'sub2';" },
+        .{
+            "main",
+            \\import * as ns from 'sub1';
+            \\import * as amb from 'ambig';
+            \\import { inc } from 'sub1';
+            \\export * as subNs from 'sub1';
+            \\export default function F() { return 7; }
+            \\import selfDef from 'main';
+            \\const m1 = import.meta;
+            \\function getMeta() { return import.meta; }
+            \\inc();
+            \\const ok =
+            \\  Object.getPrototypeOf(ns) === null &&
+            \\  Object.isExtensible(ns) === false &&
+            \\  Reflect.setPrototypeOf(ns, null) === true &&
+            \\  Reflect.setPrototypeOf(ns, {}) === false &&
+            \\  ns[Symbol.toStringTag] === 'Module' &&
+            \\  Object.prototype.toString.call(ns) === '[object Module]' &&
+            \\  ns.x === 2 &&
+            \\  Reflect.set(ns, 'x', 99) === false &&
+            \\  Reflect.deleteProperty(ns, 'x') === false &&
+            \\  Reflect.deleteProperty(ns, 'nonexistent') === true &&
+            \\  ('x' in ns) === true &&
+            \\  ('dup' in amb) === false &&
+            \\  ('y' in amb) === true &&
+            \\  Object.getOwnPropertyNames(ns).join(',') === 'dup,inc,m,x' &&
+            \\  selfDef === F && F() === 7 &&
+            \\  m1 === getMeta() && m1 !== ns.m &&
+            \\  Object.getPrototypeOf(m1) === null;
+            \\console.log(ok);
+        },
+    });
+    var r = try Run.init(&fs);
+    defer r.deinit();
+    _ = try r.interp.runModuleStrict("main");
+    try testing.expectEqualStrings("true\n", r.allocating.written());
+}
+
+test "runModuleStrict: this is undefined and import.meta works without import/export syntax" {
+    const fs = MockFs.initComptime(.{
+        .{ "plain_mod", "console.log(this === undefined && typeof import.meta === 'object' && import.meta !== null);" },
+    });
+    var r = try Run.init(&fs);
+    defer r.deinit();
+    _ = try r.interp.runModuleStrict("plain_mod");
+    try testing.expectEqualStrings("true\n", r.allocating.written());
 }

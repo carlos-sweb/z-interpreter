@@ -530,7 +530,7 @@ pub fn hoistLexical(self: *Interpreter, env: *Environment, stmts: []const *zstat
                 const name = fnode.kind.function_decl.name;
                 // `let f; function f() {}` is the real SyntaxError;
                 // f-over-f or f-over-var stays legal (later wins).
-                if (env.tdz.contains(name)) {
+                if (env.tdz.contains(name) or env.indirect_bindings.contains(name)) {
                     return self.throwError(.syntax_error, "Identifier '{s}' has already been declared", .{name});
                 }
                 const value = try self.makeClosure(env, fnode);
@@ -1280,4 +1280,3 @@ fn labelIn(target: []const u8, labels: []const []const u8) bool {
     }
     return false;
 }
-

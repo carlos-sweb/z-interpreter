@@ -281,7 +281,7 @@ fn nodeUsesArguments(node: *const zparser.Node) bool {
         // that AST has a dedicated scanner.
         .class_like => true,
         .yield_expr => |yield_expr| if (yield_expr.argument) |argument| nodeUsesArguments(argument) else false,
-        .number_literal, .bigint_literal, .string_literal, .boolean_literal, .null_literal, .regex_literal, .this_expr, .super_expr, .new_target => false,
+        .number_literal, .bigint_literal, .string_literal, .boolean_literal, .null_literal, .regex_literal, .this_expr, .super_expr, .new_target, .import_meta => false,
     };
 }
 
@@ -889,7 +889,7 @@ fn validatePrivateInNode(allocator: Allocator, node: *const zparser.Node, declar
         },
         .class_like => |ptr| return validatePrivateInClass(allocator, zfunctions.asClassNode(ptr), declared),
         .yield_expr => |y| return if (y.argument) |a| validatePrivateInNode(allocator, a, declared) else true,
-        .number_literal, .bigint_literal, .string_literal, .boolean_literal, .null_literal, .regex_literal, .this_expr, .super_expr, .new_target => return true,
+        .number_literal, .bigint_literal, .string_literal, .boolean_literal, .null_literal, .regex_literal, .this_expr, .super_expr, .new_target, .import_meta => return true,
     }
 }
 
@@ -981,7 +981,7 @@ pub fn normalizePrivateInNodeMode(allocator: Allocator, source: []const u8, node
                 return error.InvalidOctalLiteral;
             }
         },
-        .bigint_literal, .string_literal, .boolean_literal, .null_literal, .regex_literal, .this_expr, .super_expr, .new_target => {},
+        .bigint_literal, .string_literal, .boolean_literal, .null_literal, .regex_literal, .this_expr, .super_expr, .new_target, .import_meta => {},
     }
 }
 
@@ -1116,12 +1116,22 @@ pub fn tryInsertDoWhileAsi(allocator: Allocator, source: []const u8, offending_s
     return buf;
 }
 
-pub fn parseProgramWithAsi(allocator: Allocator, source_in: []const u8, stack_limit: usize, new_target_allowed: ?bool) !struct { source: []const u8, program: []const *zstatements.Statement } {
+pub const ParsedProgram = struct {
+    source: []const u8,
+    program: []const *zstatements.Statement,
+};
+
+pub fn parseProgramWithAsi(allocator: Allocator, source_in: []const u8, stack_limit: usize, new_target_allowed: ?bool) !ParsedProgram {
+    return parseProgramWithOptions(allocator, source_in, stack_limit, new_target_allowed, false);
+}
+
+pub fn parseProgramWithOptions(allocator: Allocator, source_in: []const u8, stack_limit: usize, new_target_allowed: ?bool, is_module: bool) !ParsedProgram {
     var cur_src = try preprocessSource(allocator, source_in);
     var attempts: usize = 0;
     while (true) : (attempts += 1) {
         var parser = try zfunctions.Parser.init(allocator, cur_src);
         parser.setStackLimit(stack_limit);
+        if (is_module) parser.setModuleMode(true);
         if (new_target_allowed) |nta| parser.stmt_parser.expr_parser.new_target_allowed = nta;
         const program = parser.parseProgram() catch |err| {
             if (err == error.MissingSemicolon and attempts < 16) {

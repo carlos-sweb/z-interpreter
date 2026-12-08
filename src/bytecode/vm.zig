@@ -3648,6 +3648,25 @@ noinline fn loadGlobalSlow(
             if (frame.interp) |it| return it.throwError(.reference_error, "Cannot access '{s}' before initialization", .{name});
             return error.UnsupportedOpcode;
         }
+        if (e.indirect_bindings.count() > 0) {
+            if (e.indirect_bindings.get(name)) |ib| {
+                switch (ib.target_env.lookupLocal(ib.target_name)) {
+                    .tdz => {
+                        if (frame.interp) |it| return it.throwError(.reference_error, "Cannot access '{s}' before initialization", .{name});
+                        return error.UnsupportedOpcode;
+                    },
+                    .value => |v| {
+                        if (!needsDeinit(v)) {
+                            try setRegPrimitive(frame_regs, op.a, v);
+                        } else {
+                            try setRegValue(frame, frame_regs, op.a, v.retain());
+                        }
+                        return;
+                    },
+                    .not_found => {},
+                }
+            }
+        }
         if (e.bindingIndex(name)) |idx| {
             const v = e.bindings.items[idx].value;
             entry.* = .{
@@ -3697,6 +3716,10 @@ noinline fn storeGlobalSlow(
                 return;
             }
             if (frame.interp) |it| return it.throwError(.reference_error, "Cannot access '{s}' before initialization", .{name});
+            return error.UnsupportedOpcode;
+        }
+        if (e.indirect_bindings.count() > 0 and e.indirect_bindings.contains(name)) {
+            if (frame.interp) |it| return it.throwError(.type_error, "Assignment to constant variable.", .{});
             return error.UnsupportedOpcode;
         }
         if (e.bindingIndex(name)) |idx| {

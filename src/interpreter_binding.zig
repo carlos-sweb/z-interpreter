@@ -1554,6 +1554,20 @@ pub fn evalForIn(self: *Interpreter, env: *Environment, head: anytype, body: *zs
     errdefer last_value.deinit();
     switch (target.unpack()) {
         .object => |box| {
+            if (@import("module_namespace.zig").record(self, target)) |ns_rec| {
+                for (ns_rec.ordered_export_names) |k| {
+                    const val = try @import("module_namespace.zig").getExportValue(self, ns_rec, k);
+                    if (val) |v| v.deinit();
+                    const kv = try self.gcNewString(k);
+                    const step = try forInStep(self, env, head.binding, kv, body, labels, &last_value);
+                    kv.deinit();
+                    if (step) |c| {
+                        last_value.deinit();
+                        return c;
+                    }
+                }
+                return .{ .type = .normal, .value = last_value };
+            }
             var seen: std.StringHashMapUnmanaged(void) = .empty;
             defer seen.deinit(arena);
             var keys_list: std.ArrayList([]const u8) = .empty;

@@ -1,16 +1,7 @@
-//! Module loading (`import`/`export`): host-provided `ModuleLoader`
-//! wiring, the module cache (`ModuleRecord`), and the load/link/evaluate
-//! pipeline. No interleaving -- this was already a single self-contained
-//! "===== Modules (import/export) =====" section. Every method here is
-//! `pub` (batch 1's lesson: `self.foo()` always resolves through
-//! whichever file declares the `Interpreter` struct's alias, regardless
-//! of where the calling method's body lives -- true even for calls
-//! between two methods that moved here together, e.g. `runModule`
-//! calling `loadModule`). `runEventLoop`/`hoistLexical`/`hoistVarScope`
-//! (still in `interpreter.zig`, not yet extracted) were made `pub`
-//! there for this file's sake; `evalStatement`/`evalExpression` were
-//! already `pub`. `ModuleRecord` made `pub` in `interpreter.zig` too.
-//! z-interpreter-refactor.md, Step 5 Phase C batch 2.
+//! ES Modules (ECMA-262 16.2): 3-phase Load Graph -> Link (live bindings,
+//! export resolution, ambiguous star-export detection, hoisted functions, TDZ)
+//! -> Evaluate (DFS post-order), plus `import.meta`, `runModuleStrict` (`--module`),
+//! and `runScriptFile` (`--script`).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -26,19 +17,132 @@ const Environment = interpreter_mod.Environment;
 const Completion = interpreter_mod.Completion;
 const ModuleLoader = interpreter_mod.ModuleLoader;
 const ModuleRecord = interpreter_mod.ModuleRecord;
+const ExportTarget = interpreter_mod.ExportTarget;
 const LoadedModule = interpreter_mod.LoadedModule;
 const builtins = @import("builtins.zig");
-
-// ===== Modules (import/export) =====
+const module_namespace = @import("module_namespace.zig");
+const interpreter_stmt = @import("interpreter_stmt.zig");
 
 pub fn setModuleLoader(self: *Interpreter, loader: ModuleLoader) void {
     self.module_loader = loader;
 }
 
-/// Loads and evaluates a module graph from its entry specifier, then
-/// drains the event loop (async-heavy modules behave like run()).
-/// The loader must be set first.
+/// Evaluates `import.meta` (ECMA-262 13.3.12.1) by resolving the lexically
+/// enclosing `ModuleRecord` via `env.resolveModuleRecord()`.
+pub fn evalImportMeta(self: *Interpreter, env: *const Environment) anyerror!JSValue {
+    const mr_ptr = env.resolveModuleRecord() orelse {
+        return self.throwError(.syntax_error, "Cannot use 'import.meta' outside a module", .{});
+    };
+    const rec: *ModuleRecord = @ptrCast(@alignCast(mr_ptr));
+    return module_namespace.getImportMeta(self, rec);
+}
+
+/// Reads a live exported value from a linked/evaluated `ModuleRecord`
+/// (used by `ShadowRealm.prototype.importValue`).
+pub fn getModuleExport(self: *Interpreter, rec: *ModuleRecord, export_name: []const u8) anyerror!?JSValue {
+    return module_namespace.getExportValue(self, rec, export_name);
+}
+
+/// Shared script body executor for `--preload` and `--script`: runs the
+/// top-level statement list directly via `evalBody` (matching `evalLegacyScriptModule`
+/// while leaving `use_bytecode_vm` intact so nested functions & JIT keep running),
+/// validates strict-mode early errors according to the script's own `"use strict"`
+/// directive, and then runs in strict runtime mode (`strict_mode = true`).
+fn runScriptBody(self: *Interpreter, path_opt: ?[]const u8, source: []const u8) anyerror!JSValue {
+    self.pending_exception = null;
+    self.stack_limit = @frameAddress() -| Interpreter.main_stack_budget;
+    if (!self.globals_ready) {
+        try builtins.setupGlobals(self);
+        self.globals_ready = true;
+    }
+    if (self.script_env == null) {
+        self.script_env = try self.gcChildEnv(self.global_env);
+        if (self.global_object) |go| self.script_env.?.this_value = go.retain();
+    }
+    if (self.global_var_env == null) self.global_var_env = self.script_env;
+
+    const ast_arena = self.arena_state.allocator();
+    const prev_source = self.current_source;
+    const prev_mod_path = self.current_module_path;
+    defer {
+        self.current_source = prev_source;
+        self.current_module_path = prev_mod_path;
+    }
+
+    if (path_opt) |path| {
+        const resolved = try std.fs.path.resolve(ast_arena, &.{path});
+        self.entry_module_path = resolved;
+        self.current_module_path = resolved;
+    }
+
+    const parsed = try @import("interpreter_class.zig").parseProgramWithOptions(
+        ast_arena,
+        source,
+        self.stack_limit,
+        null,
+        false,
+    );
+    self.current_source = parsed.source;
+    const program = parsed.program;
+    const is_strict = @import("bytecode/codeblock.zig").hasUseStrict(program);
+    interpreter_mod.normalizePrivateInProgramMode(ast_arena, parsed.source, program, is_strict) catch |err| switch (err) {
+        error.InvalidOctalLiteral => {
+            _ = self.throwError(.syntax_error, "Octal literals are not allowed in strict mode", .{}) catch {};
+            return error.UncaughtException;
+        },
+        error.InvalidStrictAssignment => {
+            _ = self.throwError(.syntax_error, "Unexpected eval or arguments in strict mode", .{}) catch {};
+            return error.UncaughtException;
+        },
+        else => return err,
+    };
+
+    self.strict_mode = true;
+    @import("interpreter_runtime.zig").globalValidateScriptDecls(self, self.script_env.?, program) catch |err0| {
+        const err = self.throwIfGap(err0);
+        if (err != error.JsThrow) return err;
+        return error.UncaughtException;
+    };
+    const c = self.evalBody(self.script_env.?, program) catch |err0| {
+        const err = self.throwIfGap(err0);
+        if (err != error.JsThrow) return err;
+        return error.UncaughtException;
+    };
+    self.runEventLoop() catch |err0| {
+        const err = self.throwIfGap(err0);
+        if (err != error.JsThrow) return err;
+        return error.UncaughtException;
+    };
+    return c.value;
+}
+
+/// Runs a preload script (e.g. test harness) on the Realm's `script_env`
+/// (`global_var_env`) without overwriting `entry_module_path`.
+pub fn runPreload(self: *Interpreter, source: []const u8) anyerror!JSValue {
+    return runScriptBody(self, null, source);
+}
+
+/// Runs a script file from disk (preserving raw bytes and recording
+/// `entry_module_path` so relative dynamic imports / ShadowRealm.importValue
+/// resolve against the script's real directory).
+pub fn runScriptFile(self: *Interpreter, path: []const u8, source: []const u8) anyerror!JSValue {
+    return runScriptBody(self, path, source);
+}
+
+/// Backward-compatible entry point (`z-run foo.js` without `--module` / `--script`):
+/// auto-detects whether the entry file contains module syntax.
 pub fn runModule(self: *Interpreter, specifier: []const u8) anyerror!JSValue {
+    return runModuleImpl(self, specifier, false);
+}
+
+/// Forced ES Module entry point (`z-run --module foo.js`): always parses and
+/// evaluates the entry file with the Module goal symbol (`this === undefined`,
+/// module-scoped lexical env, `import.meta` allowed, top-level `using` allowed).
+pub fn runModuleStrict(self: *Interpreter, specifier: []const u8) anyerror!JSValue {
+    return runModuleImpl(self, specifier, true);
+}
+
+fn runModuleImpl(self: *Interpreter, specifier: []const u8, force_module: bool) anyerror!JSValue {
     self.pending_exception = null;
     self.strict_mode = true;
     self.stack_limit = @frameAddress() -| Interpreter.main_stack_budget;
@@ -47,7 +151,7 @@ pub fn runModule(self: *Interpreter, specifier: []const u8) anyerror!JSValue {
         self.globals_ready = true;
     }
     if (self.script_env == null) self.script_env = try self.gcChildEnv(self.global_env);
-    _ = self.loadModule(specifier, null) catch |err0| {
+    _ = loadModuleImpl(self, specifier, null, force_module) catch |err0| {
         const err = self.throwIfGap(err0);
         if (err != error.JsThrow) return err;
         return error.UncaughtException;
@@ -60,45 +164,57 @@ pub fn runModule(self: *Interpreter, specifier: []const u8) anyerror!JSValue {
     return JSValue.UNDEFINED;
 }
 
-/// Resolve + parse + evaluate one module, once (cache by resolved
-/// path). Cycles are the documented narrowing: bindings snapshot at
-/// the end of a module's evaluation instead of staying live, so a
-/// dependency cycle can't be linked -- catchable error instead.
+/// Loads, links, and evaluates a module graph rooted at `specifier`.
 pub fn loadModule(self: *Interpreter, specifier: []const u8, referrer: ?[]const u8) anyerror!*ModuleRecord {
-    // AST nodes stay on the arena; the module record/env/exports and
-    // everything else this function creates are GC-tracked.
+    return loadModuleImpl(self, specifier, referrer, true);
+}
+
+fn loadModuleImpl(self: *Interpreter, specifier: []const u8, referrer: ?[]const u8, force_module: bool) anyerror!*ModuleRecord {
+    const prev_strict = self.strict_mode;
+    defer self.strict_mode = prev_strict;
+    const root = try parseModuleGraph(self, specifier, referrer, force_module);
+    if (!root.is_module) {
+        // Legacy non-module script entry via plain `z-run foo.js`.
+        if (root.state != .evaluated) {
+            try evalLegacyScriptModule(self, root);
+        }
+        return root;
+    }
+    try linkModuleGraph(self, root);
+    try evalModuleGraph(self, root);
+    return root;
+}
+
+fn moduleCacheKey(self: *Interpreter, ast_arena: Allocator, path: []const u8) ![]const u8 {
+    if (self.current_realm != null and self.current_realm != self.root_realm) {
+        return std.fmt.allocPrint(ast_arena, "{x}\x00{s}", .{ @intFromPtr(self.current_realm.?), path });
+    }
+    return path;
+}
+
+/// Phase 1: recursively load and parse the module graph without evaluating.
+/// Cycles terminate immediately via `self.modules`.
+fn parseModuleGraph(self: *Interpreter, specifier: []const u8, referrer: ?[]const u8, force_module: bool) anyerror!*ModuleRecord {
     const ast_arena = self.arena_state.allocator();
     const gc = self.gc_allocator;
     const loader = self.module_loader orelse
         return self.throwError(.syntax_error, "Cannot use import statement outside a module", .{});
     const loaded = (try loader.load(loader.ctx, ast_arena, specifier, referrer)) orelse
         return self.throwError(.generic, "Cannot find module '{s}' imported from {s}", .{ specifier, referrer orelse "<entry>" });
-    const cache_key = if (self.current_realm != null and self.current_realm != self.root_realm)
-        try std.fmt.allocPrint(ast_arena, "{x}\x00{s}", .{ @intFromPtr(self.current_realm.?), loaded.path })
-    else
-        loaded.path;
-    if (self.modules.get(cache_key)) |rec| {
-        if (rec.state == .loading) {
-            return self.throwError(.generic, "Circular dependency detected: '{s}' (live bindings are not supported)", .{loaded.path});
-        }
-        return rec;
-    }
-    const rec = try gc.create(ModuleRecord);
-    rec.* = .{ .path = loaded.path, .exports = try self.gcNewObject(), .state = .loading };
-    try self.modules.put(gc, cache_key, rec);
-    errdefer if (rec.state == .loading) {
-        _ = self.modules.remove(cache_key);
-        rec.exports.deinit();
-        gc.destroy(rec);
-    };
-    if (referrer == null and self.entry_module_path == null) {
-        self.entry_module_path = loaded.path;
-    }
-    const prev_mod_path = self.current_module_path;
-    self.current_module_path = rec.path;
-    defer self.current_module_path = prev_mod_path;
 
-    const parsed = try @import("interpreter_class.zig").parseProgramWithAsi(ast_arena, loaded.source, self.stack_limit, null);
+    const cache_key = try moduleCacheKey(self, ast_arena, loaded.path);
+    if (self.modules.get(cache_key)) |existing| {
+        return existing;
+    }
+
+    const parse_as_module = force_module or referrer != null;
+    const parsed = try @import("interpreter_class.zig").parseProgramWithOptions(
+        ast_arena,
+        loaded.source,
+        self.stack_limit,
+        null,
+        parse_as_module,
+    );
     const program = parsed.program;
     var has_module_syntax = false;
     for (program) |stmt| {
@@ -107,129 +223,693 @@ pub fn loadModule(self: *Interpreter, specifier: []const u8, referrer: ?[]const 
             break;
         }
     }
-    const is_strict = referrer != null or has_module_syntax or @import("bytecode/codeblock.zig").hasUseStrict(program);
-    const prev_strict = self.strict_mode;
-    self.strict_mode = true;
-    defer self.strict_mode = prev_strict;
+    const is_module = parse_as_module or has_module_syntax;
+    const is_strict = is_module or @import("bytecode/codeblock.zig").hasUseStrict(program);
     try interpreter_mod.normalizePrivateInProgramMode(ast_arena, parsed.source, program, is_strict);
-    const module_env = try self.gcChildEnv(self.global_env);
-    if (referrer == null and self.global_var_env == null) {
-        self.global_var_env = module_env;
-        if (!has_module_syntax) {
-            if (self.global_object) |go| module_env.this_value = go.retain();
+    if (is_module) {
+        var declared_privates: std.StringHashMapUnmanaged(void) = .empty;
+        defer declared_privates.deinit(ast_arena);
+        for (program) |stmt| {
+            if (!try @import("interpreter_class.zig").validatePrivateInStatement(ast_arena, stmt, &declared_privates)) {
+                return self.throwError(.syntax_error, "Private field must be declared in an enclosing class", .{});
+            }
         }
     }
 
-    // Import pre-pass: dependencies evaluate first (DFS), then their
-    // exports bind here -- snapshots, taken after the dep finished.
+    const rec = try gc.create(ModuleRecord);
+    rec.* = .{
+        .path = loaded.path,
+        .source = parsed.source,
+        .stmts = program,
+        .is_module = is_module,
+        .state = .parsed,
+    };
+    try self.modules.put(gc, cache_key, rec);
+    if (referrer == null) {
+        self.entry_module_path = loaded.path;
+    }
+
+    if (!is_module) return rec;
+
+    // Collect static module requests in source order and parse dependencies.
     for (program) |stmt| {
-        if (stmt.data != .import_decl) continue;
-        const imp = stmt.data.import_decl;
-        const dep = try self.loadModule(imp.source, rec.path);
-        // immutable-bindings.md: every import binding is immutable in
-        // the importing module's scope (confirmed against real Node
-        // ESM: `import {x} from './dep.mjs'; x = 5;` is a runtime
-        // TypeError there too, not a static SyntaxError).
-        if (imp.namespace_local) |ns| {
-            try module_env.define(gc, ns, dep.exports.retain());
-            try module_env.markConst(gc, ns);
-        }
-        if (imp.default_local) |dl| {
-            const v = dep.exports.asObject().value.get("default") orelse
-                return self.throwError(.syntax_error, "The requested module '{s}' does not provide an export named 'default'", .{imp.source});
-            try module_env.define(gc, dl, v.retain());
-            try module_env.markConst(gc, dl);
-        }
-        for (imp.named) |spec| {
-            const v = dep.exports.asObject().value.get(spec.imported) orelse
-                return self.throwError(.syntax_error, "The requested module '{s}' does not provide an export named '{s}'", .{ imp.source, spec.imported });
-            try module_env.define(gc, spec.local, v.retain());
-            try module_env.markConst(gc, spec.local);
+        const dep_spec: ?[]const u8 = switch (stmt.data) {
+            .import_decl => |imp| imp.source,
+            .export_decl => |e| switch (e) {
+                .named => |n| n.source,
+                .all => |a| a.source,
+                else => null,
+            },
+            else => null,
+        };
+        if (dep_spec) |spec| {
+            if (rec.dep_by_spec.get(spec) != null) continue;
+            const dep = try parseModuleGraph(self, spec, rec.path, true);
+            try rec.dep_by_spec.put(gc, spec, dep);
+            var already_in_deps = false;
+            for (rec.deps.items) |d| {
+                if (d == dep) {
+                    already_in_deps = true;
+                    break;
+                }
+            }
+            if (!already_in_deps) {
+                try rec.deps.append(gc, dep);
+            }
         }
     }
-
-    const prev_source = self.current_source;
-    self.current_source = loaded.source;
-    defer self.current_source = prev_source;
-    try self.evalModuleBody(module_env, program, rec);
-    rec.state = .evaluated;
     return rec;
 }
 
-/// The module-flavored evalBody: same hoisting (the pre-passes see
-/// through `export` wrappers), plus export handling. Exported values
-/// are collected AFTER the body runs -- `export { x }` before the
-/// declaration works, and an `export let` mutated during evaluation
-/// exports its final value.
-pub fn evalModuleBody(self: *Interpreter, env: *Environment, stmts: []const *zstatements.Statement, rec: *ModuleRecord) anyerror!void {
-    const arena = self.gc_allocator;
-    if (self.global_var_env == env) {
-        try @import("interpreter_runtime.zig").globalValidateScriptDecls(self, env, stmts);
+fn evalLegacyScriptModule(self: *Interpreter, rec: *ModuleRecord) anyerror!void {
+    const prev_strict = self.strict_mode;
+    const prev_source = self.current_source;
+    const prev_mod_path = self.current_module_path;
+    self.strict_mode = true;
+    self.current_source = rec.source;
+    self.current_module_path = rec.path;
+    defer {
+        self.strict_mode = prev_strict;
+        self.current_source = prev_source;
+        self.current_module_path = prev_mod_path;
     }
-    try self.hoistVarScope(env, stmts);
-    try self.hoistLexical(env, stmts);
+
+    const module_env = try self.gcChildEnv(self.global_env);
+    rec.env = module_env;
+    if (self.global_var_env == null) {
+        self.global_var_env = module_env;
+        if (self.global_object) |go| module_env.this_value = go.retain();
+    }
+    if (self.global_var_env == module_env) {
+        try @import("interpreter_runtime.zig").globalValidateScriptDecls(self, module_env, rec.stmts);
+    }
+    _ = try self.evalBody(module_env, rec.stmts);
+    rec.state = .evaluated;
+}
+
+fn isHoistableDefaultFn(expr: *zparser.Node) bool {
+    if (expr.data != .function_like) return false;
+    const fnode = zfunctions.asFunctionNode(expr.data.function_like);
+    return fnode.kind == .function_expr or fnode.kind == .function_decl;
+}
+
+fn defaultLocalName(expr: *zparser.Node) []const u8 {
+    switch (expr.data) {
+        .function_like => |ptr| {
+            const fnode = zfunctions.asFunctionNode(ptr);
+            return switch (fnode.kind) {
+                .function_decl => |d| d.name,
+                .function_expr => |e| e.name orelse "*default*",
+                else => "*default*",
+            };
+        },
+        .class_like => |ptr| {
+            const cnode = zfunctions.asClassNode(ptr);
+            return cnode.name orelse "*default*";
+        },
+        else => return "*default*",
+    }
+}
+
+fn sameExportTarget(a: ExportTarget, b: ExportTarget) bool {
+    return switch (a) {
+        .binding => |ba| switch (b) {
+            .binding => |bb| ba.module == bb.module and std.mem.eql(u8, ba.local_name, bb.local_name),
+            else => false,
+        },
+        .namespace => |na| switch (b) {
+            .namespace => |nb| na == nb,
+            else => false,
+        },
+        .ambiguous => false,
+    };
+}
+
+const ResolveKey = struct {
+    module: *ModuleRecord,
+    name: []const u8,
+};
+
+fn containsResolveKey(set: []const ResolveKey, mod: *ModuleRecord, name: []const u8) bool {
+    for (set) |k| {
+        if (k.module == mod and std.mem.eql(u8, k.name, name)) return true;
+    }
+    return false;
+}
+
+/// Checks whether `local_name` is bound by an `import` declaration in `rec`
+/// and resolves it through the imported module if so.
+fn resolveImportedLocal(
+    self: *Interpreter,
+    rec: *ModuleRecord,
+    local_name: []const u8,
+    resolve_set: *std.ArrayListUnmanaged(ResolveKey),
+) anyerror!union(enum) { not_import, found: ?ExportTarget } {
+    for (rec.stmts) |stmt| {
+        if (stmt.data != .import_decl) continue;
+        const imp = stmt.data.import_decl;
+        const dep = rec.dep_by_spec.get(imp.source) orelse continue;
+        if (imp.namespace_local) |ns| {
+            if (std.mem.eql(u8, ns, local_name)) {
+                return .{ .found = .{ .namespace = dep } };
+            }
+        }
+        if (imp.default_local) |dl| {
+            if (std.mem.eql(u8, dl, local_name)) {
+                return .{ .found = try resolveExport(self, dep, "default", resolve_set) };
+            }
+        }
+        for (imp.named) |spec| {
+            if (std.mem.eql(u8, spec.local, local_name)) {
+                return .{ .found = try resolveExport(self, dep, spec.imported, resolve_set) };
+            }
+        }
+    }
+    return .not_import;
+}
+
+/// ECMA-262 16.2.1.6.3 ResolveExport ( exportName [ , resolveSet ] )
+fn resolveExport(
+    self: *Interpreter,
+    rec: *ModuleRecord,
+    export_name: []const u8,
+    resolve_set: *std.ArrayListUnmanaged(ResolveKey),
+) anyerror!?ExportTarget {
+    if (containsResolveKey(resolve_set.items, rec, export_name)) return null;
+    try resolve_set.append(self.gc_allocator, .{ .module = rec, .name = export_name });
+
+    // Step 4-5: local & indirect explicit export entries.
+    var decl_names: std.ArrayList([]const u8) = .empty;
+    defer decl_names.deinit(self.gc_allocator);
+
+    for (rec.stmts) |stmt| {
+        if (stmt.data != .export_decl) continue;
+        switch (stmt.data.export_decl) {
+            .declaration => |inner| {
+                decl_names.clearRetainingCapacity();
+                try self.collectDeclaredNames(inner, &decl_names);
+                for (decl_names.items) |name| {
+                    if (std.mem.eql(u8, name, export_name)) {
+                        return .{ .binding = .{ .module = rec, .local_name = name } };
+                    }
+                }
+            },
+            .default => |expr| {
+                if (std.mem.eql(u8, export_name, "default")) {
+                    return .{ .binding = .{ .module = rec, .local_name = defaultLocalName(expr) } };
+                }
+            },
+            .named => |n| {
+                for (n.specifiers) |spec| {
+                    if (!std.mem.eql(u8, spec.exported, export_name)) continue;
+                    if (n.source) |src| {
+                        const dep = rec.dep_by_spec.get(src) orelse return null;
+                        return resolveExport(self, dep, spec.local, resolve_set);
+                    }
+                    switch (try resolveImportedLocal(self, rec, spec.local, resolve_set)) {
+                        .found => |res| return res,
+                        .not_import => return .{ .binding = .{ .module = rec, .local_name = spec.local } },
+                    }
+                }
+            },
+            .all => |a| {
+                if (a.alias) |alias| {
+                    if (std.mem.eql(u8, alias, export_name)) {
+                        const dep = rec.dep_by_spec.get(a.source) orelse return null;
+                        return .{ .namespace = dep };
+                    }
+                }
+            },
+        }
+    }
+
+    // Step 6: "default" is never re-exported via `export *`.
+    if (std.mem.eql(u8, export_name, "default")) return null;
+
+    // Step 7-8: `export * from '...'` entries.
+    var star_resolution: ?ExportTarget = null;
+    for (rec.stmts) |stmt| {
+        if (stmt.data != .export_decl) continue;
+        if (stmt.data.export_decl != .all) continue;
+        const a = stmt.data.export_decl.all;
+        if (a.alias != null) continue;
+        const dep = rec.dep_by_spec.get(a.source) orelse continue;
+        const res = (try resolveExport(self, dep, export_name, resolve_set)) orelse continue;
+        if (res == .ambiguous) return .ambiguous;
+        if (star_resolution) |prev| {
+            if (!sameExportTarget(prev, res)) return .ambiguous;
+        } else {
+            star_resolution = res;
+        }
+    }
+    return star_resolution;
+}
+
+/// ECMA-262 16.2.1.6.2 GetExportedNames ( [ exportStarSet ] )
+fn getExportedNames(
+    self: *Interpreter,
+    rec: *ModuleRecord,
+    visited: *std.ArrayListUnmanaged(*ModuleRecord),
+    out: *std.StringHashMapUnmanaged(void),
+) anyerror!void {
+    for (visited.items) |v| {
+        if (v == rec) return;
+    }
+    try visited.append(self.gc_allocator, rec);
 
     var decl_names: std.ArrayList([]const u8) = .empty;
-    defer decl_names.deinit(arena);
-    var local_specs: std.ArrayList(zstatements.ExportSpecifier) = .empty;
-    defer local_specs.deinit(arena);
+    defer decl_names.deinit(self.gc_allocator);
 
-    for (stmts) |stmt| {
+    for (rec.stmts) |stmt| {
+        if (stmt.data != .export_decl) continue;
+        switch (stmt.data.export_decl) {
+            .declaration => |inner| {
+                decl_names.clearRetainingCapacity();
+                try self.collectDeclaredNames(inner, &decl_names);
+                for (decl_names.items) |name| try out.put(self.gc_allocator, name, {});
+            },
+            .default => try out.put(self.gc_allocator, "default", {}),
+            .named => |n| for (n.specifiers) |spec| try out.put(self.gc_allocator, spec.exported, {}),
+            .all => |a| {
+                if (a.alias) |alias| {
+                    try out.put(self.gc_allocator, alias, {});
+                } else if (rec.dep_by_spec.get(a.source)) |dep| {
+                    var dep_names: std.StringHashMapUnmanaged(void) = .empty;
+                    defer dep_names.deinit(self.gc_allocator);
+                    try getExportedNames(self, dep, visited, &dep_names);
+                    var it = dep_names.keyIterator();
+                    while (it.next()) |k| {
+                        if (!std.mem.eql(u8, k.*, "default")) {
+                            try out.put(self.gc_allocator, k.*, {});
+                        }
+                    }
+                }
+            },
+        }
+    }
+}
+
+fn collectAllLocalDeclaredNames(self: *Interpreter, rec: *const ModuleRecord, out: *std.StringHashMapUnmanaged(void)) anyerror!void {
+    const gc = self.gc_allocator;
+    var tmp: std.ArrayList([]const u8) = .empty;
+    defer tmp.deinit(gc);
+
+    for (rec.stmts) |stmt| {
         switch (stmt.data) {
-            .import_decl => {}, // bound by the pre-pass
+            .import_decl => |imp| {
+                if (imp.default_local) |dl| try out.put(gc, dl, {});
+                if (imp.namespace_local) |ns| try out.put(gc, ns, {});
+                for (imp.named) |spec| try out.put(gc, spec.local, {});
+            },
             .export_decl => |e| switch (e) {
                 .declaration => |inner| {
-                    _ = try self.evalStatement(env, inner);
-                    try self.collectDeclaredNames(inner, &decl_names);
+                    tmp.clearRetainingCapacity();
+                    try self.collectDeclaredNames(inner, &tmp);
+                    for (tmp.items) |n| try out.put(gc, n, {});
                 },
                 .default => |expr| {
-                    // `v` is owned (evalExpression's contract since
-                    // Etapa 1): it moves into the export.
+                    const ln = defaultLocalName(expr);
+                    try out.put(gc, ln, {});
+                },
+                else => {},
+            },
+            else => {
+                tmp.clearRetainingCapacity();
+                try self.collectDeclaredNames(stmt, &tmp);
+                for (tmp.items) |n| try out.put(gc, n, {});
+                // Also collect nested `var` declarations inside blocks/loops/if/try/switch.
+                try collectNestedVarNames(self, stmt, &tmp);
+                for (tmp.items) |n| try out.put(gc, n, {});
+            },
+        }
+    }
+}
+
+fn collectNestedVarNames(self: *Interpreter, stmt: *zstatements.Statement, list: *std.ArrayList([]const u8)) anyerror!void {
+    switch (stmt.data) {
+        .variable => |v| if (v.kind == .@"var") {
+            for (v.declarators) |d| try self.collectPatternNames(d.pattern, list);
+        },
+        .block => |stmts| for (stmts) |s| try collectNestedVarNames(self, s, list),
+        .if_stmt => |s| {
+            try collectNestedVarNames(self, s.consequent, list);
+            if (s.alternate) |a| try collectNestedVarNames(self, a, list);
+        },
+        .while_stmt => |s| try collectNestedVarNames(self, s.body, list),
+        .do_while => |s| try collectNestedVarNames(self, s.body, list),
+        .for_stmt => |s| {
+            switch (s.head) {
+                .c_style => |h| if (h.init) |init| switch (init) {
+                    .decl => |d| if (d.kind == .@"var") {
+                        for (d.declarators) |decl| try self.collectPatternNames(decl.pattern, list);
+                    },
+                    .expr => {},
+                },
+                .for_in => |h| switch (h.binding) {
+                    .declared => |d| if (d.kind == .@"var") try self.collectPatternNames(d.pattern, list),
+                    else => {},
+                },
+                .for_of => |h| switch (h.binding) {
+                    .declared => |d| if (d.kind == .@"var") try self.collectPatternNames(d.pattern, list),
+                    else => {},
+                },
+            }
+            try collectNestedVarNames(self, s.body, list);
+        },
+        .try_stmt => |s| {
+            try collectNestedVarNames(self, s.block, list);
+            if (s.handler) |h| try collectNestedVarNames(self, h.body, list);
+            if (s.finalizer) |f| try collectNestedVarNames(self, f, list);
+        },
+        .switch_stmt => |s| for (s.cases) |c| for (c.consequent) |cs| try collectNestedVarNames(self, cs, list),
+        .labelled => |s| try collectNestedVarNames(self, s.body, list),
+        else => {},
+    }
+}
+
+fn collectReachableUnlinked(
+    gc: Allocator,
+    rec: *ModuleRecord,
+    visited: *std.AutoHashMapUnmanaged(*ModuleRecord, void),
+    list: *std.ArrayListUnmanaged(*ModuleRecord),
+) !void {
+    if (rec.state != .parsed) return;
+    if ((try visited.getOrPut(gc, rec)).found_existing) return;
+    for (rec.deps.items) |dep| {
+        try collectReachableUnlinked(gc, dep, visited, list);
+    }
+    try list.append(gc, rec);
+}
+
+/// Phase 2: Link every unlinked module in the graph rooted at `root`.
+/// Creates `ModuleEnvironment`s, validates exports & bindings, builds
+/// `exports_map` + UTF-16 `ordered_export_names`, wires live indirect import
+/// bindings, and hoists function declarations + TDZ marks BEFORE any code runs.
+fn linkModuleGraph(self: *Interpreter, root: *ModuleRecord) anyerror!void {
+    const gc = self.gc_allocator;
+    var visited: std.AutoHashMapUnmanaged(*ModuleRecord, void) = .empty;
+    defer visited.deinit(gc);
+    var mods: std.ArrayListUnmanaged(*ModuleRecord) = .empty;
+    defer mods.deinit(gc);
+    try collectReachableUnlinked(gc, root, &visited, &mods);
+    if (mods.items.len == 0) return;
+
+    // 2a. Create ModuleEnvironments, validate duplicate explicit exports and
+    // local export existence, and build `exports_map` + `ordered_export_names`.
+    for (mods.items) |m| {
+        m.state = .linking;
+        const parent_env = self.global_var_env orelse self.script_env orelse self.global_env;
+        const env = try self.gcChildEnv(parent_env);
+        env.this_value = JSValue.UNDEFINED;
+        env.module_record = m;
+        m.env = env;
+
+        // Check duplicate explicit export names.
+        var explicit_exports: std.StringHashMapUnmanaged(void) = .empty;
+        defer explicit_exports.deinit(gc);
+        var decl_names: std.ArrayList([]const u8) = .empty;
+        defer decl_names.deinit(gc);
+
+        var local_decls: std.StringHashMapUnmanaged(void) = .empty;
+        defer local_decls.deinit(gc);
+        try collectAllLocalDeclaredNames(self, m, &local_decls);
+
+        for (m.stmts) |stmt| {
+            if (stmt.data != .export_decl) continue;
+            switch (stmt.data.export_decl) {
+                .declaration => |inner| {
+                    decl_names.clearRetainingCapacity();
+                    try self.collectDeclaredNames(inner, &decl_names);
+                    for (decl_names.items) |name| {
+                        if ((try explicit_exports.getOrPut(gc, name)).found_existing) {
+                            return self.throwError(.syntax_error, "Duplicate export of '{s}'", .{name});
+                        }
+                    }
+                },
+                .default => {
+                    if ((try explicit_exports.getOrPut(gc, "default")).found_existing) {
+                        return self.throwError(.syntax_error, "Duplicate export of 'default'", .{});
+                    }
+                },
+                .named => |n| {
+                    for (n.specifiers) |spec| {
+                        if ((try explicit_exports.getOrPut(gc, spec.exported)).found_existing) {
+                            return self.throwError(.syntax_error, "Duplicate export of '{s}'", .{spec.exported});
+                        }
+                        if (n.source == null and !local_decls.contains(spec.local)) {
+                            return self.throwError(.syntax_error, "Export '{s}' is not defined in module", .{spec.local});
+                        }
+                    }
+                },
+                .all => |a| {
+                    if (a.alias) |alias| {
+                        if ((try explicit_exports.getOrPut(gc, alias)).found_existing) {
+                            return self.throwError(.syntax_error, "Duplicate export of '{s}'", .{alias});
+                        }
+                    }
+                },
+            }
+        }
+    }
+
+    // 2b. Resolve all exported names (including indirect re-exports & star exports)
+    // now that every module in the graph has its `env` created.
+    for (mods.items) |m| {
+        // Validate every explicit indirect re-export (`export { a as b } from '...'`).
+        for (m.stmts) |stmt| {
+            if (stmt.data != .export_decl) continue;
+            if (stmt.data.export_decl != .named) continue;
+            const n = stmt.data.export_decl.named;
+            if (n.source) |src| {
+                const dep = m.dep_by_spec.get(src).?;
+                for (n.specifiers) |spec| {
+                    var rset: std.ArrayListUnmanaged(ResolveKey) = .empty;
+                    defer rset.deinit(gc);
+                    const res = (try resolveExport(self, dep, spec.local, &rset)) orelse
+                        return self.throwError(.syntax_error, "The requested module '{s}' does not provide an export named '{s}'", .{ src, spec.local });
+                    if (res == .ambiguous) {
+                        return self.throwError(.syntax_error, "Ambiguous indirect export '{s}' from '{s}'", .{ spec.local, src });
+                    }
+                }
+            }
+        }
+
+        var exp_names: std.StringHashMapUnmanaged(void) = .empty;
+        defer exp_names.deinit(gc);
+        var star_visited: std.ArrayListUnmanaged(*ModuleRecord) = .empty;
+        defer star_visited.deinit(gc);
+        try getExportedNames(self, m, &star_visited, &exp_names);
+
+        var ordered: std.ArrayListUnmanaged([]const u8) = .empty;
+        errdefer ordered.deinit(gc);
+
+        var it = exp_names.keyIterator();
+        while (it.next()) |k| {
+            var rset: std.ArrayListUnmanaged(ResolveKey) = .empty;
+            defer rset.deinit(gc);
+            const resolved = (try resolveExport(self, m, k.*, &rset)) orelse continue;
+            try m.exports_map.put(gc, k.*, resolved);
+            if (resolved != .ambiguous) {
+                try ordered.append(gc, k.*);
+            }
+        }
+        const slice = try ordered.toOwnedSlice(gc);
+        std.mem.sort([]const u8, slice, {}, module_namespace.compareUtf16);
+        m.ordered_export_names = slice;
+    }
+
+    // 2c. InitializeEnvironment (ECMA-262 16.2.1.6.4):
+    // bind live imports, hoist `var` & `function` (incl. `export default function`),
+    // mark `let`/`const`/`using`/`class`/non-hoisted `export default` in TDZ.
+    for (mods.items) |m| {
+        const env = m.env.?;
+        const prev_source = self.current_source;
+        const prev_strict = self.strict_mode;
+        self.current_source = m.source;
+        self.strict_mode = true;
+        defer {
+            self.current_source = prev_source;
+            self.strict_mode = prev_strict;
+        }
+
+        // Bind imports first.
+        for (m.stmts) |stmt| {
+            if (stmt.data != .import_decl) continue;
+            const imp = stmt.data.import_decl;
+            const dep = m.dep_by_spec.get(imp.source).?;
+            if (imp.namespace_local) |ns_local| {
+                if (env.declaresLocally(ns_local)) {
+                    return self.throwError(.syntax_error, "Identifier '{s}' has already been declared", .{ns_local});
+                }
+                const ns = try module_namespace.getOrCreate(self, dep);
+                try env.define(gc, ns_local, ns);
+                try env.markConst(gc, ns_local);
+            }
+            if (imp.default_local) |dl| {
+                if (env.declaresLocally(dl)) {
+                    return self.throwError(.syntax_error, "Identifier '{s}' has already been declared", .{dl});
+                }
+                var rset: std.ArrayListUnmanaged(ResolveKey) = .empty;
+                defer rset.deinit(gc);
+                const res = (try resolveExport(self, dep, "default", &rset)) orelse
+                    return self.throwError(.syntax_error, "The requested module '{s}' does not provide an export named 'default'", .{imp.source});
+                switch (res) {
+                    .ambiguous => return self.throwError(.syntax_error, "Ambiguous export 'default' in '{s}'", .{imp.source}),
+                    .namespace => |ns_mod| {
+                        const ns = try module_namespace.getOrCreate(self, ns_mod);
+                        try env.define(gc, dl, ns);
+                        try env.markConst(gc, dl);
+                    },
+                    .binding => |b| try env.defineIndirect(gc, dl, b.module.env.?, b.local_name),
+                }
+            }
+            for (imp.named) |spec| {
+                if (env.declaresLocally(spec.local)) {
+                    return self.throwError(.syntax_error, "Identifier '{s}' has already been declared", .{spec.local});
+                }
+                var rset: std.ArrayListUnmanaged(ResolveKey) = .empty;
+                defer rset.deinit(gc);
+                const res = (try resolveExport(self, dep, spec.imported, &rset)) orelse
+                    return self.throwError(.syntax_error, "The requested module '{s}' does not provide an export named '{s}'", .{ imp.source, spec.imported });
+                switch (res) {
+                    .ambiguous => return self.throwError(.syntax_error, "Ambiguous export '{s}' in '{s}'", .{ spec.imported, imp.source }),
+                    .namespace => |ns_mod| {
+                        const ns = try module_namespace.getOrCreate(self, ns_mod);
+                        try env.define(gc, spec.local, ns);
+                        try env.markConst(gc, spec.local);
+                    },
+                    .binding => |b| try env.defineIndirect(gc, spec.local, b.module.env.?, b.local_name),
+                }
+            }
+        }
+
+        // Hoist `var` and `function` declarations, plus `export default function`.
+        try self.hoistVarScope(env, m.stmts);
+        try self.hoistLexical(env, m.stmts);
+
+        // Handle `export default` binding instantiation:
+        // - Hoistable function/generator/async-function: instantiate immediately!
+        // - Class or any other expression: mark local binding in TDZ.
+        for (m.stmts) |stmt| {
+            if (stmt.data != .export_decl) continue;
+            if (stmt.data.export_decl != .default) continue;
+            const expr = stmt.data.export_decl.default;
+            const local_name = defaultLocalName(expr);
+            if (env.declaresLocally(local_name)) {
+                return self.throwError(.syntax_error, "Identifier '{s}' has already been declared", .{local_name});
+            }
+            if (isHoistableDefaultFn(expr)) {
+                const fnode = zfunctions.asFunctionNode(expr.data.function_like);
+                if (fnode.kind == .function_expr) {
+                    if (fnode.kind.function_expr.name) |fname| {
+                        fnode.kind = .{ .function_decl = .{ .name = fname } };
+                    }
+                }
+                const fn_val = try self.makeClosure(env, fnode);
+                try self.maybeNameAnonymousValue(expr, fn_val, "default");
+                try env.define(gc, local_name, fn_val);
+            } else {
+                try env.markTDZ(gc, local_name);
+            }
+        }
+
+        m.state = .linked;
+    }
+}
+
+/// Phase 3: Evaluate module graph in DFS post-order (each module evaluated once).
+fn evalModuleGraph(self: *Interpreter, rec: *ModuleRecord) anyerror!void {
+    if (rec.state == .evaluating or rec.state == .evaluated) return;
+    rec.state = .evaluating;
+
+    for (rec.deps.items) |dep| {
+        try evalModuleGraph(self, dep);
+    }
+
+    const gc = self.gc_allocator;
+    const env = rec.env.?;
+    const prev_source = self.current_source;
+    const prev_strict = self.strict_mode;
+    const prev_mod_path = self.current_module_path;
+    self.current_source = rec.source;
+    self.strict_mode = true;
+    self.current_module_path = rec.path;
+    defer {
+        self.current_source = prev_source;
+        self.strict_mode = prev_strict;
+        self.current_module_path = prev_mod_path;
+    }
+
+    var eval_err: ?anyerror = null;
+    for (rec.stmts) |stmt| {
+        switch (stmt.data) {
+            .import_decl => {},
+            .function_declaration => {}, // hoisted in Link
+            .export_decl => |e| switch (e) {
+                .declaration => |inner| {
+                    if (inner.data == .function_declaration) continue;
+                    const c = self.evalStatement(env, inner) catch |err| {
+                        eval_err = err;
+                        break;
+                    };
+                    c.value.deinit();
+                },
+                .default => |expr| {
+                    if (isHoistableDefaultFn(expr)) continue;
+                    const local_name = defaultLocalName(expr);
                     if (@import("interpreter_class.zig").isAnonClassNode(expr)) {
                         self.pending_class_name = "default";
                     }
                     defer self.pending_class_name = null;
-                    const v = try self.evalExpression(env, expr);
-                    try self.maybeNameAnonymousValue(expr, v, "default");
-                    try rec.exports.objectSet("default", v);
+                    const v = self.evalExpression(env, expr) catch |err| {
+                        eval_err = err;
+                        break;
+                    };
+                    self.maybeNameAnonymousValue(expr, v, "default") catch |err| {
+                        v.deinit();
+                        eval_err = err;
+                        break;
+                    };
+                    env.define(gc, local_name, v) catch |err| {
+                        v.deinit();
+                        eval_err = err;
+                        break;
+                    };
                 },
-                .named => |n| {
-                    if (n.source) |src| {
-                        const dep = try self.loadModule(src, rec.path);
-                        for (n.specifiers) |spec| {
-                            const v = dep.exports.asObject().value.get(spec.local) orelse
-                                return self.throwError(.syntax_error, "The requested module '{s}' does not provide an export named '{s}'", .{ src, spec.local });
-                            try rec.exports.objectSet(spec.exported, v.retain());
-                        }
-                    } else {
-                        for (n.specifiers) |spec| try local_specs.append(arena, spec);
-                    }
-                },
-                .all => |a| {
-                    // `export *` re-exports everything EXCEPT default
-                    // (the real rule).
-                    const dep = try self.loadModule(a.source, rec.path);
-                    const keys = try dep.exports.asObject().value.keys(arena);
-                    defer arena.free(keys);
-                    for (keys) |k| {
-                        if (std.mem.eql(u8, k, "default")) continue;
-                        try rec.exports.objectSet(k, dep.exports.asObject().value.get(k).?.retain());
-                    }
-                },
+                .named, .all => {},
             },
-            else => _ = try self.evalStatement(env, stmt),
+            else => {
+                const c = self.evalStatement(env, stmt) catch |err| {
+                    eval_err = err;
+                    break;
+                };
+                c.value.deinit();
+            },
         }
     }
 
-    for (decl_names.items) |name| {
-        const v = env.get(name) orelse continue;
-        try rec.exports.objectSet(name, v.retain());
+    if (env.disposables.items.len > 0) {
+        if (eval_err) |err0| {
+            const err = self.throwIfGap(err0);
+            if (err == error.JsThrow) {
+                const thrown = self.pending_exception orelse JSValue.UNDEFINED;
+                self.pending_exception = null;
+                const dc = try interpreter_stmt.disposeResources(self, env, .{ .thrown = thrown });
+                dc.value.deinit();
+            } else {
+                const dc = interpreter_stmt.disposeResources(self, env, .{ .completion = Completion{ .empty = true } }) catch null;
+                if (dc) |c| c.value.deinit();
+                return err;
+            }
+        } else {
+            const dc = try interpreter_stmt.disposeResources(self, env, .{ .completion = Completion{ .empty = true } });
+            dc.value.deinit();
+        }
+    } else if (eval_err) |err| {
+        return err;
     }
-    for (local_specs.items) |spec| {
-        const v = env.get(spec.local) orelse
-            return self.throwError(.syntax_error, "Export '{s}' is not defined in module", .{spec.local});
-        try rec.exports.objectSet(spec.exported, v.retain());
-    }
+
+    rec.state = .evaluated;
 }
 
 /// Every name an exported declaration binds: declarator patterns
@@ -248,14 +928,12 @@ pub fn collectDeclaredNames(self: *Interpreter, stmt: *zstatements.Statement, li
     }
 }
 
-pub fn collectPatternNames(self: *Interpreter, pattern: *const zstatements.BindingPattern, list: *std.ArrayList([]const u8)) anyerror!void {
+pub fn collectPatternNames(self: *Interpreter, pat: *const zstatements.BindingPattern, list: *std.ArrayList([]const u8)) anyerror!void {
     const arena = self.gc_allocator;
-    switch (pattern.*) {
+    switch (pat.*) {
         .identifier => |id| try list.append(arena, id.name),
         .array => |arr| {
-            for (arr.elements) |maybe_el| {
-                if (maybe_el) |el| try self.collectPatternNames(el.pattern, list);
-            }
+            for (arr.elements) |el| if (el) |e| try self.collectPatternNames(e.pattern, list);
             if (arr.rest) |r| try self.collectPatternNames(r, list);
         },
         .object => |obj| {

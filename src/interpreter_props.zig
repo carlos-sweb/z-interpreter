@@ -118,6 +118,9 @@ pub fn getPropertyWithReceiver(self: *Interpreter, obj: JSValue, key: []const u8
         // it), a setter-only accessor reads as undefined. Data
         // properties behave exactly as the old ZObject.get did.
         .object => |box| blk: {
+            if (@import("module_namespace.zig").record(self, obj)) |ns_rec| {
+                break :blk try @import("module_namespace.zig").get(self, ns_rec, key);
+            }
             const arena = self.gc_allocator;
             // `globalThis`: a global binding (Object, a top-level `var`,
             // ...) shadows its own props; a miss falls through to the
@@ -800,6 +803,7 @@ pub fn setPropertyWithReceiver(self: *Interpreter, obj: JSValue, key: []const u8
             }
         },
         .object => |box| {
+            if (@import("module_namespace.zig").record(self, obj) != null) return false;
             var last_obj: *const @TypeOf(box.value) = &box.value;
             var current: ?*const @TypeOf(box.value) = &box.value;
             var found = false;
@@ -1193,6 +1197,9 @@ pub fn setPropertyOnValue(self: *Interpreter, obj: JSValue, key: []const u8, val
     // Blindly `define`-ing over an existing binding was a real bug:
     // `globalThis.undefined = 5` silently succeeded (test262
     // built-ins/undefined+NaN+Infinity/prop-desc.js).
+    if (obj.isObject() and @import("module_namespace.zig").record(self, obj) != null) {
+        return self.throwError(.type_error, "Cannot assign to read only property '{s}' of module namespace", .{property_desc.displayKey(key)});
+    }
     if (self.realmOfGlobalObject(obj)) |gr| {
         const go_obj = &obj.asObject().value;
         if (go_obj.getOwnRecord(key) != null) {
@@ -1355,6 +1362,9 @@ pub fn deletePropertyOnValue(self: *Interpreter, obj: JSValue, key: []const u8) 
     // being always-strict); every other global (builtins, ad-hoc
     // `globalThis.x = 1` writes) is configurable and actually removed.
     if (obj.isObject()) {
+        if (@import("module_namespace.zig").record(self, obj)) |ns_rec| {
+            return @import("module_namespace.zig").delete(self, ns_rec, key);
+        }
         if (self.realmOfGlobalObject(obj)) |gr| {
             if (std.mem.eql(u8, key, "undefined") or std.mem.eql(u8, key, "NaN") or std.mem.eql(u8, key, "Infinity") or gr.global_var_names.contains(key)) {
                 return false;

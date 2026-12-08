@@ -371,7 +371,10 @@ pub fn deinit(self: *Interpreter) void {
     // collectGarbage), so only the record struct itself (the pointer
     // container) needs destroying here, not its fields.
     var mod_it = self.modules.valueIterator();
-    while (mod_it.next()) |rec| self.gc_allocator.destroy(rec.*);
+    while (mod_it.next()) |rec| {
+        rec.*.deinitStorage(self.gc_allocator);
+        self.gc_allocator.destroy(rec.*);
+    }
     self.modules.deinit(self.gc_allocator);
     self.regex_state.deinit(self.gc_allocator);
     self.regexp_string_iters.deinit(self.gc_allocator);
@@ -964,7 +967,11 @@ pub fn markRoots(self: *Interpreter, marker: *Marker) void {
         }
     }
     var mit = self.modules.valueIterator();
-    while (mit.next()) |m| marker.value(m.*.exports);
+    while (mit.next()) |m| {
+        if (m.*.env) |e| marker.environment(e);
+        if (m.*.namespace) |ns| marker.value(ns);
+        if (m.*.import_meta) |im| marker.value(im);
+    }
     var skit = self.symbol_keys.valueIterator();
     while (skit.next()) |v| marker.value(v.*);
     var srit = self.symbol_registry.valueIterator();
@@ -1180,6 +1187,7 @@ pub fn freeGarbageNode(self: *Interpreter, node: GcNode, sweeper: *Sweeper) void
                 sweeper.value(d.method);
             }
             e.disposables.deinit(self.gc_allocator);
+            e.indirect_bindings.deinit(self.gc_allocator);
             // parent/private_ctx are unowned traversal links (see
             // Sweeper.environment's doc comment) -- nothing to release.
             e.bindings.deinit(self.gc_allocator);

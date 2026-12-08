@@ -217,6 +217,13 @@ pub fn objHasOwnProperty(ctx: *anyopaque, allocator: Allocator, this_value: JSVa
     }
     return switch (this_value.unpack()) {
         .object => |box| blk: {
+            if (@import("module_namespace.zig").record(self, this_value) != null) {
+                const key_val = try property_desc.keyToValue(self, key);
+                defer key_val.deinit();
+                const desc = try objectGetOwnPropertyDescriptor(ctx, allocator, JSValue.UNDEFINED, &.{ this_value, key_val });
+                defer desc.deinit();
+                break :blk JSValue.fromBool(!desc.isUndefined());
+            }
             if (self.realmOfGlobalObject(this_value)) |gr| {
                 break :blk JSValue.fromBool(gr.global_var_names.contains(key) or gr.eval_var_names.contains(key) or gr.global_env.declaresLocally(key) or box.value.hasOwnProperty(key));
             }
@@ -273,7 +280,7 @@ fn objPropertyIsEnumerable(ctx: *anyopaque, allocator: Allocator, this_value: JS
     }
     switch (this_value.unpack()) {
         .object => {
-            if (isGlobalObject(self, this_value)) {
+            if (isGlobalObject(self, this_value) or @import("module_namespace.zig").record(self, this_value) != null) {
                 return JSValue.fromBool((try ownPropertyEnumerable(self, this_value, key)) orelse false);
             }
             return JSValue.fromBool(this_value.asObject().value.propertyIsEnumerable(key));
@@ -641,6 +648,9 @@ pub fn objectGetOwnPropertyDescriptor(ctx: *anyopaque, allocator: Allocator, thi
     defer allocator.free(key);
     switch (obj.unpack()) {
         .object => {
+            if (@import("module_namespace.zig").record(self, obj)) |ns_rec| {
+                return @import("module_namespace.zig").getOwnPropertyDescriptor(self, ns_rec, key);
+            }
             if (isGlobalObject(self, obj)) {
                 if (try globalPropertyDescriptor(self, obj, key)) |d| return d;
             }
@@ -917,6 +927,10 @@ pub fn objectGetOwnPropertyNames(ctx: *anyopaque, allocator: Allocator, this_val
     var result = try interp(ctx).gcNewArray();
     switch (o.unpack()) {
         .object => {
+            if (@import("module_namespace.zig").record(self, o)) |ns_rec| {
+                result.deinit();
+                return @import("module_namespace.zig").getOwnPropertyNames(self, ns_rec);
+            }
             var seen: std.StringHashMapUnmanaged(void) = .empty;
             defer seen.deinit(allocator);
             if (self.realmOfGlobalObject(o)) |gr| {
@@ -1100,6 +1114,10 @@ pub fn objectGetOwnPropertySymbols(ctx: *anyopaque, allocator: Allocator, this_v
         }
         return result;
     }
+    if (@import("module_namespace.zig").record(self, o) != null) {
+        result.deinit();
+        return @import("module_namespace.zig").getOwnPropertySymbols(self);
+    }
     const bag_opt: ?JSValue = switch (o.unpack()) {
         .object => o,
         .temporal => self.temporalProps(o),
@@ -1186,7 +1204,7 @@ fn objectFreeze(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args
             }
         }
     }
-    if (!v.isProxy()) {
+    if (!v.isProxy() and @import("module_namespace.zig").record(self, v) == null) {
         if (v.isArray()) v.asArray().value.setLengthWritable(false) catch {};
         if (try extensibilityBagForWrite(self, v)) |bag| bag.asObject().value.freeze();
         if (v.isRegex()) self.regexState(v).last_index_writable = false;
@@ -1244,7 +1262,7 @@ fn objectSeal(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: 
             return self.throwError(.type_error, "Cannot seal property: {s}", .{property_desc.displayKey(k)});
         }
     }
-    if (!v.isProxy()) {
+    if (!v.isProxy() and @import("module_namespace.zig").record(self, v) == null) {
         if (try extensibilityBagForWrite(self, v)) |bag| bag.asObject().value.seal();
     }
     return v.retain();
@@ -1326,7 +1344,7 @@ fn objectIsExtensible(ctx: *anyopaque, allocator: Allocator, this_value: JSValue
 }
 
 pub fn setPrototypeOfInternal(self: *Interpreter, obj: JSValue, proto: JSValue) anyerror!bool {
-    if (self.isObjectPrototype(obj)) {
+    if (self.isObjectPrototype(obj) or @import("module_namespace.zig").record(self, obj) != null) {
         return proto.isNull();
     }
     if (obj.isProxy()) {
@@ -1408,7 +1426,7 @@ pub fn ownPropertyKeyList(self: *Interpreter, allocator: Allocator, v: JSValue) 
 }
 
 pub fn ownPropertyEnumerable(self: *Interpreter, v: JSValue, key: []const u8) anyerror!?bool {
-    if (v.isObject() and !isGlobalObject(self, v)) {
+    if (v.isObject() and !isGlobalObject(self, v) and @import("module_namespace.zig").record(self, v) == null) {
         const rec = v.asObject().value.getOwnRecord(key) orelse return null;
         return rec.descriptor.enumerable;
     }

@@ -272,10 +272,12 @@ fn shadowRealmImportValue(ctx: *anyopaque, allocator: Allocator, this_value: JSV
         discardPendingException(self);
         return rejectCallerTypeError(self, p, "ShadowRealm.prototype.importValue failed to load module");
     };
-    const export_opt: ?JSValue = if (mod_rec.exports.asObject().value.getOwnRecord(export_name)) |rec|
-        rec.value.retain()
-    else
-        null;
+    const export_opt = @import("interpreter_module.zig").getModuleExport(self, mod_rec, export_name) catch |err0| {
+        self.restoreRealm(prev_target);
+        if (err0 == error.OutOfMemory) return error.OutOfMemory;
+        discardPendingException(self);
+        return rejectCallerTypeError(self, p, "ShadowRealm.prototype.importValue failed to read export");
+    };
     self.restoreRealm(prev_target);
 
     const export_val = export_opt orelse {

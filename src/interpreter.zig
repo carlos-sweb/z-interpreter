@@ -283,6 +283,7 @@ pub const ObjectSlots = union(enum) {
     async_disposable_stack: *DisposableStackState,
     async_dispose_runner: *AsyncDisposeRunner,
     shadow_realm: *Realm,
+    module_namespace: *ModuleRecord,
 
     /// Every JSValue the slots hold (GC marking and release).
     pub fn eachValue(self: *const ObjectSlots, ctx: anytype, comptime f: fn (@TypeOf(ctx), JSValue) void) void {
@@ -337,7 +338,7 @@ pub const ObjectSlots = union(enum) {
                     f(ctx, c.token);
                 }
             },
-            .shadow_realm => {},
+            .shadow_realm, .module_namespace => {},
         }
     }
 
@@ -362,7 +363,7 @@ pub const ObjectSlots = union(enum) {
                 r.entries.deinit(allocator);
                 allocator.destroy(r);
             },
-            .weak_ref, .wrapped_iterator, .shadow_realm => {},
+            .weak_ref, .wrapped_iterator, .shadow_realm, .module_namespace => {},
         }
     }
 };
@@ -468,14 +469,39 @@ pub const ModuleLoader = struct {
     load: *const fn (ctx: *anyopaque, arena: Allocator, specifier: []const u8, referrer: ?[]const u8) anyerror!?LoadedModule,
 };
 
+pub const ExportTarget = union(enum) {
+    binding: struct {
+        module: *ModuleRecord,
+        local_name: []const u8,
+    },
+    namespace: *ModuleRecord,
+    ambiguous,
+};
+
+pub const ModuleState = enum { parsed, linking, linked, evaluating, evaluated };
+
 // z-interpreter-refactor.md, Step 5 Phase C batch 2: `pub` here so
 // interpreter_module.zig (loadModule/evalModuleBody) can name it.
 pub const ModuleRecord = struct {
     path: []const u8,
-    /// The module's export map (a plain object -- also serves directly
-    /// as the `import * as ns` namespace object).
-    exports: JSValue,
-    state: enum { loading, evaluated },
+    source: []const u8 = "",
+    stmts: []const *zstatements.Statement = &.{},
+    env: ?*Environment = null,
+    namespace: ?JSValue = null,
+    import_meta: ?JSValue = null,
+    exports_map: std.StringHashMapUnmanaged(ExportTarget) = .empty,
+    ordered_export_names: [][]const u8 = &.{},
+    deps: std.ArrayListUnmanaged(*ModuleRecord) = .empty,
+    dep_by_spec: std.StringHashMapUnmanaged(*ModuleRecord) = .empty,
+    is_module: bool = true,
+    state: ModuleState = .parsed,
+
+    pub fn deinitStorage(self: *ModuleRecord, allocator: Allocator) void {
+        self.exports_map.deinit(allocator);
+        if (self.ordered_export_names.len > 0) allocator.free(self.ordered_export_names);
+        self.deps.deinit(allocator);
+        self.dep_by_spec.deinit(allocator);
+    }
 };
 
 /// Everything one suspended activation needs: a generator object's guts,
@@ -1633,6 +1659,9 @@ pub const Interpreter = struct {
     // methods).
     pub const setModuleLoader = interpreter_module.setModuleLoader;
     pub const runModule = interpreter_module.runModule;
+    pub const runModuleStrict = interpreter_module.runModuleStrict;
+    pub const runScriptFile = interpreter_module.runScriptFile;
+    pub const runPreload = interpreter_module.runPreload;
     pub const loadModule = interpreter_module.loadModule;
     pub const evalModuleBody = interpreter_module.evalModuleBody;
     pub const collectDeclaredNames = interpreter_module.collectDeclaredNames;
