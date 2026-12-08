@@ -1,6 +1,6 @@
 .{
     .name = .zinterpreter,
-    .version = "0.4.29",
+    .version = "0.4.30",
     .minimum_zig_version = "0.17.0",
     .fingerprint = 0x6e1d38a16b4567c5,
     .description = "A minimal tree-walking interpreter for the z-* ECMAScript engine",
@@ -109,8 +109,8 @@
             .lazy = true,
         },
         .zvoca = .{
-            .url = "https://github.com/carlos-sweb/z-voca/archive/refs/tags/v0.2.0.tar.gz",
-            .hash = "z_voca-0.2.0-zdS8PhG5BAApOMRXWbormvFY-3TnIOUhpzYLrXYRMYF4",
+            .url = "https://github.com/carlos-sweb/z-voca/archive/refs/tags/v0.2.1.tar.gz",
+            .hash = "z_voca-0.2.1-zdS8PvW4BACaPLy5YypTipGo-M8PEbIQdxWOtswvaMc5",
             .lazy = true,
         },
     },
