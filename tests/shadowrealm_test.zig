@@ -112,6 +112,8 @@ test "WrappedFunction: name, length, revoked proxy, throwing traps, and boundary
         \\var wNameNonStr = r.evaluate('function m() {} Object.defineProperty(m, "name", { value: 123, configurable: true }); m');
         \\var dLen = Object.getOwnPropertyDescriptor(w1, "length");
         \\var dName = Object.getOwnPropertyDescriptor(w1, "name");
+        \\var delLenOk = delete w2.length && !Object.prototype.hasOwnProperty.call(w2, "length") && Object.getOwnPropertyDescriptor(w2, "length") === undefined;
+        \\var delNameOk = delete w2.name && !Object.prototype.hasOwnProperty.call(w2, "name") && Object.getOwnPropertyDescriptor(w2, "name") === undefined;
         \\var wrapThrowName = false;
         \\try { r.evaluate('const fn = () => {}; Object.defineProperty(fn, "name", { get() { throw new Error(); } }); fn;'); } catch (e) { wrapThrowName = e instanceof TypeError; }
         \\var wrapThrowLen = false;
@@ -137,6 +139,7 @@ test "WrappedFunction: name, length, revoked proxy, throwing traps, and boundary
         \\w1.secret === undefined &&
         \\dLen.value === 2 && dLen.writable === false && dLen.enumerable === false && dLen.configurable === true &&
         \\dName.value === "add" && dName.writable === false && dName.enumerable === false && dName.configurable === true &&
+        \\delLenOk && delNameOk &&
         \\wDel.length === 0 &&
         \\wInf.length === Infinity &&
         \\wNeg.length === 0 &&

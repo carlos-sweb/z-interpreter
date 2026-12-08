@@ -1307,10 +1307,20 @@ pub fn deletePropertyOnValue(self: *Interpreter, obj: JSValue, key: []const u8) 
         // (which stay intact -- other machinery, e.g. stack traces,
         // still needs the real name).
         if (std.mem.eql(u8, key, "name")) {
+            if (obj.asFunction().value.statics) |bag| {
+                if (bag.asObject().value.hasOwnProperty("name")) {
+                    if (!try self.deleteObjectProperty(bag, "name")) return false;
+                }
+            }
             try self.markFnPropDeleted(obj, "name");
             return true;
         }
         if (std.mem.eql(u8, key, "length")) {
+            if (obj.asFunction().value.statics) |bag| {
+                if (bag.asObject().value.hasOwnProperty("length")) {
+                    if (!try self.deleteObjectProperty(bag, "length")) return false;
+                }
+            }
             try self.markFnPropDeleted(obj, "length");
             return true;
         }
