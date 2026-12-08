@@ -478,7 +478,7 @@ pub const ExportTarget = union(enum) {
     ambiguous,
 };
 
-pub const ModuleState = enum { parsed, linking, linked, evaluating, evaluated, errored };
+pub const ModuleState = enum { parsed, linking, linked, evaluating, evaluating_async, evaluated };
 
 // z-interpreter-refactor.md, Step 5 Phase C batch 2: `pub` here so
 // interpreter_module.zig (loadModule/evalModuleBody) can name it.
@@ -490,10 +490,18 @@ pub const ModuleRecord = struct {
     namespace: ?JSValue = null,
     import_meta: ?JSValue = null,
     eval_error: ?JSValue = null,
+    top_level_capability: ?JSValue = null,
     exports_map: std.StringHashMapUnmanaged(ExportTarget) = .empty,
     ordered_export_names: [][]const u8 = &.{},
     deps: std.ArrayListUnmanaged(*ModuleRecord) = .empty,
     dep_by_spec: std.StringHashMapUnmanaged(*ModuleRecord) = .empty,
+    async_parent_modules: std.ArrayListUnmanaged(*ModuleRecord) = .empty,
+    cycle_root: ?*ModuleRecord = null,
+    async_eval_order: ?u64 = null,
+    pending_async_deps: u32 = 0,
+    dfs_index: u32 = 0,
+    dfs_ancestor_index: u32 = 0,
+    has_tla: bool = false,
     is_module: bool = true,
     state: ModuleState = .parsed,
 
@@ -502,6 +510,7 @@ pub const ModuleRecord = struct {
         if (self.ordered_export_names.len > 0) allocator.free(self.ordered_export_names);
         self.deps.deinit(allocator);
         self.dep_by_spec.deinit(allocator);
+        self.async_parent_modules.deinit(allocator);
     }
 };
 
@@ -563,6 +572,8 @@ pub const FiberState = struct {
     /// is_generator only -- async generators use pending_result_promise
     /// instead, one promise per in-flight next()/throw() request).
     promise: ?JSValue = null,
+    /// Non-null only for async ES Module execution fibers (top-level await).
+    module_record: ?*ModuleRecord = null,
     /// An async generator's in-flight next(v)/throw(v) request promise:
     /// created by asyncGeneratorNext, settled by resumeFiber's post-switch
     /// check once the fiber actually produces a yield or completes (which
@@ -994,6 +1005,8 @@ pub const Interpreter = struct {
     /// Module cache keyed by the loader-resolved path: each module
     /// parses and evaluates exactly once.
     modules: std.StringHashMapUnmanaged(*ModuleRecord) = .empty,
+    /// Monotonically increasing [[ModuleAsyncEvaluationCount]] per agent (ECMA-262 16.2.1.5.2).
+    module_async_eval_count: u64 = 0,
     current_module_path: ?[]const u8 = null,
     entry_module_path: ?[]const u8 = null,
     /// Symbol-keyed properties are stored in ZObject (string-keyed only)

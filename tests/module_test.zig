@@ -307,3 +307,39 @@ test "dynamic import(): namespace reuse, sync GetValue throw, ToString reject, e
     _ = try r.interp.runModuleStrict("main");
     try testing.expectEqualStrings("true\n", r.allocating.written());
 }
+
+test "top-level await: ticks, non-blocking sibling, cycles, cpn, for-await, dynamic import" {
+    const fs = MockFs.initComptime(.{
+        .{
+            "async_dep",
+            \\(globalThis.log = globalThis.log || []).push('dep-start');
+            \\export const val = await Promise.resolve(41) + 1;
+            \\globalThis.log.push('dep-end');
+        },
+        .{
+            "sibling",
+            \\(globalThis.log = globalThis.log || []).push('sibling');
+            \\export const s = 'ok';
+        },
+        .{
+            "main",
+            \\import { val } from 'async_dep';
+            \\import { s } from 'sibling';
+            \\globalThis.log.push('main:' + val + ':' + s);
+            \\class C {
+            \\  [await Promise.resolve('m')]() { return 99; }
+            \\}
+            \\let sum = 0;
+            \\for await (const n of [1, 2, 3]) sum += n;
+            \\const d = await import('async_dep');
+            \\console.log(
+            \\  globalThis.log.join(',') === 'dep-start,sibling,dep-end,main:42:ok' &&
+            \\  new C().m() === 99 && sum === 6 && d.val === 42
+            \\);
+        },
+    });
+    var r = try Run.init(&fs);
+    defer r.deinit();
+    _ = try r.interp.runModuleStrict("main");
+    try testing.expectEqualStrings("true\n", r.allocating.written());
+}

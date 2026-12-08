@@ -23,6 +23,8 @@ const LoadedModule = interpreter_mod.LoadedModule;
 const builtins = @import("builtins.zig");
 const module_namespace = @import("module_namespace.zig");
 const interpreter_stmt = @import("interpreter_stmt.zig");
+const fiber_mod = @import("fiber.zig");
+const FiberState = interpreter_mod.FiberState;
 
 pub fn setModuleLoader(self: *Interpreter, loader: ModuleLoader) void {
     self.module_loader = loader;
@@ -182,6 +184,16 @@ pub fn evalImportCall(self: *Interpreter, env: *Environment, ic: anytype) anyerr
     return promise;
 }
 
+const DynImportResolveCtx = struct {
+    interp: *Interpreter,
+    rec: *ModuleRecord,
+};
+
+fn onDynamicImportEvaluated(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, _: []const JSValue) anyerror!JSValue {
+    const ctx: *DynImportResolveCtx = @ptrCast(@alignCast(ctx_ptr));
+    return module_namespace.getOrCreate(ctx.interp, ctx.rec);
+}
+
 fn dynamicImportJob(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, _: []const JSValue) anyerror!JSValue {
     const ctx: *DynamicImportCtx = @ptrCast(@alignCast(ctx_ptr));
     const self = ctx.interp;
@@ -189,12 +201,37 @@ fn dynamicImportJob(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, _: []const JS
     defer if (prev_realm) |pr| {
         _ = self.switchRealm(pr);
     };
-    const rec = switch (ctx.attr_type) {
-        .json => try loadSyntheticDataModule(self, ctx.specifier, ctx.referrer, .json),
-        .text => try loadSyntheticDataModule(self, ctx.specifier, ctx.referrer, .text),
-        .js => try loadModuleForDynamicImport(self, ctx.specifier, ctx.referrer),
-    };
-    return module_namespace.getOrCreate(self, rec);
+    switch (ctx.attr_type) {
+        .json => {
+            const rec = try loadSyntheticDataModule(self, ctx.specifier, ctx.referrer, .json);
+            return module_namespace.getOrCreate(self, rec);
+        },
+        .text => {
+            const rec = try loadSyntheticDataModule(self, ctx.specifier, ctx.referrer, .text);
+            return module_namespace.getOrCreate(self, rec);
+        },
+        .js => {
+            const root = try parseAndLinkForDynamicImport(self, ctx.specifier, ctx.referrer);
+            const eval_promise = try evaluateModule(self, root);
+            defer eval_promise.deinit();
+            const pval = &eval_promise.asPromise().value;
+            switch (pval.state) {
+                .fulfilled => return module_namespace.getOrCreate(self, root),
+                .rejected => {
+                    self.pending_exception = (pval.result orelse JSValue.UNDEFINED).retain();
+                    return error.JsThrow;
+                },
+                .pending => {
+                    const ast_arena = self.arena_state.allocator();
+                    const rctx = try ast_arena.create(DynImportResolveCtx);
+                    rctx.* = .{ .interp = self, .rec = root };
+                    const on_f = try self.gcNewFunction(.{ .ctx = rctx, .name = "", .call = onDynamicImportEvaluated });
+                    defer on_f.deinit();
+                    return self.promiseThen(eval_promise, on_f, null);
+                },
+            }
+        },
+    }
 }
 
 fn loadSyntheticDataModule(self: *Interpreter, specifier: []const u8, referrer: ?[]const u8, kind: ImportAttrType) anyerror!*ModuleRecord {
@@ -261,7 +298,7 @@ fn purgeUnlinkedModules(self: *Interpreter) void {
     }
 }
 
-fn loadModuleForDynamicImport(self: *Interpreter, specifier: []const u8, referrer: ?[]const u8) anyerror!*ModuleRecord {
+fn parseAndLinkForDynamicImport(self: *Interpreter, specifier: []const u8, referrer: ?[]const u8) anyerror!*ModuleRecord {
     const prev_strict = self.strict_mode;
     defer self.strict_mode = prev_strict;
 
@@ -277,7 +314,6 @@ fn loadModuleForDynamicImport(self: *Interpreter, specifier: []const u8, referre
         if (err == error.JsThrow or err == error.OutOfMemory) return err;
         return self.throwError(.syntax_error, "{s}", .{@errorName(err)});
     };
-    try evalModuleGraph(self, root);
     return root;
 }
 
@@ -389,43 +425,73 @@ fn runModuleImpl(self: *Interpreter, specifier: []const u8, force_module: bool) 
         self.globals_ready = true;
     }
     if (self.script_env == null) self.script_env = try self.gcChildEnv(self.global_env);
-    _ = loadModuleImpl(self, specifier, null, force_module) catch |err0| {
+
+    const root = parseModuleGraph(self, specifier, null, force_module) catch |err0| {
+        purgeUnlinkedModules(self);
         const err = self.throwIfGap(err0);
         if (err != error.JsThrow) return err;
         return error.UncaughtException;
     };
+    if (!root.is_module) {
+        if (root.state != .evaluated) {
+            evalLegacyScriptModule(self, root) catch |err0| {
+                const err = self.throwIfGap(err0);
+                if (err != error.JsThrow) return err;
+                return error.UncaughtException;
+            };
+        }
+        self.runEventLoop() catch |err0| {
+            const err = self.throwIfGap(err0);
+            if (err != error.JsThrow) return err;
+            return error.UncaughtException;
+        };
+        return JSValue.UNDEFINED;
+    }
+
+    linkModuleGraph(self, root) catch |err0| {
+        purgeUnlinkedModules(self);
+        const err = self.throwIfGap(err0);
+        if (err != error.JsThrow) return err;
+        return error.UncaughtException;
+    };
+    const eval_promise = evaluateModule(self, root) catch |err0| {
+        const err = self.throwIfGap(err0);
+        if (err != error.JsThrow) return err;
+        return error.UncaughtException;
+    };
+    defer eval_promise.deinit();
+
     self.runEventLoop() catch |err0| {
         const err = self.throwIfGap(err0);
         if (err != error.JsThrow) return err;
         return error.UncaughtException;
     };
+    if (eval_promise.asPromise().value.state == .rejected) {
+        self.pending_exception = (eval_promise.asPromise().value.result orelse JSValue.UNDEFINED).retain();
+        return error.UncaughtException;
+    }
     return JSValue.UNDEFINED;
 }
 
-/// Loads, links, and evaluates a module graph rooted at `specifier`.
+/// Loads, links, and evaluates a module graph rooted at `specifier`
+/// (used by `ShadowRealm.prototype.importValue` and unit tests).
 pub fn loadModule(self: *Interpreter, specifier: []const u8, referrer: ?[]const u8) anyerror!*ModuleRecord {
-    return loadModuleImpl(self, specifier, referrer, true);
-}
-
-fn loadModuleImpl(self: *Interpreter, specifier: []const u8, referrer: ?[]const u8, force_module: bool) anyerror!*ModuleRecord {
     const prev_strict = self.strict_mode;
     defer self.strict_mode = prev_strict;
-    const root = parseModuleGraph(self, specifier, referrer, force_module) catch |err| {
+    const root = parseModuleGraph(self, specifier, referrer, true) catch |err| {
         purgeUnlinkedModules(self);
         return err;
     };
-    if (!root.is_module) {
-        // Legacy non-module script entry via plain `z-run foo.js`.
-        if (root.state != .evaluated) {
-            try evalLegacyScriptModule(self, root);
-        }
-        return root;
-    }
     linkModuleGraph(self, root) catch |err| {
         purgeUnlinkedModules(self);
         return err;
     };
-    try evalModuleGraph(self, root);
+    const eval_promise = try evaluateModule(self, root);
+    defer eval_promise.deinit();
+    if (eval_promise.asPromise().value.state == .rejected) {
+        self.pending_exception = (eval_promise.asPromise().value.result orelse JSValue.UNDEFINED).retain();
+        return error.JsThrow;
+    }
     return root;
 }
 
@@ -486,6 +552,7 @@ fn parseModuleGraph(self: *Interpreter, specifier: []const u8, referrer: ?[]cons
         .path = loaded.path,
         .source = parsed.source,
         .stmts = program,
+        .has_tla = if (is_module) programHasTopLevelAwait(program) else false,
         .is_module = is_module,
         .state = .parsed,
     };
@@ -1142,35 +1209,460 @@ fn linkModuleGraph(self: *Interpreter, root: *ModuleRecord) anyerror!void {
     }
 }
 
-fn recordEvalError(self: *Interpreter, rec: *ModuleRecord, err0: anyerror) anyerror {
-    const err = self.throwIfGap(err0);
-    rec.state = .errored;
-    if (err == error.JsThrow) {
-        if (self.pending_exception) |pe| {
-            if (rec.eval_error) |old| old.deinit();
-            rec.eval_error = pe.retain();
-        }
-    }
-    return err;
+fn patternHasTopLevelAwait(pat: *const zstatements.BindingPattern) bool {
+    return switch (pat.*) {
+        .identifier => false,
+        .array => |arr| blk: {
+            for (arr.elements) |maybe_el| {
+                if (maybe_el) |el| {
+                    if (patternHasTopLevelAwait(el.pattern)) break :blk true;
+                    if (el.default) |def| if (nodeHasTopLevelAwait(def)) break :blk true;
+                }
+            }
+            if (arr.rest) |r| if (patternHasTopLevelAwait(r)) break :blk true;
+            break :blk false;
+        },
+        .object => |obj| blk: {
+            for (obj.properties) |p| {
+                if (p.computed_key) |ck| if (nodeHasTopLevelAwait(ck)) break :blk true;
+                if (patternHasTopLevelAwait(p.value)) break :blk true;
+                if (p.default) |def| if (nodeHasTopLevelAwait(def)) break :blk true;
+            }
+            break :blk false;
+        },
+    };
 }
 
-/// Phase 3: Evaluate module graph in DFS post-order (each module evaluated once).
-fn evalModuleGraph(self: *Interpreter, rec: *ModuleRecord) anyerror!void {
-    if (rec.state == .errored) {
-        if (rec.eval_error) |ee| {
-            self.pending_exception = ee.retain();
+fn classHasTopLevelAwait(cls: *const zfunctions.ClassNode) bool {
+    if (cls.superclass) |sc| if (nodeHasTopLevelAwait(sc)) return true;
+    for (cls.elements) |el| {
+        switch (el.key) {
+            .computed => |ck| if (nodeHasTopLevelAwait(ck)) return true,
+            else => {},
         }
-        return error.JsThrow;
+        // Do NOT descend into method/accessor/static_block/field-initializer
+        // bodies: those establish their own evaluation boundaries without TLA.
     }
-    if (rec.state == .evaluating or rec.state == .evaluated) return;
-    rec.state = .evaluating;
+    return false;
+}
 
-    for (rec.deps.items) |dep| {
-        evalModuleGraph(self, dep) catch |err| {
-            return recordEvalError(self, rec, err);
-        };
+fn nodeHasTopLevelAwait(node: *const zparser.Node) bool {
+    return switch (node.data) {
+        .await_expr => true,
+        .function_like => false,
+        .class_like => |ptr| classHasTopLevelAwait(zfunctions.asClassNode(ptr)),
+        .unary => |u| nodeHasTopLevelAwait(u.operand),
+        .binary => |b| nodeHasTopLevelAwait(b.left) or nodeHasTopLevelAwait(b.right),
+        .logical => |l| nodeHasTopLevelAwait(l.left) or nodeHasTopLevelAwait(l.right),
+        .assignment => |a| nodeHasTopLevelAwait(a.target) or nodeHasTopLevelAwait(a.value),
+        .conditional => |c| nodeHasTopLevelAwait(c.test_expr) or nodeHasTopLevelAwait(c.consequent) or nodeHasTopLevelAwait(c.alternate),
+        .sequence => |items| blk: {
+            for (items) |e| if (nodeHasTopLevelAwait(e)) break :blk true;
+            break :blk false;
+        },
+        .call => |c| blk: {
+            if (nodeHasTopLevelAwait(c.callee)) break :blk true;
+            for (c.args) |a| if (nodeHasTopLevelAwait(a)) break :blk true;
+            break :blk false;
+        },
+        .new_expr => |n| blk: {
+            if (nodeHasTopLevelAwait(n.callee)) break :blk true;
+            if (n.args) |args| for (args) |a| if (nodeHasTopLevelAwait(a)) break :blk true;
+            break :blk false;
+        },
+        .member => |m| nodeHasTopLevelAwait(m.object) or (m.computed and nodeHasTopLevelAwait(m.property)),
+        .array_literal => |items| blk: {
+            for (items) |maybe_e| if (maybe_e) |e| if (nodeHasTopLevelAwait(e)) break :blk true;
+            break :blk false;
+        },
+        .object_literal => |items| blk: {
+            for (items) |item| switch (item) {
+                .spread => |e| if (nodeHasTopLevelAwait(e)) break :blk true,
+                .property => |p| {
+                    if (p.computed and nodeHasTopLevelAwait(p.key)) break :blk true;
+                    if (nodeHasTopLevelAwait(p.value)) break :blk true;
+                },
+            };
+            break :blk false;
+        },
+        .spread, .paren => |op| nodeHasTopLevelAwait(op),
+        .template_literal => |t| blk: {
+            for (t.expressions) |e| if (nodeHasTopLevelAwait(e)) break :blk true;
+            break :blk false;
+        },
+        .tagged_template => |t| blk: {
+            if (nodeHasTopLevelAwait(t.tag)) break :blk true;
+            for (t.expressions) |e| if (nodeHasTopLevelAwait(e)) break :blk true;
+            break :blk false;
+        },
+        .import_call => |ic| nodeHasTopLevelAwait(ic.specifier) or (ic.options != null and nodeHasTopLevelAwait(ic.options.?)),
+        .yield_expr => |y| if (y.argument) |a| nodeHasTopLevelAwait(a) else false,
+        .identifier, .number_literal, .bigint_literal, .string_literal, .boolean_literal, .null_literal, .regex_literal, .this_expr, .super_expr, .new_target, .import_meta => false,
+    };
+}
+
+fn stmtHasTopLevelAwait(stmt: *const zstatements.Statement) bool {
+    return switch (stmt.data) {
+        .expr_stmt, .throw_stmt => |e| nodeHasTopLevelAwait(e),
+        .return_stmt => |maybe_e| if (maybe_e) |e| nodeHasTopLevelAwait(e) else false,
+        .block => |stmts| blk: {
+            for (stmts) |s| if (stmtHasTopLevelAwait(s)) break :blk true;
+            break :blk false;
+        },
+        .variable => |v| blk: {
+            if (v.kind == .await_using) break :blk true;
+            for (v.declarators) |d| {
+                if (patternHasTopLevelAwait(d.pattern)) break :blk true;
+                if (d.init) |init| if (nodeHasTopLevelAwait(init)) break :blk true;
+            }
+            break :blk false;
+        },
+        .if_stmt => |s| nodeHasTopLevelAwait(s.test_expr) or stmtHasTopLevelAwait(s.consequent) or (s.alternate != null and stmtHasTopLevelAwait(s.alternate.?)),
+        .while_stmt => |s| nodeHasTopLevelAwait(s.test_expr) or stmtHasTopLevelAwait(s.body),
+        .do_while => |s| stmtHasTopLevelAwait(s.body) or nodeHasTopLevelAwait(s.test_expr),
+        .for_stmt => |s| blk: {
+            switch (s.head) {
+                .c_style => |h| {
+                    if (h.init) |init| switch (init) {
+                        .expr => |e| if (nodeHasTopLevelAwait(e)) break :blk true,
+                        .decl => |d| {
+                            if (d.kind == .await_using) break :blk true;
+                            for (d.declarators) |decl| {
+                                if (patternHasTopLevelAwait(decl.pattern)) break :blk true;
+                                if (decl.init) |di| if (nodeHasTopLevelAwait(di)) break :blk true;
+                            }
+                        },
+                    };
+                    if (h.test_expr) |te| if (nodeHasTopLevelAwait(te)) break :blk true;
+                    if (h.update) |up| if (nodeHasTopLevelAwait(up)) break :blk true;
+                },
+                .for_in => |h| {
+                    switch (h.binding) {
+                        .existing => {},
+                        .existing_pattern => |ep| if (nodeHasTopLevelAwait(ep)) break :blk true,
+                        .declared => |d| if (patternHasTopLevelAwait(d.pattern)) break :blk true,
+                    }
+                    if (nodeHasTopLevelAwait(h.object)) break :blk true;
+                },
+                .for_of => |h| {
+                    if (h.is_await) break :blk true;
+                    switch (h.binding) {
+                        .existing => {},
+                        .existing_pattern => |ep| if (nodeHasTopLevelAwait(ep)) break :blk true,
+                        .declared => |d| {
+                            if (d.kind == .await_using) break :blk true;
+                            if (patternHasTopLevelAwait(d.pattern)) break :blk true;
+                        },
+                    }
+                    if (nodeHasTopLevelAwait(h.iterable)) break :blk true;
+                },
+            }
+            break :blk stmtHasTopLevelAwait(s.body);
+        },
+        .switch_stmt => |s| blk: {
+            if (nodeHasTopLevelAwait(s.discriminant)) break :blk true;
+            for (s.cases) |c| {
+                if (c.test_expr) |te| if (nodeHasTopLevelAwait(te)) break :blk true;
+                for (c.consequent) |cs| if (stmtHasTopLevelAwait(cs)) break :blk true;
+            }
+            break :blk false;
+        },
+        .try_stmt => |s| blk: {
+            if (stmtHasTopLevelAwait(s.block)) break :blk true;
+            if (s.handler) |h| {
+                if (h.param) |p| if (patternHasTopLevelAwait(p)) break :blk true;
+                if (stmtHasTopLevelAwait(h.body)) break :blk true;
+            }
+            if (s.finalizer) |f| if (stmtHasTopLevelAwait(f)) break :blk true;
+            break :blk false;
+        },
+        .labelled => |s| stmtHasTopLevelAwait(s.body),
+        .with_stmt => |s| nodeHasTopLevelAwait(s.object) or stmtHasTopLevelAwait(s.body),
+        .class_declaration => |ptr| classHasTopLevelAwait(zfunctions.asClassNode(ptr)),
+        .export_decl => |e| switch (e) {
+            .declaration => |inner| stmtHasTopLevelAwait(inner),
+            .default => |expr| nodeHasTopLevelAwait(expr),
+            .named, .all => false,
+        },
+        .function_declaration, .import_decl, .empty, .break_stmt, .continue_stmt, .debugger => false,
+    };
+}
+
+fn programHasTopLevelAwait(stmts: []const *zstatements.Statement) bool {
+    for (stmts) |s| if (stmtHasTopLevelAwait(s)) return true;
+    return false;
+}
+
+/// Phase 3 (ECMA-262 16.2.1.5.2): Evaluate() concrete method for Cyclic Module Records.
+/// Returns a Promise representing completion of the module graph (sync or async TLA).
+fn evaluateModule(self: *Interpreter, module_in: *ModuleRecord) anyerror!JSValue {
+    var module = module_in;
+    if (module.state == .evaluating_async or module.state == .evaluated) {
+        if (module.cycle_root) |root| module = root;
+    }
+    if (module.top_level_capability) |tlc| {
+        return tlc.retain();
     }
 
+    const gc = self.gc_allocator;
+    const capability = try self.gcNewPromise();
+    module.top_level_capability = capability.retain();
+
+    var stack: std.ArrayListUnmanaged(*ModuleRecord) = .empty;
+    defer stack.deinit(gc);
+
+    _ = innerModuleEvaluation(self, module, &stack, 0) catch |err0| {
+        const err = self.throwIfGap(err0);
+        if (err != error.JsThrow) return err;
+        const ex = self.pending_exception orelse JSValue.UNDEFINED;
+        self.pending_exception = null;
+        defer ex.deinit();
+        for (stack.items) |sm| {
+            sm.state = .evaluated;
+            if (sm.eval_error) |old| old.deinit();
+            sm.eval_error = ex.retain();
+        }
+        module.state = .evaluated;
+        if (module.eval_error) |old| old.deinit();
+        module.eval_error = ex.retain();
+        try self.rejectPromiseValue(capability, ex);
+        return capability;
+    };
+
+    if (module.state != .evaluating_async) {
+        try self.resolvePromise(capability, JSValue.UNDEFINED);
+    }
+    return capability;
+}
+
+/// ECMA-262 16.2.1.5.2.1 InnerModuleEvaluation ( module, stack, index )
+fn innerModuleEvaluation(
+    self: *Interpreter,
+    module: *ModuleRecord,
+    stack: *std.ArrayListUnmanaged(*ModuleRecord),
+    index_in: u32,
+) anyerror!u32 {
+    if (module.state == .evaluating_async or module.state == .evaluated) {
+        if (module.eval_error) |ee| {
+            self.pending_exception = ee.retain();
+            return error.JsThrow;
+        }
+        return index_in;
+    }
+    if (module.state == .evaluating) return index_in;
+
+    const gc = self.gc_allocator;
+    var index = index_in;
+    module.state = .evaluating;
+    module.dfs_index = index;
+    module.dfs_ancestor_index = index;
+    module.pending_async_deps = 0;
+    index += 1;
+    try stack.append(gc, module);
+
+    for (module.deps.items) |dep| {
+        index = try innerModuleEvaluation(self, dep, stack, index);
+        var req = dep;
+        if (req.state == .evaluating) {
+            module.dfs_ancestor_index = @min(module.dfs_ancestor_index, req.dfs_ancestor_index);
+        } else {
+            if (req.cycle_root) |root| req = root;
+            if (req.eval_error) |ee| {
+                self.pending_exception = ee.retain();
+                return error.JsThrow;
+            }
+        }
+        // ECMA-262 16.2.1.5.2.1 step 11.c.v: applies to BOTH same-cycle
+        // (.evaluating) and external (.evaluating_async) async dependencies.
+        if (req.state != .evaluated and req.async_eval_order != null) {
+            module.pending_async_deps += 1;
+            try req.async_parent_modules.append(gc, module);
+        }
+    }
+
+    if (module.pending_async_deps > 0 or module.has_tla) {
+        module.async_eval_order = self.module_async_eval_count;
+        self.module_async_eval_count += 1;
+        if (module.pending_async_deps == 0) {
+            try executeAsyncModule(self, module);
+        }
+    } else {
+        try execModuleStatements(self, module);
+    }
+
+    if (module.dfs_ancestor_index == module.dfs_index) {
+        while (true) {
+            const m = stack.pop().?;
+            m.cycle_root = module;
+            m.state = if (m.async_eval_order != null) .evaluating_async else .evaluated;
+            if (m == module) break;
+        }
+    }
+
+    return index;
+}
+
+const AsyncModCbCtx = struct {
+    interp: *Interpreter,
+    rec: *ModuleRecord,
+};
+
+fn onAsyncModuleFulfilled(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, _: []const JSValue) anyerror!JSValue {
+    const ctx: *AsyncModCbCtx = @ptrCast(@alignCast(ctx_ptr));
+    try asyncModuleExecutionFulfilled(ctx.interp, ctx.rec);
+    return JSValue.UNDEFINED;
+}
+
+fn onAsyncModuleRejected(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, args: []const JSValue) anyerror!JSValue {
+    const ctx: *AsyncModCbCtx = @ptrCast(@alignCast(ctx_ptr));
+    const reason = if (args.len > 0) args[0] else JSValue.UNDEFINED;
+    try asyncModuleExecutionRejected(ctx.interp, ctx.rec, reason);
+    return JSValue.UNDEFINED;
+}
+
+fn asyncModuleFiberEntry(arg: *anyopaque) void {
+    const fs: *FiberState = @ptrCast(@alignCast(arg));
+    const self = fs.interp;
+    const rec = fs.module_record.?;
+    execModuleStatements(self, rec) catch |err0| {
+        const err = self.throwIfGap(err0);
+        if (err == error.JsThrow) {
+            const ex = self.pending_exception orelse JSValue.UNDEFINED;
+            self.pending_exception = null;
+            defer ex.deinit();
+            self.rejectPromiseValue(fs.promise.?, ex) catch |e2| {
+                fs.fatal_error = e2;
+            };
+        } else {
+            fs.fatal_error = err;
+        }
+        return;
+    };
+    self.resolvePromise(fs.promise.?, JSValue.UNDEFINED) catch |e2| {
+        fs.fatal_error = e2;
+    };
+}
+
+/// ECMA-262 16.2.1.5.2.3 ExecuteAsyncModule ( module )
+fn executeAsyncModule(self: *Interpreter, rec: *ModuleRecord) anyerror!void {
+    const gc = self.gc_allocator;
+    const ast_arena = self.arena_state.allocator();
+    const capability = try self.gcNewPromise();
+
+    const cb_ctx = try ast_arena.create(AsyncModCbCtx);
+    cb_ctx.* = .{ .interp = self, .rec = rec };
+    const on_f = try self.gcNewFunction(.{ .ctx = cb_ctx, .name = "", .call = onAsyncModuleFulfilled });
+    defer on_f.deinit();
+    const on_r = try self.gcNewFunction(.{ .ctx = cb_ctx, .name = "", .call = onAsyncModuleRejected });
+    defer on_r.deinit();
+    try self.subscribePromise(capability, on_f, on_r, null);
+
+    const fs = try gc.create(FiberState);
+    fs.* = .{
+        .is_generator = false,
+        .is_async = true,
+        .interp = self,
+        .fiber = undefined,
+        .fnode = undefined,
+        .closure_env = rec.env.?,
+        .this_value = JSValue.UNDEFINED,
+        .private_ctx = null,
+        .args = &.{},
+        .promise = capability,
+        .module_record = rec,
+    };
+    fs.fiber = try fiber_mod.Fiber.init(gc, asyncModuleFiberEntry, fs);
+    try self.gcTrackFiberState(fs);
+    try self.resumeFiber(fs);
+}
+
+/// ECMA-262 16.2.1.5.2.6 GatherAvailableAncestors ( module, execList )
+fn gatherAvailableAncestors(
+    gc: Allocator,
+    module: *ModuleRecord,
+    exec_list: *std.ArrayListUnmanaged(*ModuleRecord),
+) anyerror!void {
+    for (module.async_parent_modules.items) |m| {
+        var already_in = false;
+        for (exec_list.items) |em| {
+            if (em == m) {
+                already_in = true;
+                break;
+            }
+        }
+        if (already_in) continue;
+        const root = m.cycle_root orelse m;
+        if (root.eval_error != null) continue;
+        if (m.state != .evaluating_async or m.pending_async_deps == 0) continue;
+        m.pending_async_deps -= 1;
+        if (m.pending_async_deps == 0) {
+            try exec_list.append(gc, m);
+            if (!m.has_tla) {
+                try gatherAvailableAncestors(gc, m, exec_list);
+            }
+        }
+    }
+}
+
+fn compareAsyncEvalOrder(_: void, a: *ModuleRecord, b: *ModuleRecord) bool {
+    const ao = a.async_eval_order orelse std.math.maxInt(u64);
+    const bo = b.async_eval_order orelse std.math.maxInt(u64);
+    return ao < bo;
+}
+
+/// ECMA-262 16.2.1.5.2.4 AsyncModuleExecutionFulfilled ( module )
+fn asyncModuleExecutionFulfilled(self: *Interpreter, module: *ModuleRecord) anyerror!void {
+    if (module.state == .evaluated) return;
+    module.state = .evaluated;
+    if (module.top_level_capability) |tlc| {
+        try self.resolvePromise(tlc, JSValue.UNDEFINED);
+    }
+
+    const gc = self.gc_allocator;
+    var exec_list: std.ArrayListUnmanaged(*ModuleRecord) = .empty;
+    defer exec_list.deinit(gc);
+    try gatherAvailableAncestors(gc, module, &exec_list);
+
+    std.mem.sort(*ModuleRecord, exec_list.items, {}, compareAsyncEvalOrder);
+
+    for (exec_list.items) |m| {
+        if (m.state == .evaluated or (m.cycle_root orelse m).eval_error != null) continue;
+        if (m.has_tla) {
+            try executeAsyncModule(self, m);
+        } else {
+            execModuleStatements(self, m) catch |err0| {
+                const err = self.throwIfGap(err0);
+                if (err != error.JsThrow) return err;
+                const ex = self.pending_exception orelse JSValue.UNDEFINED;
+                self.pending_exception = null;
+                defer ex.deinit();
+                try asyncModuleExecutionRejected(self, m, ex);
+                continue;
+            };
+            m.state = .evaluated;
+            if (m.top_level_capability) |tlc| {
+                try self.resolvePromise(tlc, JSValue.UNDEFINED);
+            }
+        }
+    }
+}
+
+/// ECMA-262 16.2.1.5.2.5 AsyncModuleExecutionRejected ( module, error )
+fn asyncModuleExecutionRejected(self: *Interpreter, module: *ModuleRecord, err_val: JSValue) anyerror!void {
+    if (module.state == .evaluated) return;
+    module.state = .evaluated;
+    if (module.eval_error) |old| old.deinit();
+    module.eval_error = err_val.retain();
+    if (module.top_level_capability) |tlc| {
+        try self.rejectPromiseValue(tlc, err_val);
+    }
+    for (module.async_parent_modules.items) |parent| {
+        try asyncModuleExecutionRejected(self, parent, err_val);
+    }
+}
+
+/// Executes a single module's top-level statements (sync or inside an async fiber).
+fn execModuleStatements(self: *Interpreter, rec: *ModuleRecord) anyerror!void {
     const gc = self.gc_allocator;
     const env = rec.env.?;
     const prev_source = self.current_source;
@@ -1239,26 +1731,20 @@ fn evalModuleGraph(self: *Interpreter, rec: *ModuleRecord) anyerror!void {
             if (err == error.JsThrow) {
                 const thrown = self.pending_exception orelse JSValue.UNDEFINED;
                 self.pending_exception = null;
-                const dc = interpreter_stmt.disposeResources(self, env, .{ .thrown = thrown }) catch |derr| {
-                    return recordEvalError(self, rec, derr);
-                };
+                const dc = try interpreter_stmt.disposeResources(self, env, .{ .thrown = thrown });
                 dc.value.deinit();
             } else {
                 const dc = interpreter_stmt.disposeResources(self, env, .{ .completion = Completion{ .empty = true } }) catch null;
                 if (dc) |c| c.value.deinit();
-                return recordEvalError(self, rec, err);
+                return err;
             }
         } else {
-            const dc = interpreter_stmt.disposeResources(self, env, .{ .completion = Completion{ .empty = true } }) catch |derr| {
-                return recordEvalError(self, rec, derr);
-            };
+            const dc = try interpreter_stmt.disposeResources(self, env, .{ .completion = Completion{ .empty = true } });
             dc.value.deinit();
         }
     } else if (eval_err) |err| {
-        return recordEvalError(self, rec, err);
+        return err;
     }
-
-    rec.state = .evaluated;
 }
 
 /// Every name an exported declaration binds: declarator patterns

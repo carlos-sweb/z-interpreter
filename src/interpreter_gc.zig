@@ -972,6 +972,7 @@ pub fn markRoots(self: *Interpreter, marker: *Marker) void {
         if (m.*.namespace) |ns| marker.value(ns);
         if (m.*.import_meta) |im| marker.value(im);
         if (m.*.eval_error) |ee| marker.value(ee);
+        if (m.*.top_level_capability) |tlc| marker.value(tlc);
     }
     var skit = self.symbol_keys.valueIterator();
     while (skit.next()) |v| marker.value(v.*);
