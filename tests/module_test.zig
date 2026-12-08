@@ -343,3 +343,53 @@ test "top-level await: ticks, non-blocking sibling, cycles, cpn, for-await, dyna
     _ = try r.interp.runModuleStrict("main");
     try testing.expectEqualStrings("true\n", r.allocating.written());
 }
+
+test "M4: static import attributes (json/text/bytes), import defer, import.defer, import source, AbstractModuleSource" {
+    const fs = MockFs.initComptime(.{
+        .{ "data.json", "{\"x\":7}" },
+        .{ "raw.txt", "ABC" },
+        .{
+            "dep_defer",
+            \\(globalThis.evals = globalThis.evals || []).push('dep_defer');
+            \\export const v = 123;
+            \\export function then() { return 'nope'; }
+        },
+        .{
+            "reexp_src",
+            \\import source mod from '<module source>';
+            \\export { mod };
+        },
+        .{
+            "main",
+            \\import j from 'data.json' with { type: 'json' };
+            \\import t from 'raw.txt' with { type: 'text' };
+            \\import b from 'raw.txt' with { type: 'bytes' };
+            \\import defer * as d from 'dep_defer';
+            \\import { mod } from 'reexp_src';
+            \\
+            \\const beforeCount = (globalThis.evals || []).length;
+            \\const tag = d[Symbol.toStringTag];
+            \\const thenVal = d.then;
+            \\const afterThenCount = (globalThis.evals || []).length;
+            \\const v = d.v;
+            \\const afterGetCount = (globalThis.evals || []).length;
+            \\const d2 = await import.defer('dep_defer');
+            \\const j2 = await import('data.json', { with: { type: 'json' } });
+            \\let srcErrName = '';
+            \\await import.source('dep_defer').catch((e) => { srcErrName = e.name; });
+            \\
+            \\console.log(
+            \\  j.x === 7 && j === j2.default &&
+            \\  t === 'ABC' &&
+            \\  b instanceof Uint8Array && b.length === 3 && b[0] === 65 && b.buffer.immutable === true &&
+            \\  beforeCount === 0 && tag === 'Deferred Module' && thenVal === undefined &&
+            \\  afterThenCount === 0 && v === 123 && afterGetCount === 1 && d === d2 &&
+            \\  mod instanceof $262.AbstractModuleSource && srcErrName === 'SyntaxError'
+            \\);
+        },
+    });
+    var r = try Run.init(&fs);
+    defer r.deinit();
+    _ = try r.interp.runModuleStrict("main");
+    try testing.expectEqualStrings("true\n", r.allocating.written());
+}

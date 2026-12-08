@@ -797,6 +797,36 @@ noinline fn resolveCallGlobalCache(frame: *CallFrame, cache: *codeblock.CallSite
             if (frame.interp) |it| return it.throwError(.reference_error, "Cannot access '{s}' before initialization", .{gname});
             return error.UnsupportedOpcode;
         }
+        if (e.indirect_bindings.count() > 0) {
+            if (e.indirect_bindings.get(gname)) |ib| {
+                switch (ib.target_env.lookupLocal(ib.target_name)) {
+                    .tdz => {
+                        if (frame.interp) |it| return it.throwError(.reference_error, "Cannot access '{s}' before initialization", .{gname});
+                        return error.UnsupportedOpcode;
+                    },
+                    .value => |callee| {
+                        if (cache.callee) |old| {
+                            var v = old;
+                            v.deinit();
+                        }
+                        cache.callee = callee.retain();
+                        // Leave global_version = 0 so live exported binding updates are always observed.
+                        cache.global_version = 0;
+                        if (getBytecodeTarget(callee)) |target| {
+                            cache.target_block = target.block;
+                            cache.closure_env = target.closure_env;
+                            cache.interp = target.interp;
+                        } else {
+                            cache.target_block = null;
+                            cache.closure_env = null;
+                            cache.interp = null;
+                        }
+                        return;
+                    },
+                    .not_found => {},
+                }
+            }
+        }
         if (e.bindingIndex(gname)) |idx| {
             const callee = e.bindings.items[idx].value;
             if (cache.callee) |old| {

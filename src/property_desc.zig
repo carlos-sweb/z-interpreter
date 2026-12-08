@@ -452,8 +452,8 @@ pub fn syncGlobalVirtual(self: *Interpreter, obj: JSValue, key: []const u8) anye
 pub fn defineOwnProperty(self: *Interpreter, obj: JSValue, key: []const u8, d: *const ParsedDesc) anyerror!bool {
     switch (obj.unpack()) {
         .object => {
-            if (@import("module_namespace.zig").record(self, obj)) |ns_rec| {
-                return @import("module_namespace.zig").defineOwnProperty(self, ns_rec, key, d);
+            if (@import("module_namespace.zig").info(self, obj)) |ns| {
+                return @import("module_namespace.zig").defineOwnProperty(self, ns, key, d);
             }
             if (self.isArrayPrototype(obj) and std.mem.eql(u8, key, "length")) {
                 if (d.has_configurable and d.configurable) return false;

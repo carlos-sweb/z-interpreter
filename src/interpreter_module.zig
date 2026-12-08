@@ -62,7 +62,48 @@ fn rejectPromiseWithCurrentError(self: *Interpreter, promise: JSValue, err0: any
     return err;
 }
 
-const ImportAttrType = enum { js, json, text };
+const ImportAttrType = enum { js, json, text, bytes };
+
+fn attrSuffix(kind: ImportAttrType) []const u8 {
+    return switch (kind) {
+        .js => "js",
+        .json => "json",
+        .text => "text",
+        .bytes => "bytes",
+    };
+}
+
+fn parseStaticImportAttrs(self: *Interpreter, attrs: []const zstatements.ImportAttribute) anyerror!ImportAttrType {
+    var attr_type: ImportAttrType = .js;
+    for (attrs) |a| {
+        if (std.mem.eql(u8, a.key, "type")) {
+            if (std.mem.eql(u8, a.value, "json")) {
+                attr_type = .json;
+            } else if (std.mem.eql(u8, a.value, "text")) {
+                attr_type = .text;
+            } else if (std.mem.eql(u8, a.value, "bytes")) {
+                attr_type = .bytes;
+            } else {
+                return self.throwError(.type_error, "Unsupported import attribute type '{s}'", .{a.value});
+            }
+        } else {
+            return self.throwError(.type_error, "Unsupported import attribute '{s}'", .{a.key});
+        }
+    }
+    return attr_type;
+}
+
+fn depSpecKey(ast_arena: Allocator, spec: []const u8, attr_type: ImportAttrType) ![]const u8 {
+    if (attr_type == .js) return spec;
+    return std.fmt.allocPrint(ast_arena, "{s}\x00{s}", .{ spec, attrSuffix(attr_type) });
+}
+
+fn lookupDep(self: *Interpreter, rec: *ModuleRecord, spec: []const u8, attrs: []const zstatements.ImportAttribute) anyerror!?*ModuleRecord {
+    const attr_type = try parseStaticImportAttrs(self, attrs);
+    if (attr_type == .js) return rec.dep_by_spec.get(spec);
+    const key = try depSpecKey(self.arena_state.allocator(), spec, attr_type);
+    return rec.dep_by_spec.get(key);
+}
 
 const DynamicImportCtx = struct {
     interp: *Interpreter,
@@ -70,6 +111,7 @@ const DynamicImportCtx = struct {
     specifier: []const u8,
     referrer: ?[]const u8,
     attr_type: ImportAttrType,
+    phase: zparser.ImportPhase,
 };
 
 /// Evaluates `import(specifier[, options])` (ECMA-262 13.3.10.1 EvaluateImportCall).
@@ -148,6 +190,8 @@ pub fn evalImportCall(self: *Interpreter, env: *Environment, ic: anytype) anyerr
                         attr_type = .json;
                     } else if (std.mem.eql(u8, vs, "text")) {
                         attr_type = .text;
+                    } else if (std.mem.eql(u8, vs, "bytes")) {
+                        attr_type = .bytes;
                     } else {
                         unsupported_attr = true;
                     }
@@ -173,65 +217,224 @@ pub fn evalImportCall(self: *Interpreter, env: *Environment, ic: anytype) anyerr
         .specifier = try ast_arena.dupe(u8, spec_str),
         .referrer = if (referrer) |r| try ast_arena.dupe(u8, r) else null,
         .attr_type = attr_type,
+        .phase = ic.phase,
     };
     const handler = try self.gcNewFunction(.{ .ctx = ctx, .name = "", .call = dynamicImportJob });
     try self.pending_jobs.append(gc, .{
         .handler = handler,
-        .argument = JSValue.UNDEFINED,
+        .argument = promise.retain(),
         .rejected = false,
-        .derived = promise.retain(),
+        .derived = null,
     });
     return promise;
 }
 
-const DynImportResolveCtx = struct {
+const DeferWaitAllCtx = struct {
     interp: *Interpreter,
     rec: *ModuleRecord,
+    out_promise: JSValue,
+    remaining: usize,
+    deferred: bool,
+    settled: bool = false,
 };
 
-fn onDynamicImportEvaluated(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, _: []const JSValue) anyerror!JSValue {
-    const ctx: *DynImportResolveCtx = @ptrCast(@alignCast(ctx_ptr));
-    return module_namespace.getOrCreate(ctx.interp, ctx.rec);
+fn onDeferDepFulfilled(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, _: []const JSValue) anyerror!JSValue {
+    const ctx: *DeferWaitAllCtx = @ptrCast(@alignCast(ctx_ptr));
+    if (ctx.settled) return JSValue.UNDEFINED;
+    ctx.remaining -= 1;
+    if (ctx.remaining == 0) {
+        ctx.settled = true;
+        defer ctx.out_promise.deinit();
+        const ns = module_namespace.getOrCreatePhase(ctx.interp, ctx.rec, ctx.deferred) catch |err0| {
+            const err = ctx.interp.throwIfGap(err0);
+            if (err == error.JsThrow) {
+                const ex = ctx.interp.pending_exception orelse JSValue.UNDEFINED;
+                ctx.interp.pending_exception = null;
+                defer ex.deinit();
+                try ctx.interp.rejectPromiseValue(ctx.out_promise, ex);
+                return JSValue.UNDEFINED;
+            }
+            return err;
+        };
+        defer ns.deinit();
+        try ctx.interp.resolvePromise(ctx.out_promise, ns);
+    }
+    return JSValue.UNDEFINED;
 }
 
-fn dynamicImportJob(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, _: []const JSValue) anyerror!JSValue {
+fn onDeferDepRejected(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, args: []const JSValue) anyerror!JSValue {
+    const ctx: *DeferWaitAllCtx = @ptrCast(@alignCast(ctx_ptr));
+    if (ctx.settled) return JSValue.UNDEFINED;
+    ctx.settled = true;
+    defer ctx.out_promise.deinit();
+    const reason = if (args.len > 0) args[0] else JSValue.UNDEFINED;
+    try ctx.interp.rejectPromiseValue(ctx.out_promise, reason);
+    return JSValue.UNDEFINED;
+}
+
+fn dynamicImportJob(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, args: []const JSValue) anyerror!JSValue {
     const ctx: *DynamicImportCtx = @ptrCast(@alignCast(ctx_ptr));
     const self = ctx.interp;
+    const out_promise = args[0];
     const prev_realm = if (ctx.realm) |r| self.switchRealm(r) else null;
     defer if (prev_realm) |pr| {
         _ = self.switchRealm(pr);
     };
+    const maybe_val = dynamicImportJobInner(self, ctx, out_promise) catch |err0| {
+        const err = self.throwIfGap(err0);
+        if (err == error.JsThrow) {
+            const ex = self.pending_exception orelse JSValue.UNDEFINED;
+            self.pending_exception = null;
+            defer ex.deinit();
+            try self.rejectPromiseValue(out_promise, ex);
+            return JSValue.UNDEFINED;
+        }
+        return err;
+    };
+    if (maybe_val) |val| {
+        defer val.deinit();
+        try self.resolvePromise(out_promise, val);
+    }
+    return JSValue.UNDEFINED;
+}
+
+fn dynamicImportJobInner(self: *Interpreter, ctx: *const DynamicImportCtx, out_promise: JSValue) anyerror!?JSValue {
+    const is_defer = ctx.phase == .defer_phase;
+
+    if (ctx.phase == .source) {
+        if (std.mem.eql(u8, ctx.specifier, "<module source>")) {
+            const rec = try loadSyntheticModuleSource(self);
+            return rec.module_source_obj.?.retain();
+        }
+        const ast_arena = self.arena_state.allocator();
+        const loader = self.module_loader orelse
+            return self.throwError(.type_error, "Module loader is not configured", .{});
+        const loaded = (try loader.load(loader.ctx, ast_arena, ctx.specifier, ctx.referrer)) orelse
+            return self.throwError(.generic, "Cannot find module '{s}' imported from {s}", .{ ctx.specifier, ctx.referrer orelse "<entry>" });
+        _ = loaded;
+        // ECMA-262 Source Phase Imports 16.2.1.7.2: GetModuleSource() on a
+        // Source Text Module Record always throws a SyntaxError.
+        return self.throwError(.syntax_error, "Source phase import is not available for module '{s}'", .{ctx.specifier});
+    }
+
     switch (ctx.attr_type) {
-        .json => {
-            const rec = try loadSyntheticDataModule(self, ctx.specifier, ctx.referrer, .json);
-            return module_namespace.getOrCreate(self, rec);
-        },
-        .text => {
-            const rec = try loadSyntheticDataModule(self, ctx.specifier, ctx.referrer, .text);
-            return module_namespace.getOrCreate(self, rec);
+        .json, .text, .bytes => {
+            const rec = try loadSyntheticDataModule(self, ctx.specifier, ctx.referrer, ctx.attr_type);
+            return try module_namespace.getOrCreatePhase(self, rec, is_defer);
         },
         .js => {
             const root = try parseAndLinkForDynamicImport(self, ctx.specifier, ctx.referrer);
+            if (is_defer) {
+                const gc = self.gc_allocator;
+                var seen: std.AutoHashMapUnmanaged(*ModuleRecord, void) = .empty;
+                defer seen.deinit(gc);
+                var async_deps: std.ArrayListUnmanaged(*ModuleRecord) = .empty;
+                defer async_deps.deinit(gc);
+                try gatherAsyncTransitiveDeps(gc, root, &seen, &async_deps);
+
+                if (async_deps.items.len == 0) {
+                    return try module_namespace.getOrCreatePhase(self, root, true);
+                }
+
+                var pending_promises: std.ArrayListUnmanaged(JSValue) = .empty;
+                defer {
+                    for (pending_promises.items) |p| p.deinit();
+                    pending_promises.deinit(gc);
+                }
+                for (async_deps.items) |dep| {
+                    const ep = try evaluateModule(self, dep);
+                    const pval = &ep.asPromise().value;
+                    switch (pval.state) {
+                        .fulfilled => ep.deinit(),
+                        .rejected => {
+                            const reason = (pval.result orelse JSValue.UNDEFINED).retain();
+                            ep.deinit();
+                            self.pending_exception = reason;
+                            return error.JsThrow;
+                        },
+                        .pending => try pending_promises.append(gc, ep),
+                    }
+                }
+                if (pending_promises.items.len == 0) {
+                    return try module_namespace.getOrCreatePhase(self, root, true);
+                }
+                // Wait for all pending async transitive dependencies using internal
+                // subscribePromise directly onto out_promise (never calls Promise.prototype.then).
+                const ast_arena = self.arena_state.allocator();
+                const wctx = try ast_arena.create(DeferWaitAllCtx);
+                wctx.* = .{
+                    .interp = self,
+                    .rec = root,
+                    .out_promise = out_promise.retain(),
+                    .remaining = pending_promises.items.len,
+                    .deferred = true,
+                };
+                const on_f = try self.gcNewFunction(.{ .ctx = wctx, .name = "", .call = onDeferDepFulfilled });
+                defer on_f.deinit();
+                const on_r = try self.gcNewFunction(.{ .ctx = wctx, .name = "", .call = onDeferDepRejected });
+                defer on_r.deinit();
+                for (pending_promises.items) |p| {
+                    try self.subscribePromise(p, on_f, on_r, null);
+                }
+                return null;
+            }
             const eval_promise = try evaluateModule(self, root);
             defer eval_promise.deinit();
             const pval = &eval_promise.asPromise().value;
             switch (pval.state) {
-                .fulfilled => return module_namespace.getOrCreate(self, root),
+                .fulfilled => return try module_namespace.getOrCreatePhase(self, root, false),
                 .rejected => {
                     self.pending_exception = (pval.result orelse JSValue.UNDEFINED).retain();
                     return error.JsThrow;
                 },
                 .pending => {
                     const ast_arena = self.arena_state.allocator();
-                    const rctx = try ast_arena.create(DynImportResolveCtx);
-                    rctx.* = .{ .interp = self, .rec = root };
-                    const on_f = try self.gcNewFunction(.{ .ctx = rctx, .name = "", .call = onDynamicImportEvaluated });
+                    const wctx = try ast_arena.create(DeferWaitAllCtx);
+                    wctx.* = .{
+                        .interp = self,
+                        .rec = root,
+                        .out_promise = out_promise.retain(),
+                        .remaining = 1,
+                        .deferred = false,
+                    };
+                    const on_f = try self.gcNewFunction(.{ .ctx = wctx, .name = "", .call = onDeferDepFulfilled });
                     defer on_f.deinit();
-                    return self.promiseThen(eval_promise, on_f, null);
+                    const on_r = try self.gcNewFunction(.{ .ctx = wctx, .name = "", .call = onDeferDepRejected });
+                    defer on_r.deinit();
+                    try self.subscribePromise(eval_promise, on_f, on_r, null);
+                    return null;
                 },
             }
         },
     }
+}
+
+fn loadSyntheticModuleSource(self: *Interpreter) anyerror!*ModuleRecord {
+    const ast_arena = self.arena_state.allocator();
+    const gc = self.gc_allocator;
+    const base_key = try moduleCacheKey(self, ast_arena, "<module source>");
+    const cache_key = try std.fmt.allocPrint(ast_arena, "{s}\x00source", .{base_key});
+    if (self.modules.get(cache_key)) |existing| return existing;
+
+    const ms_obj = try self.gcNewObject();
+    errdefer ms_obj.deinit();
+    if (self.abstract_module_source_proto) |proto| {
+        if (proto.isObject()) {
+            try ms_obj.asObject().value.setPrototype(&proto.asObject().value);
+        }
+    }
+    try self.object_slots.put(gc, @intFromPtr(ms_obj.asObject()), .{ .module_source = "ModuleSource" });
+
+    const rec = try gc.create(ModuleRecord);
+    rec.* = .{
+        .path = "<module source>",
+        .is_synthetic = true,
+        .is_module = true,
+        .state = .evaluated,
+        .module_source_obj = ms_obj,
+    };
+    try self.modules.put(gc, cache_key, rec);
+    return rec;
 }
 
 fn loadSyntheticDataModule(self: *Interpreter, specifier: []const u8, referrer: ?[]const u8, kind: ImportAttrType) anyerror!*ModuleRecord {
@@ -243,25 +446,37 @@ fn loadSyntheticDataModule(self: *Interpreter, specifier: []const u8, referrer: 
         return self.throwError(.generic, "Cannot find module '{s}' imported from {s}", .{ specifier, referrer orelse "<entry>" });
 
     const base_key = try moduleCacheKey(self, ast_arena, loaded.path);
-    const suffix = if (kind == .json) "json" else "text";
-    const cache_key = try std.fmt.allocPrint(ast_arena, "{s}\x00{s}", .{ base_key, suffix });
+    const cache_key = try std.fmt.allocPrint(ast_arena, "{s}\x00{s}", .{ base_key, attrSuffix(kind) });
     if (self.modules.get(cache_key)) |existing| {
         return existing;
     }
 
-    const default_val: JSValue = if (kind == .json) blk: {
-        const parsed = zjson.parse(gc, loaded.source) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return self.throwError(.syntax_error, "Unexpected token in JSON module '{s}'", .{specifier}),
-        };
-        try self.gcAdoptTree(parsed);
-        break :blk parsed;
-    } else try self.gcNewString(loaded.source);
+    const default_val: JSValue = switch (kind) {
+        .json => blk: {
+            const parsed = zjson.parse(gc, loaded.source) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return self.throwError(.syntax_error, "Unexpected token in JSON module '{s}'", .{specifier}),
+            };
+            try self.gcAdoptTree(parsed);
+            break :blk parsed;
+        },
+        .text => try self.gcNewString(loaded.source),
+        .bytes => blk: {
+            const ab = try self.gcNewArrayBuffer(loaded.source.len);
+            if (loaded.source.len > 0) {
+                @memcpy(ab.asArrayBuffer().value.bytes[0..loaded.source.len], loaded.source);
+            }
+            try self.immutable_array_buffers.put(gc, @intFromPtr(ab.asArrayBuffer()), {});
+            break :blk try self.gcNewTypedArray(ab, 0, loaded.source.len, .u8);
+        },
+        .js => unreachable,
+    };
 
     const rec = try gc.create(ModuleRecord);
     rec.* = .{
         .path = loaded.path,
         .source = loaded.source,
+        .is_synthetic = true,
         .is_module = true,
         .state = .evaluated,
     };
@@ -564,29 +779,43 @@ fn parseModuleGraph(self: *Interpreter, specifier: []const u8, referrer: ?[]cons
     if (!is_module) return rec;
 
     // Collect static module requests in source order and parse dependencies.
+    const StaticReq = struct {
+        spec: []const u8,
+        phase: zstatements.ImportPhase,
+        attrs: []const zstatements.ImportAttribute,
+    };
     for (program) |stmt| {
-        const dep_spec: ?[]const u8 = switch (stmt.data) {
-            .import_decl => |imp| imp.source,
+        const maybe_req: ?StaticReq = switch (stmt.data) {
+            .import_decl => |imp| .{ .spec = imp.source, .phase = imp.phase, .attrs = imp.attributes },
             .export_decl => |e| switch (e) {
-                .named => |n| n.source,
-                .all => |a| a.source,
+                .named => |n| if (n.source) |s| .{ .spec = s, .phase = .evaluation, .attrs = n.attributes } else null,
+                .all => |a| .{ .spec = a.source, .phase = .evaluation, .attrs = a.attributes },
                 else => null,
             },
             else => null,
         };
-        if (dep_spec) |spec| {
-            if (rec.dep_by_spec.get(spec) != null) continue;
-            const dep = try parseModuleGraph(self, spec, rec.path, true);
-            try rec.dep_by_spec.put(gc, spec, dep);
+        if (maybe_req) |req| {
+            const attr_type = try parseStaticImportAttrs(self, req.attrs);
+            const map_key = try depSpecKey(ast_arena, req.spec, attr_type);
+            const dep: *ModuleRecord = if (rec.dep_by_spec.get(map_key)) |existing_dep| existing_dep else blk: {
+                const loaded_dep: *ModuleRecord = if (req.phase == .source and std.mem.eql(u8, req.spec, "<module source>"))
+                    try loadSyntheticModuleSource(self)
+                else if (attr_type != .js)
+                    try loadSyntheticDataModule(self, req.spec, rec.path, attr_type)
+                else
+                    try parseModuleGraph(self, req.spec, rec.path, true);
+                try rec.dep_by_spec.put(gc, map_key, loaded_dep);
+                break :blk loaded_dep;
+            };
             var already_in_deps = false;
             for (rec.deps.items) |d| {
-                if (d == dep) {
+                if (d.module == dep and d.phase == req.phase) {
                     already_in_deps = true;
                     break;
                 }
             }
             if (!already_in_deps) {
-                try rec.deps.append(gc, dep);
+                try rec.deps.append(gc, .{ .module = dep, .phase = req.phase });
             }
         }
     }
@@ -733,6 +962,14 @@ fn sameExportTarget(a: ExportTarget, b: ExportTarget) bool {
             .namespace => |nb| na == nb,
             else => false,
         },
+        .deferred_namespace => |na| switch (b) {
+            .deferred_namespace => |nb| na == nb,
+            else => false,
+        },
+        .module_source => |sa| switch (b) {
+            .module_source => |sb| sa == sb,
+            else => false,
+        },
         .ambiguous => false,
     };
 }
@@ -760,10 +997,18 @@ fn resolveImportedLocal(
     for (rec.stmts) |stmt| {
         if (stmt.data != .import_decl) continue;
         const imp = stmt.data.import_decl;
-        const dep = rec.dep_by_spec.get(imp.source) orelse continue;
+        const dep = (try lookupDep(self, rec, imp.source, imp.attributes)) orelse continue;
+        if (imp.phase == .source) {
+            if (imp.default_local) |dl| {
+                if (std.mem.eql(u8, dl, local_name)) {
+                    return .{ .found = .{ .module_source = dep } };
+                }
+            }
+            continue;
+        }
         if (imp.namespace_local) |ns| {
             if (std.mem.eql(u8, ns, local_name)) {
-                return .{ .found = .{ .namespace = dep } };
+                return .{ .found = if (imp.phase == .defer_phase) .{ .deferred_namespace = dep } else .{ .namespace = dep } };
             }
         }
         if (imp.default_local) |dl| {
@@ -790,6 +1035,11 @@ fn resolveExport(
     if (containsResolveKey(resolve_set.items, rec, export_name)) return null;
     try resolve_set.append(self.gc_allocator, .{ .module = rec, .name = export_name });
 
+    // Step 4-5: synthetic modules only expose explicit exports_map entries (e.g. "default").
+    if (rec.is_synthetic) {
+        return rec.exports_map.get(export_name);
+    }
+
     // Step 4-5: local & indirect explicit export entries.
     var decl_names: std.ArrayList([]const u8) = .empty;
     defer decl_names.deinit(self.gc_allocator);
@@ -815,7 +1065,7 @@ fn resolveExport(
                 for (n.specifiers) |spec| {
                     if (!std.mem.eql(u8, spec.exported, export_name)) continue;
                     if (n.source) |src| {
-                        const dep = rec.dep_by_spec.get(src) orelse return null;
+                        const dep = (try lookupDep(self, rec, src, n.attributes)) orelse return null;
                         return resolveExport(self, dep, spec.local, resolve_set);
                     }
                     switch (try resolveImportedLocal(self, rec, spec.local, resolve_set)) {
@@ -827,7 +1077,7 @@ fn resolveExport(
             .all => |a| {
                 if (a.alias) |alias| {
                     if (std.mem.eql(u8, alias, export_name)) {
-                        const dep = rec.dep_by_spec.get(a.source) orelse return null;
+                        const dep = (try lookupDep(self, rec, a.source, a.attributes)) orelse return null;
                         return .{ .namespace = dep };
                     }
                 }
@@ -845,7 +1095,7 @@ fn resolveExport(
         if (stmt.data.export_decl != .all) continue;
         const a = stmt.data.export_decl.all;
         if (a.alias != null) continue;
-        const dep = rec.dep_by_spec.get(a.source) orelse continue;
+        const dep = (try lookupDep(self, rec, a.source, a.attributes)) orelse continue;
         const res = (try resolveExport(self, dep, export_name, resolve_set)) orelse continue;
         if (res == .ambiguous) return .ambiguous;
         if (star_resolution) |prev| {
@@ -869,6 +1119,11 @@ fn getExportedNames(
     }
     try visited.append(self.gc_allocator, rec);
 
+    if (rec.is_synthetic) {
+        for (rec.ordered_export_names) |name| try out.put(self.gc_allocator, name, {});
+        return;
+    }
+
     var decl_names: std.ArrayList([]const u8) = .empty;
     defer decl_names.deinit(self.gc_allocator);
 
@@ -885,7 +1140,7 @@ fn getExportedNames(
             .all => |a| {
                 if (a.alias) |alias| {
                     try out.put(self.gc_allocator, alias, {});
-                } else if (rec.dep_by_spec.get(a.source)) |dep| {
+                } else if (try lookupDep(self, rec, a.source, a.attributes)) |dep| {
                     var dep_names: std.StringHashMapUnmanaged(void) = .empty;
                     defer dep_names.deinit(self.gc_allocator);
                     try getExportedNames(self, dep, visited, &dep_names);
@@ -988,7 +1243,7 @@ fn collectReachableUnlinked(
     if (rec.state != .parsed) return;
     if ((try visited.getOrPut(gc, rec)).found_existing) return;
     for (rec.deps.items) |dep| {
-        try collectReachableUnlinked(gc, dep, visited, list);
+        try collectReachableUnlinked(gc, dep.module, visited, list);
     }
     try list.append(gc, rec);
 }
@@ -1073,7 +1328,7 @@ fn linkModuleGraph(self: *Interpreter, root: *ModuleRecord) anyerror!void {
             if (stmt.data.export_decl != .named) continue;
             const n = stmt.data.export_decl.named;
             if (n.source) |src| {
-                const dep = m.dep_by_spec.get(src).?;
+                const dep = (try lookupDep(self, m, src, n.attributes)).?;
                 for (n.specifiers) |spec| {
                     var rset: std.ArrayListUnmanaged(ResolveKey) = .empty;
                     defer rset.deinit(gc);
@@ -1128,12 +1383,23 @@ fn linkModuleGraph(self: *Interpreter, root: *ModuleRecord) anyerror!void {
         for (m.stmts) |stmt| {
             if (stmt.data != .import_decl) continue;
             const imp = stmt.data.import_decl;
-            const dep = m.dep_by_spec.get(imp.source).?;
+            const dep = (try lookupDep(self, m, imp.source, imp.attributes)).?;
+            if (imp.phase == .source) {
+                const dl = imp.default_local.?;
+                if (env.declaresLocally(dl)) {
+                    return self.throwError(.syntax_error, "Identifier '{s}' has already been declared", .{dl});
+                }
+                const ms = dep.module_source_obj orelse
+                    return self.throwError(.syntax_error, "Source phase import is not available for module '{s}'", .{imp.source});
+                try env.define(gc, dl, ms.retain());
+                try env.markConst(gc, dl);
+                continue;
+            }
             if (imp.namespace_local) |ns_local| {
                 if (env.declaresLocally(ns_local)) {
                     return self.throwError(.syntax_error, "Identifier '{s}' has already been declared", .{ns_local});
                 }
-                const ns = try module_namespace.getOrCreate(self, dep);
+                const ns = try module_namespace.getOrCreatePhase(self, dep, imp.phase == .defer_phase);
                 try env.define(gc, ns_local, ns);
                 try env.markConst(gc, ns_local);
             }
@@ -1148,8 +1414,19 @@ fn linkModuleGraph(self: *Interpreter, root: *ModuleRecord) anyerror!void {
                 switch (res) {
                     .ambiguous => return self.throwError(.syntax_error, "Ambiguous export 'default' in '{s}'", .{imp.source}),
                     .namespace => |ns_mod| {
-                        const ns = try module_namespace.getOrCreate(self, ns_mod);
+                        const ns = try module_namespace.getOrCreatePhase(self, ns_mod, false);
                         try env.define(gc, dl, ns);
+                        try env.markConst(gc, dl);
+                    },
+                    .deferred_namespace => |ns_mod| {
+                        const ns = try module_namespace.getOrCreatePhase(self, ns_mod, true);
+                        try env.define(gc, dl, ns);
+                        try env.markConst(gc, dl);
+                    },
+                    .module_source => |src_mod| {
+                        const ms = src_mod.module_source_obj orelse
+                            return self.throwError(.syntax_error, "Source phase import is not available for module '{s}'", .{imp.source});
+                        try env.define(gc, dl, ms.retain());
                         try env.markConst(gc, dl);
                     },
                     .binding => |b| try env.defineIndirect(gc, dl, b.module.env.?, b.local_name),
@@ -1166,8 +1443,19 @@ fn linkModuleGraph(self: *Interpreter, root: *ModuleRecord) anyerror!void {
                 switch (res) {
                     .ambiguous => return self.throwError(.syntax_error, "Ambiguous export '{s}' in '{s}'", .{ spec.imported, imp.source }),
                     .namespace => |ns_mod| {
-                        const ns = try module_namespace.getOrCreate(self, ns_mod);
+                        const ns = try module_namespace.getOrCreatePhase(self, ns_mod, false);
                         try env.define(gc, spec.local, ns);
+                        try env.markConst(gc, spec.local);
+                    },
+                    .deferred_namespace => |ns_mod| {
+                        const ns = try module_namespace.getOrCreatePhase(self, ns_mod, true);
+                        try env.define(gc, spec.local, ns);
+                        try env.markConst(gc, spec.local);
+                    },
+                    .module_source => |src_mod| {
+                        const ms = src_mod.module_source_obj orelse
+                            return self.throwError(.syntax_error, "Source phase import is not available for module '{s}'", .{imp.source});
+                        try env.define(gc, spec.local, ms.retain());
                         try env.markConst(gc, spec.local);
                     },
                     .binding => |b| try env.defineIndirect(gc, spec.local, b.module.env.?, b.local_name),
@@ -1435,6 +1723,68 @@ fn evaluateModule(self: *Interpreter, module_in: *ModuleRecord) anyerror!JSValue
     return capability;
 }
 
+/// TC39 `import-defer`: GatherAsynchronousTransitiveDependencies ( module, [ seen ] )
+fn gatherAsyncTransitiveDeps(
+    gc: Allocator,
+    module: *ModuleRecord,
+    seen: *std.AutoHashMapUnmanaged(*ModuleRecord, void),
+    result: *std.ArrayListUnmanaged(*ModuleRecord),
+) anyerror!void {
+    if ((try seen.getOrPut(gc, module)).found_existing) return;
+    if (module.is_synthetic) return;
+    if (module.state == .evaluating or module.state == .evaluated) return;
+    if (module.has_tla) {
+        try result.append(gc, module);
+        return;
+    }
+    for (module.deps.items) |dep| {
+        if (dep.phase == .source) continue;
+        try gatherAsyncTransitiveDeps(gc, dep.module, seen, result);
+    }
+}
+
+/// TC39 `import-defer`: ReadyForSyncExecution ( module, [ seen ] )
+fn readyForSyncExecution(
+    gc: Allocator,
+    module: *ModuleRecord,
+    seen: *std.AutoHashMapUnmanaged(*ModuleRecord, void),
+) anyerror!bool {
+    if ((try seen.getOrPut(gc, module)).found_existing) return true;
+    if (module.is_synthetic or module.state == .evaluated) return true;
+    if (module.state == .evaluating or module.state == .evaluating_async) return false;
+    if (module.has_tla) return false;
+    for (module.deps.items) |dep| {
+        if (dep.phase == .source) continue;
+        if (!try readyForSyncExecution(gc, dep.module, seen)) return false;
+    }
+    return true;
+}
+
+/// TC39 `import-defer`: EnsureDeferredNamespaceEvaluation ( O )
+pub fn ensureDeferredNamespaceEvaluation(self: *Interpreter, module: *ModuleRecord) anyerror!void {
+    if (module.is_synthetic) return;
+    if (module.state == .evaluated) {
+        if (module.eval_error) |ee| {
+            self.pending_exception = ee.retain();
+            return error.JsThrow;
+        }
+        return;
+    }
+    const gc = self.gc_allocator;
+    var seen: std.AutoHashMapUnmanaged(*ModuleRecord, void) = .empty;
+    defer seen.deinit(gc);
+    if (!try readyForSyncExecution(gc, module, &seen)) {
+        return self.throwError(.type_error, "Cannot synchronously evaluate deferred module while it or a dependency is evaluating or async", .{});
+    }
+    const eval_promise = try evaluateModule(self, module);
+    defer eval_promise.deinit();
+    const pval = &eval_promise.asPromise().value;
+    if (pval.state == .rejected) {
+        self.pending_exception = (pval.result orelse JSValue.UNDEFINED).retain();
+        return error.JsThrow;
+    }
+}
+
 /// ECMA-262 16.2.1.5.2.1 InnerModuleEvaluation ( module, stack, index )
 fn innerModuleEvaluation(
     self: *Interpreter,
@@ -1460,7 +1810,46 @@ fn innerModuleEvaluation(
     index += 1;
     try stack.append(gc, module);
 
+    // Build evaluationList per TC39 `import-defer` InnerModuleEvaluation:
+    // - `.evaluation` requests evaluate the target directly.
+    // - `.defer_phase` requests evaluate only GatherAsynchronousTransitiveDependencies(target).
+    // - `.source` requests do not evaluate the target.
+    var eval_list: std.ArrayListUnmanaged(*ModuleRecord) = .empty;
+    defer eval_list.deinit(gc);
     for (module.deps.items) |dep| {
+        switch (dep.phase) {
+            .source => {},
+            .defer_phase => {
+                var seen: std.AutoHashMapUnmanaged(*ModuleRecord, void) = .empty;
+                defer seen.deinit(gc);
+                var additional: std.ArrayListUnmanaged(*ModuleRecord) = .empty;
+                defer additional.deinit(gc);
+                try gatherAsyncTransitiveDeps(gc, dep.module, &seen, &additional);
+                for (additional.items) |am| {
+                    var dup = false;
+                    for (eval_list.items) |em| {
+                        if (em == am) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) try eval_list.append(gc, am);
+                }
+            },
+            .evaluation => {
+                var dup = false;
+                for (eval_list.items) |em| {
+                    if (em == dep.module) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) try eval_list.append(gc, dep.module);
+            },
+        }
+    }
+
+    for (eval_list.items) |dep| {
         index = try innerModuleEvaluation(self, dep, stack, index);
         var req = dep;
         if (req.state == .evaluating) {

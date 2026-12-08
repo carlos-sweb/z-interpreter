@@ -1554,9 +1554,10 @@ pub fn evalForIn(self: *Interpreter, env: *Environment, head: anytype, body: *zs
     errdefer last_value.deinit();
     switch (target.unpack()) {
         .object => |box| {
-            if (@import("module_namespace.zig").record(self, target)) |ns_rec| {
-                for (ns_rec.ordered_export_names) |k| {
-                    const val = try @import("module_namespace.zig").getExportValue(self, ns_rec, k);
+            if (@import("module_namespace.zig").info(self, target)) |ns| {
+                try @import("module_namespace.zig").ensureEvaluated(self, ns);
+                for (ns.rec.ordered_export_names) |k| {
+                    const val = try @import("module_namespace.zig").getExportValue(self, ns.rec, k);
                     if (val) |v| v.deinit();
                     const kv = try self.gcNewString(k);
                     const step = try forInStep(self, env, head.binding, kv, body, labels, &last_value);
@@ -1593,8 +1594,22 @@ pub fn evalForIn(self: *Interpreter, env: *Environment, head: anytype, body: *zs
                     try keys_list.append(arena, binding.name);
                 }
             }
+            var has_ns_proto = false;
+            const Box = @TypeOf(target.asObject().*);
             var current: ?*const @TypeOf(box.value) = &box.value;
             while (current) |o| : (current = o.getPrototype()) {
+                const cur_box: *const Box = @fieldParentPtr("value", o);
+                if (@import("module_namespace.zig").info(self, JSValue.fromObject(@constCast(cur_box)))) |ns| {
+                    has_ns_proto = true;
+                    try @import("module_namespace.zig").ensureEvaluated(self, ns);
+                    for (ns.rec.ordered_export_names) |k| {
+                        if (!seen.contains(k)) {
+                            try seen.put(arena, k, {});
+                            try keys_list.append(arena, k);
+                        }
+                    }
+                    continue;
+                }
                 const ks = try o.getOwnPropertyNames(arena);
                 defer arena.free(ks);
                 for (ks) |k| {
@@ -1608,7 +1623,7 @@ pub fn evalForIn(self: *Interpreter, env: *Environment, head: anytype, body: *zs
                 }
             }
             for (keys_list.items) |k| {
-                if (!is_global and !objectHasKeyInChain(&box.value, k)) continue;
+                if (!is_global and !has_ns_proto and !objectHasKeyInChain(&box.value, k)) continue;
                 const kv = try self.gcNewString(k);
                 const step = try forInStep(self, env, head.binding, kv, body, labels, &last_value);
                 kv.deinit();

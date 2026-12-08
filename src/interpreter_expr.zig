@@ -546,8 +546,8 @@ pub fn evalIn(self: *Interpreter, l: JSValue, r: JSValue) anyerror!JSValue {
     defer arena.free(key);
     return switch (r.unpack()) {
         .object => |box| blk: {
-            if (@import("module_namespace.zig").record(self, r)) |ns_rec| {
-                break :blk JSValue.fromBool(@import("module_namespace.zig").has(self, ns_rec, key));
+            if (@import("module_namespace.zig").info(self, r)) |ns| {
+                break :blk JSValue.fromBool(try @import("module_namespace.zig").has(self, ns, key));
             }
             if (self.realmOfGlobalObject(r)) |gr| {
                 if (gr.global_var_names.contains(key) or gr.eval_var_names.contains(key) or gr.global_env.declaresLocally(key)) {
@@ -556,10 +556,14 @@ pub fn evalIn(self: *Interpreter, l: JSValue, r: JSValue) anyerror!JSValue {
             }
             var current: ?*const @TypeOf(box.value) = &box.value;
             while (current) |o| : (current = o.getPrototype()) {
-                if (o.hasOwnProperty(key)) break :blk JSValue.fromBool(true);
                 const Box = @TypeOf(r.asObject().*);
                 const cur_box: *const Box = @fieldParentPtr("value", o);
-                if (self.isArrayPrototype(JSValue.fromObject(@constCast(cur_box))) and std.mem.eql(u8, key, "length")) {
+                const cur_val = JSValue.fromObject(@constCast(cur_box));
+                if (@import("module_namespace.zig").info(self, cur_val)) |ns| {
+                    break :blk JSValue.fromBool(try @import("module_namespace.zig").has(self, ns, key));
+                }
+                if (o.hasOwnProperty(key)) break :blk JSValue.fromBool(true);
+                if (self.isArrayPrototype(cur_val) and std.mem.eql(u8, key, "length")) {
                     break :blk JSValue.fromBool(true);
                 }
                 if (self.proto_refs.get(@intFromPtr(cur_box))) |ext_proto| {
@@ -1119,8 +1123,15 @@ fn assignSuperProperty(self: *Interpreter, sproto: JSValue, receiver: JSValue, k
     }
     const obj_proto: ?JSValue = if (sproto.isObject()) sproto else if (sproto.isFunction()) try self.functionStatics(sproto) else null;
     if (obj_proto) |op| {
+        const Box = @TypeOf(op.asObject().*);
         var cur: ?*const @TypeOf(op.asObject().value) = &op.asObject().value;
         while (cur) |o| : (cur = o.getPrototype()) {
+            const cur_box: *const Box = @fieldParentPtr("value", o);
+            if (@import("module_namespace.zig").info(self, JSValue.fromObject(@constCast(cur_box))) != null) {
+                // Module Namespace Exotic Object [[Set]] unconditionally returns false
+                // without triggering deferred evaluation.
+                return self.throwError(.type_error, "Cannot assign to read only property '{s}' of module namespace", .{key});
+            }
             if (o.getOwnRecord(key)) |rec| {
                 if (rec.isAccessor()) {
                     const setter = rec.setter orelse
@@ -1135,11 +1146,12 @@ fn assignSuperProperty(self: *Interpreter, sproto: JSValue, receiver: JSValue, k
             }
         }
     }
-    if (@import("module_namespace.zig").record(self, receiver)) |ns_rec| {
-        if (@import("module_namespace.zig").has(self, ns_rec, key)) {
-            const existing = try @import("module_namespace.zig").getExportValue(self, ns_rec, key);
-            if (existing) |v| v.deinit();
-        }
+    if (@import("module_namespace.zig").info(self, receiver)) |ns| {
+        // ECMA-262 OrdinarySetWithOwnDescriptor calls Receiver.[[GetOwnProperty]](P)
+        // before [[DefineOwnProperty]]: triggers deferred eval / TDZ for non-symbol-like keys
+        // and ignores symbol-like keys (Symbol / "then" on deferred namespace).
+        const desc = try @import("module_namespace.zig").getOwnPropertyDescriptor(self, ns, key);
+        desc.deinit();
         return self.throwError(.type_error, "Cannot assign to read only property '{s}' of module namespace", .{key});
     }
     try self.setPropertyOnValue(receiver, key, value);

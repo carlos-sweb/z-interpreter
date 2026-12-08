@@ -283,7 +283,8 @@ pub const ObjectSlots = union(enum) {
     async_disposable_stack: *DisposableStackState,
     async_dispose_runner: *AsyncDisposeRunner,
     shadow_realm: *Realm,
-    module_namespace: *ModuleRecord,
+    module_namespace: struct { rec: *ModuleRecord, deferred: bool = false },
+    module_source: []const u8,
 
     /// Every JSValue the slots hold (GC marking and release).
     pub fn eachValue(self: *const ObjectSlots, ctx: anytype, comptime f: fn (@TypeOf(ctx), JSValue) void) void {
@@ -338,7 +339,7 @@ pub const ObjectSlots = union(enum) {
                     f(ctx, c.token);
                 }
             },
-            .shadow_realm, .module_namespace => {},
+            .shadow_realm, .module_namespace, .module_source => {},
         }
     }
 
@@ -363,7 +364,7 @@ pub const ObjectSlots = union(enum) {
                 r.entries.deinit(allocator);
                 allocator.destroy(r);
             },
-            .weak_ref, .wrapped_iterator, .shadow_realm, .module_namespace => {},
+            .weak_ref, .wrapped_iterator, .shadow_realm, .module_namespace, .module_source => {},
         }
     }
 };
@@ -475,7 +476,14 @@ pub const ExportTarget = union(enum) {
         local_name: []const u8,
     },
     namespace: *ModuleRecord,
+    deferred_namespace: *ModuleRecord,
+    module_source: *ModuleRecord,
     ambiguous,
+};
+
+pub const ModuleDep = struct {
+    module: *ModuleRecord,
+    phase: zstatements.ImportPhase = .evaluation,
 };
 
 pub const ModuleState = enum { parsed, linking, linked, evaluating, evaluating_async, evaluated };
@@ -488,12 +496,14 @@ pub const ModuleRecord = struct {
     stmts: []const *zstatements.Statement = &.{},
     env: ?*Environment = null,
     namespace: ?JSValue = null,
+    deferred_namespace: ?JSValue = null,
+    module_source_obj: ?JSValue = null,
     import_meta: ?JSValue = null,
     eval_error: ?JSValue = null,
     top_level_capability: ?JSValue = null,
     exports_map: std.StringHashMapUnmanaged(ExportTarget) = .empty,
     ordered_export_names: [][]const u8 = &.{},
-    deps: std.ArrayListUnmanaged(*ModuleRecord) = .empty,
+    deps: std.ArrayListUnmanaged(ModuleDep) = .empty,
     dep_by_spec: std.StringHashMapUnmanaged(*ModuleRecord) = .empty,
     async_parent_modules: std.ArrayListUnmanaged(*ModuleRecord) = .empty,
     cycle_root: ?*ModuleRecord = null,
@@ -502,6 +512,7 @@ pub const ModuleRecord = struct {
     dfs_index: u32 = 0,
     dfs_ancestor_index: u32 = 0,
     has_tla: bool = false,
+    is_synthetic: bool = false,
     is_module: bool = true,
     state: ModuleState = .parsed,
 
@@ -1052,6 +1063,8 @@ pub const Interpreter = struct {
     object_ctor: ?JSValue = null,
     error_ctor: ?JSValue = null,
     function_ctor: ?JSValue = null,
+    abstract_module_source_ctor: ?JSValue = null,
+    abstract_module_source_proto: ?JSValue = null,
     /// Agent-wide well-known symbols shared across all realms (ECMA-262 6.1.5.1).
     well_known_symbols: [15]?JSValue = @splat(null),
     /// Multi-realm state (active-realm swap architecture: zero overhead when
@@ -1224,6 +1237,8 @@ pub const Interpreter = struct {
         r.object_ctor = self.object_ctor;
         r.error_ctor = self.error_ctor;
         r.function_ctor = self.function_ctor;
+        r.abstract_module_source_ctor = self.abstract_module_source_ctor;
+        r.abstract_module_source_proto = self.abstract_module_source_proto;
     }
 
     fn loadRealm(self: *Interpreter, r: *Realm) void {
@@ -1248,6 +1263,8 @@ pub const Interpreter = struct {
         self.object_ctor = r.object_ctor;
         self.error_ctor = r.error_ctor;
         self.function_ctor = r.function_ctor;
+        self.abstract_module_source_ctor = r.abstract_module_source_ctor;
+        self.abstract_module_source_proto = r.abstract_module_source_proto;
     }
 
     pub inline fn switchRealm(self: *Interpreter, target: ?*Realm) ?*Realm {

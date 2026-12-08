@@ -118,8 +118,8 @@ pub fn getPropertyWithReceiver(self: *Interpreter, obj: JSValue, key: []const u8
         // it), a setter-only accessor reads as undefined. Data
         // properties behave exactly as the old ZObject.get did.
         .object => |box| blk: {
-            if (@import("module_namespace.zig").record(self, obj)) |ns_rec| {
-                break :blk try @import("module_namespace.zig").get(self, ns_rec, key);
+            if (@import("module_namespace.zig").info(self, obj)) |ns| {
+                break :blk try @import("module_namespace.zig").get(self, ns, key);
             }
             const arena = self.gc_allocator;
             // `globalThis`: a global binding (Object, a top-level `var`,
@@ -143,10 +143,17 @@ pub fn getPropertyWithReceiver(self: *Interpreter, obj: JSValue, key: []const u8
                     if (gr.global_env.getLocalBinding(key)) |v| break :blk v.retain();
                 }
             }
+            const Box = @TypeOf(obj.asObject().*);
             var last_obj: *const @TypeOf(box.value) = &box.value;
             var current: ?*const @TypeOf(box.value) = &box.value;
             while (current) |o| : (current = o.getPrototype()) {
                 last_obj = o;
+                if (o != &box.value) {
+                    const cur_box: *const Box = @fieldParentPtr("value", o);
+                    if (@import("module_namespace.zig").info(self, JSValue.fromObject(@constCast(cur_box)))) |ns| {
+                        break :blk try @import("module_namespace.zig").get(self, ns, key);
+                    }
+                }
                 const rec = o.getOwnRecord(key) orelse continue;
                 if (rec.isAccessor()) {
                     const g = rec.getter orelse break :blk JSValue.UNDEFINED;
@@ -154,7 +161,6 @@ pub fn getPropertyWithReceiver(self: *Interpreter, obj: JSValue, key: []const u8
                 }
                 break :blk rec.value.retain();
             }
-            const Box = @TypeOf(obj.asObject().*);
             const last_box: *const Box = @fieldParentPtr("value", last_obj);
             if (self.proto_refs.get(@intFromPtr(last_box))) |ext_proto| {
                 if (ext_proto.isTypedArray()) {
@@ -810,6 +816,12 @@ pub fn setPropertyWithReceiver(self: *Interpreter, obj: JSValue, key: []const u8
             var hit_proxy_parent: ?JSValue = null;
             while (current) |o| : (current = o.getPrototype()) {
                 last_obj = o;
+                const Box = @TypeOf(obj.asObject().*);
+                const cur_box: *const Box = @fieldParentPtr("value", o);
+                if (o != &box.value and @import("module_namespace.zig").info(self, JSValue.fromObject(@constCast(cur_box))) != null) {
+                    // Module Namespace Exotic Object [[Set]] returns false without triggering evaluation.
+                    return false;
+                }
                 if (o.getOwnRecord(key)) |rec| {
                     found = true;
                     if (rec.isAccessor()) {
@@ -821,8 +833,6 @@ pub fn setPropertyWithReceiver(self: *Interpreter, obj: JSValue, key: []const u8
                     if (!rec.descriptor.writable) return false;
                     break;
                 }
-                const Box = @TypeOf(obj.asObject().*);
-                const cur_box: *const Box = @fieldParentPtr("value", o);
                 if (self.proto_refs.get(@intFromPtr(cur_box))) |ext_proto| {
                     if (!ext_proto.isObject() and !ext_proto.isNull()) {
                         hit_proxy_parent = ext_proto;
@@ -1362,8 +1372,8 @@ pub fn deletePropertyOnValue(self: *Interpreter, obj: JSValue, key: []const u8) 
     // being always-strict); every other global (builtins, ad-hoc
     // `globalThis.x = 1` writes) is configurable and actually removed.
     if (obj.isObject()) {
-        if (@import("module_namespace.zig").record(self, obj)) |ns_rec| {
-            return @import("module_namespace.zig").delete(self, ns_rec, key);
+        if (@import("module_namespace.zig").info(self, obj)) |ns| {
+            return try @import("module_namespace.zig").delete(self, ns, key);
         }
         if (self.realmOfGlobalObject(obj)) |gr| {
             if (std.mem.eql(u8, key, "undefined") or std.mem.eql(u8, key, "NaN") or std.mem.eql(u8, key, "Infinity") or gr.global_var_names.contains(key)) {
@@ -1543,10 +1553,15 @@ pub fn getFromProto(self: *Interpreter, receiver: JSValue, proto: JSValue, key: 
     }
     const obj_proto = proto;
     const arena = self.gc_allocator;
+    const Box = @TypeOf(obj_proto.asObject().*);
     var last_obj: *const @TypeOf(obj_proto.asObject().value) = &obj_proto.asObject().value;
     var current: ?*const @TypeOf(obj_proto.asObject().value) = &obj_proto.asObject().value;
     while (current) |o| : (current = o.getPrototype()) {
         last_obj = o;
+        const cur_box: *const Box = @fieldParentPtr("value", o);
+        if (@import("module_namespace.zig").info(self, JSValue.fromObject(@constCast(cur_box)))) |ns| {
+            return try @import("module_namespace.zig").get(self, ns, key);
+        }
         const rec = o.getOwnRecord(key) orelse continue;
         if (rec.isAccessor()) {
             const gtr = rec.getter orelse return JSValue.UNDEFINED;
@@ -1554,7 +1569,6 @@ pub fn getFromProto(self: *Interpreter, receiver: JSValue, proto: JSValue, key: 
         }
         return rec.value.retain();
     }
-    const Box = @TypeOf(obj_proto.asObject().*);
     const last_box: *const Box = @fieldParentPtr("value", last_obj);
     if (self.proto_refs.get(@intFromPtr(last_box))) |ext_proto| {
         if (!ext_proto.isObject() and !ext_proto.isNull()) {

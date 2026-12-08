@@ -99,6 +99,8 @@ pub const Realm = struct {
     object_ctor: ?JSValue = null,
     error_ctor: ?JSValue = null,
     function_ctor: ?JSValue = null,
+    abstract_module_source_ctor: ?JSValue = null,
+    abstract_module_source_proto: ?JSValue = null,
 
     pub fn protoFor(self: *const Realm, kind: IntrinsicProto) JSValue {
         return switch (kind) {
@@ -178,6 +180,8 @@ pub const Realm = struct {
         if (self.object_ctor) |v| marker.value(v);
         if (self.error_ctor) |v| marker.value(v);
         if (self.function_ctor) |v| marker.value(v);
+        if (self.abstract_module_source_ctor) |v| marker.value(v);
+        if (self.abstract_module_source_proto) |v| marker.value(v);
         inline for (@typeInfo(Protos).@"struct".field_names) |name| {
             marker.value(@field(self.protos, name));
         }
@@ -198,6 +202,8 @@ pub const Realm = struct {
         if (self.object_ctor) |v| sweeper.value(v);
         if (self.error_ctor) |v| sweeper.value(v);
         if (self.function_ctor) |v| sweeper.value(v);
+        if (self.abstract_module_source_ctor) |v| sweeper.value(v);
+        if (self.abstract_module_source_proto) |v| sweeper.value(v);
         inline for (@typeInfo(Protos).@"struct".field_names) |name| {
             sweeper.value(@field(self.protos, name));
         }

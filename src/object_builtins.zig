@@ -648,8 +648,8 @@ pub fn objectGetOwnPropertyDescriptor(ctx: *anyopaque, allocator: Allocator, thi
     defer allocator.free(key);
     switch (obj.unpack()) {
         .object => {
-            if (@import("module_namespace.zig").record(self, obj)) |ns_rec| {
-                return @import("module_namespace.zig").getOwnPropertyDescriptor(self, ns_rec, key);
+            if (@import("module_namespace.zig").info(self, obj)) |ns| {
+                return @import("module_namespace.zig").getOwnPropertyDescriptor(self, ns, key);
             }
             if (isGlobalObject(self, obj)) {
                 if (try globalPropertyDescriptor(self, obj, key)) |d| return d;
@@ -927,9 +927,9 @@ pub fn objectGetOwnPropertyNames(ctx: *anyopaque, allocator: Allocator, this_val
     var result = try interp(ctx).gcNewArray();
     switch (o.unpack()) {
         .object => {
-            if (@import("module_namespace.zig").record(self, o)) |ns_rec| {
+            if (@import("module_namespace.zig").info(self, o)) |ns| {
                 result.deinit();
-                return @import("module_namespace.zig").getOwnPropertyNames(self, ns_rec);
+                return @import("module_namespace.zig").getOwnPropertyNames(self, ns);
             }
             var seen: std.StringHashMapUnmanaged(void) = .empty;
             defer seen.deinit(allocator);
@@ -1114,9 +1114,9 @@ pub fn objectGetOwnPropertySymbols(ctx: *anyopaque, allocator: Allocator, this_v
         }
         return result;
     }
-    if (@import("module_namespace.zig").record(self, o) != null) {
+    if (@import("module_namespace.zig").info(self, o)) |ns| {
         result.deinit();
-        return @import("module_namespace.zig").getOwnPropertySymbols(self);
+        return @import("module_namespace.zig").getOwnPropertySymbols(self, ns);
     }
     const bag_opt: ?JSValue = switch (o.unpack()) {
         .object => o,

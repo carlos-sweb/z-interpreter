@@ -947,6 +947,8 @@ pub fn markRoots(self: *Interpreter, marker: *Marker) void {
         if (self.object_ctor) |v| marker.value(v);
         if (self.error_ctor) |v| marker.value(v);
         if (self.function_ctor) |v| marker.value(v);
+        if (self.abstract_module_source_ctor) |v| marker.value(v);
+        if (self.abstract_module_source_proto) |v| marker.value(v);
         inline for (@typeInfo(Protos).@"struct".field_names) |name| marker.value(@field(self.protos, name));
     }
     if (self.pending_exception) |ex| marker.value(ex);
@@ -970,6 +972,8 @@ pub fn markRoots(self: *Interpreter, marker: *Marker) void {
     while (mit.next()) |m| {
         if (m.*.env) |e| marker.environment(e);
         if (m.*.namespace) |ns| marker.value(ns);
+        if (m.*.deferred_namespace) |dns| marker.value(dns);
+        if (m.*.module_source_obj) |ms| marker.value(ms);
         if (m.*.import_meta) |im| marker.value(im);
         if (m.*.eval_error) |ee| marker.value(ee);
         if (m.*.top_level_capability) |tlc| marker.value(tlc);
@@ -1423,6 +1427,8 @@ pub fn freeAllGcNodes(self: *Interpreter) void {
         if (self.object_ctor) |v| sweeper.value(v);
         if (self.error_ctor) |v| sweeper.value(v);
         if (self.function_ctor) |v| sweeper.value(v);
+        if (self.abstract_module_source_ctor) |v| sweeper.value(v);
+        if (self.abstract_module_source_proto) |v| sweeper.value(v);
         inline for (@typeInfo(Protos).@"struct".field_names) |name| sweeper.value(@field(self.protos, name));
     }
     for (self.well_known_symbols) |maybe_sym| {

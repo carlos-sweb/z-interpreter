@@ -303,6 +303,7 @@ pub fn setupGlobals(self: *Interpreter) !void {
     if (g.get("$262")) |dollar262| {
         if (dollar262.isObject()) {
             try dollar262.asObject().value.defineProperty("global", global_this.retain(), .{ .writable = true, .enumerable = true, .configurable = true });
+            try installAbstractModuleSource(self, dollar262);
         }
     }
     try g.define(arena, "globalThis", global_this);
@@ -311,4 +312,60 @@ pub fn setupGlobals(self: *Interpreter) !void {
     // see Interpreter.global_builtin_names' doc comment.
     for (g.bindings.items) |binding| try self.global_builtin_names.put(arena, binding.name, {});
     self.syncCurrentRealm();
+}
+
+fn abstractModuleSourceCtorFn(ctx: *anyopaque, _: Allocator, _: JSValue, _: []const JSValue) anyerror!JSValue {
+    const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    return self.throwError(.type_error, "AbstractModuleSource cannot be directly constructed", .{});
+}
+
+fn abstractModuleSourceToStringTag(ctx: *anyopaque, _: Allocator, this_value: JSValue, _: []const JSValue) anyerror!JSValue {
+    const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    if (this_value.tag() != .object) return JSValue.UNDEFINED;
+    const slots = self.object_slots.get(@intFromPtr(this_value.asObject())) orelse return JSValue.UNDEFINED;
+    return switch (slots) {
+        .module_source => |class_name| try self.gcNewString(class_name),
+        else => JSValue.UNDEFINED,
+    };
+}
+
+/// ECMA-262 Source Phase Imports: %AbstractModuleSource% intrinsic + `$262.AbstractModuleSource`.
+fn installAbstractModuleSource(self: *Interpreter, dollar262: JSValue) !void {
+    const ctor = try self.gcNewFunction(.{
+        .ctx = self,
+        .name = "AbstractModuleSource",
+        .arity = 0,
+        .call = abstractModuleSourceCtorFn,
+        .constructable = true,
+    });
+    const proto = try self.functionPrototype(ctor);
+    if (self.protos.object.tag() == .object) {
+        try proto.asObject().value.setPrototype(&self.protos.object.asObject().value);
+    }
+    try proto.asObject().value.defineProperty("constructor", ctor.retain(), .{
+        .writable = true,
+        .enumerable = false,
+        .configurable = true,
+    });
+    if (self.symbol_to_string_tag) |tag_sym| {
+        const tag_key = try self.encodeKey(tag_sym);
+        defer self.gc_allocator.free(tag_key);
+        const getter = try self.gcNewFunction(.{
+            .ctx = self,
+            .name = "get [Symbol.toStringTag]",
+            .arity = 0,
+            .call = abstractModuleSourceToStringTag,
+        });
+        try proto.asObject().value.defineAccessor(tag_key, getter, null, JSValue.UNDEFINED);
+        const rec = proto.asObject().value.getOwnRecordMut(tag_key).?;
+        rec.descriptor.enumerable = false;
+        rec.descriptor.configurable = true;
+    }
+    self.abstract_module_source_ctor = ctor.retain();
+    self.abstract_module_source_proto = proto.retain();
+    try dollar262.asObject().value.defineProperty("AbstractModuleSource", ctor, .{
+        .writable = true,
+        .enumerable = false,
+        .configurable = true,
+    });
 }

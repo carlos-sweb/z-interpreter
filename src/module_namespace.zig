@@ -15,22 +15,45 @@ const Interpreter = interpreter_mod.Interpreter;
 const ModuleRecord = interpreter_mod.ModuleRecord;
 const property_desc = @import("property_desc.zig");
 
-pub inline fn record(self: *const Interpreter, v: JSValue) ?*ModuleRecord {
+pub const NsInfo = struct {
+    rec: *ModuleRecord,
+    deferred: bool,
+};
+
+pub inline fn info(self: *const Interpreter, v: JSValue) ?NsInfo {
     if (v.tag() != .object) return null;
     const slots = self.object_slots.get(@intFromPtr(v.asObject())) orelse return null;
     return switch (slots) {
-        .module_namespace => |rec| rec,
+        .module_namespace => |ns| .{ .rec = ns.rec, .deferred = ns.deferred },
         else => null,
     };
 }
 
+pub inline fn record(self: *const Interpreter, v: JSValue) ?*ModuleRecord {
+    return if (info(self, v)) |ns| ns.rec else null;
+}
+
 pub fn getOrCreate(self: *Interpreter, rec: *ModuleRecord) anyerror!JSValue {
-    if (rec.namespace) |ns| return ns.retain();
+    return getOrCreatePhase(self, rec, false);
+}
+
+pub fn getOrCreatePhase(self: *Interpreter, rec: *ModuleRecord, deferred: bool) anyerror!JSValue {
+    if (deferred) {
+        if (rec.deferred_namespace) |ns| return ns.retain();
+    } else {
+        if (rec.namespace) |ns| return ns.retain();
+    }
     const ns = try self.gcNewObject();
     errdefer ns.deinit();
     ns.asObject().value.is_extensible = false;
-    try self.object_slots.put(self.gc_allocator, @intFromPtr(ns.asObject()), .{ .module_namespace = rec });
-    rec.namespace = ns;
+    try self.object_slots.put(self.gc_allocator, @intFromPtr(ns.asObject()), .{
+        .module_namespace = .{ .rec = rec, .deferred = deferred },
+    });
+    if (deferred) {
+        rec.deferred_namespace = ns;
+    } else {
+        rec.namespace = ns;
+    }
     return ns.retain();
 }
 
@@ -44,6 +67,23 @@ pub fn getImportMeta(self: *Interpreter, rec: *ModuleRecord) anyerror!JSValue {
 
 fn isSymbolKey(name: []const u8) bool {
     return name.len >= 2 and name[0] == 0 and name[1] == 'S';
+}
+
+/// TC39 `import-defer`: IsSymbolLikeNamespaceKey ( P, O )
+fn isSymbolLikeKey(ns: NsInfo, key: []const u8) bool {
+    if (isSymbolKey(key)) return true;
+    if (ns.deferred and std.mem.eql(u8, key, "then")) return true;
+    return false;
+}
+
+fn toStringTagValue(ns: NsInfo) []const u8 {
+    return if (ns.deferred) "Deferred Module" else "Module";
+}
+
+/// TC39 `import-defer`: EnsureDeferredNamespaceEvaluation ( O )
+pub fn ensureEvaluated(self: *Interpreter, ns: NsInfo) anyerror!void {
+    if (!ns.deferred) return;
+    try @import("interpreter_module.zig").ensureDeferredNamespaceEvaluation(self, ns.rec);
 }
 
 fn isToStringTagKey(self: *const Interpreter, key: []const u8) bool {
@@ -112,7 +152,13 @@ pub fn getExportValue(self: *Interpreter, rec: *ModuleRecord, key: []const u8) a
     const target = rec.exports_map.get(key) orelse return null;
     return switch (target) {
         .ambiguous => null,
-        .namespace => |ns_mod| try getOrCreate(self, ns_mod),
+        .namespace => |ns_mod| try getOrCreatePhase(self, ns_mod, false),
+        .deferred_namespace => |ns_mod| try getOrCreatePhase(self, ns_mod, true),
+        .module_source => |src_mod| blk: {
+            const ms = src_mod.module_source_obj orelse
+                return self.throwError(.syntax_error, "Module does not provide a module source", .{});
+            break :blk ms.retain();
+        },
         .binding => |b| blk: {
             const target_env = b.module.env orelse return self.throwError(.reference_error, "Cannot access '{s}' before initialization", .{key});
             break :blk switch (target_env.lookupLocal(b.local_name)) {
@@ -124,25 +170,28 @@ pub fn getExportValue(self: *Interpreter, rec: *ModuleRecord, key: []const u8) a
 }
 
 /// ECMA-262 10.4.6.8 [[Get]]
-pub fn get(self: *Interpreter, rec: *ModuleRecord, key: []const u8) anyerror!JSValue {
-    if (isSymbolKey(key)) {
-        if (isToStringTagKey(self, key)) return try self.gcNewString("Module");
+pub fn get(self: *Interpreter, ns: NsInfo, key: []const u8) anyerror!JSValue {
+    if (isSymbolLikeKey(ns, key)) {
+        if (isToStringTagKey(self, key)) return try self.gcNewString(toStringTagValue(ns));
         return JSValue.UNDEFINED;
     }
-    return (try getExportValue(self, rec, key)) orelse JSValue.UNDEFINED;
+    try ensureEvaluated(self, ns);
+    return (try getExportValue(self, ns.rec, key)) orelse JSValue.UNDEFINED;
 }
 
-/// ECMA-262 10.4.6.7 [[HasProperty]] (does NOT trigger TDZ)
-pub fn has(self: *const Interpreter, rec: *const ModuleRecord, key: []const u8) bool {
-    if (isSymbolKey(key)) return isToStringTagKey(self, key);
-    const target = rec.exports_map.get(key) orelse return false;
+/// ECMA-262 10.4.6.7 [[HasProperty]] (does NOT trigger TDZ; triggers deferred eval for non-symbol-like keys)
+pub fn has(self: *Interpreter, ns: NsInfo, key: []const u8) anyerror!bool {
+    if (isSymbolLikeKey(ns, key)) return isToStringTagKey(self, key);
+    try ensureEvaluated(self, ns);
+    const target = ns.rec.exports_map.get(key) orelse return false;
     return target != .ambiguous;
 }
 
-/// ECMA-262 10.4.6.10 [[Delete]] (does NOT trigger TDZ)
-pub fn delete(self: *const Interpreter, rec: *const ModuleRecord, key: []const u8) bool {
-    if (isSymbolKey(key)) return !isToStringTagKey(self, key);
-    if (rec.exports_map.get(key)) |target| {
+/// ECMA-262 10.4.6.10 [[Delete]] (does NOT trigger TDZ; triggers deferred eval for non-symbol-like keys)
+pub fn delete(self: *Interpreter, ns: NsInfo, key: []const u8) anyerror!bool {
+    if (isSymbolLikeKey(ns, key)) return !isToStringTagKey(self, key);
+    try ensureEvaluated(self, ns);
+    if (ns.rec.exports_map.get(key)) |target| {
         if (target != .ambiguous) return false;
     }
     return true;
@@ -160,33 +209,35 @@ fn makeDataDesc(self: *Interpreter, val: JSValue, writable: bool, enumerable: bo
 }
 
 /// ECMA-262 10.4.6.4 [[GetOwnProperty]]
-pub fn getOwnPropertyDescriptor(self: *Interpreter, rec: *ModuleRecord, key: []const u8) anyerror!JSValue {
-    if (isSymbolKey(key)) {
+pub fn getOwnPropertyDescriptor(self: *Interpreter, ns: NsInfo, key: []const u8) anyerror!JSValue {
+    if (isSymbolLikeKey(ns, key)) {
         if (isToStringTagKey(self, key)) {
-            return makeDataDesc(self, try self.gcNewString("Module"), false, false, false);
+            return makeDataDesc(self, try self.gcNewString(toStringTagValue(ns)), false, false, false);
         }
         return JSValue.UNDEFINED;
     }
-    const val = (try getExportValue(self, rec, key)) orelse return JSValue.UNDEFINED;
+    try ensureEvaluated(self, ns);
+    const val = (try getExportValue(self, ns.rec, key)) orelse return JSValue.UNDEFINED;
     return makeDataDesc(self, val, true, true, false);
 }
 
 /// ECMA-262 10.4.6.6 [[DefineOwnProperty]]
-pub fn defineOwnProperty(self: *Interpreter, rec: *ModuleRecord, key: []const u8, desc: *const property_desc.ParsedDesc) anyerror!bool {
-    if (isSymbolKey(key)) {
+pub fn defineOwnProperty(self: *Interpreter, ns: NsInfo, key: []const u8, desc: *const property_desc.ParsedDesc) anyerror!bool {
+    if (isSymbolLikeKey(ns, key)) {
         if (!isToStringTagKey(self, key)) return false;
         if (desc.isAccessor()) return false;
         if (desc.has_configurable and desc.configurable) return false;
         if (desc.has_enumerable and desc.enumerable) return false;
         if (desc.has_writable and desc.writable) return false;
         if (desc.has_value) {
-            if (!desc.value.isString() or !std.mem.eql(u8, desc.value.asString().value.data, "Module")) {
+            if (!desc.value.isString() or !std.mem.eql(u8, desc.value.asString().value.data, toStringTagValue(ns))) {
                 return false;
             }
         }
         return true;
     }
-    const current_val = (try getExportValue(self, rec, key)) orelse return false;
+    try ensureEvaluated(self, ns);
+    const current_val = (try getExportValue(self, ns.rec, key)) orelse return false;
     defer current_val.deinit();
     if (desc.isAccessor()) return false;
     if (desc.has_configurable and desc.configurable) return false;
@@ -196,18 +247,20 @@ pub fn defineOwnProperty(self: *Interpreter, rec: *ModuleRecord, key: []const u8
     return true;
 }
 
-/// ECMA-262 10.4.6.11 string keys (sorted UTF-16; does NOT trigger TDZ)
-pub fn getOwnPropertyNames(self: *Interpreter, rec: *const ModuleRecord) anyerror!JSValue {
+/// ECMA-262 10.4.6.11 string keys (sorted UTF-16; triggers deferred eval via GetModuleExportsList)
+pub fn getOwnPropertyNames(self: *Interpreter, ns: NsInfo) anyerror!JSValue {
+    try ensureEvaluated(self, ns);
     var arr = try self.gcNewArray();
     errdefer arr.deinit();
-    for (rec.ordered_export_names) |name| {
+    for (ns.rec.ordered_export_names) |name| {
         _ = try arr.asArray().value.push(try self.gcNewString(name));
     }
     return arr;
 }
 
-/// ECMA-262 10.4.6.11 symbol keys (`[Symbol.toStringTag]`)
-pub fn getOwnPropertySymbols(self: *Interpreter) anyerror!JSValue {
+/// ECMA-262 10.4.6.11 symbol keys (`[Symbol.toStringTag]`; triggers deferred eval via GetModuleExportsList)
+pub fn getOwnPropertySymbols(self: *Interpreter, ns: NsInfo) anyerror!JSValue {
+    try ensureEvaluated(self, ns);
     var arr = try self.gcNewArray();
     errdefer arr.deinit();
     if (self.symbol_to_string_tag) |sym| {
