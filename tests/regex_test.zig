@@ -303,3 +303,12 @@ test "RegExp.prototype.compile (Annex B)" {
     , "true b+ i 0 true\nc m\nSyntaxError c\nbaba\n");
     try helpers.expectUncaught("/a/.compile(/c/, 'g');", .type_error, "Cannot supply flags when constructing one RegExp from another");
 }
+
+test "ES2025 RegExp modifiers ((?ims-ims:...))" {
+    try helpers.expectStdout(
+        \\console.log(/(?i:a)b/.test('Ab'), /(?i:a)b/.test('aB'), /(?-i:a)b/i.test('aB'), /(?-i:a)b/i.test('Ab'));
+        \\console.log(/(?m:^b$)/.test('a\nb\nc'), /(?-m:^b$)/m.test('a\nb\nc'), /(?s:.)/.test('\n'), /(?-s:.)/s.test('\n'));
+        \\console.log(/(?i:\b)/u.test('\u017f'), /(?-i:\b)/iu.test('\u017f'), /(?i:\p{Lu})/u.test('a'), /(?-i:\p{Lu})/iu.test('a'));
+        \\console.log(/(a)(?i:\1)/.test('aA'), /(a)(?-i:\1)/i.test('aA'), /(?i:a(?-i:b)c)/.test('AbC'));
+    , "true false true false\ntrue false true false\ntrue false true false\ntrue false true\n");
+}

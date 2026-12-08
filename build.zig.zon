@@ -1,6 +1,6 @@
 .{
     .name = .zinterpreter,
-    .version = "0.4.28",
+    .version = "0.4.29",
     .minimum_zig_version = "0.17.0",
     .fingerprint = 0x6e1d38a16b4567c5,
     .description = "A minimal tree-walking interpreter for the z-* ECMAScript engine",
@@ -14,24 +14,24 @@
     },
     .dependencies = .{
         .zparser = .{
-            .url = "https://github.com/carlos-sweb/z-parser/archive/refs/tags/v0.1.6.tar.gz",
-            .hash = "zparser-0.1.6-uX9ppklmAQCeNxxISQf4oG4M9ne3zJ133vxgfhOhVs3J",
+            .url = "https://github.com/carlos-sweb/z-parser/archive/refs/tags/v0.1.7.tar.gz",
+            .hash = "zparser-0.1.7-uX9ppklmAQBWungMb0HVBr-OzpmXB36v9_AIROpTY7eY",
         },
         .zstatements = .{
-            .url = "https://github.com/carlos-sweb/z-statements/archive/refs/tags/v0.2.7.tar.gz",
-            .hash = "zstatements-0.2.7-E_kRv6IhAgAZGxEnVo3oYTO8T0skNdxC_Xc9ie6W0806",
+            .url = "https://github.com/carlos-sweb/z-statements/archive/refs/tags/v0.2.8.tar.gz",
+            .hash = "zstatements-0.2.8-E_kRv6IhAgCqgIAIYSFLfP5PG87FkD4UFcJMeQwaFXvE",
         },
         .zfunctions = .{
-            .url = "https://github.com/carlos-sweb/z-functions/archive/refs/tags/v0.2.7.tar.gz",
-            .hash = "zfunctions-0.2.7-vB_Ir1s_AQAoJQECcUSyxWPpqrNeOYXqn-s0rPkCktpj",
+            .url = "https://github.com/carlos-sweb/z-functions/archive/refs/tags/v0.2.8.tar.gz",
+            .hash = "zfunctions-0.2.8-vB_Ir1s_AQBzx8nD5onVch6HAQRwX_VEL9a0jbboxcmX",
         },
         .zvalue = .{
-            .url = "https://github.com/carlos-sweb/z-value/archive/refs/tags/v0.1.13.tar.gz",
-            .hash = "zvalue-0.1.0-DI9AtXHMAQBFGUhjChyc1zk14OeamX0dvgIlLpU7gwAg",
+            .url = "https://github.com/carlos-sweb/z-value/archive/refs/tags/v0.1.14.tar.gz",
+            .hash = "zvalue-0.1.0-DI9AtXHMAQDF5Lt1uuUxkYibCCPyS-iSu1YKa7REqxwj",
         },
         .zregex = .{
-            .url = "https://github.com/carlos-sweb/z-regex/archive/refs/tags/v0.9.5.tar.gz",
-            .hash = "zregex-0.9.5-c2ExG2t4vQDtNg86FF47bjTZ88ykGRgOWoXceC2qra6A",
+            .url = "https://github.com/carlos-sweb/z-regex/archive/refs/tags/v0.9.6.tar.gz",
+            .hash = "zregex-0.9.6-c2ExG-65vQDLtiZRYkyjapTN4wQfIb7pcAVFTzdbiBU7",
         },
         .znumber = .{
             .url = "https://github.com/carlos-sweb/z-number/archive/refs/tags/v0.1.0.tar.gz",
@@ -42,12 +42,12 @@
             .hash = "zmath-0.1.0-Jp7-TqptAABCbOk5rAylx9riLtEhDwrRJOaIIAL5kqrN",
         },
         .zjson = .{
-            .url = "https://github.com/carlos-sweb/z-json/archive/refs/tags/v0.2.0.tar.gz",
-            .hash = "zjson-0.2.0-HTnR770lBAD_bsMZtQsljgrb5vSE2owpA9pLRmJBfAPh",
+            .url = "https://github.com/carlos-sweb/z-json/archive/refs/tags/v0.2.1.tar.gz",
+            .hash = "zjson-0.2.1-HTnR758pBAA060MH58Gu6_8eH32uN34jMPe0grqwKxLP",
         },
         .zstring = .{
-            .url = "https://github.com/carlos-sweb/z-string/archive/refs/tags/v0.4.5.tar.gz",
-            .hash = "z_string-0.4.5-_tPTB2KvcgBMXdz8cinJcsDv-sMXPwdVhWFCyZYLG_RO",
+            .url = "https://github.com/carlos-sweb/z-string/archive/refs/tags/v0.4.6.tar.gz",
+            .hash = "z_string-0.4.6-_tPTB2KvcgCVBVnA2RQuekkqKd-bsIA9ce0sYR9lzmKf",
         },
         .zdate = .{
             .url = "https://github.com/carlos-sweb/z-date/archive/refs/tags/v0.1.0.tar.gz",
@@ -94,13 +94,13 @@
             .hash = "zurlcode-0.1.0-LPErohdAAABn6aKHZX0xcDjIL2k4pJHK2jXcgpvn21hz",
         },
         .ztoml = .{
-            .url = "https://github.com/carlos-sweb/z-toml/archive/refs/tags/v0.3.0.tar.gz",
-            .hash = "ztoml-0.3.0-uwXZ6BA_BADvjapa-lOvEpHOgdVkObFwHHiMYlipVhkx",
+            .url = "https://github.com/carlos-sweb/z-toml/archive/refs/tags/v0.3.1.tar.gz",
+            .hash = "ztoml-0.3.1-uwXZ6BA_BABqEvswecs00aHDvq0K-HFatD94_Rg6WT07",
             .lazy = true,
         },
         .zyaml = .{
-            .url = "https://github.com/carlos-sweb/z-yaml/archive/refs/tags/v0.3.0.tar.gz",
-            .hash = "zyaml-0.3.0-XOM84i7yBAD6f5-zxtmkGEtxBvx635emQueoWc5io4Ki",
+            .url = "https://github.com/carlos-sweb/z-yaml/archive/refs/tags/v0.3.1.tar.gz",
+            .hash = "zyaml-0.3.1-XOM84i7yBAAQ23II_s7JoNaSd4t7JIsT8Q03Wuy3tIf4",
             .lazy = true,
         },
         .zargs = .{
