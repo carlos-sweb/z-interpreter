@@ -111,3 +111,15 @@ test "implicit derived constructor still runs own fields after super" {
         \\console.log(new B().extra);
     , "11\n");
 }
+
+test "private brand check (#x in non-object) throws TypeError" {
+    try helpers.expectStdout(
+        \\class C {
+        \\  #x = 1;
+        \\  static has(v) { return #x in v; }
+        \\}
+        \\const vals = [null, undefined, true, false, 0, "s", Symbol(), 1n];
+        \\const errs = vals.map(v => { try { C.has(v); return "no"; } catch (e) { return e.name; } });
+        \\console.log(errs.every(n => n === "TypeError"), C.has(new C()), C.has({}));
+    , "true true false\n");
+}

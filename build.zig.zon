@@ -1,6 +1,6 @@
 .{
     .name = .zinterpreter,
-    .version = "0.4.38",
+    .version = "0.4.39",
     .minimum_zig_version = "0.17.0",
     .fingerprint = 0x6e1d38a16b4567c5,
     .description = "A minimal tree-walking interpreter for the z-* ECMAScript engine",
@@ -14,16 +14,16 @@
     },
     .dependencies = .{
         .zparser = .{
-            .url = "https://github.com/carlos-sweb/z-parser/archive/refs/tags/v0.1.12.tar.gz",
-            .hash = "zparser-0.1.12-uX9ppnl3AQA3rO6yN9FAytXswNk8ATdxsdse1isZEPWI",
+            .url = "https://github.com/carlos-sweb/z-parser/archive/refs/tags/v0.1.13.tar.gz",
+            .hash = "zparser-0.1.13-uX9pplN7AQDP3zAuX3quY5wKN9K7dUbxqVFCP5DutZVP",
         },
         .zstatements = .{
-            .url = "https://github.com/carlos-sweb/z-statements/archive/refs/tags/v0.2.13.tar.gz",
-            .hash = "zstatements-0.2.13-E_kRv1VfAgD4IIVkM4MML0PiSaWZsSOmaZ6sJEFHRWz3",
+            .url = "https://github.com/carlos-sweb/z-statements/archive/refs/tags/v0.2.14.tar.gz",
+            .hash = "zstatements-0.2.14-E_kRv2NlAgDAQYuaMRNQXh99g3WefMxZ9ti5rlt9iB64",
         },
         .zfunctions = .{
-            .url = "https://github.com/carlos-sweb/z-functions/archive/refs/tags/v0.2.13.tar.gz",
-            .hash = "zfunctions-0.2.13-vB_Ir_JCAQBGDphNTiarzgBB6eDCiaDgreYGhyevkUXc",
+            .url = "https://github.com/carlos-sweb/z-functions/archive/refs/tags/v0.2.14.tar.gz",
+            .hash = "zfunctions-0.2.14-vB_IrwZMAQArXuPK_u-Tgp7YZP1uzwpa6VDHcW8bHrbT",
         },
         .zvalue = .{
             .url = "https://github.com/carlos-sweb/z-value/archive/refs/tags/v0.1.14.tar.gz",

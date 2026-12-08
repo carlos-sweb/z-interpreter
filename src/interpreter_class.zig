@@ -1256,7 +1256,8 @@ pub fn privateHas(self: *Interpreter, env: *Environment, obj: JSValue, name: []c
         return self.throwError(.syntax_error, "Private field '{s}' must be declared in an enclosing class", .{name});
     const key = try self.encodePrivateKey(ctx, name);
     defer self.gc_allocator.free(key);
-    const holder = (try self.privateHolder(obj)) orelse return false;
+    const holder = (try self.privateHolder(obj)) orelse
+        return self.throwError(.type_error, "Cannot use 'in' operator to search for '{s}' in non-object", .{name});
     return holder.asObject().value.getOwnRecord(key) != null;
 }
 

@@ -4533,9 +4533,10 @@ test "tagged templates: GetTemplateObject caching, frozen, this binding, invalid
         \\var bad = (t => [t[0] === undefined, t.raw[0]])`\unicode`;
         \\var badOk = bad[0] && bad[1] === "\\unicode";
         \\var rawOk = String.raw`a\nb${1}c` === "a\\nb1c";
-        \\var newErr = false;
-        \\try { eval("new tag`a`"); } catch (e) { newErr = e instanceof SyntaxError; }
-        \\cacheOk && frozenOk && descOk && thisOk && badOk && rawOk && newErr;
+        \\var ctorTag = function(s) { return function(v) { this.s = s[0]; this.v = v; }; };
+        \\var inst = new ctorTag`ok`(7);
+        \\var newOk = inst.s === "ok" && inst.v === 7;
+        \\cacheOk && frozenOk && descOk && thisOk && badOk && rawOk && newOk;
     );
     defer res.deinit();
     try testing.expect(res.isBool() and res.asBool());
