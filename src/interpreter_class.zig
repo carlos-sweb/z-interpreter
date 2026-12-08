@@ -1992,12 +1992,16 @@ pub fn classConstructorCall(ctx: *anyopaque, allocator: Allocator, this_value: J
             const result = try evalPreparedFunctionBody(self, fnode, call_env);
             if (result.isUndefined()) {
                 if (!call_env.this_initialized) {
+                    const prev_r = self.switchRealm(self.construct_caller_realm);
+                    defer self.restoreRealm(prev_r);
                     return self.throwError(.reference_error, "Must call super constructor in derived class before accessing 'this' or returning from derived constructor", .{});
                 }
                 if (self.adopted_super_this) |value| return value.retain();
                 return call_env.this_value.?.retain();
             } else if (!@import("builtin_helpers.zig").isObjectLike(result)) {
                 result.deinit();
+                const prev_r = self.switchRealm(self.construct_caller_realm);
+                defer self.restoreRealm(prev_r);
                 return self.throwError(.type_error, "Derived constructors may only return object or undefined", .{});
             }
             return result;

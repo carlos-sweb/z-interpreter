@@ -1820,6 +1820,7 @@ pub fn constructValueWithNewTarget(self: *Interpreter, target: JSValue, args: []
     const prev_target = self.construct_target;
     const prev_new_target = self.construct_new_target;
     const prev_proto = self.construct_proto;
+    const prev_caller_realm = self.construct_caller_realm;
     const prev_dv_offset = self.pending_dataview_offset;
     const prev_dv_has_len = self.pending_dataview_has_len;
     const prev_dv_len = self.pending_dataview_len;
@@ -1829,6 +1830,7 @@ pub fn constructValueWithNewTarget(self: *Interpreter, target: JSValue, args: []
     self.construct_target = target.asFunction().value.ctx;
     self.construct_new_target = new_target.retain();
     self.construct_proto = if (has_custom_proto or nt_realm != target_realm) proto.retain() else null;
+    self.construct_caller_realm = prev_realm;
     if (dv_pre) |dvp| {
         self.pending_dataview_offset = dvp.byte_offset;
         self.pending_dataview_has_len = true;
@@ -1853,6 +1855,7 @@ pub fn constructValueWithNewTarget(self: *Interpreter, target: JSValue, args: []
         self.construct_new_target = prev_new_target;
         if (self.construct_proto) |cp| cp.deinit();
         self.construct_proto = prev_proto;
+        self.construct_caller_realm = prev_caller_realm;
         self.pending_dataview_offset = prev_dv_offset;
         self.pending_dataview_has_len = prev_dv_has_len;
         self.pending_dataview_len = prev_dv_len;

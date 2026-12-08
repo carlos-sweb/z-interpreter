@@ -262,3 +262,31 @@ test "createRealm: cross-realm errors, ArraySpeciesCreate, Function.prototype, a
         \\immProtoOk
     , true);
 }
+
+test "createRealm: derived constructor post-body errors, subclass restricted props, and revoked proxy realm" {
+    try expectBool(
+        \\// 1. Subclass inherits restricted caller/arguments accessors from Function.prototype
+        \\class Base {}
+        \\class Sub extends Base {}
+        \\var subCallerSet = false;
+        \\var subArgsSet = false;
+        \\try { Sub.caller = {}; } catch (e) { subCallerSet = e instanceof TypeError; }
+        \\try { Sub.arguments = {}; } catch (e) { subArgsSet = e instanceof TypeError; }
+        \\
+        \\// 2. Derived constructor post-body errors use CALLER realm (ECMA-262 10.2.2 steps 11-15)
+        \\var other = $262.createRealm();
+        \\var C1 = other.global.eval("(class extends Object { constructor() { return null; } })");
+        \\var C2 = other.global.eval("(class extends Object { constructor() {} })");
+        \\var retErrIsRoot = false;
+        \\var uninitErrIsRoot = false;
+        \\try { new C1(); } catch (e) { retErrIsRoot = (e instanceof TypeError) && !(e instanceof other.global.TypeError); }
+        \\try { new C2(); } catch (e) { uninitErrIsRoot = (e instanceof ReferenceError) && !(e instanceof other.global.ReferenceError); }
+        \\
+        \\// 3. Revoked Proxy called inside cross-realm function throws that function's realm TypeError
+        \\var F = other.evalScript("(function() { var p = Proxy.revocable(function(){}, {}); p.revoke(); return p.proxy(); })");
+        \\var tcoErrIsOther = false;
+        \\try { F(); } catch (e) { tcoErrIsOther = (e instanceof other.global.TypeError) && !(e instanceof TypeError); }
+        \\
+        \\subCallerSet && subArgsSet && retErrIsRoot && uninitErrIsRoot && tcoErrIsOther
+    , true);
+}

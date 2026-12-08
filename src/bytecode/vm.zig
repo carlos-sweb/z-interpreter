@@ -106,6 +106,7 @@ pub fn getBytecodeTarget(callee: JSValue) ?BytecodeTarget {
     if (cc.function_node.is_generator or cc.function_node.is_async) return null;
     if (cc.private_ctx != null or cc.super_proto != null or cc.home_object != null or cc.closure_env.resolvePrivateCtx() != null) return null;
     if (!cc.interp.compile_options.use_bytecode_vm) return null;
+    if (cc.interp.realms.items.len > 1) return null;
     const cb = interpreter_class.getOrCompileBytecode(cc.interp, cc.function_node) orelse return null;
     cb.block.jit_interp = cc.interp;
     return .{
@@ -200,6 +201,20 @@ noinline fn deinitSlotSlow(v: *JSValue) void {
 fn callFallback(frame: *CallFrame, allocator: Allocator, callee: JSValue, this_value: JSValue, args_slice: []const JSValue) !JSValue {
     if (!callee.isFunction()) {
         if (frame.interp) |it| {
+            if (callee.isProxy()) {
+                var inline_args: [4]JSValue = undefined;
+                const is_heap = args_slice.len > inline_args.len;
+                const call_args = if (is_heap)
+                    try allocator.alloc(JSValue, args_slice.len)
+                else
+                    inline_args[0..args_slice.len];
+                defer {
+                    for (call_args) |arg| arg.deinit();
+                    if (is_heap) allocator.free(call_args);
+                }
+                for (call_args, args_slice) |*dest, src| dest.* = src.retain();
+                return try it.callValue(callee, this_value, call_args, "proxy");
+            }
             if (it.isFunctionPrototype(callee)) return JSValue.UNDEFINED;
             return it.throwError(.type_error, "{s} is not a function", .{callee.typeOf()});
         }

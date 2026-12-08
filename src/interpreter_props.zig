@@ -245,13 +245,15 @@ pub fn getPropertyWithReceiver(self: *Interpreter, obj: JSValue, key: []const u8
             const deleted = self.deletedFnProps(obj);
             if (std.mem.eql(u8, key, "name") and !deleted.name) break :blk try self.gcNewString(box.value.name);
             if (std.mem.eql(u8, key, "length") and !deleted.length) break :blk JSValue.fromNumber(@floatFromInt(box.value.arity));
-            const fn_proto = self.proto_refs.get(@intFromPtr(box)) orelse self.defaultFunctionProto(obj);
-            if (!fn_proto.isNull()) {
+            var fn_proto = self.proto_refs.get(@intFromPtr(box)) orelse self.defaultFunctionProto(obj);
+            var fp_depth: usize = 0;
+            while (!fn_proto.isNull() and fp_depth < 64) : (fp_depth += 1) {
                 if (try self.getFromProto(receiver, fn_proto, key)) |m| break :blk m;
                 if (fn_proto.isFunction()) {
-                    const fp2 = self.defaultFunctionProto(fn_proto);
-                    if (try self.getFromProto(receiver, fp2, key)) |m| break :blk m;
+                    fn_proto = self.proto_refs.get(@intFromPtr(fn_proto.asFunction())) orelse self.defaultFunctionProto(fn_proto);
+                    continue;
                 }
+                break;
             }
             break :blk JSValue.UNDEFINED;
         },
@@ -1032,7 +1034,24 @@ pub fn setPropertyOnValue(self: *Interpreter, obj: JSValue, key: []const u8, val
         // applied to the function's own prototype chain (getProperty's
         // `.function` case reads from this same `self.protos.function`
         // chain for inherited lookups).
-        const fn_proto = self.proto_refs.get(@intFromPtr(obj.asFunction())) orelse self.defaultFunctionProto(obj);
+        var fn_proto = self.proto_refs.get(@intFromPtr(obj.asFunction())) orelse self.defaultFunctionProto(obj);
+        var fp_depth: usize = 0;
+        while (fn_proto.isFunction() and fp_depth < 64) : (fp_depth += 1) {
+            if (fn_proto.asFunction().value.statics) |sbag| {
+                if (sbag.asObject().value.getOwnRecord(key)) |rec| {
+                    if (rec.isAccessor()) {
+                        const s = rec.setter orelse return self.throwError(.type_error, "Cannot set property {s} of #<Function> which has only a getter", .{key});
+                        _ = try self.invokeFunction(s, obj, &.{value});
+                        return;
+                    }
+                    if (!rec.descriptor.writable) {
+                        return self.throwError(.type_error, "Cannot assign to read only property '{s}' of function", .{key});
+                    }
+                    break;
+                }
+            }
+            fn_proto = self.proto_refs.get(@intFromPtr(fn_proto.asFunction())) orelse self.defaultFunctionProto(fn_proto);
+        }
         if (fn_proto.isObject()) {
             var current: ?*const @TypeOf(fn_proto.asObject().value) = &fn_proto.asObject().value;
             while (current) |o| : (current = o.getPrototype()) {

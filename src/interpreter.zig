@@ -912,6 +912,9 @@ pub const Interpreter = struct {
     /// being entered via `prepareCallEnv` (null/undefined for ordinary calls).
     pending_call_new_target: ?JSValue = null,
     construct_proto: ?JSValue = null,
+    /// Caller's realm at entry to `constructValueWithNewTarget`, used for
+    /// post-body derived-constructor errors (ECMA-262 10.2.2 steps 11-15).
+    construct_caller_realm: ?*Realm = null,
     pending_dataview_offset: ?usize = null,
     pending_dataview_has_len: bool = false,
     pending_dataview_len: ?usize = null,
