@@ -478,7 +478,7 @@ pub const ExportTarget = union(enum) {
     ambiguous,
 };
 
-pub const ModuleState = enum { parsed, linking, linked, evaluating, evaluated };
+pub const ModuleState = enum { parsed, linking, linked, evaluating, evaluated, errored };
 
 // z-interpreter-refactor.md, Step 5 Phase C batch 2: `pub` here so
 // interpreter_module.zig (loadModule/evalModuleBody) can name it.
@@ -489,6 +489,7 @@ pub const ModuleRecord = struct {
     env: ?*Environment = null,
     namespace: ?JSValue = null,
     import_meta: ?JSValue = null,
+    eval_error: ?JSValue = null,
     exports_map: std.StringHashMapUnmanaged(ExportTarget) = .empty,
     ordered_export_names: [][]const u8 = &.{},
     deps: std.ArrayListUnmanaged(*ModuleRecord) = .empty,

@@ -8,6 +8,7 @@ const Allocator = std.mem.Allocator;
 const zparser = @import("zparser");
 const zstatements = @import("zstatements");
 const zfunctions = @import("zfunctions");
+const zjson = @import("zjson");
 const zvalue = @import("zvalue");
 const JSValue = zvalue.JSValue;
 
@@ -41,6 +42,243 @@ pub fn evalImportMeta(self: *Interpreter, env: *const Environment) anyerror!JSVa
 /// (used by `ShadowRealm.prototype.importValue`).
 pub fn getModuleExport(self: *Interpreter, rec: *ModuleRecord, export_name: []const u8) anyerror!?JSValue {
     return module_namespace.getExportValue(self, rec, export_name);
+}
+
+fn isJsObject(v: JSValue) bool {
+    return !(v.isUndefined() or v.isNull() or v.isBool() or v.isNumber() or v.isString() or v.isSymbol() or v.isBigInt());
+}
+
+fn rejectPromiseWithCurrentError(self: *Interpreter, promise: JSValue, err0: anyerror) anyerror!JSValue {
+    const err = self.throwIfGap(err0);
+    if (err == error.JsThrow) {
+        const ex = self.pending_exception orelse JSValue.UNDEFINED;
+        self.pending_exception = null;
+        defer ex.deinit();
+        try self.rejectPromiseValue(promise, ex);
+        return promise;
+    }
+    return err;
+}
+
+const ImportAttrType = enum { js, json, text };
+
+const DynamicImportCtx = struct {
+    interp: *Interpreter,
+    realm: ?*interpreter_mod.Realm,
+    specifier: []const u8,
+    referrer: ?[]const u8,
+    attr_type: ImportAttrType,
+};
+
+/// Evaluates `import(specifier[, options])` (ECMA-262 13.3.10.1 EvaluateImportCall).
+pub fn evalImportCall(self: *Interpreter, env: *Environment, ic: anytype) anyerror!JSValue {
+    // Step 1: GetActiveScriptOrModule() — prefer lexical ModuleRecord so
+    // closures defined in module A invoked from module B resolve against A.
+    const referrer: ?[]const u8 = blk: {
+        if (env.resolveModuleRecord()) |mr_ptr| {
+            const rec: *ModuleRecord = @ptrCast(@alignCast(mr_ptr));
+            break :blk rec.path;
+        }
+        break :blk self.current_module_path orelse self.entry_module_path;
+    };
+
+    // Steps 2-5: Evaluate specifier & optional options synchronously.
+    // Abrupt completions here propagate synchronously, NOT as a rejected Promise.
+    const spec_val = try self.evalExpression(env, ic.specifier);
+    defer spec_val.deinit();
+    const opts_val: JSValue = if (ic.options) |opt_node|
+        try self.evalExpression(env, opt_node)
+    else
+        JSValue.UNDEFINED;
+    defer opts_val.deinit();
+
+    // Step 6: NewPromiseCapability(%Promise%).
+    const gc = self.gc_allocator;
+    const promise = try self.gcNewPromise();
+    errdefer promise.deinit();
+
+    // Step 7: ToString(specifier) under IfAbruptRejectPromise.
+    const spec_str = self.toDisplayStringJS(gc, spec_val) catch |err0| {
+        return rejectPromiseWithCurrentError(self, promise, err0);
+    };
+    defer gc.free(spec_str);
+
+    // Steps 8-10: Import attributes validation (ECMA-262 13.3.10.1.1).
+    var attr_type: ImportAttrType = .js;
+    var unsupported_attr = false;
+    if (!opts_val.isUndefined()) {
+        if (!isJsObject(opts_val)) {
+            const err_obj = try self.gcNewError(.type_error, "Import call options must be an object");
+            defer err_obj.deinit();
+            try self.rejectPromiseValue(promise, err_obj);
+            return promise;
+        }
+        const with_val = self.getProperty(opts_val, "with") catch |err0| {
+            return rejectPromiseWithCurrentError(self, promise, err0);
+        };
+        defer with_val.deinit();
+        if (!with_val.isUndefined()) {
+            if (!isJsObject(with_val)) {
+                const err_obj = try self.gcNewError(.type_error, "Import attributes 'with' must be an object");
+                defer err_obj.deinit();
+                try self.rejectPromiseValue(promise, err_obj);
+                return promise;
+            }
+            const keys = builtins.ownEnumerableKeys(self, gc, with_val) catch |err0| {
+                return rejectPromiseWithCurrentError(self, promise, err0);
+            };
+            defer builtins.freeOwnedKeys(gc, keys);
+            for (keys) |k| {
+                if (Interpreter.isSymbolKey(k)) continue;
+                const v = self.getProperty(with_val, k) catch |err0| {
+                    return rejectPromiseWithCurrentError(self, promise, err0);
+                };
+                defer v.deinit();
+                if (!v.isString()) {
+                    const err_obj = try self.gcNewError(.type_error, "Import attribute value must be a string");
+                    defer err_obj.deinit();
+                    try self.rejectPromiseValue(promise, err_obj);
+                    return promise;
+                }
+                const vs = v.asString().value.data;
+                if (std.mem.eql(u8, k, "type")) {
+                    if (std.mem.eql(u8, vs, "json")) {
+                        attr_type = .json;
+                    } else if (std.mem.eql(u8, vs, "text")) {
+                        attr_type = .text;
+                    } else {
+                        unsupported_attr = true;
+                    }
+                } else {
+                    unsupported_attr = true;
+                }
+            }
+        }
+    }
+    if (unsupported_attr) {
+        const err_obj = try self.gcNewError(.type_error, "Unsupported import attribute");
+        defer err_obj.deinit();
+        try self.rejectPromiseValue(promise, err_obj);
+        return promise;
+    }
+
+    // Step 11: HostLoadImportedModule — schedule ContinueDynamicImport as a microtask.
+    const ast_arena = self.arena_state.allocator();
+    const ctx = try ast_arena.create(DynamicImportCtx);
+    ctx.* = .{
+        .interp = self,
+        .realm = self.current_realm,
+        .specifier = try ast_arena.dupe(u8, spec_str),
+        .referrer = if (referrer) |r| try ast_arena.dupe(u8, r) else null,
+        .attr_type = attr_type,
+    };
+    const handler = try self.gcNewFunction(.{ .ctx = ctx, .name = "", .call = dynamicImportJob });
+    try self.pending_jobs.append(gc, .{
+        .handler = handler,
+        .argument = JSValue.UNDEFINED,
+        .rejected = false,
+        .derived = promise.retain(),
+    });
+    return promise;
+}
+
+fn dynamicImportJob(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, _: []const JSValue) anyerror!JSValue {
+    const ctx: *DynamicImportCtx = @ptrCast(@alignCast(ctx_ptr));
+    const self = ctx.interp;
+    const prev_realm = if (ctx.realm) |r| self.switchRealm(r) else null;
+    defer if (prev_realm) |pr| {
+        _ = self.switchRealm(pr);
+    };
+    const rec = switch (ctx.attr_type) {
+        .json => try loadSyntheticDataModule(self, ctx.specifier, ctx.referrer, .json),
+        .text => try loadSyntheticDataModule(self, ctx.specifier, ctx.referrer, .text),
+        .js => try loadModuleForDynamicImport(self, ctx.specifier, ctx.referrer),
+    };
+    return module_namespace.getOrCreate(self, rec);
+}
+
+fn loadSyntheticDataModule(self: *Interpreter, specifier: []const u8, referrer: ?[]const u8, kind: ImportAttrType) anyerror!*ModuleRecord {
+    const ast_arena = self.arena_state.allocator();
+    const gc = self.gc_allocator;
+    const loader = self.module_loader orelse
+        return self.throwError(.type_error, "Module loader is not configured", .{});
+    const loaded = (try loader.load(loader.ctx, ast_arena, specifier, referrer)) orelse
+        return self.throwError(.generic, "Cannot find module '{s}' imported from {s}", .{ specifier, referrer orelse "<entry>" });
+
+    const base_key = try moduleCacheKey(self, ast_arena, loaded.path);
+    const suffix = if (kind == .json) "json" else "text";
+    const cache_key = try std.fmt.allocPrint(ast_arena, "{s}\x00{s}", .{ base_key, suffix });
+    if (self.modules.get(cache_key)) |existing| {
+        return existing;
+    }
+
+    const default_val: JSValue = if (kind == .json) blk: {
+        const parsed = zjson.parse(gc, loaded.source) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return self.throwError(.syntax_error, "Unexpected token in JSON module '{s}'", .{specifier}),
+        };
+        try self.gcAdoptTree(parsed);
+        break :blk parsed;
+    } else try self.gcNewString(loaded.source);
+
+    const rec = try gc.create(ModuleRecord);
+    rec.* = .{
+        .path = loaded.path,
+        .source = loaded.source,
+        .is_module = true,
+        .state = .evaluated,
+    };
+    const parent_env = self.global_var_env orelse self.script_env orelse self.global_env;
+    const env = try self.gcChildEnv(parent_env);
+    env.this_value = JSValue.UNDEFINED;
+    env.module_record = rec;
+    try env.define(gc, "default", default_val);
+    rec.env = env;
+    try rec.exports_map.put(gc, "default", .{ .binding = .{ .module = rec, .local_name = "default" } });
+    const names = try gc.alloc([]const u8, 1);
+    names[0] = "default";
+    rec.ordered_export_names = names;
+    try self.modules.put(gc, cache_key, rec);
+    return rec;
+}
+
+fn purgeUnlinkedModules(self: *Interpreter) void {
+    const gc = self.gc_allocator;
+    var keys_to_remove: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer keys_to_remove.deinit(gc);
+    var it = self.modules.iterator();
+    while (it.next()) |entry| {
+        const st = entry.value_ptr.*.state;
+        if (st == .parsed or st == .linking) {
+            keys_to_remove.append(gc, entry.key_ptr.*) catch break;
+        }
+    }
+    for (keys_to_remove.items) |k| {
+        if (self.modules.fetchRemove(k)) |kv| {
+            kv.value.deinitStorage(gc);
+            gc.destroy(kv.value);
+        }
+    }
+}
+
+fn loadModuleForDynamicImport(self: *Interpreter, specifier: []const u8, referrer: ?[]const u8) anyerror!*ModuleRecord {
+    const prev_strict = self.strict_mode;
+    defer self.strict_mode = prev_strict;
+
+    const root = parseModuleGraph(self, specifier, referrer, true) catch |err0| {
+        purgeUnlinkedModules(self);
+        const err = self.throwIfGap(err0);
+        if (err == error.JsThrow or err == error.OutOfMemory) return err;
+        return self.throwError(.syntax_error, "{s}", .{@errorName(err)});
+    };
+    linkModuleGraph(self, root) catch |err0| {
+        purgeUnlinkedModules(self);
+        const err = self.throwIfGap(err0);
+        if (err == error.JsThrow or err == error.OutOfMemory) return err;
+        return self.throwError(.syntax_error, "{s}", .{@errorName(err)});
+    };
+    try evalModuleGraph(self, root);
+    return root;
 }
 
 /// Shared script body executor for `--preload` and `--script`: runs the
@@ -172,7 +410,10 @@ pub fn loadModule(self: *Interpreter, specifier: []const u8, referrer: ?[]const 
 fn loadModuleImpl(self: *Interpreter, specifier: []const u8, referrer: ?[]const u8, force_module: bool) anyerror!*ModuleRecord {
     const prev_strict = self.strict_mode;
     defer self.strict_mode = prev_strict;
-    const root = try parseModuleGraph(self, specifier, referrer, force_module);
+    const root = parseModuleGraph(self, specifier, referrer, force_module) catch |err| {
+        purgeUnlinkedModules(self);
+        return err;
+    };
     if (!root.is_module) {
         // Legacy non-module script entry via plain `z-run foo.js`.
         if (root.state != .evaluated) {
@@ -180,7 +421,10 @@ fn loadModuleImpl(self: *Interpreter, specifier: []const u8, referrer: ?[]const 
         }
         return root;
     }
-    try linkModuleGraph(self, root);
+    linkModuleGraph(self, root) catch |err| {
+        purgeUnlinkedModules(self);
+        return err;
+    };
     try evalModuleGraph(self, root);
     return root;
 }
@@ -234,6 +478,7 @@ fn parseModuleGraph(self: *Interpreter, specifier: []const u8, referrer: ?[]cons
                 return self.throwError(.syntax_error, "Private field must be declared in an enclosing class", .{});
             }
         }
+        try validateModuleDeclCollisions(self, program);
     }
 
     const rec = try gc.create(ModuleRecord);
@@ -279,6 +524,86 @@ fn parseModuleGraph(self: *Interpreter, specifier: []const u8, referrer: ?[]cons
         }
     }
     return rec;
+}
+
+fn addUniqueLexName(self: *Interpreter, lex_names: *std.StringHashMapUnmanaged(void), name: []const u8) anyerror!void {
+    const res = try lex_names.getOrPut(self.gc_allocator, name);
+    if (res.found_existing) {
+        return self.throwError(.syntax_error, "Identifier '{s}' has already been declared", .{name});
+    }
+}
+
+/// ECMA-262 16.2.1.1 ModuleBody Early Errors:
+/// - No duplicate LexicallyDeclaredNames (imports, let/const/using, class,
+///   top-level function declarations, named default function/class exports).
+/// - No overlap between LexicallyDeclaredNames and VarDeclaredNames.
+fn validateModuleDeclCollisions(self: *Interpreter, program: []const *zstatements.Statement) anyerror!void {
+    const gc = self.gc_allocator;
+    var lex_names: std.StringHashMapUnmanaged(void) = .empty;
+    defer lex_names.deinit(gc);
+    var var_names: std.ArrayList([]const u8) = .empty;
+    defer var_names.deinit(gc);
+    var tmp: std.ArrayList([]const u8) = .empty;
+    defer tmp.deinit(gc);
+
+    for (program) |stmt| {
+        switch (stmt.data) {
+            .import_decl => |imp| {
+                if (imp.default_local) |dl| try addUniqueLexName(self, &lex_names, dl);
+                if (imp.namespace_local) |ns| try addUniqueLexName(self, &lex_names, ns);
+                for (imp.named) |spec| try addUniqueLexName(self, &lex_names, spec.local);
+            },
+            .function_declaration => |ptr| {
+                try addUniqueLexName(self, &lex_names, zfunctions.asFunctionNode(ptr).kind.function_decl.name);
+            },
+            .class_declaration => |ptr| {
+                if (zfunctions.asClassNode(ptr).name) |cn| try addUniqueLexName(self, &lex_names, cn);
+            },
+            .variable => |v| {
+                if (v.kind == .@"var") {
+                    for (v.declarators) |d| try self.collectPatternNames(d.pattern, &var_names);
+                } else {
+                    tmp.clearRetainingCapacity();
+                    for (v.declarators) |d| try self.collectPatternNames(d.pattern, &tmp);
+                    for (tmp.items) |n| try addUniqueLexName(self, &lex_names, n);
+                }
+            },
+            .export_decl => |e| switch (e) {
+                .declaration => |inner| switch (inner.data) {
+                    .function_declaration => |ptr| {
+                        try addUniqueLexName(self, &lex_names, zfunctions.asFunctionNode(ptr).kind.function_decl.name);
+                    },
+                    .class_declaration => |ptr| {
+                        if (zfunctions.asClassNode(ptr).name) |cn| try addUniqueLexName(self, &lex_names, cn);
+                    },
+                    .variable => |v| {
+                        if (v.kind == .@"var") {
+                            for (v.declarators) |d| try self.collectPatternNames(d.pattern, &var_names);
+                        } else {
+                            tmp.clearRetainingCapacity();
+                            for (v.declarators) |d| try self.collectPatternNames(d.pattern, &tmp);
+                            for (tmp.items) |n| try addUniqueLexName(self, &lex_names, n);
+                        }
+                    },
+                    else => {},
+                },
+                .default => |expr| {
+                    const ln = defaultLocalName(expr);
+                    if (!std.mem.eql(u8, ln, "*default*")) {
+                        try addUniqueLexName(self, &lex_names, ln);
+                    }
+                },
+                else => {},
+            },
+            else => try collectNestedVarNames(self, stmt, &var_names),
+        }
+    }
+
+    for (var_names.items) |vn| {
+        if (lex_names.contains(vn)) {
+            return self.throwError(.syntax_error, "Identifier '{s}' has already been declared", .{vn});
+        }
+    }
 }
 
 fn evalLegacyScriptModule(self: *Interpreter, rec: *ModuleRecord) anyerror!void {
@@ -817,13 +1142,33 @@ fn linkModuleGraph(self: *Interpreter, root: *ModuleRecord) anyerror!void {
     }
 }
 
+fn recordEvalError(self: *Interpreter, rec: *ModuleRecord, err0: anyerror) anyerror {
+    const err = self.throwIfGap(err0);
+    rec.state = .errored;
+    if (err == error.JsThrow) {
+        if (self.pending_exception) |pe| {
+            if (rec.eval_error) |old| old.deinit();
+            rec.eval_error = pe.retain();
+        }
+    }
+    return err;
+}
+
 /// Phase 3: Evaluate module graph in DFS post-order (each module evaluated once).
 fn evalModuleGraph(self: *Interpreter, rec: *ModuleRecord) anyerror!void {
+    if (rec.state == .errored) {
+        if (rec.eval_error) |ee| {
+            self.pending_exception = ee.retain();
+        }
+        return error.JsThrow;
+    }
     if (rec.state == .evaluating or rec.state == .evaluated) return;
     rec.state = .evaluating;
 
     for (rec.deps.items) |dep| {
-        try evalModuleGraph(self, dep);
+        evalModuleGraph(self, dep) catch |err| {
+            return recordEvalError(self, rec, err);
+        };
     }
 
     const gc = self.gc_allocator;
@@ -894,19 +1239,23 @@ fn evalModuleGraph(self: *Interpreter, rec: *ModuleRecord) anyerror!void {
             if (err == error.JsThrow) {
                 const thrown = self.pending_exception orelse JSValue.UNDEFINED;
                 self.pending_exception = null;
-                const dc = try interpreter_stmt.disposeResources(self, env, .{ .thrown = thrown });
+                const dc = interpreter_stmt.disposeResources(self, env, .{ .thrown = thrown }) catch |derr| {
+                    return recordEvalError(self, rec, derr);
+                };
                 dc.value.deinit();
             } else {
                 const dc = interpreter_stmt.disposeResources(self, env, .{ .completion = Completion{ .empty = true } }) catch null;
                 if (dc) |c| c.value.deinit();
-                return err;
+                return recordEvalError(self, rec, err);
             }
         } else {
-            const dc = try interpreter_stmt.disposeResources(self, env, .{ .completion = Completion{ .empty = true } });
+            const dc = interpreter_stmt.disposeResources(self, env, .{ .completion = Completion{ .empty = true } }) catch |derr| {
+                return recordEvalError(self, rec, derr);
+            };
             dc.value.deinit();
         }
     } else if (eval_err) |err| {
-        return err;
+        return recordEvalError(self, rec, err);
     }
 
     rec.state = .evaluated;

@@ -1035,6 +1035,11 @@ pub const ScopeAnalyzer = struct {
             .class_like => |ptr| try self.scanClass(zfunctions.asClassNode(ptr)),
             .yield_expr => |yield_expr| if (yield_expr.argument) |argument| try self.scanNode(argument),
             .super_expr, .new_target, .import_meta => self.has_super = true,
+            .import_call => |ic| {
+                self.has_super = true;
+                try self.scanNode(ic.specifier);
+                if (ic.options) |o| try self.scanNode(o);
+            },
             else => {},
         }
     }

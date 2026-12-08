@@ -415,6 +415,7 @@ pub fn evalExpression(self: *Interpreter, env: *Environment, node: *zparser.Node
         .super_expr => return self.throwError(.syntax_error, "'super' keyword unexpected here", .{}),
         .new_target => return env.resolveNewTarget(),
         .import_meta => return @import("interpreter_module.zig").evalImportMeta(self, env),
+        .import_call => |ic| return @import("interpreter_module.zig").evalImportCall(self, env, ic),
         .new_expr => |n| return self.evalNew(env, n),
         .regex_literal => |r| return self.makeRegex(r.pattern, r.flags),
         .bigint_literal => |raw| return self.gcNewBigInt(raw),

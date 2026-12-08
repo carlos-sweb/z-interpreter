@@ -262,3 +262,48 @@ test "runModuleStrict: this is undefined and import.meta works without import/ex
     _ = try r.interp.runModuleStrict("plain_mod");
     try testing.expectEqualStrings("true\n", r.allocating.written());
 }
+
+test "dynamic import(): namespace reuse, sync GetValue throw, ToString reject, errored cache, JSON" {
+    const fs = MockFs.initComptime(.{
+        .{ "dep", "export let v = 1; export function bump() { v += 1; } export default 42;" },
+        .{ "boom", "throw new Error('boom-once');" },
+        .{ "bad_syntax", "export const = ;" },
+        .{ "data.json", "{\"a\":10,\"b\":[1,2]}" },
+        .{
+            "main",
+            \\import * as staticDep from 'dep';
+            \\let syncThrew = false;
+            \\try { import({ get x() { throw new Error('sync'); } }.x); } catch (e) { syncThrew = (e.message === 'sync'); }
+            \\async function run() {
+            \\  const p1 = import('dep');
+            \\  const p2 = import('dep',);
+            \\  const sameProm = (p1 === p2);
+            \\  const [ns1, ns2] = await Promise.all([p1, p2]);
+            \\  ns1.bump();
+            \\  let symRejected = false;
+            \\  try { await import(Symbol('x')); } catch (e) { symRejected = (e instanceof TypeError); }
+            \\  let synRejected = false;
+            \\  try { await import('bad_syntax'); } catch (e) { synRejected = (e instanceof SyntaxError); }
+            \\  let e1 = null, e2 = null;
+            \\  try { await import('boom'); } catch (e) { e1 = e; }
+            \\  try { await import('boom'); } catch (e) { e2 = e; }
+            \\  let badAttr = false;
+            \\  try { await import('dep', { with: { type: 'bogus' } }); } catch (e) { badAttr = (e instanceof TypeError); }
+            \\  const j = await import('data.json', { with: { type: 'json' } });
+            \\  const t = await import('data.json', { with: { type: 'text' } });
+            \\  console.log(
+            \\    syncThrew && !sameProm && ns1 === ns2 && ns1 === staticDep &&
+            \\    ns1.v === 2 && ns1.default === 42 && symRejected && synRejected &&
+            \\    e1 !== null && e1 === e2 && e1.message === 'boom-once' && badAttr &&
+            \\    j.default.a === 10 && j.default.b.length === 2 &&
+            \\    t.default === '{"a":10,"b":[1,2]}'
+            \\  );
+            \\}
+            \\run();
+        },
+    });
+    var r = try Run.init(&fs);
+    defer r.deinit();
+    _ = try r.interp.runModuleStrict("main");
+    try testing.expectEqualStrings("true\n", r.allocating.written());
+}

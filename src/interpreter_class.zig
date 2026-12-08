@@ -281,6 +281,7 @@ fn nodeUsesArguments(node: *const zparser.Node) bool {
         // that AST has a dedicated scanner.
         .class_like => true,
         .yield_expr => |yield_expr| if (yield_expr.argument) |argument| nodeUsesArguments(argument) else false,
+        .import_call => |ic| nodeUsesArguments(ic.specifier) or (ic.options != null and nodeUsesArguments(ic.options.?)),
         .number_literal, .bigint_literal, .string_literal, .boolean_literal, .null_literal, .regex_literal, .this_expr, .super_expr, .new_target, .import_meta => false,
     };
 }
@@ -889,6 +890,7 @@ fn validatePrivateInNode(allocator: Allocator, node: *const zparser.Node, declar
         },
         .class_like => |ptr| return validatePrivateInClass(allocator, zfunctions.asClassNode(ptr), declared),
         .yield_expr => |y| return if (y.argument) |a| validatePrivateInNode(allocator, a, declared) else true,
+        .import_call => |ic| return (try validatePrivateInNode(allocator, ic.specifier, declared)) and (if (ic.options) |o| try validatePrivateInNode(allocator, o, declared) else true),
         .number_literal, .bigint_literal, .string_literal, .boolean_literal, .null_literal, .regex_literal, .this_expr, .super_expr, .new_target, .import_meta => return true,
     }
 }
@@ -974,6 +976,10 @@ pub fn normalizePrivateInNodeMode(allocator: Allocator, source: []const u8, node
         .function_like => |ptr| try normalizePrivateInFunction(allocator, source, zfunctions.asFunctionNode(ptr), strict),
         .class_like => |ptr| try normalizePrivateInClass(allocator, source, zfunctions.asClassNode(ptr)),
         .yield_expr => |y| if (y.argument) |a| try normalizePrivateInNodeMode(allocator, source, a, strict),
+        .import_call => |ic| {
+            try normalizePrivateInNodeMode(allocator, source, ic.specifier, strict);
+            if (ic.options) |o| try normalizePrivateInNodeMode(allocator, source, o, strict);
+        },
         .number_literal => {
             if (node.end > node.start + 1 and node.end <= source.len and
                 source[node.start] == '0' and source[node.start + 1] >= '0' and source[node.start + 1] <= '9')
