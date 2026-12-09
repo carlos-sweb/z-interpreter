@@ -88,6 +88,8 @@ pub const Opcode = enum(u8) {
     loose_ne,
     typeof_global,
     to_prop_key,
+    tail_call,
+    tail_call_global,
 };
 
 pub const Op = packed struct(u32) {

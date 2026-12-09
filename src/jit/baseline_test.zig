@@ -578,7 +578,7 @@ test "baseline JIT Phase 4B fast self-recursion executes fib(20), handles deep r
         try std.testing.expectEqual(@as(f64, 6765), res.asNumber());
     }
 
-    // 2. Infinite recursion function inf(n) { return inf(n + 1); } inf(0);
+    // 2. Infinite non-tail recursion function inf(n) { return inf(n + 1) + 1; } inf(0);
     // Bails out cleanly from fast_entry to interpreter and throws error.StackOverflow
     {
         var allocating = std.Io.Writer.Allocating.init(std.testing.allocator);
@@ -591,7 +591,7 @@ test "baseline JIT Phase 4B fast self-recursion executes fib(20), handles deep r
             error.StackOverflow,
             interp.run(
                 \\function inf(n) {
-                \\    return inf(n + 1);
+                \\    return inf(n + 1) + 1;
                 \\}
                 \\inf(0);
             ),
@@ -2429,9 +2429,3 @@ test "baseline JIT J-Port 0: SSE4.1 fallback, slab cleanup on bailout, and TLS-f
         try std.testing.expectEqual(before_live, code_memory.activeSlabLiveAllocations());
     }
 }
-
-
-
-
-
-

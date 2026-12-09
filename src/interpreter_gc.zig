@@ -952,6 +952,11 @@ pub fn markRoots(self: *Interpreter, marker: *Marker) void {
         inline for (@typeInfo(Protos).@"struct".field_names) |name| marker.value(@field(self.protos, name));
     }
     if (self.pending_exception) |ex| marker.value(ex);
+    if (self.pending_tail_call) |tc| {
+        marker.value(tc.callee);
+        marker.value(tc.this_value);
+        for (tc.args) |a| marker.value(a);
+    }
     if (self.construct_new_target) |target| marker.value(target);
     if (self.construct_proto) |proto| marker.value(proto);
     if (self.adopted_super_this) |value| marker.value(value);
@@ -1416,6 +1421,13 @@ pub fn freeAllGcNodes(self: *Interpreter) void {
     var toit2 = self.template_objects.valueIterator();
     while (toit2.next()) |v| sweeper.value(v.*);
     if (self.pending_exception) |v| sweeper.value(v);
+    if (self.pending_tail_call) |tc| {
+        sweeper.value(tc.callee);
+        sweeper.value(tc.this_value);
+        for (tc.args) |a| sweeper.value(a);
+        self.gc_allocator.free(tc.args);
+        self.pending_tail_call = null;
+    }
     if (self.realms.items.len > 0) {
         for (self.realms.items) |r| r.sweep(&sweeper);
     } else {

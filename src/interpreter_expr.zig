@@ -143,6 +143,9 @@ fn evalOptionalChain(self: *Interpreter, env: *Environment, node: *zparser.Node)
 }
 
 pub fn evalExpression(self: *Interpreter, env: *Environment, node: *zparser.Node) anyerror!JSValue {
+    const prev_tc = self.tail_call_allowed;
+    self.tail_call_allowed = false;
+    defer self.tail_call_allowed = prev_tc;
     // The stack-depth guard (byte-based: adapts to Debug/Release
     // frame sizes and to fiber stacks) -- deep call chains AND deep
     // expression trees both surface as the real RangeError instead
@@ -1597,6 +1600,234 @@ fn evalTaggedTemplate(self: *Interpreter, env: *Environment, node: *zparser.Node
         return self.throwError(.type_error, "{s} is not a function", .{callee_name});
     }
     return try self.callValue(callee_val, this_value, args, callee_name);
+}
+
+/// ECMA-262 15.10 HasCallInTailPosition evaluator for tree-walker returns.
+/// Evaluates `node` in tail position; when the terminal operation is an
+/// eligible call or tagged template, stores `self.pending_tail_call` and
+/// returns `error.JsTailCall` so the trampoline in `invokeFunctionNode`
+/// can tear down the current frame before invoking the callee.
+pub fn evalTailExpression(self: *Interpreter, env: *Environment, node: *zparser.Node) anyerror!JSValue {
+    if (self.stack_limit != 0 and @frameAddress() < self.stack_limit) {
+        return self.throwError(.range_error, "Maximum call stack size exceeded", .{});
+    }
+    switch (node.data) {
+        .paren => |inner| return self.evalTailExpression(env, inner),
+        .sequence => |items| {
+            if (items.len == 0) return JSValue.UNDEFINED;
+            for (items[0 .. items.len - 1]) |item| {
+                const v = try self.evalExpression(env, item);
+                v.deinit();
+            }
+            return self.evalTailExpression(env, items[items.len - 1]);
+        },
+        .conditional => |c| {
+            const cond = try self.evalExpression(env, c.test_expr);
+            const truthy = coercion.isTruthy(cond);
+            cond.deinit();
+            return self.evalTailExpression(env, if (truthy) c.consequent else c.alternate);
+        },
+        .logical => |l| {
+            const left = try self.evalExpression(env, l.left);
+            const short_circuit = switch (l.op) {
+                .and_op => !coercion.isTruthy(left),
+                .or_op => coercion.isTruthy(left),
+                .nullish => !left.isNull() and !left.isUndefined(),
+            };
+            if (short_circuit) return left;
+            left.deinit();
+            return self.evalTailExpression(env, l.right);
+        },
+        .call => |c| {
+            if (c.callee.data == .super_expr or c.optional) {
+                return self.evalExpression(env, node);
+            }
+            return evalCallTail(self, env, c);
+        },
+        .tagged_template => |tt| return evalTaggedTemplateTail(self, env, node, tt),
+        else => return self.evalExpression(env, node),
+    }
+}
+
+fn evalCallTail(self: *Interpreter, env: *Environment, c: anytype) anyerror!JSValue {
+    const arena = self.gc_allocator;
+    if (c.callee.data == .member and c.callee.data.member.object.data == .super_expr) {
+        const m = c.callee.data.member;
+        const sproto = try resolveSuperBase(self, env);
+        defer sproto.deinit();
+        const pk = try self.memberKeyString(env, m);
+        defer pk.free(arena);
+        var moved_super = false;
+        const this_v = env.resolveThis();
+        errdefer if (!moved_super) this_v.deinit();
+        if (sproto.isNull() or sproto.isUndefined()) {
+            return self.throwError(.type_error, "Cannot read properties of null (reading '{s}')", .{pk.key});
+        }
+        const method = (try self.getFromProto(this_v, sproto, pk.key)) orelse JSValue.UNDEFINED;
+        errdefer if (!moved_super) method.deinit();
+        const args = try self.evalArgs(env, c.args);
+        if (!method.isFunction() and !method.isProxy()) {
+            freeArgs(self, args);
+            return self.throwError(.type_error, "(intermediate value).{s} is not a function", .{pk.key});
+        }
+        const owned_args = try arena.dupe(JSValue, args);
+        arena.free(args);
+        self.pending_tail_call = .{ .callee = method, .this_value = this_v, .args = owned_args };
+        moved_super = true;
+        return error.JsTailCall;
+    }
+
+    var moved_to_tc = false;
+    var this_value: JSValue = JSValue.UNDEFINED;
+    errdefer if (!moved_to_tc) this_value.deinit();
+    var callee_val: JSValue = undefined;
+    var callee_unwrapped = c.callee;
+    while (callee_unwrapped.data == .paren) callee_unwrapped = callee_unwrapped.data.paren;
+    if (callee_unwrapped.data == .member) {
+        const m = callee_unwrapped.data.member;
+        const obj_opt = if (isOptionalChain(m.object)) try evalOptionalChain(self, env, m.object) else try self.evalExpression(env, m.object);
+        const obj = obj_opt orelse return JSValue.UNDEFINED;
+        if (m.optional and (obj.isUndefined() or obj.isNull())) {
+            obj.deinit();
+            return JSValue.UNDEFINED;
+        }
+        this_value = obj;
+        if (privateMemberName(m)) |pn| {
+            callee_val = try self.privateGet(env, obj, pn);
+        } else if (m.computed) {
+            const pv = try self.evalExpression(env, m.property);
+            defer pv.deinit();
+            if (obj.isNull() or obj.isUndefined()) {
+                return self.throwError(.type_error, "Cannot read properties of {s}", .{if (obj.isNull()) "null" else "undefined"});
+            }
+            const key = try self.encodeKey(pv);
+            defer arena.free(key);
+            callee_val = try self.getProperty(obj, key);
+        } else {
+            const pk = try self.memberKeyString(env, m);
+            defer pk.free(arena);
+            callee_val = try self.getProperty(obj, pk.key);
+        }
+    } else {
+        callee_val = (if (isOptionalChain(c.callee)) try evalOptionalChain(self, env, c.callee) else try self.evalExpression(env, c.callee)) orelse return JSValue.UNDEFINED;
+    }
+    errdefer if (!moved_to_tc) callee_val.deinit();
+
+    var call_args = try self.evalArgsInline(env, c.args);
+    var args_moved = false;
+    defer if (!args_moved) call_args.deinit(arena);
+    const args = call_args.slice();
+
+    const callee_name: []const u8 = switch (callee_unwrapped.data) {
+        .identifier => |name| name,
+        .member => |m| if (!m.computed and m.property.data == .identifier) m.property.data.identifier else "expression",
+        else => "expression",
+    };
+    if (!callee_val.isFunction() and !callee_val.isProxy() and !self.isFunctionPrototype(callee_val)) {
+        return self.throwError(.type_error, "{s} is not a function", .{callee_name});
+    }
+
+    // Direct eval is NEVER a tail call (ECMA-262 15.10).
+    if (callee_val.isFunction()) {
+        if (self.eval_fn) |ev| {
+            if (callee_unwrapped.data == .identifier and std.mem.eql(u8, callee_unwrapped.data.identifier, "eval") and callee_val.asFunction() == ev.asFunction()) {
+                const ev_res = if (args.len == 0)
+                    JSValue.UNDEFINED
+                else if (!args[0].isString())
+                    args[0].retain()
+                else
+                    try self.evalSource(env, args[0].asString().value.data);
+                callee_val.deinit();
+                this_value.deinit();
+                return ev_res;
+            }
+        }
+    }
+
+    const owned_args = try arena.alloc(JSValue, args.len);
+    @memcpy(owned_args, args);
+    if (call_args.heap_slice) |hs| arena.free(hs);
+    args_moved = true;
+    self.pending_tail_call = .{
+        .callee = callee_val,
+        .this_value = this_value,
+        .args = owned_args,
+    };
+    moved_to_tc = true;
+    return error.JsTailCall;
+}
+
+fn evalTaggedTemplateTail(self: *Interpreter, env: *Environment, node: *zparser.Node, tt: anytype) anyerror!JSValue {
+    const arena = self.gc_allocator;
+    var moved_to_tc = false;
+    var this_value: JSValue = JSValue.UNDEFINED;
+    errdefer if (!moved_to_tc) this_value.deinit();
+    var callee_val: JSValue = undefined;
+    if (tt.tag.data == .member and tt.tag.data.member.object.data == .super_expr) {
+        const m = tt.tag.data.member;
+        const pk = try self.memberKeyString(env, m);
+        defer pk.free(arena);
+        const sproto: JSValue = blk: {
+            if (env.resolveSuperHome()) |home| {
+                defer home.deinit();
+                const p = home.asObject().value.getPrototype();
+                break :blk if (p) |pp| inner: {
+                    const Box = @TypeOf(home.asObject().*);
+                    const box: *Box = @fieldParentPtr("value", pp);
+                    break :inner (JSValue.fromObject(box)).retain();
+                } else JSValue.NULL;
+            }
+            break :blk env.resolveSuperProto() orelse
+                return self.throwError(.syntax_error, "'super' keyword unexpected here", .{});
+        };
+        defer sproto.deinit();
+        callee_val = try self.getProperty(sproto, pk.key);
+        this_value = env.resolveThis();
+    } else if (tt.tag.data == .member) {
+        const m = tt.tag.data.member;
+        const obj = try self.evalExpression(env, m.object);
+        this_value = obj;
+        if (privateMemberName(m)) |pn| {
+            callee_val = try self.privateGet(env, obj, pn);
+        } else {
+            const pk = try self.memberKeyString(env, m);
+            defer pk.free(arena);
+            callee_val = try self.getProperty(obj, pk.key);
+        }
+    } else {
+        callee_val = try self.evalExpression(env, tt.tag);
+    }
+    errdefer if (!moved_to_tc) callee_val.deinit();
+
+    const tmpl_obj = try getTemplateObject(self, node, tt.cooked, tt.raw);
+    const total_args = 1 + tt.expressions.len;
+    const args = try arena.alloc(JSValue, total_args);
+    var built: usize = 1;
+    args[0] = tmpl_obj;
+    errdefer if (!moved_to_tc) {
+        for (args[0..built]) |a| a.deinit();
+        arena.free(args);
+    };
+    for (tt.expressions) |expr| {
+        args[built] = try self.evalExpression(env, expr);
+        built += 1;
+    }
+
+    const callee_name: []const u8 = switch (tt.tag.data) {
+        .identifier => |name| name,
+        .member => |m| if (!m.computed and m.property.data == .identifier) m.property.data.identifier else "expression",
+        else => "expression",
+    };
+    if (!callee_val.isFunction() and !callee_val.isProxy() and !self.isFunctionPrototype(callee_val)) {
+        return self.throwError(.type_error, "{s} is not a function", .{callee_name});
+    }
+    self.pending_tail_call = .{
+        .callee = callee_val,
+        .this_value = this_value,
+        .args = args,
+    };
+    moved_to_tc = true;
+    return error.JsTailCall;
 }
 
 /// Invokes `callee` (`.function` or `.proxy`, recursively unwrapping

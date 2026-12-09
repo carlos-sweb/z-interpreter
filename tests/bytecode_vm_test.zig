@@ -585,3 +585,37 @@ test "bytecode VM compiles top-level script loops with break and continue withou
     try testing.expectEqual(@as(f64, 18), res.asNumber());
     try testing.expectEqualStrings("", output.written());
 }
+
+test "proper tail calls (TCO) in bytecode VM and tree-walker trampoline" {
+    // 1. Bytecode VM: 100,000 recursive tail calls (direct, ternary, logical, comma, try-catch)
+    try testing.expectEqual(@as(f64, 1), try runNumber(
+        \\var done = 0;
+        \\function f(n) {
+        \\  if (n === 0) { done = 1; return 1; }
+        \\  return (n & 1) ? (null ?? f(n - 1)) : (0, true && f(n - 1));
+        \\}
+        \\f(100000);
+    , true));
+
+    // 2. Tree-walker trampoline: switch, labeled, try-finally, tagged template (100,000 depth)
+    try testing.expectEqual(@as(f64, 42), try runNumber(
+        \\function g(n) {
+        \\  if (n === 0) return 42;
+        \\  switch (n & 1) {
+        \\    case 0:
+        \\      try {} finally { return g(n - 1); }
+        \\    default:
+        \\      lbl: return g(n - 1);
+        \\  }
+        \\}
+        \\g(100000);
+    , true));
+
+    try testing.expectEqual(@as(f64, 7), try runNumber(
+        \\function t(_, n) {
+        \\  if (n === 0) return 7;
+        \\  return t`${n - 1}`;
+        \\}
+        \\t(null, 100000);
+    , true));
+}

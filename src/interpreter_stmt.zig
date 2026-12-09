@@ -235,6 +235,7 @@ pub fn disposeResources(self: *Interpreter, env: *Environment, initial_outcome: 
 
 fn runProgramCapturing(self: *Interpreter, env: *Environment, stmts: []const *zstatements.Statement) anyerror!Outcome {
     const c = self.evalProgram(env, stmts) catch |err0| {
+        if (err0 == error.JsTailCall) return error.JsTailCall;
         if (err0 == error.JsReturn) {
             const rv = self.pending_return orelse JSValue.UNDEFINED;
             self.pending_return = null;
@@ -255,6 +256,7 @@ fn runProgramCapturing(self: *Interpreter, env: *Environment, stmts: []const *zs
 /// untouched.
 pub fn runCapturing(self: *Interpreter, env: *Environment, stmt: *zstatements.Statement) anyerror!Outcome {
     const c = self.evalStatement(env, stmt) catch |err0| {
+        if (err0 == error.JsTailCall) return error.JsTailCall;
         if (err0 == error.JsReturn) {
             const rv = self.pending_return orelse JSValue.UNDEFINED;
             self.pending_return = null;
@@ -338,8 +340,19 @@ pub fn evalBody(self: *Interpreter, env: *Environment, stmts: []const *zstatemen
 /// Every StatementList entry: function declarations become callable
 /// immediately, let/const/class names enter their TDZ, then the
 /// statements run.
+fn blockHasUsingDecl(stmts: []const *zstatements.Statement) bool {
+    for (stmts) |s| {
+        if (s.data == .variable and isUsingKind(s.data.variable.kind)) return true;
+    }
+    return false;
+}
+
 pub fn evalStatementList(self: *Interpreter, env: *Environment, stmts: []const *zstatements.Statement) anyerror!Completion {
     try self.hoistLexical(env, stmts);
+    const has_using = blockHasUsingDecl(stmts);
+    const prev_tc = self.tail_call_allowed;
+    if (has_using) self.tail_call_allowed = false;
+    defer self.tail_call_allowed = prev_tc;
     const outcome = try runProgramCapturing(self, env, stmts);
     return disposeResources(self, env, outcome);
 }
@@ -745,7 +758,13 @@ pub fn evalStatement(self: *Interpreter, env: *Environment, stmt: *zstatements.S
         .do_while => |s| return self.evalDoWhile(env, s, &.{}),
         .for_stmt => |s| return self.evalForStatement(env, s, &.{}),
         .return_stmt => |arg| {
-            var v = if (arg) |e| try self.evalExpression(env, e) else JSValue.UNDEFINED;
+            var v = if (arg) |e|
+                (if (self.tail_call_allowed and !self.in_async_gen_fn and env.disposables.items.len == 0)
+                    try self.evalTailExpression(env, e)
+                else
+                    try self.evalExpression(env, e))
+            else
+                JSValue.UNDEFINED;
             // ECMA-262 14.10.1 ReturnStatement : return Expression ;
             // Step 3: If GetGeneratorKind() is async, set exprValue to ? Await(exprValue).
             if (arg != null and self.in_async_gen_fn) {
@@ -822,6 +841,11 @@ pub fn evalStatement(self: *Interpreter, env: *Environment, stmt: *zstatements.S
         // along inside Outcome.completion untouched, so future
         // labelled-break support changes nothing here.
         .try_stmt => |s| {
+            const prev_tc = self.tail_call_allowed;
+            defer self.tail_call_allowed = prev_tc;
+            // Inside `try { ... }`, a catch or finally always awaits, so
+            // returns inside the try block are never in tail position.
+            self.tail_call_allowed = false;
             var result = try self.runCapturing(env, s.block);
 
             if (result == .thrown and s.handler != null) {
@@ -834,6 +858,8 @@ pub fn evalStatement(self: *Interpreter, env: *Environment, stmt: *zstatements.S
                 // with no catch param, simply discarded per spec), and
                 // `result` is about to be replaced, so release it.
                 result.thrown.deinit();
+                // Tail position is allowed inside `catch` iff no `finally` follows.
+                self.tail_call_allowed = if (s.finalizer == null) prev_tc else false;
                 // A throw from the catch body becomes the new .thrown
                 // result; the original exception is dropped
                 // (spec-correct).
@@ -847,6 +873,10 @@ pub fn evalStatement(self: *Interpreter, env: *Environment, stmt: *zstatements.S
             // original exception. A *normal* finally keeps `result`
             // INCLUDING its value: `try { 1 } finally { 2 }` is 1.
             if (s.finalizer) |fin| {
+                // Tail position IS allowed inside `finally` (ECMA-262 15.10).
+                // If `fin` tail-calls (`error.JsTailCall`), drop `result` cleanly.
+                errdefer deinitOutcome(result);
+                self.tail_call_allowed = prev_tc;
                 const fin_outcome = try self.runCapturing(env, fin);
                 switch (fin_outcome) {
                     .completion => |fc| if (fc.type != .normal) {
@@ -1252,6 +1282,9 @@ pub fn evalForStatement(self: *Interpreter, env: *Environment, s: anytype, label
             if (!has_using_head) {
                 return evalForCStyleBody(self, env, loop_env, head, s.body, labels);
             }
+            const prev_tc = self.tail_call_allowed;
+            self.tail_call_allowed = false;
+            defer self.tail_call_allowed = prev_tc;
             const outcome: Outcome = blk: {
                 const c = evalForCStyleBody(self, env, loop_env, head, s.body, labels) catch |err0| {
                     if (err0 == error.JsReturn) {
@@ -1269,8 +1302,18 @@ pub fn evalForStatement(self: *Interpreter, env: *Environment, s: anytype, label
             };
             return disposeResources(self, loop_env, outcome);
         },
-        .for_in => |head| return self.evalForIn(env, head, s.body, labels),
-        .for_of => |head| return self.evalForOf(env, head, s.body, labels),
+        .for_in => |head| {
+            const prev_tc = self.tail_call_allowed;
+            self.tail_call_allowed = false;
+            defer self.tail_call_allowed = prev_tc;
+            return self.evalForIn(env, head, s.body, labels);
+        },
+        .for_of => |head| {
+            const prev_tc = self.tail_call_allowed;
+            self.tail_call_allowed = false;
+            defer self.tail_call_allowed = prev_tc;
+            return self.evalForOf(env, head, s.body, labels);
+        },
     }
 }
 

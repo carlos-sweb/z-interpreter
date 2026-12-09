@@ -425,6 +425,19 @@ pub const ClosureCtx = struct {
 /// resolved (computed keys already evaluated, private keys already encoded
 /// via encodePrivateKey); the initializer expression runs per-instance at
 /// construction time.
+pub const PendingTailCall = struct {
+    callee: JSValue,
+    this_value: JSValue,
+    args: []JSValue,
+
+    pub fn deinit(self: PendingTailCall, allocator: Allocator) void {
+        self.callee.deinit();
+        self.this_value.deinit();
+        for (self.args) |a| a.deinit();
+        allocator.free(self.args);
+    }
+};
+
 pub const FieldDef = struct {
     key: []const u8,
     value: ?*zparser.Node,
@@ -913,6 +926,13 @@ pub const Interpreter = struct {
     /// uncaught value for the caller to inspect.
     pending_exception: ?JSValue = null,
     pending_return: ?JSValue = null,
+    /// True while evaluating a statement/expression in ECMA-262 15.10 tail
+    /// position of a tail-call-eligible user function (non-async, non-gen,
+    /// non-derived-ctor, outside try/for-in/for-of/using).
+    tail_call_allowed: bool = false,
+    /// Pending proper tail call raised via `error.JsTailCall` and consumed
+    /// by the trampoline loop in `invokeFunctionNode`.
+    pending_tail_call: ?PendingTailCall = null,
     /// Globals (console/Math/JSON/Object/...) are installed lazily on the
     /// first run() -- native functions carry `ctx = *Interpreter`, and
     /// init() returns by value, so `&self` is only stable once run() is
@@ -1773,6 +1793,7 @@ pub const Interpreter = struct {
     // z-interpreter-refactor.md, Step 5 Phase C batch 9 (FINAL): expr+
     // propkey cluster, split into interpreter_expr.zig.
     pub const evalExpression = interpreter_expr.evalExpression;
+    pub const evalTailExpression = interpreter_expr.evalTailExpression;
     pub const applyBinaryOp = interpreter_expr.applyBinaryOp;
     pub const encodeKey = interpreter_expr.encodeKey;
     pub const isSymbolKey = interpreter_expr.isSymbolKey;

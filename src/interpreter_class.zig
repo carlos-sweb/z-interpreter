@@ -2141,7 +2141,10 @@ pub fn evalPreparedFunctionBody(
             if (c.type == .return_completion) return c.value;
             return JSValue.UNDEFINED;
         },
-        .expression => |expr| return try self.evalExpression(call_env, expr),
+        .expression => |expr| return if (self.tail_call_allowed)
+            try self.evalTailExpression(call_env, expr)
+        else
+            try self.evalExpression(call_env, expr),
     }
 }
 
@@ -2178,28 +2181,101 @@ pub fn invokeFunctionNode(
     const prev_in_async_gen = self.in_async_gen_fn;
     self.in_async_gen_fn = false;
     defer self.in_async_gen_fn = prev_in_async_gen;
-    if (self.compile_options.use_bytecode_vm and private_ctx == null and super_proto == null and super_ctor == null and home_object == null and closure_env.resolvePrivateCtx() == null) {
-        // Unsupported AST shapes have no CodeBlock and stay on the existing
-        // walker. The VM is selected only after a CodeBlock was emitted.
-        if (getOrCompileBytecode(self, fnode)) |cb| {
-            var resolved_this = false;
-            const actual_this = if (this_value) |tv| tv else blk: {
-                resolved_this = true;
-                break :blk closure_env.resolveThis();
+    const prev_tc = self.tail_call_allowed;
+    defer self.tail_call_allowed = prev_tc;
+    const prev_source = self.current_source;
+    defer self.current_source = prev_source;
+
+    var cur_fnode = fnode;
+    var cur_closure_env = closure_env;
+    var cur_this = this_value;
+    var cur_super_proto = super_proto;
+    var cur_super_ctor = super_ctor;
+    var cur_private_ctx = private_ctx;
+    var cur_args = args;
+    var cur_home_object = home_object;
+    var owned_tc: ?interpreter_mod.PendingTailCall = null;
+    defer if (owned_tc) |tc| tc.deinit(self.gc_allocator);
+    var coerced_tc_this: ?JSValue = null;
+    defer if (coerced_tc_this) |ct| ct.deinit();
+
+    while (true) {
+        if (self.compile_options.use_bytecode_vm and cur_private_ctx == null and cur_super_proto == null and cur_super_ctor == null and cur_home_object == null and cur_closure_env.resolvePrivateCtx() == null) {
+            // Unsupported AST shapes have no CodeBlock and stay on the existing
+            // walker. The VM is selected only after a CodeBlock was emitted.
+            if (getOrCompileBytecode(self, cur_fnode)) |cb| {
+                var resolved_this = false;
+                const actual_this = if (cur_this) |tv| tv else blk: {
+                    resolved_this = true;
+                    break :blk cur_closure_env.resolveThis();
+                };
+                defer if (resolved_this) actual_this.deinit();
+                const vm_result = bytecode_vm.vmCall(self.gc_allocator, &cb.block, cur_closure_env, actual_this, cur_args, self) catch |err| switch (err) {
+                    error.UnsupportedOpcode => return err,
+                    else => return err,
+                };
+                return vm_result;
+            }
+        }
+        const iter_res: anyerror!JSValue = blk_iter: {
+            const call_env = try prepareCallEnv(self, cur_fnode, cur_closure_env, allocator, cur_this, cur_super_proto, cur_super_ctor, cur_private_ctx, cur_args, cur_home_object, false);
+            defer if (!call_env.escaping) {
+                call_env.destroy(self.gc_allocator);
             };
-            defer if (resolved_this) actual_this.deinit();
-            const vm_result = bytecode_vm.vmCall(self.gc_allocator, &cb.block, closure_env, actual_this, args, self) catch |err| switch (err) {
-                error.UnsupportedOpcode => return err,
-                else => return err,
-            };
-            return vm_result;
+            self.tail_call_allowed = !cur_fnode.is_async and !cur_fnode.is_generator and cur_super_ctor == null and self.construct_target == null and !self.in_async_gen_fn;
+            break :blk_iter evalPreparedFunctionBody(self, cur_fnode, call_env);
+        };
+        if (iter_res) |val| {
+            return val;
+        } else |err| {
+            if (err != error.JsTailCall) return err;
+            const tc = self.pending_tail_call orelse return error.JsTailCall;
+            self.pending_tail_call = null;
+            if (coerced_tc_this) |ct| {
+                ct.deinit();
+                coerced_tc_this = null;
+            }
+            if (owned_tc) |prev_owned| prev_owned.deinit(self.gc_allocator);
+            owned_tc = tc;
+
+            if (tc.callee.isFunction() and tc.callee.asFunction().value.call == closureCall) {
+                const cc: *ClosureCtx = @ptrCast(@alignCast(tc.callee.asFunction().value.ctx));
+                const same_realm = if (self.realms.items.len <= 1) true else blk_r: {
+                    const target_realm = self.fn_realms.get(@intFromPtr(tc.callee.asFunction())) orelse self.root_realm;
+                    break :blk_r target_realm == self.current_realm;
+                };
+                if (cc.interp == self and same_realm and !cc.function_node.is_async and !cc.function_node.is_generator) {
+                    if (cc.source_full) |sf| self.current_source = sf;
+                    const next_fnode = cc.function_node;
+                    const next_this: ?JSValue = if (next_fnode.kind != .arrow) blk_this: {
+                        if (!cc.is_strict) {
+                            if (tc.this_value.isUndefined() or tc.this_value.isNull()) {
+                                if (self.global_object) |go| break :blk_this go;
+                            } else if (!@import("builtin_helpers.zig").isObjectLike(tc.this_value)) {
+                                coerced_tc_this = try @import("property_desc.zig").toObject(self, tc.this_value);
+                                break :blk_this coerced_tc_this.?;
+                            }
+                        }
+                        break :blk_this tc.this_value;
+                    } else null;
+                    if (next_fnode.kind != .arrow) {
+                        self.pending_call_new_target = JSValue.UNDEFINED;
+                    }
+                    cur_fnode = next_fnode;
+                    cur_closure_env = cc.closure_env;
+                    cur_this = next_this;
+                    cur_super_proto = cc.super_proto;
+                    cur_super_ctor = null;
+                    cur_private_ctx = cc.private_ctx;
+                    cur_args = tc.args;
+                    cur_home_object = cc.home_object;
+                    continue;
+                }
+            }
+            self.tail_call_allowed = false;
+            return try self.callValue(tc.callee, tc.this_value, tc.args, "expression");
         }
     }
-    const call_env = try prepareCallEnv(self, fnode, closure_env, allocator, this_value, super_proto, super_ctor, private_ctx, args, home_object, false);
-    defer if (!call_env.escaping) {
-        call_env.destroy(self.gc_allocator);
-    };
-    return evalPreparedFunctionBody(self, fnode, call_env);
 }
 
 pub fn closureCall(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {

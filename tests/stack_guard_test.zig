@@ -43,8 +43,8 @@ test "runaway recursion inside a generator (fiber stack) is the same catchable R
 
 test "mutual recursion trips the guard too" {
     try helpers.expectUncaught(
-        \\function a(n) { return b(n + 1); }
-        \\function b(n) { return a(n + 1); }
+        \\function a(n) { return b(n + 1) + 1; }
+        \\function b(n) { return a(n + 1) + 1; }
         \\a(0);
     , .range_error, "Maximum call stack size exceeded");
 }

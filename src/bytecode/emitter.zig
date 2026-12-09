@@ -208,9 +208,7 @@ pub const BytecodeEmitter = struct {
     fn emitBody(self: *BytecodeEmitter, body: zfunctions.FunctionBody) !void {
         switch (body) {
             .expression => |expression| {
-                const value = try self.emitExpression(expression);
-                try self.emitOp(.{ .opcode = .return_value, .a = value });
-                self.freeRegister(value);
+                try self.emitTailReturn(expression);
             },
             .block => |block| {
                 for (block.data.block) |statement| {
@@ -323,9 +321,13 @@ pub const BytecodeEmitter = struct {
             },
             .return_stmt => |value| {
                 if (value) |expression| {
-                    const register = try self.emitReadOperand(expression);
-                    try self.emitOp(.{ .opcode = .return_value, .a = register });
-                    self.freeRegister(register);
+                    if (self.try_depth == 0) {
+                        try self.emitTailReturn(expression);
+                    } else {
+                        const register = try self.emitReadOperand(expression);
+                        try self.emitOp(.{ .opcode = .return_value, .a = register });
+                        self.freeRegister(register);
+                    }
                 } else try self.emitOp(.{ .opcode = .return_undefined });
             },
             .expr_stmt => |expression| {
@@ -1165,7 +1167,68 @@ pub const BytecodeEmitter = struct {
         };
     }
 
+    /// ECMA-262 15.10 HasCallInTailPosition: emits a return from a tail-position
+    /// expression, propagating tail position through parens, sequences,
+    /// conditionals, and logical right-hand operands, and lowering eligible
+    /// calls to `.tail_call` / `.tail_call_global`.
+    fn emitTailReturn(self: *BytecodeEmitter, expression: *const zparser.Node) anyerror!void {
+        switch (expression.data) {
+            .paren => |inner| return self.emitTailReturn(inner),
+            .sequence => |items| {
+                if (items.len == 0) {
+                    try self.emitOp(.{ .opcode = .return_undefined });
+                    return;
+                }
+                for (items[0 .. items.len - 1]) |item| {
+                    try self.emitEffectExpression(item);
+                }
+                return self.emitTailReturn(items[items.len - 1]);
+            },
+            .conditional => |c| {
+                const cond = try self.emitExpression(c.test_expr);
+                const false_jump = try self.emitJump(.jump_if_false, cond);
+                self.freeRegister(cond);
+                try self.emitTailReturn(c.consequent);
+                try self.patchJump(false_jump, self.ops.items.len);
+                return self.emitTailReturn(c.alternate);
+            },
+            .logical => |l| {
+                const left_reg = try self.emitExpression(l.left);
+                const short_op: codeblock.Opcode = switch (l.op) {
+                    .and_op => .jump_if_false,
+                    .or_op => .jump_if_true,
+                    .nullish => .jump_if_not_nullish,
+                };
+                const short_jump = try self.emitJump(short_op, left_reg);
+                try self.emitTailReturn(l.right);
+                try self.patchJump(short_jump, self.ops.items.len);
+                try self.emitOp(.{ .opcode = .return_value, .a = left_reg });
+                self.freeRegister(left_reg);
+            },
+            .call => |call| {
+                const unwrapped = unwrapParen(call.callee);
+                if (!call.optional and unwrapped.data != .super_expr and !(unwrapped.data == .identifier and std.mem.eql(u8, unwrapped.data.identifier, "eval"))) {
+                    const reg = try self.emitCallImpl(call, true);
+                    self.freeRegister(reg);
+                    return;
+                }
+                const register = try self.emitReadOperand(expression);
+                try self.emitOp(.{ .opcode = .return_value, .a = register });
+                self.freeRegister(register);
+            },
+            else => {
+                const register = try self.emitReadOperand(expression);
+                try self.emitOp(.{ .opcode = .return_value, .a = register });
+                self.freeRegister(register);
+            },
+        }
+    }
+
     fn emitCall(self: *BytecodeEmitter, call: anytype) anyerror!u8 {
+        return self.emitCallImpl(call, false);
+    }
+
+    fn emitCallImpl(self: *BytecodeEmitter, call: anytype, is_tail: bool) anyerror!u8 {
         if (call.optional) return error.UnsupportedSyntax;
         var this_reg: ?u8 = null;
         const unwrapped = unwrapParen(call.callee);
@@ -1236,7 +1299,10 @@ pub const BytecodeEmitter = struct {
         const destination = callee;
         const slot = std.math.cast(u8, self.call_sites.items.len) orelse return error.UnsupportedSyntax;
         try self.call_sites.append(self.allocator, .{ .arg_count = arg_count, .this_reg = this_reg, .global_name = global_call_name });
-        const call_op: codeblock.Opcode = if (global_call_name != null) .call_global else .call;
+        const call_op: codeblock.Opcode = if (is_tail)
+            (if (global_call_name != null) .tail_call_global else .tail_call)
+        else
+            (if (global_call_name != null) .call_global else .call);
         try self.emitOp(.{ .opcode = call_op, .a = destination, .b = callee, .c = slot });
         if (this_reg) |r| self.freeRegister(r);
         return destination;
@@ -1663,7 +1729,7 @@ pub fn disassemble(allocator: Allocator, block: *const codeblock.CodeBlock) ![]u
             .jeq_local_const_false, .jlt_local_const_false, .jle_local_const_false, .jgt_local_const_false, .jge_local_const_false => try output.print(allocator, " @{d}, #{d}, +{d}", .{ op.a, op.b, op.c }),
             .jump => try output.print(allocator, " {d}", .{jumpTarget(op)}),
             .jump_if_true, .jump_if_false, .jump_if_not_nullish => try output.print(allocator, " r{d}, {d}", .{ op.a, jumpTarget(op) }),
-            .call, .call_global => try output.print(allocator, " r{d}, r{d}, [cache:{d}]", .{ op.a, op.b, op.c }),
+            .call, .call_global, .tail_call, .tail_call_global => try output.print(allocator, " r{d}, r{d}, [cache:{d}]", .{ op.a, op.b, op.c }),
             .move => try output.print(allocator, " r{d}, r{d}", .{ op.a, op.b }),
             .new_object => try output.print(allocator, " r{d}", .{op.a}),
             .new_array => try output.print(allocator, " r{d}, {d}", .{ op.a, op.b }),

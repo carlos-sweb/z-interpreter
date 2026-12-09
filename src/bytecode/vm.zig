@@ -48,6 +48,7 @@ pub const CallFrame = struct {
     return_reg: u8,
     has_rc: bool = false,
     saved_strict: bool = false,
+    owns_this: bool = false,
 };
 
 fn resolveLexicalThis(env: ?*Environment) JSValue {
@@ -958,6 +959,10 @@ noinline fn handleJsThrow(
         while (frame_count.* > target_frame_idx + 1) {
             const cur_frame = &frames[frame_count.* - 1];
             for (registers[cur_frame.reg_base..reg_top.*]) |*r| deinitSlot(r);
+            if (cur_frame.owns_this) {
+                cur_frame.this_value.deinit();
+                cur_frame.owns_this = false;
+            }
             reg_top.* = cur_frame.reg_base;
             frame_count.* -= 1;
         }
@@ -2121,6 +2126,14 @@ noinline fn vmCallDispatch(
     const prop_ic: *[256]PropIC = &tl_prop_ic;
 
     var frame_count: usize = 0;
+    errdefer {
+        for (frames[0..frame_count]) |*fr| {
+            if (fr.owns_this) {
+                fr.this_value.deinit();
+                fr.owns_this = false;
+            }
+        }
+    }
     var reg_top: usize = 0;
     var max_reg_water_mark: usize = 0;
 
@@ -3093,11 +3106,259 @@ noinline fn vmExecLoop(
                 continue :dispatch code[ip].opcode;
             }
         },
+        .tail_call => {
+            const op = code[ip];
+            const callee = try getRegister(frame_regs, op.b);
+            const cache_slice: []codeblock.CallSiteCache = @constCast(frame.block.call_target_cache);
+            if (op.c >= cache_slice.len) return error.InvalidRegister;
+            const cache = &cache_slice[op.c];
+            const arg_count = cache.arg_count;
+            const start = @as(usize, op.b) + 1;
+            const end = start + arg_count;
+            if (end > frame_regs.len) return error.InvalidRegister;
+
+            const hit = if (cache.callee) |cached| calleeMatches(cached, callee) else false;
+            if (!hit) resolveCallCache(cache, callee);
+
+            const this_value = if (cache.this_reg) |r| frame_regs[r] else JSValue.UNDEFINED;
+            if (cache.target_block) |callee_block| {
+                const callee_reg_base: usize = frame.reg_base;
+                const new_reg_top = callee_reg_base + callee_block.register_count;
+                if (new_reg_top > MAX_REGISTERS) return error.OutOfMemory;
+
+                const param_count = @min(arg_count, callee_block.param_count);
+                var stack_args: [32]JSValue = undefined;
+                var heap_args: ?[]JSValue = null;
+                defer if (heap_args) |ha| allocator.free(ha);
+                const tmp_args: []JSValue = if (param_count <= 32)
+                    stack_args[0..param_count]
+                else blk_ha: {
+                    const ha = try allocator.alloc(JSValue, param_count);
+                    heap_args = ha;
+                    break :blk_ha ha;
+                };
+                var callee_has_rc = false;
+                for (0..param_count) |i| {
+                    const v = frame_regs[start + i];
+                    if (!needsDeinit(v)) {
+                        tmp_args[i] = v;
+                    } else {
+                        tmp_args[i] = v.retain();
+                        callee_has_rc = true;
+                    }
+                }
+                const base_cenv: ?*Environment = if (cache.closure_env) |env| @ptrCast(@alignCast(env)) else null;
+                const new_owns_this = !callee_block.flags.lexical_this and needsDeinit(this_value);
+                const callee_this = if (callee_block.flags.lexical_this)
+                    resolveLexicalThis(base_cenv)
+                else if (new_owns_this)
+                    this_value.retain()
+                else
+                    this_value;
+
+                // Tear down the outgoing frame in-place (preserving return_reg & saved_strict).
+                if (frame.has_rc) deinitFrameRegs(registers[callee_reg_base..reg_top]);
+                if (frame.owns_this) {
+                    frame.this_value.deinit();
+                    frame.owns_this = false;
+                }
+                if (catch_top > 0) {
+                    while (catch_top > 0 and catch_stack[catch_top - 1].frame_idx >= frame_count - 1) catch_top -= 1;
+                }
+
+                if (new_reg_top > max_reg_water_mark) {
+                    @memset(registers[max_reg_water_mark..new_reg_top], JSValue.UNDEFINED);
+                    max_reg_water_mark = new_reg_top;
+                }
+                for (0..param_count) |i| {
+                    registers[callee_reg_base + i] = tmp_args[i];
+                }
+                const clear_end = @max(new_reg_top, reg_top);
+                if (callee_reg_base + param_count < clear_end) {
+                    @memset(registers[callee_reg_base + param_count .. clear_end], JSValue.UNDEFINED);
+                }
+                reg_top = new_reg_top;
+                reg_top_out.* = new_reg_top;
+
+                const saved_return_reg = frame.return_reg;
+                const saved_strict = frame.saved_strict;
+                if (callee_block.flags.is_strict and frame.interp != null) frame.interp.?.strict_mode = true;
+                const needs_env = callee_block.capture_count > 0 or (!callee_block.flags.is_arrow and callee_block.flags.has_nested_fn);
+                const next_interp: ?*interpreter_mod.Interpreter = if (cache.interp) |itp| @ptrCast(@alignCast(itp)) else frame.interp;
+                frame.* = CallFrame{
+                    .block = callee_block,
+                    .pc = 0,
+                    .reg_base = @intCast(callee_reg_base),
+                    .this_value = callee_this,
+                    .closure_env = if (needs_env) try allocCapturedEnv(next_interp, base_cenv, callee_this, callee_block) else base_cenv,
+                    .has_rc = callee_has_rc,
+                    .return_reg = saved_return_reg,
+                    .interp = next_interp,
+                    .saved_strict = saved_strict,
+                    .owns_this = new_owns_this,
+                };
+                code = callee_block.ops;
+                ip = 0;
+                frame_regs = registers[callee_reg_base .. callee_reg_base + callee_block.register_count];
+                if (ip >= code.len) return error.MissingReturn;
+                continue :dispatch code[0].opcode;
+            } else {
+                try callNativeFallback(allocator, frame, frame_regs, op.a, callee, this_value, frame_regs[start..end]);
+                const raw_val = try getRegister(frame_regs, op.a);
+                const is_prim = !needsDeinit(raw_val);
+                const val = if (is_prim) raw_val else raw_val.retain();
+                if (frame.has_rc) deinitFrameRegs(registers[frame.reg_base..reg_top]);
+                if (frame.owns_this) frame.this_value.deinit();
+                reg_top = frame.reg_base;
+                reg_top_out.* = reg_top;
+                if (catch_top > 0) {
+                    while (catch_top > 0 and catch_stack[catch_top - 1].frame_idx >= frame_count - 1) catch_top -= 1;
+                }
+                if (frame.interp) |it| it.strict_mode = frame.saved_strict;
+                const return_reg = frame.return_reg;
+                frame_count -= 1;
+                if (frame_count == 0) return val;
+                frame = &frames[frame_count - 1];
+                code = frame.block.ops;
+                ip = frame.pc;
+                frame_regs = registers[frame.reg_base .. frame.reg_base + frame.block.register_count];
+                if (is_prim) {
+                    try setRegPrimitive(frame_regs, return_reg, val);
+                } else {
+                    try setRegValue(frame, frame_regs, return_reg, val);
+                }
+                if (ip >= code.len) return error.MissingReturn;
+                continue :dispatch code[ip].opcode;
+            }
+        },
+        .tail_call_global => {
+            const op = code[ip];
+            const cache_slice: []codeblock.CallSiteCache = @constCast(frame.block.call_target_cache);
+            if (op.c >= cache_slice.len) return error.InvalidRegister;
+            const cache = &cache_slice[op.c];
+            const arg_count = cache.arg_count;
+            const start = @as(usize, op.b) + 1;
+            const end = start + arg_count;
+            if (end > frame_regs.len) return error.InvalidRegister;
+
+            const gname = cache.global_name orelse return error.InvalidConstant;
+            const env = frame.closure_env orelse return error.UnsupportedOpcode;
+            if (cache.callee == null or cache.global_version != global_version) {
+                try resolveCallGlobalCache(frame, cache, env, gname);
+            }
+            const callee = cache.callee.?;
+            if (cache.target_block) |callee_block| {
+                const callee_reg_base: usize = frame.reg_base;
+                const new_reg_top = callee_reg_base + callee_block.register_count;
+                if (new_reg_top > MAX_REGISTERS) return error.OutOfMemory;
+
+                const param_count = @min(arg_count, callee_block.param_count);
+                var stack_args: [32]JSValue = undefined;
+                var heap_args: ?[]JSValue = null;
+                defer if (heap_args) |ha| allocator.free(ha);
+                const tmp_args: []JSValue = if (param_count <= 32)
+                    stack_args[0..param_count]
+                else blk_ha: {
+                    const ha = try allocator.alloc(JSValue, param_count);
+                    heap_args = ha;
+                    break :blk_ha ha;
+                };
+                var callee_has_rc = false;
+                for (0..param_count) |i| {
+                    const v = frame_regs[start + i];
+                    if (!needsDeinit(v)) {
+                        tmp_args[i] = v;
+                    } else {
+                        tmp_args[i] = v.retain();
+                        callee_has_rc = true;
+                    }
+                }
+                const base_cenv: ?*Environment = if (cache.closure_env) |cenv| @ptrCast(@alignCast(cenv)) else null;
+                const callee_this = if (callee_block.flags.lexical_this)
+                    resolveLexicalThis(base_cenv)
+                else
+                    JSValue.UNDEFINED;
+
+                if (frame.has_rc) deinitFrameRegs(registers[callee_reg_base..reg_top]);
+                if (frame.owns_this) {
+                    frame.this_value.deinit();
+                    frame.owns_this = false;
+                }
+                if (catch_top > 0) {
+                    while (catch_top > 0 and catch_stack[catch_top - 1].frame_idx >= frame_count - 1) catch_top -= 1;
+                }
+
+                if (new_reg_top > max_reg_water_mark) {
+                    @memset(registers[max_reg_water_mark..new_reg_top], JSValue.UNDEFINED);
+                    max_reg_water_mark = new_reg_top;
+                }
+                for (0..param_count) |i| {
+                    registers[callee_reg_base + i] = tmp_args[i];
+                }
+                const clear_end = @max(new_reg_top, reg_top);
+                if (callee_reg_base + param_count < clear_end) {
+                    @memset(registers[callee_reg_base + param_count .. clear_end], JSValue.UNDEFINED);
+                }
+                reg_top = new_reg_top;
+                reg_top_out.* = new_reg_top;
+
+                const saved_return_reg = frame.return_reg;
+                const saved_strict = frame.saved_strict;
+                if (callee_block.flags.is_strict and frame.interp != null) frame.interp.?.strict_mode = true;
+                const needs_env = callee_block.capture_count > 0 or (!callee_block.flags.is_arrow and callee_block.flags.has_nested_fn);
+                const next_interp: ?*interpreter_mod.Interpreter = if (cache.interp) |itp| @ptrCast(@alignCast(itp)) else frame.interp;
+                frame.* = CallFrame{
+                    .block = callee_block,
+                    .pc = 0,
+                    .reg_base = @intCast(callee_reg_base),
+                    .this_value = callee_this,
+                    .closure_env = if (needs_env) try allocCapturedEnv(next_interp, base_cenv, callee_this, callee_block) else base_cenv,
+                    .has_rc = callee_has_rc,
+                    .return_reg = saved_return_reg,
+                    .interp = next_interp,
+                    .saved_strict = saved_strict,
+                    .owns_this = false,
+                };
+                code = callee_block.ops;
+                ip = 0;
+                frame_regs = registers[callee_reg_base .. callee_reg_base + callee_block.register_count];
+                if (ip >= code.len) return error.MissingReturn;
+                continue :dispatch code[0].opcode;
+            } else {
+                try callNativeFallback(allocator, frame, frame_regs, op.a, callee, JSValue.UNDEFINED, frame_regs[start..end]);
+                const raw_val = try getRegister(frame_regs, op.a);
+                const is_prim = !needsDeinit(raw_val);
+                const val = if (is_prim) raw_val else raw_val.retain();
+                if (frame.has_rc) deinitFrameRegs(registers[frame.reg_base..reg_top]);
+                if (frame.owns_this) frame.this_value.deinit();
+                reg_top = frame.reg_base;
+                reg_top_out.* = reg_top;
+                if (catch_top > 0) {
+                    while (catch_top > 0 and catch_stack[catch_top - 1].frame_idx >= frame_count - 1) catch_top -= 1;
+                }
+                if (frame.interp) |it| it.strict_mode = frame.saved_strict;
+                const return_reg = frame.return_reg;
+                frame_count -= 1;
+                if (frame_count == 0) return val;
+                frame = &frames[frame_count - 1];
+                code = frame.block.ops;
+                ip = frame.pc;
+                frame_regs = registers[frame.reg_base .. frame.reg_base + frame.block.register_count];
+                if (is_prim) {
+                    try setRegPrimitive(frame_regs, return_reg, val);
+                } else {
+                    try setRegValue(frame, frame_regs, return_reg, val);
+                }
+                if (ip >= code.len) return error.MissingReturn;
+                continue :dispatch code[ip].opcode;
+            }
+        },
         .return_value => {
             const raw_val = try getRegister(frame_regs, code[ip].a);
             const is_prim = !needsDeinit(raw_val);
             const val = if (is_prim) raw_val else raw_val.retain();
             if (frame.has_rc) deinitFrameRegs(registers[frame.reg_base..reg_top]);
+            if (frame.owns_this) frame.this_value.deinit();
             reg_top = frame.reg_base;
             reg_top_out.* = reg_top;
             if (catch_top > 0) {
@@ -3121,6 +3382,7 @@ noinline fn vmExecLoop(
         },
         .return_undefined => {
             if (frame.has_rc) deinitFrameRegs(registers[frame.reg_base..reg_top]);
+            if (frame.owns_this) frame.this_value.deinit();
             reg_top = frame.reg_base;
             reg_top_out.* = reg_top;
             if (catch_top > 0) {
