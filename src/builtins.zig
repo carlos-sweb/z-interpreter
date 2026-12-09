@@ -214,6 +214,7 @@ const globals_builtins = @import("globals_builtins.zig");
 const yaml_builtins = @import("yaml_builtins.zig");
 const args_builtins = @import("args_builtins.zig");
 const voca_builtins = @import("voca_builtins.zig");
+const crypto_builtins = @import("crypto_builtins.zig");
 
 // ===== Globals =====
 
@@ -283,6 +284,7 @@ pub fn setupGlobals(self: *Interpreter) !void {
     try yaml_builtins.install(self);
     try args_builtins.install(self);
     try voca_builtins.install(self);
+    try crypto_builtins.install(self);
 
     // Materialize every builtin prototype as a real object (own methods with
     // descriptors, chained to Object.prototype) now that all constructors

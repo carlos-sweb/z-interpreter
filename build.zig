@@ -8,6 +8,16 @@ pub fn build(b: *std.Build) void {
     const enable_yaml = b.option(bool, "yaml", "Enable native YAML global (YAML.parse/parseAll/stringify)") orelse false;
     const enable_args = b.option(bool, "args", "Enable native ParseArgs global (Tiers 1-4 via z-args)") orelse false;
     const enable_voca = b.option(bool, "voca", "Enable native Voca global (voca.js string API via z-voca)") orelse false;
+    const enable_crypto = b.option(bool, "crypto", "Enable native Crypto global (master switch via z-crypto/z-uuid)") orelse false;
+    const enable_crypto_uuid = enable_crypto and (b.option(bool, "crypto-uuid", "Enable Crypto.uuid.*") orelse true);
+    const enable_crypto_random = enable_crypto and (b.option(bool, "crypto-random", "Enable Crypto.random.*") orelse true);
+    const enable_crypto_hash = enable_crypto and (b.option(bool, "crypto-hash", "Enable Crypto.hash.*") orelse true);
+    const enable_crypto_hmac = enable_crypto and (b.option(bool, "crypto-hmac", "Enable Crypto.hmac.*") orelse true);
+    const enable_crypto_aead = enable_crypto and (b.option(bool, "crypto-aead", "Enable Crypto.aead.*") orelse true);
+    const enable_crypto_password = enable_crypto and (b.option(bool, "crypto-password", "Enable Crypto.password.*") orelse true);
+    const enable_crypto_base32 = enable_crypto and (b.option(bool, "crypto-base32", "Enable Crypto.base32.*") orelse true);
+    const enable_crypto_totp = enable_crypto and (b.option(bool, "crypto-totp", "Enable Crypto.totp.*") orelse true);
+    const enable_crypto_jws = enable_crypto and (b.option(bool, "crypto-jws", "Enable Crypto.jws.*") orelse true);
     const test_filter = b.option([]const u8, "filter", "Filter unit tests by substring");
 
     const build_options = b.addOptions();
@@ -15,6 +25,16 @@ pub fn build(b: *std.Build) void {
     build_options.addOption(bool, "enable_yaml", enable_yaml);
     build_options.addOption(bool, "enable_args", enable_args);
     build_options.addOption(bool, "enable_voca", enable_voca);
+    build_options.addOption(bool, "enable_crypto", enable_crypto);
+    build_options.addOption(bool, "enable_crypto_uuid", enable_crypto_uuid);
+    build_options.addOption(bool, "enable_crypto_random", enable_crypto_random);
+    build_options.addOption(bool, "enable_crypto_hash", enable_crypto_hash);
+    build_options.addOption(bool, "enable_crypto_hmac", enable_crypto_hmac);
+    build_options.addOption(bool, "enable_crypto_aead", enable_crypto_aead);
+    build_options.addOption(bool, "enable_crypto_password", enable_crypto_password);
+    build_options.addOption(bool, "enable_crypto_base32", enable_crypto_base32);
+    build_options.addOption(bool, "enable_crypto_totp", enable_crypto_totp);
+    build_options.addOption(bool, "enable_crypto_jws", enable_crypto_jws);
     const build_options_module = build_options.createModule();
 
     const zparser_dep = b.dependency("zparser", .{ .target = target, .optimize = optimize });
@@ -113,6 +133,25 @@ pub fn build(b: *std.Build) void {
     else
         null;
 
+    const zuuid_module: ?*std.Build.Module = if (enable_crypto_uuid)
+        if (b.lazyDependency("zuuid", .{ .target = target, .optimize = optimize })) |dep|
+            dep.module("zuuid")
+        else
+            null
+    else
+        null;
+
+    const need_zcrypto = enable_crypto_random or enable_crypto_hash or enable_crypto_hmac or
+        enable_crypto_aead or enable_crypto_password or enable_crypto_base32 or
+        enable_crypto_totp or enable_crypto_jws;
+    const zcrypto_module: ?*std.Build.Module = if (need_zcrypto)
+        if (b.lazyDependency("zcrypto", .{ .target = target, .optimize = optimize })) |dep|
+            dep.module("zcrypto")
+        else
+            null
+    else
+        null;
+
     const zinterpreter_module = b.addModule("zinterpreter", .{
         .root_source_file = b.path("src/zinterpreter.zig"),
     });
@@ -121,6 +160,8 @@ pub fn build(b: *std.Build) void {
     if (zyaml_module) |m| zinterpreter_module.addImport("zyaml", m);
     if (zargs_module) |m| zinterpreter_module.addImport("zargs", m);
     if (zvoca_module) |m| zinterpreter_module.addImport("zvoca", m);
+    if (zuuid_module) |m| zinterpreter_module.addImport("zuuid", m);
+    if (zcrypto_module) |m| zinterpreter_module.addImport("zcrypto", m);
     zinterpreter_module.addImport("zparser", zparser_module);
     zinterpreter_module.addImport("zstatements", zstatements_module);
     zinterpreter_module.addImport("zfunctions", zfunctions_module);
@@ -214,6 +255,7 @@ pub fn build(b: *std.Build) void {
         "tests/yaml_test.zig",
         "tests/args_test.zig",
         "tests/voca_test.zig",
+        "tests/crypto_test.zig",
         "tests/realm_test.zig",
         "tests/shadowrealm_test.zig",
     };
@@ -233,6 +275,8 @@ pub fn build(b: *std.Build) void {
         if (zyaml_module) |m| unit_tests.root_module.addImport("zyaml", m);
         if (zargs_module) |m| unit_tests.root_module.addImport("zargs", m);
         if (zvoca_module) |m| unit_tests.root_module.addImport("zvoca", m);
+        if (zuuid_module) |m| unit_tests.root_module.addImport("zuuid", m);
+        if (zcrypto_module) |m| unit_tests.root_module.addImport("zcrypto", m);
         unit_tests.root_module.addImport("zparser", zparser_module);
         unit_tests.root_module.addImport("zstatements", zstatements_module);
         unit_tests.root_module.addImport("zfunctions", zfunctions_module);
@@ -262,6 +306,8 @@ pub fn build(b: *std.Build) void {
     if (zyaml_module) |m| src_tests.root_module.addImport("zyaml", m);
     if (zargs_module) |m| src_tests.root_module.addImport("zargs", m);
     if (zvoca_module) |m| src_tests.root_module.addImport("zvoca", m);
+    if (zuuid_module) |m| src_tests.root_module.addImport("zuuid", m);
+    if (zcrypto_module) |m| src_tests.root_module.addImport("zcrypto", m);
     src_tests.root_module.addImport("zparser", zparser_module);
     src_tests.root_module.addImport("zstatements", zstatements_module);
     src_tests.root_module.addImport("zfunctions", zfunctions_module);

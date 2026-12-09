@@ -914,6 +914,10 @@ pub const Interpreter = struct {
     /// wants real stdout/stderr separation (z-run's main.zig) sets this
     /// field directly after construction.
     console_error_writer: *std.Io.Writer,
+    /// Optional host-supplied `std.Io` (used by optional builtins such as
+    /// `Crypto` when set; falls back to `std.Io.Threaded.init_single_threaded`
+    /// when null).
+    host_io: ?std.Io = null,
     /// The JS exception currently in flight. INVARIANT: meaningful only
     /// while `error.JsThrow` is unwinding; every raiser (throwValue/
     /// throwError) sets it unconditionally immediately before returning
