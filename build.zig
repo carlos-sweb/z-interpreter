@@ -9,15 +9,15 @@ pub fn build(b: *std.Build) void {
     const enable_args = b.option(bool, "args", "Enable native ParseArgs global (Tiers 1-4 via z-args)") orelse false;
     const enable_voca = b.option(bool, "voca", "Enable native Voca global (voca.js string API via z-voca)") orelse false;
     const enable_crypto = b.option(bool, "crypto", "Enable native Crypto global (master switch via z-crypto/z-uuid)") orelse false;
-    const enable_crypto_uuid = enable_crypto and (b.option(bool, "crypto-uuid", "Enable Crypto.uuid.*") orelse true);
-    const enable_crypto_random = enable_crypto and (b.option(bool, "crypto-random", "Enable Crypto.random.*") orelse true);
-    const enable_crypto_hash = enable_crypto and (b.option(bool, "crypto-hash", "Enable Crypto.hash.*") orelse true);
-    const enable_crypto_hmac = enable_crypto and (b.option(bool, "crypto-hmac", "Enable Crypto.hmac.*") orelse true);
-    const enable_crypto_aead = enable_crypto and (b.option(bool, "crypto-aead", "Enable Crypto.aead.*") orelse true);
-    const enable_crypto_password = enable_crypto and (b.option(bool, "crypto-password", "Enable Crypto.password.*") orelse true);
-    const enable_crypto_base32 = enable_crypto and (b.option(bool, "crypto-base32", "Enable Crypto.base32.*") orelse true);
-    const enable_crypto_totp = enable_crypto and (b.option(bool, "crypto-totp", "Enable Crypto.totp.*") orelse true);
-    const enable_crypto_jws = enable_crypto and (b.option(bool, "crypto-jws", "Enable Crypto.jws.*") orelse true);
+    const enable_crypto_uuid = (b.option(bool, "crypto-uuid", "Enable Crypto.uuid.*") orelse true) and enable_crypto;
+    const enable_crypto_random = (b.option(bool, "crypto-random", "Enable Crypto.random.*") orelse true) and enable_crypto;
+    const enable_crypto_hash = (b.option(bool, "crypto-hash", "Enable Crypto.hash.*") orelse true) and enable_crypto;
+    const enable_crypto_hmac = (b.option(bool, "crypto-hmac", "Enable Crypto.hmac.*") orelse true) and enable_crypto;
+    const enable_crypto_aead = (b.option(bool, "crypto-aead", "Enable Crypto.aead.*") orelse true) and enable_crypto;
+    const enable_crypto_password = (b.option(bool, "crypto-password", "Enable Crypto.password.*") orelse true) and enable_crypto;
+    const enable_crypto_base32 = (b.option(bool, "crypto-base32", "Enable Crypto.base32.*") orelse true) and enable_crypto;
+    const enable_crypto_totp = (b.option(bool, "crypto-totp", "Enable Crypto.totp.*") orelse true) and enable_crypto;
+    const enable_crypto_jws = (b.option(bool, "crypto-jws", "Enable Crypto.jws.*") orelse true) and enable_crypto;
     const test_filter = b.option([]const u8, "filter", "Filter unit tests by substring");
 
     const build_options = b.addOptions();
