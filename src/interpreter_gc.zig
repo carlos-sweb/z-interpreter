@@ -1230,6 +1230,12 @@ pub fn freeGarbageNode(self: *Interpreter, node: GcNode, sweeper: *Sweeper) void
             if (cx.super_ctor) |v| sweeper.value(v);
             if (cx.super_proto) |v| sweeper.value(v);
             if (cx.private_methods) |v| sweeper.value(v);
+            for (cx.instance_fields) |fd| {
+                for (fd.initializers) |init_fn| sweeper.value(init_fn);
+                if (fd.initializers.len > 0) self.gc_allocator.free(fd.initializers);
+            }
+            for (cx.instance_extra_initializers) |init_fn| sweeper.value(init_fn);
+            if (cx.instance_extra_initializers.len > 0) self.gc_allocator.free(cx.instance_extra_initializers);
             self.gc_allocator.free(cx.instance_fields);
             self.gc_allocator.destroy(cx);
         },

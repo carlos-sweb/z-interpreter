@@ -561,8 +561,10 @@ fn validateEvalFunction(fnode: *const zfunctions.FunctionNode, outer_flags: Eval
 }
 
 fn validateEvalClass(cnode: *const zfunctions.ClassNode, outer_flags: EvalValidFlags) EvalValidError!void {
+    for (cnode.decorators) |dec| try validateEvalNode(dec, outer_flags);
     if (cnode.superclass) |sc| try validateEvalNode(sc, outer_flags);
     for (cnode.elements) |el| {
+        for (el.decorators) |dec| try validateEvalNode(dec, outer_flags);
         if (el.key == .computed) try validateEvalNode(el.key.computed, outer_flags);
         if (el.kind == .static_block) {
             if (el.function) |fn_node| {

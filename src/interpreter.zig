@@ -428,6 +428,7 @@ pub const ClosureCtx = struct {
 pub const FieldDef = struct {
     key: []const u8,
     value: ?*zparser.Node,
+    initializers: []const JSValue = &.{},
 };
 
 /// ctx for a class's constructor function -- the value `class C {...}`
@@ -675,6 +676,9 @@ pub const ClassCtx = struct {
     /// Encoded keys of STATIC private methods (non-writable; PrivateSet
     /// throws). Interpreter-arena memory.
     private_static_method_keys: []const []const u8 = &.{},
+    /// Stage 3 `context.addInitializer` callbacks registered by instance
+    /// element decorators; invoked on each new instance. Owned (+1).
+    instance_extra_initializers: []const JSValue = &.{},
 
     /// GC prep (roadmap item 15, phase 2): see Environment.traceChildren
     /// for the visitor contract. `instance_fields[i].value` is an AST
@@ -685,6 +689,10 @@ pub const ClassCtx = struct {
         if (self.super_ctor) |v| visitor.value(v);
         if (self.super_proto) |v| visitor.value(v);
         if (self.private_methods) |v| visitor.value(v);
+        for (self.instance_fields) |fd| {
+            for (fd.initializers) |init_fn| visitor.value(init_fn);
+        }
+        for (self.instance_extra_initializers) |init_fn| visitor.value(init_fn);
     }
 };
 

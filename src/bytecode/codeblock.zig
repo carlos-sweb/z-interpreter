@@ -972,8 +972,10 @@ pub const ScopeAnalyzer = struct {
     }
 
     fn scanClass(self: *ScopeAnalyzer, class: *const zfunctions.ClassNode) anyerror!void {
+        for (class.decorators) |dec| try self.scanNode(dec);
         if (class.superclass) |superclass| try self.scanNode(superclass);
         for (class.elements) |element| {
+            for (element.decorators) |dec| try self.scanNode(dec);
             switch (element.key) {
                 .computed => |key| try self.scanNode(key),
                 else => {},

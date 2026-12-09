@@ -60,7 +60,6 @@ pub const BytecodeEmitter = struct {
     next_register: u16,
     max_register: u16,
     scope_depth: u16 = 0,
-    is_script: bool = false,
     try_depth: u16 = 0,
     current_loop: ?*LoopCtx = null,
 
@@ -145,7 +144,6 @@ pub const BytecodeEmitter = struct {
             .scope = scope,
             .next_register = scope.local_count,
             .max_register = scope.local_count,
-            .is_script = true,
         };
         defer self.scope.deinit(allocator);
         defer self.free_registers.deinit(allocator);
@@ -343,14 +341,14 @@ pub const BytecodeEmitter = struct {
             .throw_stmt => |arg| try self.emitThrow(arg),
             .empty => {},
             .break_stmt => |label| {
-                if (self.is_script or label != null) return error.UnsupportedSyntax;
+                if (label != null) return error.UnsupportedSyntax;
                 const lctx = self.current_loop orelse return error.UnsupportedSyntax;
                 if (lctx.try_depth != self.try_depth) return error.UnsupportedSyntax;
                 const j = try self.emitJump(.jump, 0);
                 try lctx.breaks.append(self.allocator, j);
             },
             .continue_stmt => |label| {
-                if (self.is_script or label != null) return error.UnsupportedSyntax;
+                if (label != null) return error.UnsupportedSyntax;
                 const lctx = self.current_loop orelse return error.UnsupportedSyntax;
                 if (lctx.try_depth != self.try_depth) return error.UnsupportedSyntax;
                 const j = try self.emitJump(.jump, 0);

@@ -123,3 +123,47 @@ test "private brand check (#x in non-object) throws TypeError" {
         \\console.log(errs.every(n => n === "TypeError"), C.has(new C()), C.has({}));
     , "true true false\n");
 }
+
+test "Stage 3 decorators: class, method, field, addInitializer, private member decorator" {
+    try helpers.expectStdout(
+        \\const log = [];
+        \\function tag(label) {
+        \\  log.push("eval:" + label);
+        \\  return function(val, ctx) {
+        \\    log.push("apply:" + label + ":" + ctx.kind + ":" + ctx.name);
+        \\    if (ctx.kind === "method") {
+        \\      return function(...a) { return val.apply(this, a) * 2; };
+        \\    }
+        \\    if (ctx.kind === "field") {
+        \\      return function(v) { return v + 10; };
+        \\    }
+        \\    if (ctx.kind === "class") {
+        \\      ctx.addInitializer(function() { log.push("init:" + this.name); });
+        \\    }
+        \\  };
+        \\}
+        \\@tag("cls")
+        \\class Box {
+        \\  @tag("fld")
+        \\  x = 5;
+        \\  @tag("mtd")
+        \\  getX() { return this.x; }
+        \\}
+        \\const b = new Box();
+        \\console.log(b.x, b.getX(), log.join(","));
+    , "15 30 eval:cls,eval:fld,apply:fld:field:x,eval:mtd,apply:mtd:method:getX,apply:cls:class:Box,init:Box\n");
+}
+
+test "Stage 3 private member decorator inside static block with Unicode escapes" {
+    try helpers.expectStdout(
+        \\const calls = [];
+        \\class Outer {
+        \\  static #\u{6F}(v, ctx) { calls.push(ctx.kind + ":" + ctx.name); }
+        \\  static {
+        \\    @Outer.#\u{6F}
+        \\    class Inner {}
+        \\  }
+        \\}
+        \\console.log(calls.join(","));
+    , "class:Inner\n");
+}

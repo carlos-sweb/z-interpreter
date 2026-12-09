@@ -564,3 +564,24 @@ test "NaNBoxedValue roundtrip and helpers" {
         try testing.expectError(error.UnsupportedValue, NaNBoxedValue.fromJSValue(val, null));
     }
 }
+
+test "bytecode VM compiles top-level script loops with break and continue without fallback" {
+    var output = std.Io.Writer.Allocating.init(testing.allocator);
+    defer output.deinit();
+    var interpreter = try zinterpreter.Interpreter.init(testing.allocator, &output.writer);
+    defer interpreter.deinit();
+    interpreter.compile_options.use_bytecode_vm = true;
+    const res = try interpreter.run(
+        \\var sum = 0;
+        \\for (var i = 0; i < 10; i++) {
+        \\  if (i === 3) continue;
+        \\  if (i === 7) break;
+        \\  sum += i;
+        \\}
+        \\sum;
+    );
+    defer res.deinit();
+    try testing.expect(res.isNumber());
+    try testing.expectEqual(@as(f64, 18), res.asNumber());
+    try testing.expectEqualStrings("", output.written());
+}

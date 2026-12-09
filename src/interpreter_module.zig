@@ -1522,8 +1522,10 @@ fn patternHasTopLevelAwait(pat: *const zstatements.BindingPattern) bool {
 }
 
 fn classHasTopLevelAwait(cls: *const zfunctions.ClassNode) bool {
+    for (cls.decorators) |dec| if (nodeHasTopLevelAwait(dec)) return true;
     if (cls.superclass) |sc| if (nodeHasTopLevelAwait(sc)) return true;
     for (cls.elements) |el| {
+        for (el.decorators) |dec| if (nodeHasTopLevelAwait(dec)) return true;
         switch (el.key) {
             .computed => |ck| if (nodeHasTopLevelAwait(ck)) return true,
             else => {},

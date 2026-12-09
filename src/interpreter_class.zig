@@ -543,8 +543,10 @@ fn normalizePrivateInFunction(allocator: Allocator, source: []const u8, fnode: *
 }
 
 fn normalizePrivateInClass(allocator: Allocator, source: []const u8, cnode: *zfunctions.ClassNode) anyerror!void {
+    for (cnode.decorators) |dec| try normalizePrivateInNodeMode(allocator, source, dec, true);
     if (cnode.superclass) |sc| try normalizePrivateInNodeMode(allocator, source, sc, true);
     for (cnode.elements) |el| {
+        for (el.decorators) |dec| try normalizePrivateInNodeMode(allocator, source, dec, true);
         switch (el.key) {
             .private => |n| {
                 if ((n.len == 0 or n[0] != '#') and el.function != null) {
@@ -695,6 +697,7 @@ fn validatePrivateInPattern(allocator: Allocator, pattern: *const zstatements.Bi
 }
 
 fn validatePrivateInClass(allocator: Allocator, cnode: *const zfunctions.ClassNode, outer_declared: *const std.StringHashMapUnmanaged(void)) anyerror!bool {
+    for (cnode.decorators) |dec| if (!try validatePrivateInNode(allocator, dec, outer_declared)) return false;
     if (cnode.superclass) |sc| if (!try validatePrivateInNode(allocator, sc, outer_declared)) return false;
     var inner_declared = try outer_declared.clone(allocator);
     defer inner_declared.deinit(allocator);
@@ -706,6 +709,7 @@ fn validatePrivateInClass(allocator: Allocator, cnode: *const zfunctions.ClassNo
         }
     }
     for (cnode.elements) |el| {
+        for (el.decorators) |dec| if (!try validatePrivateInNode(allocator, dec, &inner_declared)) return false;
         if (el.key == .computed) {
             if (!try validatePrivateInNode(allocator, el.key.computed, &inner_declared)) return false;
         }
@@ -1262,66 +1266,76 @@ pub fn privateHas(self: *Interpreter, env: *Environment, obj: JSValue, name: []c
 }
 
 pub fn runInstanceFields(self: *Interpreter, cctx: *ClassCtx, instance: JSValue) anyerror!void {
-    if (cctx.instance_fields.len == 0 and cctx.private_method_keys.len == 0) return;
+    if (cctx.instance_fields.len == 0 and cctx.private_method_keys.len == 0 and cctx.instance_extra_initializers.len == 0) return;
     if (!@import("builtin_helpers.zig").isObjectLike(instance)) return;
     try installPrivateMethods(self, cctx, instance);
-    if (cctx.instance_fields.len == 0) return;
-    const field_env = try self.gcChildEnv(cctx.closure_env);
-    field_env.this_value = instance.retain();
-    if (cctx.super_proto) |sp|
-        field_env.super_proto = sp.retain()
-    else if (self.protos.object.isObject())
-        field_env.super_proto = self.protos.object.retain();
-    field_env.private_ctx = cctx;
-    field_env.in_field_initializer = true;
-    field_env.new_target = JSValue.UNDEFINED;
-    const field_attrs = zvalue.PropertyDescriptor{ .writable = true, .enumerable = true, .configurable = true };
-    for (cctx.instance_fields) |fd| {
-        const v = if (fd.value) |vexpr| try self.evalExpression(field_env, vexpr) else JSValue.UNDEFINED;
-        {
-            errdefer v.deinit();
-            if (fd.value) |vexpr| try self.maybeNameAnonymousValue(vexpr, v, fieldDisplayName(fd.key));
-        }
-        const is_private = fd.key.len >= 2 and fd.key[0] == 0 and fd.key[1] == 'P';
-        if (is_private) {
-            const target_obj = blk: {
+    if (cctx.instance_fields.len > 0) {
+        const field_env = try self.gcChildEnv(cctx.closure_env);
+        field_env.this_value = instance.retain();
+        if (cctx.super_proto) |sp|
+            field_env.super_proto = sp.retain()
+        else if (self.protos.object.isObject())
+            field_env.super_proto = self.protos.object.retain();
+        field_env.private_ctx = cctx;
+        field_env.in_field_initializer = true;
+        field_env.new_target = JSValue.UNDEFINED;
+        const field_attrs = zvalue.PropertyDescriptor{ .writable = true, .enumerable = true, .configurable = true };
+        for (cctx.instance_fields) |fd| {
+            var v = if (fd.value) |vexpr| try self.evalExpression(field_env, vexpr) else JSValue.UNDEFINED;
+            {
                 errdefer v.deinit();
-                break :blk (try self.privateHolder(instance)).?;
-            };
-            const target = &target_obj.asObject().value;
-            if (target.getOwnRecord(fd.key) != null) {
-                v.deinit();
-                return self.throwError(.type_error, "Cannot initialize private field twice on the same object", .{});
+                if (fd.value) |vexpr| try self.maybeNameAnonymousValue(vexpr, v, fieldDisplayName(fd.key));
+                for (fd.initializers) |init_fn| {
+                    const next_v = try self.invokeFunction(init_fn, instance, &.{v});
+                    v.deinit();
+                    v = next_v;
+                }
             }
-            if (!target.is_extensible) {
-                v.deinit();
-                return self.throwError(.type_error, "Cannot add private field to a non-extensible object", .{});
-            }
-            const saved_frozen = target.is_frozen;
-            const saved_ext = target.is_extensible;
-            target.is_frozen = false;
-            target.is_extensible = true;
-            defer {
-                target.is_frozen = saved_frozen;
-                target.is_extensible = saved_ext;
-            }
-            try target_obj.objectDefine(fd.key, v, field_attrs);
-        } else {
-            defer v.deinit();
-            var d = @import("property_desc.zig").ParsedDesc{
-                .has_value = true,
-                .value = v,
-                .has_writable = true,
-                .writable = true,
-                .has_enumerable = true,
-                .enumerable = true,
-                .has_configurable = true,
-                .configurable = true,
-            };
-            if (!try @import("property_desc.zig").defineOwnProperty(self, instance, fd.key, &d)) {
-                return self.throwError(.type_error, "Cannot define property {s}, object is not extensible", .{fd.key});
+            const is_private = fd.key.len >= 2 and fd.key[0] == 0 and fd.key[1] == 'P';
+            if (is_private) {
+                const target_obj = blk: {
+                    errdefer v.deinit();
+                    break :blk (try self.privateHolder(instance)).?;
+                };
+                const target = &target_obj.asObject().value;
+                if (target.getOwnRecord(fd.key) != null) {
+                    v.deinit();
+                    return self.throwError(.type_error, "Cannot initialize private field twice on the same object", .{});
+                }
+                if (!target.is_extensible) {
+                    v.deinit();
+                    return self.throwError(.type_error, "Cannot add private field to a non-extensible object", .{});
+                }
+                const saved_frozen = target.is_frozen;
+                const saved_ext = target.is_extensible;
+                target.is_frozen = false;
+                target.is_extensible = true;
+                defer {
+                    target.is_frozen = saved_frozen;
+                    target.is_extensible = saved_ext;
+                }
+                try target_obj.objectDefine(fd.key, v, field_attrs);
+            } else {
+                defer v.deinit();
+                var d = @import("property_desc.zig").ParsedDesc{
+                    .has_value = true,
+                    .value = v,
+                    .has_writable = true,
+                    .writable = true,
+                    .has_enumerable = true,
+                    .enumerable = true,
+                    .has_configurable = true,
+                    .configurable = true,
+                };
+                if (!try @import("property_desc.zig").defineOwnProperty(self, instance, fd.key, &d)) {
+                    return self.throwError(.type_error, "Cannot define property {s}, object is not extensible", .{fd.key});
+                }
             }
         }
+    }
+    for (cctx.instance_extra_initializers) |init_fn| {
+        const res = try self.invokeFunction(init_fn, instance, &.{});
+        res.deinit();
     }
 }
 
@@ -1371,17 +1385,143 @@ fn installPrivateMethods(self: *Interpreter, cctx: *ClassCtx, instance: JSValue)
     }
 }
 
-/// ECMA-262 15.7 ClassDefinitionEvaluation, narrowed: a constructable
-/// function (classConstructorCall) whose prototype object holds the
-/// instance methods/accessors and chains to the parent's prototype;
-/// statics live in the function's bag, chained to the parent's bag
-/// (static inheritance). Fields (public/private/static), private
-/// methods/accessors, computed keys, and static blocks all supported;
-/// still no new.target/decorators -- see README.
+const DecoratorInitList = struct {
+    interp: *Interpreter,
+    items: std.ArrayList(JSValue) = .empty,
+    finished: bool = false,
+
+    fn deinitItems(self: *DecoratorInitList) void {
+        for (self.items.items) |v| v.deinit();
+        self.items.deinit(self.interp.gc_allocator);
+        self.items = .empty;
+    }
+};
+
+fn decoratorAddInitializerCall(ctx: *anyopaque, _: Allocator, _: JSValue, args: []const JSValue) anyerror!JSValue {
+    const list: *DecoratorInitList = @ptrCast(@alignCast(ctx));
+    const self = list.interp;
+    if (list.finished) {
+        return self.throwError(.type_error, "Cannot call addInitializer after decoration has finished", .{});
+    }
+    const cb = if (args.len > 0) args[0] else JSValue.UNDEFINED;
+    if (!@import("property_desc.zig").isCallableWithInterp(self, cb)) {
+        return self.throwError(.type_error, "addInitializer argument must be a function", .{});
+    }
+    try list.items.append(self.gc_allocator, cb.retain());
+    return JSValue.UNDEFINED;
+}
+
+fn evalDecoratorList(self: *Interpreter, eval_env: *Environment, nodes: []const *zparser.Node) anyerror!std.ArrayList(JSValue) {
+    var out: std.ArrayList(JSValue) = .empty;
+    errdefer {
+        for (out.items) |v| v.deinit();
+        out.deinit(self.gc_allocator);
+    }
+    const pdesc = @import("property_desc.zig");
+    for (nodes) |node| {
+        const v = try self.evalExpression(eval_env, node);
+        if (!pdesc.isCallableWithInterp(self, v)) {
+            v.deinit();
+            return self.throwError(.type_error, "Decorator expression did not evaluate to a function", .{});
+        }
+        try out.append(self.gc_allocator, v);
+    }
+    return out;
+}
+
+fn decoratorNameValue(self: *Interpreter, key: []const u8) anyerror!JSValue {
+    if (key.len >= 2 and key[0] == 0 and key[1] == 'S') {
+        if (self.symbol_keys.get(key)) |sym| return sym.retain();
+    }
+    return try self.gcNewString(fieldDisplayName(key));
+}
+
+fn makeDecoratorContext(
+    self: *Interpreter,
+    kind: []const u8,
+    name_val: JSValue,
+    is_class: bool,
+    is_static: bool,
+    is_private: bool,
+    init_list: *DecoratorInitList,
+) anyerror!JSValue {
+    const ctx_obj = try self.gcNewObject();
+    errdefer ctx_obj.deinit();
+    const desc = zvalue.PropertyDescriptor{ .writable = true, .enumerable = true, .configurable = true };
+    try ctx_obj.objectDefine("kind", try self.gcNewString(kind), desc);
+    try ctx_obj.objectDefine("name", name_val.retain(), desc);
+    if (!is_class) {
+        try ctx_obj.objectDefine("static", JSValue.fromBool(is_static), desc);
+        try ctx_obj.objectDefine("private", JSValue.fromBool(is_private), desc);
+    }
+    const add_init_fn = try self.gcNewFunction(.{
+        .ctx = init_list,
+        .name = "addInitializer",
+        .arity = 1,
+        .call = decoratorAddInitializerCall,
+        .constructable = false,
+    });
+    try ctx_obj.objectDefine("addInitializer", add_init_fn, desc);
+    return ctx_obj;
+}
+
+const StaticInit = union(enum) {
+    field: struct {
+        key: []const u8,
+        is_private: bool,
+        value: ?*zparser.Node,
+        initializers: []const JSValue = &.{},
+    },
+    block: *zfunctions.FunctionNode,
+};
+
+fn deinitValueList(alloc: Allocator, list: *std.ArrayList(JSValue)) void {
+    for (list.items) |v| v.deinit();
+    list.deinit(alloc);
+}
+
+fn deinitInstanceFields(alloc: Allocator, list: *std.ArrayList(FieldDef)) void {
+    for (list.items) |fd| {
+        for (fd.initializers) |init_fn| init_fn.deinit();
+        if (fd.initializers.len > 0) alloc.free(fd.initializers);
+    }
+    list.deinit(alloc);
+}
+
+fn deinitStaticInits(alloc: Allocator, list: *std.ArrayList(StaticInit)) void {
+    for (list.items) |si| {
+        if (si == .field) {
+            for (si.field.initializers) |init_fn| init_fn.deinit();
+            if (si.field.initializers.len > 0) alloc.free(si.field.initializers);
+        }
+    }
+    list.deinit(alloc);
+}
+
+fn finishInitList(opt_list: ?*DecoratorInitList) void {
+    if (opt_list) |l| {
+        l.finished = true;
+        l.deinitItems();
+    }
+}
+
+/// ECMA-262 15.7 ClassDefinitionEvaluation + TC39 Stage 3 Decorators:
+/// a constructable function (classConstructorCall) whose prototype object
+/// holds the instance methods/accessors and chains to the parent's prototype;
+/// statics live in the function's bag, chained to the parent's bag.
 pub fn evalClass(self: *Interpreter, env: *Environment, cnode: *zfunctions.ClassNode) anyerror!JSValue {
     const arena = self.gc_allocator;
+    const pdesc = @import("property_desc.zig");
     const inferred_name = self.pending_class_name;
     self.pending_class_name = null;
+
+    // Evaluate Stage 3 class decorators in the enclosing scope before
+    // entering the class body's own scope.
+    var class_decs: std.ArrayList(JSValue) = if (cnode.decorators.len > 0)
+        try evalDecoratorList(self, env, cnode.decorators)
+    else
+        .empty;
+    defer deinitValueList(arena, &class_decs);
 
     // Named classes (or classes with private elements) get a classScope child
     // environment so className is in TDZ + immutable and private_ctx is visible
@@ -1525,17 +1665,14 @@ pub fn evalClass(self: *Interpreter, env: *Environment, cnode: *zfunctions.Class
     const static_super_proto: ?JSValue = if (super_ctor) |sc| sc else if (self.protos.function.isObject()) self.protos.function else null;
     const field_attrs = zvalue.PropertyDescriptor{ .writable = true, .enumerable = true, .configurable = true };
 
-    const StaticInit = union(enum) {
-        field: struct {
-            key: []const u8,
-            is_private: bool,
-            value: ?*zparser.Node,
-        },
-        block: *zfunctions.FunctionNode,
-    };
     var instance_fields: std.ArrayList(FieldDef) = .empty;
+    errdefer deinitInstanceFields(arena, &instance_fields);
     var static_inits: std.ArrayList(StaticInit) = .empty;
-    defer static_inits.deinit(arena);
+    defer deinitStaticInits(arena, &static_inits);
+    var inst_extra_inits: ?*DecoratorInitList = null;
+    defer finishInitList(inst_extra_inits);
+    var static_extra_inits: ?*DecoratorInitList = null;
+    defer finishInitList(static_extra_inits);
     var private_method_keys: std.ArrayList([]const u8) = .empty;
     var private_static_method_keys: std.ArrayList([]const u8) = .empty;
     for (cnode.elements) |el| {
@@ -1543,6 +1680,13 @@ pub fn evalClass(self: *Interpreter, env: *Environment, cnode: *zfunctions.Class
             try static_inits.append(arena, .{ .block = el.function.? });
             continue;
         }
+
+        // Stage 3: element decorators evaluate before computed property keys.
+        var el_decs: std.ArrayList(JSValue) = if (el.decorators.len > 0)
+            try evalDecoratorList(self, closure_env, el.decorators)
+        else
+            .empty;
+        defer deinitValueList(arena, &el_decs);
 
         // Computed/private keys are temporary; property storage copies them.
         var key_owned = false;
@@ -1575,14 +1719,51 @@ pub fn evalClass(self: *Interpreter, env: *Environment, cnode: *zfunctions.Class
 
         if (el.kind == .field) {
             const dup_key = try self.arena_state.allocator().dupe(u8, key);
+            var field_inits_slice: []const JSValue = &.{};
+            if (el_decs.items.len > 0) {
+                const list_ptr = if (el.is_static) blk: {
+                    if (static_extra_inits == null) {
+                        const l = try self.arena_state.allocator().create(DecoratorInitList);
+                        l.* = .{ .interp = self };
+                        static_extra_inits = l;
+                    }
+                    break :blk static_extra_inits.?;
+                } else blk: {
+                    if (inst_extra_inits == null) {
+                        const l = try self.arena_state.allocator().create(DecoratorInitList);
+                        l.* = .{ .interp = self };
+                        inst_extra_inits = l;
+                    }
+                    break :blk inst_extra_inits.?;
+                };
+                const name_val = try decoratorNameValue(self, key);
+                defer name_val.deinit();
+                var field_inits: std.ArrayList(JSValue) = .empty;
+                errdefer deinitValueList(arena, &field_inits);
+                var di: usize = el_decs.items.len;
+                while (di > 0) {
+                    di -= 1;
+                    const ctx_obj = try makeDecoratorContext(self, "field", name_val, false, el.is_static, el.key == .private, list_ptr);
+                    defer ctx_obj.deinit();
+                    const ret = try self.invokeFunction(el_decs.items[di], JSValue.UNDEFINED, &.{ JSValue.UNDEFINED, ctx_obj });
+                    if (ret.isUndefined()) continue;
+                    if (!pdesc.isCallableWithInterp(self, ret)) {
+                        ret.deinit();
+                        return self.throwError(.type_error, "Field decorator must return a function or undefined", .{});
+                    }
+                    try field_inits.append(arena, ret);
+                }
+                field_inits_slice = try field_inits.toOwnedSlice(arena);
+            }
             if (el.is_static) {
                 try static_inits.append(arena, .{ .field = .{
                     .key = dup_key,
                     .is_private = el.key == .private,
                     .value = el.value,
+                    .initializers = field_inits_slice,
                 } });
             } else {
-                try instance_fields.append(arena, .{ .key = dup_key, .value = el.value });
+                try instance_fields.append(arena, .{ .key = dup_key, .value = el.value, .initializers = field_inits_slice });
             }
             continue;
         }
@@ -1591,7 +1772,56 @@ pub fn evalClass(self: *Interpreter, env: *Environment, cnode: *zfunctions.Class
         if (!el.is_static and el.kind == .method and el.key == .ident and std.mem.eql(u8, el.key.ident, "constructor")) continue;
         const m_super = if (el.is_static) static_super_proto else inst_super_proto;
         const m_home = if (el.is_static) try self.functionStatics(class_fn) else proto;
-        const m = try self.makeMethodClosure(closure_env, el.function.?, m_super, cctx, m_home);
+        var m = try self.makeMethodClosure(closure_env, el.function.?, m_super, cctx, m_home);
+        const name_prefix: ?[]const u8 = switch (el.kind) {
+            .method => null,
+            .get => "get",
+            .set => "set",
+            else => unreachable,
+        };
+        {
+            errdefer m.deinit();
+            try setFunctionName(self, m, key, name_prefix);
+            if (el_decs.items.len > 0) {
+                const list_ptr = if (el.is_static) blk: {
+                    if (static_extra_inits == null) {
+                        const l = try self.arena_state.allocator().create(DecoratorInitList);
+                        l.* = .{ .interp = self };
+                        static_extra_inits = l;
+                    }
+                    break :blk static_extra_inits.?;
+                } else blk: {
+                    if (inst_extra_inits == null) {
+                        const l = try self.arena_state.allocator().create(DecoratorInitList);
+                        l.* = .{ .interp = self };
+                        inst_extra_inits = l;
+                    }
+                    break :blk inst_extra_inits.?;
+                };
+                const name_val = try decoratorNameValue(self, key);
+                defer name_val.deinit();
+                const kind_str: []const u8 = switch (el.kind) {
+                    .method => "method",
+                    .get => "getter",
+                    .set => "setter",
+                    else => unreachable,
+                };
+                var di: usize = el_decs.items.len;
+                while (di > 0) {
+                    di -= 1;
+                    const ctx_obj = try makeDecoratorContext(self, kind_str, name_val, false, el.is_static, el.key == .private, list_ptr);
+                    defer ctx_obj.deinit();
+                    const ret = try self.invokeFunction(el_decs.items[di], JSValue.UNDEFINED, &.{ m, ctx_obj });
+                    if (ret.isUndefined()) continue;
+                    if (!pdesc.isCallableWithInterp(self, ret)) {
+                        ret.deinit();
+                        return self.throwError(.type_error, "Method/accessor decorator must return a function or undefined", .{});
+                    }
+                    m.deinit();
+                    m = ret;
+                }
+            }
+        }
         const is_private = el.key == .private;
         if (is_private and el.is_static and el.kind == .method) {
             errdefer m.deinit();
@@ -1615,18 +1845,15 @@ pub fn evalClass(self: *Interpreter, env: *Environment, cnode: *zfunctions.Class
         const method_attrs = zvalue.PropertyDescriptor{ .writable = !is_private, .enumerable = false, .configurable = true };
         switch (el.kind) {
             .method => {
-                try setFunctionName(self, m, key, null);
                 try target.objectDefine(key, m, method_attrs);
             },
             .get => {
-                try setFunctionName(self, m, key, "get");
                 try target.asObject().value.defineAccessor(key, m, null, JSValue.UNDEFINED);
                 const rec = target.asObject().value.getOwnRecordMut(key).?;
                 rec.descriptor.enumerable = false;
                 rec.descriptor.configurable = true;
             },
             .set => {
-                try setFunctionName(self, m, key, "set");
                 try target.asObject().value.defineAccessor(key, null, m, JSValue.UNDEFINED);
                 const rec = target.asObject().value.getOwnRecordMut(key).?;
                 rec.descriptor.enumerable = false;
@@ -1638,12 +1865,60 @@ pub fn evalClass(self: *Interpreter, env: *Environment, cnode: *zfunctions.Class
     cctx.instance_fields = try instance_fields.toOwnedSlice(arena);
     cctx.private_method_keys = private_method_keys.items;
     cctx.private_static_method_keys = private_static_method_keys.items;
+    if (inst_extra_inits) |l| {
+        l.finished = true;
+        cctx.instance_extra_initializers = try l.items.toOwnedSlice(arena);
+        l.items = .empty;
+    }
+
+    var cur_class = class_fn;
+    var class_extra_inits: ?*DecoratorInitList = null;
+    defer finishInitList(class_extra_inits);
+    if (class_decs.items.len > 0) {
+        const l = try self.arena_state.allocator().create(DecoratorInitList);
+        l.* = .{ .interp = self };
+        class_extra_inits = l;
+        const class_name_val: JSValue = if (cnode.name orelse inferred_name) |cn|
+            try self.gcNewString(cn)
+        else
+            JSValue.UNDEFINED;
+        defer class_name_val.deinit();
+        var di: usize = class_decs.items.len;
+        while (di > 0) {
+            di -= 1;
+            const ctx_obj = try makeDecoratorContext(self, "class", class_name_val, true, false, false, l);
+            defer ctx_obj.deinit();
+            const ret = try self.invokeFunction(class_decs.items[di], JSValue.UNDEFINED, &.{ cur_class, ctx_obj });
+            if (ret.isUndefined()) continue;
+            if (!self.isConstructor(ret)) {
+                ret.deinit();
+                return self.throwError(.type_error, "Class decorator must return a constructor or undefined", .{});
+            }
+            cur_class.deinit();
+            cur_class = ret;
+            if (cnode.name) |n| {
+                if (closure_env.bindingIndex(n)) |idx| {
+                    closure_env.bindings.items[idx].value.deinit();
+                    closure_env.bindings.items[idx].value = cur_class.retain();
+                }
+            }
+        }
+        l.finished = true;
+    }
+
+    if (static_extra_inits) |l| {
+        l.finished = true;
+        for (l.items.items) |init_fn| {
+            const r = try self.invokeFunction(init_fn, cur_class, &.{});
+            r.deinit();
+        }
+    }
 
     for (static_inits.items) |si| {
         switch (si) {
             .block => |fn_node| {
                 const sb_env = try self.gcChildEnv(closure_env);
-                sb_env.this_value = class_fn.retain();
+                sb_env.this_value = cur_class.retain();
                 if (static_super_proto) |sp| sb_env.super_proto = sp.retain();
                 sb_env.private_ctx = cctx;
                 sb_env.in_field_initializer = true;
@@ -1661,16 +1936,21 @@ pub fn evalClass(self: *Interpreter, env: *Environment, cnode: *zfunctions.Class
             },
             .field => |sf| {
                 const field_env = try self.gcChildEnv(closure_env);
-                field_env.this_value = class_fn.retain();
+                field_env.this_value = cur_class.retain();
                 if (static_super_proto) |sp| field_env.super_proto = sp.retain();
                 field_env.private_ctx = cctx;
                 field_env.in_field_initializer = true;
                 field_env.new_target = JSValue.UNDEFINED;
-                const v = if (sf.value) |vexpr| try self.evalExpression(field_env, vexpr) else JSValue.UNDEFINED;
+                var v = if (sf.value) |vexpr| try self.evalExpression(field_env, vexpr) else JSValue.UNDEFINED;
                 defer v.deinit();
                 if (sf.value) |vexpr| try self.maybeNameAnonymousValue(vexpr, v, fieldDisplayName(sf.key));
+                for (sf.initializers) |init_fn| {
+                    const next_v = try self.invokeFunction(init_fn, cur_class, &.{v});
+                    v.deinit();
+                    v = next_v;
+                }
                 if (sf.is_private) {
-                    const bag = try self.functionStatics(class_fn);
+                    const bag = try self.functionStatics(cur_class);
                     if (!bag.asObject().value.is_extensible) {
                         return self.throwError(.type_error, "Cannot add private field to a non-extensible object", .{});
                     }
@@ -1686,14 +1966,20 @@ pub fn evalClass(self: *Interpreter, env: *Environment, cnode: *zfunctions.Class
                         .has_configurable = true,
                         .configurable = true,
                     };
-                    if (!try @import("property_desc.zig").defineOwnProperty(self, class_fn, sf.key, &d)) {
+                    if (!try @import("property_desc.zig").defineOwnProperty(self, cur_class, sf.key, &d)) {
                         return self.throwError(.type_error, "Cannot define property {s}, object is not extensible", .{sf.key});
                     }
                 }
             },
         }
     }
-    return class_fn;
+    if (class_extra_inits) |l| {
+        for (l.items.items) |init_fn| {
+            const r = try self.invokeFunction(init_fn, cur_class, &.{});
+            r.deinit();
+        }
+    }
+    return cur_class;
 }
 
 pub fn getOrCompileBytecode(self: *Interpreter, fnode: *const zfunctions.FunctionNode) ?*bytecode_emitter.CompiledCodeBlock {
