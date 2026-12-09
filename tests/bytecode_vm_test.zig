@@ -619,3 +619,26 @@ test "proper tail calls (TCO) in bytecode VM and tree-walker trampoline" {
         \\t(null, 100000);
     , true));
 }
+
+test "nested chained member calls compile to bytecode without fallback warning" {
+    var out = std.Io.Writer.Allocating.init(testing.allocator);
+    defer out.deinit();
+    var err_out = std.Io.Writer.Allocating.init(testing.allocator);
+    defer err_out.deinit();
+
+    var interp = try zinterpreter.Interpreter.init(testing.allocator, &out.writer);
+    defer interp.deinit();
+    interp.console_error_writer = &err_out.writer;
+    interp.compile_options.use_bytecode_vm = true;
+
+    const res = try interp.run(
+        \\var ns = { sub: { val: 41, get: function() { return this.val + 1; } } };
+        \\console.log(ns.sub.get());
+        \\ns.sub.get();
+    );
+    defer res.deinit();
+    try testing.expect(res.isNumber());
+    try testing.expectEqual(@as(f64, 42), res.asNumber());
+    try testing.expectEqualStrings("42\n", out.written());
+    try testing.expectEqualStrings("", err_out.written());
+}

@@ -1236,12 +1236,12 @@ pub const BytecodeEmitter = struct {
             return error.UnsupportedSyntax;
         }
         var global_call_name: ?[]const u8 = null;
-        const callee = if (unwrapped.data == .member) blk: {
+        var callee = if (unwrapped.data == .member) blk: {
             const m = unwrapped.data.member;
             if (m.optional) return error.UnsupportedSyntax;
             const obj_reg = try self.emitExpression(m.object);
             this_reg = obj_reg;
-            const dst = try self.allocRegister();
+            const dst = try self.allocTopRegister();
             if (!m.computed) {
                 if (m.property.data != .identifier) return error.UnsupportedSyntax;
                 const key_const = try self.addConstant(.{ .property_key = m.property.data.identifier });
@@ -1267,15 +1267,20 @@ pub const BytecodeEmitter = struct {
                 if (!b.initialized) return error.UnsupportedSyntax;
                 if (b.captured) {
                     global_call_name = name;
-                    break :blk try self.allocRegister();
+                    break :blk try self.allocTopRegister();
                 }
                 break :blk try self.emitExpression(call.callee);
             }
             if (std.mem.eql(u8, name, "arguments")) return error.UnsupportedSyntax;
             global_call_name = name;
-            break :blk try self.allocRegister();
+            break :blk try self.allocTopRegister();
         } else try self.emitExpression(call.callee);
-        if (self.next_register != @as(u16, callee) + 1) return error.UnsupportedSyntax;
+        if (self.next_register != @as(u16, callee) + 1) {
+            const top = try self.allocTopRegister();
+            try self.emitOp(.{ .opcode = .move, .a = top, .b = callee });
+            self.freeRegister(callee);
+            callee = top;
+        }
         const argument_slots: u16 = std.math.cast(u16, call.args.len) orelse return error.TooManyRegisters;
         const arg_count = try small(argument_slots);
         const arg_base = self.next_register;
@@ -1548,6 +1553,13 @@ pub const BytecodeEmitter = struct {
             r += 1;
         }
         self.ops.items.len = w;
+    }
+
+    fn allocTopRegister(self: *BytecodeEmitter) !u8 {
+        const register = try small(self.next_register);
+        self.next_register += 1;
+        self.max_register = @max(self.max_register, self.next_register);
+        return register;
     }
 
     fn allocRegister(self: *BytecodeEmitter) !u8 {
