@@ -914,6 +914,17 @@ pub const Interpreter = struct {
     /// wants real stdout/stderr separation (z-run's main.zig) sets this
     /// field directly after construction.
     console_error_writer: *std.Io.Writer,
+    /// Enable Bun-style ANSI colors on `console_writer` (stdout). Defaults to
+    /// `false` so unit tests and non-TTY pipes receive plain text.
+    console_color: bool = false,
+    /// Enable Bun-style ANSI colors on `console_error_writer` (stderr).
+    console_error_color: bool = false,
+    /// Indentation depth maintained by `console.group` / `console.groupEnd`.
+    console_group_depth: usize = 0,
+    /// Active timers for `console.time` / `console.timeLog` / `console.timeEnd`.
+    console_timers: std.StringHashMapUnmanaged(std.Io.Timestamp) = .empty,
+    /// Active counters for `console.count` / `console.countReset`.
+    console_counts: std.StringHashMapUnmanaged(u64) = .empty,
     /// Optional host-supplied `std.Io` (used by optional builtins such as
     /// `Crypto` when set; falls back to `std.Io.Threaded.init_single_threaded`
     /// when null).

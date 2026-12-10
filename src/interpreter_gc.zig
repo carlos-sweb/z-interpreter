@@ -388,6 +388,14 @@ pub fn deinit(self: *Interpreter) void {
     self.arguments_arrays.deinit(self.gc_allocator);
     self.deleted_arguments_length.deinit(self.gc_allocator);
     self.immutable_array_buffers.deinit(self.gc_allocator);
+
+    var ctit = self.console_timers.keyIterator();
+    while (ctit.next()) |k| self.gc_allocator.free(k.*);
+    self.console_timers.deinit(self.gc_allocator);
+
+    var ccit = self.console_counts.keyIterator();
+    while (ccit.next()) |k| self.gc_allocator.free(k.*);
+    self.console_counts.deinit(self.gc_allocator);
     self.interned_prop_keys.deinit(self.gc_allocator);
     self.temporal_props.deinit(self.gc_allocator);
     self.temporal_protos.deinit(self.gc_allocator);

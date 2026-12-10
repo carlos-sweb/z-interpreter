@@ -18,6 +18,7 @@ const JSValue = zvalue.JSValue;
 const interpreter_mod = @import("interpreter.zig");
 const Interpreter = interpreter_mod.Interpreter;
 const inspect = @import("inspect.zig");
+const coercion = @import("coercion.zig");
 const native_helpers = @import("native_helpers.zig");
 const builtin_helpers = @import("builtin_helpers.zig");
 const string_builtins = @import("string_builtins.zig");
@@ -30,17 +31,291 @@ const argString = string_builtins.argString;
 
 // ===== console =====
 
+var console_default_io: std.Io.Threaded = .init_single_threaded;
+
+fn consoleIo(self: *Interpreter) std.Io {
+    return self.host_io orelse console_default_io.io();
+}
+
+fn consoleLabel(self: *Interpreter, allocator: Allocator, args: []const JSValue) ![]u8 {
+    if (args.len == 0 or args[0].isUndefined()) {
+        return allocator.dupe(u8, "default");
+    }
+    return self.toDisplayStringJS(allocator, args[0]);
+}
+
+fn formatDuration(buf: *[64]u8, ns_raw: i96) []const u8 {
+    const ns: f64 = if (ns_raw < 0) 0 else @floatFromInt(ns_raw);
+    if (ns < 1_000_000.0) {
+        return std.fmt.bufPrint(buf, "{d:.2}µs", .{ns / 1_000.0}) catch "0µs";
+    }
+    if (ns < 1_000_000_000.0) {
+        return std.fmt.bufPrint(buf, "{d:.3}ms", .{ns / 1_000_000.0}) catch "0ms";
+    }
+    return std.fmt.bufPrint(buf, "{d:.3}s", .{ns / 1_000_000_000.0}) catch "0s";
+}
+
 fn consoleLog(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
     _ = this_value;
     const self = interp(ctx);
-    try inspect.writeConsoleLog(allocator, self.console_writer, args);
+    try inspect.writeConsoleLogWithOptions(allocator, self.console_writer, args, .{
+        .colors = self.console_color,
+        .indent_level = self.console_group_depth,
+    });
     return JSValue.UNDEFINED;
 }
 
 fn consoleError(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
     _ = this_value;
     const self = interp(ctx);
-    try inspect.writeConsoleLog(allocator, self.console_error_writer, args);
+    try inspect.writeConsoleLogWithOptions(allocator, self.console_error_writer, args, .{
+        .colors = self.console_error_color,
+        .indent_level = self.console_group_depth,
+    });
+    return JSValue.UNDEFINED;
+}
+
+fn consoleDir(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
+    _ = this_value;
+    const self = interp(ctx);
+    var opts: inspect.InspectOptions = .{
+        .colors = self.console_color,
+        .quote_top_strings = true,
+        .indent_level = self.console_group_depth,
+    };
+    if (args.len >= 2 and args[1].isObject()) {
+        const o = &args[1].asObject().value;
+        if (o.get("depth")) |dv| {
+            if (dv.isNull()) {
+                opts.max_depth = std.math.maxInt(usize);
+            } else if (dv.isNumber()) {
+                const n = dv.asNumber();
+                if (std.math.isInf(n) and n > 0) {
+                    opts.max_depth = std.math.maxInt(usize);
+                } else if (n >= 0) {
+                    opts.max_depth = @intFromFloat(@min(n, 1024.0));
+                }
+            }
+        }
+        if (o.get("colors")) |cv| {
+            switch (cv.unpack()) {
+                .boolean => |b| opts.colors = b,
+                else => {},
+            }
+        }
+    }
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(allocator);
+    try inspect.inspectWithOptions(allocator, &buf, arg(args, 0), opts);
+    try inspect.writeIndentedText(allocator, self.console_writer, buf.items, opts.indent_level);
+    return JSValue.UNDEFINED;
+}
+
+fn consoleTable(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
+    _ = this_value;
+    const self = interp(ctx);
+    if (args.len == 0) return JSValue.UNDEFINED;
+    const cols: ?JSValue = if (args.len >= 2) args[1] else null;
+    try inspect.writeConsoleTable(allocator, self.console_writer, args[0], cols, .{
+        .colors = self.console_color,
+        .indent_level = self.console_group_depth,
+    });
+    return JSValue.UNDEFINED;
+}
+
+fn consoleAssert(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
+    _ = this_value;
+    const self = interp(ctx);
+    if (args.len > 0 and coercion.isTruthy(args[0])) return JSValue.UNDEFINED;
+
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(allocator);
+    if (self.console_error_color) try buf.appendSlice(allocator, inspect.ansi.red);
+    try buf.appendSlice(allocator, "Assertion failed");
+    if (self.console_error_color) try buf.appendSlice(allocator, inspect.ansi.reset);
+    if (args.len > 1) {
+        try buf.appendSlice(allocator, ": ");
+        try inspect.formatConsoleArgs(allocator, &buf, args[1..], .{
+            .colors = self.console_error_color,
+        });
+    }
+    try inspect.writeIndentedText(allocator, self.console_error_writer, buf.items, self.console_group_depth);
+    return JSValue.UNDEFINED;
+}
+
+fn consoleTime(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
+    _ = this_value;
+    const self = interp(ctx);
+    const label = try consoleLabel(self, allocator, args);
+    defer allocator.free(label);
+
+    if (self.console_timers.contains(label)) {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(allocator);
+        try buf.appendSlice(allocator, "Timer '");
+        try buf.appendSlice(allocator, label);
+        try buf.appendSlice(allocator, "' already exists");
+        try inspect.writeIndentedText(allocator, self.console_error_writer, buf.items, self.console_group_depth);
+        return JSValue.UNDEFINED;
+    }
+
+    const owned_key = try self.gc_allocator.dupe(u8, label);
+    errdefer self.gc_allocator.free(owned_key);
+    const now = std.Io.Clock.awake.now(consoleIo(self));
+    try self.console_timers.put(self.gc_allocator, owned_key, now);
+    return JSValue.UNDEFINED;
+}
+
+fn consoleTimeReport(self: *Interpreter, allocator: Allocator, args: []const JSValue, remove: bool) !void {
+    const label = try consoleLabel(self, allocator, args);
+    defer allocator.free(label);
+
+    const start = self.console_timers.get(label) orelse {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(allocator);
+        try buf.appendSlice(allocator, "Timer '");
+        try buf.appendSlice(allocator, label);
+        try buf.appendSlice(allocator, "' does not exist");
+        try inspect.writeIndentedText(allocator, self.console_error_writer, buf.items, self.console_group_depth);
+        return;
+    };
+
+    const now = std.Io.Clock.awake.now(consoleIo(self));
+    const dur = start.durationTo(now);
+    if (remove) {
+        if (self.console_timers.fetchRemove(label)) |kv| {
+            self.gc_allocator.free(kv.key);
+        }
+    }
+
+    var dbuf: [64]u8 = undefined;
+    const dur_s = formatDuration(&dbuf, dur.nanoseconds);
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    try out.appendSlice(allocator, label);
+    try out.appendSlice(allocator, ": ");
+    if (self.console_color) try out.appendSlice(allocator, inspect.ansi.yellow);
+    try out.appendSlice(allocator, dur_s);
+    if (self.console_color) try out.appendSlice(allocator, inspect.ansi.reset);
+    if (!remove and args.len > 1) {
+        try out.append(allocator, ' ');
+        try inspect.formatConsoleArgs(allocator, &out, args[1..], .{
+            .colors = self.console_color,
+        });
+    }
+    try inspect.writeIndentedText(allocator, self.console_writer, out.items, self.console_group_depth);
+}
+
+fn consoleTimeLog(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
+    _ = this_value;
+    try consoleTimeReport(interp(ctx), allocator, args, false);
+    return JSValue.UNDEFINED;
+}
+
+fn consoleTimeEnd(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
+    _ = this_value;
+    try consoleTimeReport(interp(ctx), allocator, args, true);
+    return JSValue.UNDEFINED;
+}
+
+fn consoleCount(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
+    _ = this_value;
+    const self = interp(ctx);
+    const label = try consoleLabel(self, allocator, args);
+    defer allocator.free(label);
+
+    const next_val: u64 = blk: {
+        if (self.console_counts.getPtr(label)) |ptr| {
+            ptr.* += 1;
+            break :blk ptr.*;
+        }
+        const owned_key = try self.gc_allocator.dupe(u8, label);
+        errdefer self.gc_allocator.free(owned_key);
+        try self.console_counts.put(self.gc_allocator, owned_key, 1);
+        break :blk 1;
+    };
+
+    var nbuf: [32]u8 = undefined;
+    const ns = std.fmt.bufPrint(&nbuf, "{d}", .{next_val}) catch unreachable;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    try out.appendSlice(allocator, label);
+    try out.appendSlice(allocator, ": ");
+    if (self.console_color) try out.appendSlice(allocator, inspect.ansi.yellow);
+    try out.appendSlice(allocator, ns);
+    if (self.console_color) try out.appendSlice(allocator, inspect.ansi.reset);
+    try inspect.writeIndentedText(allocator, self.console_writer, out.items, self.console_group_depth);
+    return JSValue.UNDEFINED;
+}
+
+fn consoleCountReset(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
+    _ = this_value;
+    const self = interp(ctx);
+    const label = try consoleLabel(self, allocator, args);
+    defer allocator.free(label);
+
+    if (self.console_counts.fetchRemove(label)) |kv| {
+        self.gc_allocator.free(kv.key);
+    } else {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(allocator);
+        try out.appendSlice(allocator, "Count for '");
+        try out.appendSlice(allocator, label);
+        try out.appendSlice(allocator, "' does not exist");
+        try inspect.writeIndentedText(allocator, self.console_error_writer, out.items, self.console_group_depth);
+    }
+    return JSValue.UNDEFINED;
+}
+
+fn consoleGroup(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
+    _ = this_value;
+    const self = interp(ctx);
+    if (args.len > 0) {
+        try inspect.writeConsoleLogWithOptions(allocator, self.console_writer, args, .{
+            .colors = self.console_color,
+            .indent_level = self.console_group_depth,
+        });
+    }
+    self.console_group_depth += 1;
+    return JSValue.UNDEFINED;
+}
+
+fn consoleGroupEnd(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
+    _ = allocator;
+    _ = this_value;
+    _ = args;
+    const self = interp(ctx);
+    if (self.console_group_depth > 0) self.console_group_depth -= 1;
+    return JSValue.UNDEFINED;
+}
+
+fn consoleClear(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
+    _ = allocator;
+    _ = this_value;
+    _ = args;
+    const self = interp(ctx);
+    if (self.console_color) {
+        try self.console_writer.writeAll("\x1b[2J\x1b[H");
+    }
+    return JSValue.UNDEFINED;
+}
+
+fn consoleTrace(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
+    _ = this_value;
+    const self = interp(ctx);
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(allocator);
+    if (self.console_error_color) try buf.appendSlice(allocator, inspect.ansi.bold);
+    try buf.appendSlice(allocator, "Trace");
+    if (self.console_error_color) try buf.appendSlice(allocator, inspect.ansi.reset);
+    if (args.len > 0) {
+        try buf.appendSlice(allocator, ": ");
+        try inspect.formatConsoleArgs(allocator, &buf, args, .{
+            .colors = self.console_error_color,
+        });
+    }
+    try inspect.writeIndentedText(allocator, self.console_error_writer, buf.items, self.console_group_depth);
     return JSValue.UNDEFINED;
 }
 
@@ -283,6 +558,19 @@ pub fn install(self: *Interpreter) !void {
         .{ .name = "debug", .value = .{ .method = .{ .call = consoleLog, .arity = 0 } } },
         .{ .name = "error", .value = .{ .method = .{ .call = consoleError, .arity = 0 } } },
         .{ .name = "warn", .value = .{ .method = .{ .call = consoleError, .arity = 0 } } },
+        .{ .name = "dir", .value = .{ .method = .{ .call = consoleDir, .arity = 1 } } },
+        .{ .name = "table", .value = .{ .method = .{ .call = consoleTable, .arity = 1 } } },
+        .{ .name = "assert", .value = .{ .method = .{ .call = consoleAssert, .arity = 1 } } },
+        .{ .name = "time", .value = .{ .method = .{ .call = consoleTime, .arity = 0 } } },
+        .{ .name = "timeLog", .value = .{ .method = .{ .call = consoleTimeLog, .arity = 0 } } },
+        .{ .name = "timeEnd", .value = .{ .method = .{ .call = consoleTimeEnd, .arity = 0 } } },
+        .{ .name = "count", .value = .{ .method = .{ .call = consoleCount, .arity = 0 } } },
+        .{ .name = "countReset", .value = .{ .method = .{ .call = consoleCountReset, .arity = 0 } } },
+        .{ .name = "group", .value = .{ .method = .{ .call = consoleGroup, .arity = 0 } } },
+        .{ .name = "groupCollapsed", .value = .{ .method = .{ .call = consoleGroup, .arity = 0 } } },
+        .{ .name = "groupEnd", .value = .{ .method = .{ .call = consoleGroupEnd, .arity = 0 } } },
+        .{ .name = "clear", .value = .{ .method = .{ .call = consoleClear, .arity = 0 } } },
+        .{ .name = "trace", .value = .{ .method = .{ .call = consoleTrace, .arity = 0 } } },
     } });
     try g.define(arena, "print", try native(self, "print", 1, globalPrint));
 

@@ -139,7 +139,7 @@ test "keys/values/entries are real iterators" {
         \\const it = a.values();
         \\console.log(it.next().value, it.next().value, it.next().done);
     ,
-        "[0, 1, 2]\n[10, 20, 30]\n[[0,10], [1,20], [2,30]]\n10 20 false\n",
+        "[0, 1, 2]\n[10, 20, 30]\n[\"[0,10]\", \"[1,20]\", \"[2,30]\"]\n10 20 false\n",
     );
 }
 
