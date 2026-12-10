@@ -359,7 +359,7 @@ fn inspectInner(
                 inline_width += visibleWidth(owned);
             }
 
-            const multiline = has_newline or inline_width > opts.break_length;
+            const multiline = keys.len > 1 or has_newline or inline_width > opts.break_length;
             if (!multiline) {
                 try buf.appendSlice(allocator, "{ ");
                 for (entries, 0..) |e, i| {
@@ -369,14 +369,10 @@ fn inspectInner(
                 try buf.appendSlice(allocator, " }");
             } else {
                 try buf.appendSlice(allocator, "{\n");
-                for (entries, 0..) |e, i| {
+                for (entries) |e| {
                     try appendIndent(allocator, buf, depth + 1);
                     try buf.appendSlice(allocator, e);
-                    if (i + 1 < entries.len) {
-                        try buf.appendSlice(allocator, ",\n");
-                    } else {
-                        try buf.append(allocator, '\n');
-                    }
+                    try buf.appendSlice(allocator, ",\n");
                 }
                 try appendIndent(allocator, buf, depth);
                 try buf.append(allocator, '}');
@@ -971,7 +967,7 @@ fn visibleCols(s: []const u8) usize {
 
 fn formatCell(allocator: Allocator, v: JSValue, opts: InspectOptions) ![]u8 {
     var cell_opts = opts;
-    cell_opts.quote_top_strings = true;
+    cell_opts.quote_top_strings = false;
     cell_opts.break_length = std.math.maxInt(usize);
     cell_opts.max_depth = 2;
     var buf: std.ArrayList(u8) = .empty;
@@ -1082,13 +1078,13 @@ pub fn writeConsoleTable(
         }
     }
 
-    // Build column names (always starting with "(index)").
+    // Build column names (blank index header, matching Bun).
     var col_names: std.ArrayList([]u8) = .empty;
     defer {
         for (col_names.items) |c| allocator.free(c);
         col_names.deinit(allocator);
     }
-    try col_names.append(allocator, try allocator.dupe(u8, "(index)"));
+    try col_names.append(allocator, try allocator.dupe(u8, ""));
 
     var need_values_col = false;
     if (is_map) {
@@ -1151,7 +1147,7 @@ pub fn writeConsoleTable(
     const widths = try allocator.alloc(usize, ncols);
     defer allocator.free(widths);
     for (col_names.items, 0..) |cn, ci| {
-        widths[ci] = visibleCols(cn);
+        widths[ci] = @max(1, visibleCols(cn));
     }
 
     for (0..nrows) |ri| {

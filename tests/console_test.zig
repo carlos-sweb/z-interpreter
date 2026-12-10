@@ -41,7 +41,7 @@ test "console.log ANSI colors (Bun palette)" {
     try expectColorStdout("console.log(undefined, null);", "\x1b[90mundefined\x1b[0m \x1b[1mnull\x1b[0m\n");
     try expectColorStdout(
         "console.log({ name: 'z-run', n: 10 });",
-        "{ name: \x1b[32m\"z-run\"\x1b[0m, n: \x1b[33m10\x1b[0m }\n",
+        "{\n  name: \x1b[32m\"z-run\"\x1b[0m,\n  n: \x1b[33m10\x1b[0m,\n}\n",
     );
     try expectColorStdout(
         "function hi() {} console.log(hi);",
@@ -78,10 +78,10 @@ test "console.log handles circular references and deep nesting safely" {
     );
 }
 
-test "console.log multi-line pretty-print for long objects" {
+test "console.log multi-line pretty-print for multi-key objects" {
     try helpers.expectStdout(
         "console.log({ alpha: 'one two three', beta: 'four five six', gamma: 'seven eight nine' });",
-        "{\n  alpha: \"one two three\",\n  beta: \"four five six\",\n  gamma: \"seven eight nine\"\n}\n",
+        "{\n  alpha: \"one two three\",\n  beta: \"four five six\",\n  gamma: \"seven eight nine\",\n}\n",
     );
 }
 
@@ -105,20 +105,20 @@ test "console.dir supports depth and colors options" {
 test "console.table renders Unicode box table and column filter" {
     try helpers.expectStdout(
         "console.table([{ name: 'Ana', age: 30 }, { name: 'Bob', age: 25 }]);",
-        "┌─────────┬───────┬─────┐\n" ++
-            "│ (index) │ name  │ age │\n" ++
-            "├─────────┼───────┼─────┤\n" ++
-            "│ 0       │ \"Ana\" │ 30  │\n" ++
-            "│ 1       │ \"Bob\" │ 25  │\n" ++
-            "└─────────┴───────┴─────┘\n",
+        "┌───┬──────┬─────┐\n" ++
+            "│   │ name │ age │\n" ++
+            "├───┼──────┼─────┤\n" ++
+            "│ 0 │ Ana  │ 30  │\n" ++
+            "│ 1 │ Bob  │ 25  │\n" ++
+            "└───┴──────┴─────┘\n",
     );
     try helpers.expectStdout(
         "console.table([{ a: 1, b: 2 }], ['b']);",
-        "┌─────────┬───┐\n" ++
-            "│ (index) │ b │\n" ++
-            "├─────────┼───┤\n" ++
-            "│ 0       │ 2 │\n" ++
-            "└─────────┴───┘\n",
+        "┌───┬───┐\n" ++
+            "│   │ b │\n" ++
+            "├───┼───┤\n" ++
+            "│ 0 │ 2 │\n" ++
+            "└───┴───┘\n",
     );
 }
 
