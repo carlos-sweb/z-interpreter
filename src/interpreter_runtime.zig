@@ -448,7 +448,9 @@ pub fn run(self: *Interpreter, source: []const u8) anyerror!JSValue {
     if (self.compile_options.use_bytecode_vm) {
         var compiled = bytecode_emitter.BytecodeEmitter.emitScript(self.gc_allocator, program) catch |err| switch (err) {
             error.UnsupportedSyntax, error.UnknownLocal => blk: {
-                _ = self.console_error_writer.writeAll("warning: bytecode compilation fallback to tree-walker (unsupported syntax)\n") catch {};
+                if (self.compile_options.disasm) {
+                    _ = self.console_error_writer.writeAll("warning: bytecode compilation fallback to tree-walker (unsupported syntax)\n") catch {};
+                }
                 break :blk null;
             },
             else => return err,
