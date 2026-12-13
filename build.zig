@@ -1,8 +1,30 @@
 const std = @import("std");
 
+fn overrideImportGraph(
+    alloc: std.mem.Allocator,
+    mod: *std.Build.Module,
+    import_name: []const u8,
+    replacement: *std.Build.Module,
+    visited: *std.AutoHashMapUnmanaged(*std.Build.Module, void),
+) void {
+    const gop = visited.getOrPut(alloc, mod) catch @panic("OOM");
+    if (gop.found_existing) return;
+    if (mod == replacement) return;
+
+    if (mod.import_table.contains(import_name)) {
+        mod.addImport(import_name, replacement);
+    }
+    mod.cached_graph = .{ .modules = &.{}, .names = &.{} };
+
+    for (mod.import_table.values()) |child| {
+        overrideImportGraph(alloc, child, import_name, replacement, visited);
+    }
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const regex_sdk_dir = b.option([]const u8, "regex-sdk-dir", "Path to precompiled z-regex prefix containing lib/libzregex.a and sdk/zregex_sdk.zig");
     const temporal_intl = b.option(bool, "temporal-intl", "Enable ICU calendars in z-temporal") orelse false;
     const enable_toml = b.option(bool, "toml", "Enable native TOML global (TOML.parse/stringify)") orelse false;
     const enable_yaml = b.option(bool, "yaml", "Enable native YAML global (YAML.parse/parseAll/stringify)") orelse false;
@@ -64,8 +86,19 @@ pub fn build(b: *std.Build) void {
     const zdate_dep = b.dependency("zdate", .{ .target = target, .optimize = optimize });
     const zdate_module = zdate_dep.module("zdate");
 
-    const zregex_dep = b.dependency("zregex", .{ .target = target, .optimize = optimize });
-    const zregex_module = zregex_dep.module("zregex");
+    const regex_lib_lp: ?std.Build.LazyPath = if (regex_sdk_dir) |dir|
+        .{ .cwd_relative = b.fmt("{s}/lib/libzregex.a", .{dir}) }
+    else
+        null;
+
+    const zregex_module: *std.Build.Module = if (regex_sdk_dir) |dir|
+        b.createModule(.{
+            .root_source_file = .{ .cwd_relative = b.fmt("{s}/sdk/zregex_sdk.zig", .{dir}) },
+            .target = target,
+            .optimize = optimize,
+        })
+    else
+        b.dependency("zregex", .{ .target = target, .optimize = optimize }).module("zregex");
 
     const zarray_dep = b.dependency("zarray", .{ .target = target, .optimize = optimize });
     const zarray_module = zarray_dep.module("zarray");
@@ -183,6 +216,13 @@ pub fn build(b: *std.Build) void {
     zinterpreter_module.addImport("ztemporal", ztemporal_module);
     zinterpreter_module.addImport("zurlcode", zurlcode_module);
 
+    if (regex_sdk_dir != null) {
+        var visited: std.AutoHashMapUnmanaged(*std.Build.Module, void) = .empty;
+        overrideImportGraph(b.allocator, zinterpreter_module, "zregex", zregex_module, &visited);
+        overrideImportGraph(b.allocator, zvalue_module, "zregex", zregex_module, &visited);
+        overrideImportGraph(b.allocator, zstring_module, "zregex", zregex_module, &visited);
+    }
+
     const vm_bench = b.addExecutable(.{
         .name = "vm_fib_bench",
         .root_module = b.createModule(.{
@@ -192,6 +232,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     vm_bench.root_module.addImport("zinterpreter", zinterpreter_module);
+    if (regex_lib_lp) |lp| vm_bench.root_module.addObjectFile(lp);
     const run_vm_bench = b.addRunArtifact(vm_bench);
     const bench_vm_step = b.step("bench-vm", "Benchmark VM and AST walker on fib");
     bench_vm_step.dependOn(&run_vm_bench.step);
@@ -288,6 +329,7 @@ pub fn build(b: *std.Build) void {
         unit_tests.root_module.addImport("zdate", zdate_module);
         unit_tests.root_module.addImport("zregex", zregex_module);
         unit_tests.root_module.addImport("ztemporal", ztemporal_module);
+        if (regex_lib_lp) |lp| unit_tests.root_module.addObjectFile(lp);
 
         const run_unit_tests = b.addRunArtifact(unit_tests);
         test_step.dependOn(&run_unit_tests.step);
@@ -328,6 +370,7 @@ pub fn build(b: *std.Build) void {
     src_tests.root_module.addImport("zbuffer", zbuffer_module);
     src_tests.root_module.addImport("ztemporal", ztemporal_module);
     src_tests.root_module.addImport("zurlcode", zurlcode_module);
+    if (regex_lib_lp) |lp| src_tests.root_module.addObjectFile(lp);
     const run_src_tests = b.addRunArtifact(src_tests);
     test_step.dependOn(&run_src_tests.step);
 
