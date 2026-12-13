@@ -2,7 +2,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const zvalue = @import("zvalue");
 const znumber = @import("znumber");
-const ztemporal = @import("ztemporal");
+const temporal_bridge = @import("temporal_bridge.zig");
 const zstring = @import("zstring");
 const JSValue = zvalue.JSValue;
 const TypedKind = zvalue.TypedKind;
@@ -120,18 +120,6 @@ fn appendQuotedString(allocator: Allocator, buf: *std.ArrayList(u8), opts: Inspe
     }
     try buf.append(allocator, '"');
     try appendColor(allocator, buf, opts, ansi.reset);
-}
-
-/// Appends a Temporal `toString` result, freeing the allocation and
-/// falling back to a placeholder on error (out-of-range values etc.) --
-/// console.log must never crash on a value it's merely displaying.
-fn appendIso(allocator: Allocator, buf: *std.ArrayList(u8), result: anyerror![]u8) !void {
-    const s = result catch {
-        try buf.appendSlice(allocator, "<invalid>");
-        return;
-    };
-    defer allocator.free(s);
-    try buf.appendSlice(allocator, s);
 }
 
 fn typedKindName(kind: TypedKind) []const u8 {
@@ -706,16 +694,7 @@ fn inspectInner(
             try appendColor(allocator, buf, opts, ansi.magenta);
             try buf.appendSlice(allocator, box.value.kindName());
             try buf.append(allocator, ' ');
-            switch (box.value) {
-                .plain_date => |tv| try appendIso(allocator, buf, tv.toString(allocator, .{})),
-                .plain_time => |tv| try appendIso(allocator, buf, tv.toString(allocator, .{})),
-                .plain_date_time => |tv| try appendIso(allocator, buf, tv.toString(allocator, .{})),
-                .plain_year_month => |tv| try appendIso(allocator, buf, tv.toString(allocator, .{})),
-                .plain_month_day => |tv| try appendIso(allocator, buf, tv.toString(allocator, .{})),
-                .instant => |tv| try appendIso(allocator, buf, tv.toString(allocator, .{})),
-                .duration => |tv| try appendIso(allocator, buf, tv.toString(allocator, .{})),
-                .zoned_date_time => try buf.appendSlice(allocator, "<unsupported>"),
-            }
+            try temporal_bridge.formatInspect(allocator, buf, box.value);
             try appendColor(allocator, buf, opts, ansi.reset);
         },
         .bigint => |box| {

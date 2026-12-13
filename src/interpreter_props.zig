@@ -1720,7 +1720,7 @@ pub fn materializeProtos(self: *Interpreter) !void {
     if (self.symbol_to_string_tag) |tag_sym| {
         const tag_key = try self.encodeKey(tag_sym);
         defer self.gc_allocator.free(tag_key);
-        try @import("temporal_builtins.zig").installTags(self, tag_key);
+        try @import("temporal_bridge.zig").installTags(self, tag_key);
         const tag_attrs = zvalue.PropertyDescriptor{ .writable = false, .enumerable = false, .configurable = true };
         try self.protos.map.asObject().value.defineProperty(tag_key, try self.gcNewString("Map"), tag_attrs);
         try self.protos.set.asObject().value.defineProperty(tag_key, try self.gcNewString("Set"), tag_attrs);

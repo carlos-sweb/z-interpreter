@@ -458,6 +458,5 @@ fn dateToTemporalInstant(ctx: *anyopaque, allocator: Allocator, this_value: JSVa
     const date = try requireDate(ctx, this_value, "toTemporalInstant");
     const ms = date.asDate().value.getTime();
     if (ms > 8_640_000_000_000_000 or ms < -8_640_000_000_000_000) return self.throwError(.range_error, "Invalid Date", .{});
-    const instant = @import("ztemporal").Instant.fromEpochMilliseconds(ms) catch return self.throwError(.range_error, "Invalid Date", .{});
-    return self.gcNewTemporal(.{ .instant = instant });
+    return @import("temporal_bridge.zig").dateToTemporalInstant(self, ms);
 }

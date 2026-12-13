@@ -8,7 +8,6 @@ const Interpreter = @import("interpreter.zig").Interpreter;
 const builtin_helpers = @import("builtin_helpers.zig");
 const coercion = @import("coercion.zig");
 const regex_builtins = @import("regex_builtins.zig");
-const temporal_builtins = @import("temporal_builtins.zig");
 const function_builtins = @import("function_builtins.zig");
 
 // ===== Property descriptors (ECMA-262 6.2.6, 10.1.6.3, 10.4.2) =====

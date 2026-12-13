@@ -26,7 +26,6 @@ const zvalue = @import("zvalue");
 const zstring = @import("zstring");
 const zarray = @import("zarray");
 const property_desc = @import("property_desc.zig");
-const temporal_builtins = @import("temporal_builtins.zig");
 const JSValue = zvalue.JSValue;
 
 const interpreter_mod = @import("interpreter.zig");

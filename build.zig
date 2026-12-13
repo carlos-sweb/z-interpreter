@@ -26,6 +26,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const regex_sdk_dir = b.option([]const u8, "regex-sdk-dir", "Path to precompiled z-regex prefix containing lib/libzregex.a and sdk/zregex_sdk.zig");
     const temporal_intl = b.option(bool, "temporal-intl", "Enable ICU calendars in z-temporal") orelse false;
+    const temporal_external = b.option(bool, "temporal-external", "Decouple Temporal behind link-time C-ABI hooks (for libzrun-core + libztemporal_builtin/stub)") orelse false;
     const enable_toml = b.option(bool, "toml", "Enable native TOML global (TOML.parse/stringify)") orelse false;
     const enable_yaml = b.option(bool, "yaml", "Enable native YAML global (YAML.parse/parseAll/stringify)") orelse false;
     const enable_args = b.option(bool, "args", "Enable native ParseArgs global (Tiers 1-4 via z-args)") orelse false;
@@ -43,6 +44,7 @@ pub fn build(b: *std.Build) void {
     const test_filter = b.option([]const u8, "filter", "Filter unit tests by substring");
 
     const build_options = b.addOptions();
+    build_options.addOption(bool, "temporal_external", temporal_external);
     build_options.addOption(bool, "enable_toml", enable_toml);
     build_options.addOption(bool, "enable_yaml", enable_yaml);
     build_options.addOption(bool, "enable_args", enable_args);
@@ -215,6 +217,44 @@ pub fn build(b: *std.Build) void {
     zinterpreter_module.addImport("zbuffer", zbuffer_module);
     zinterpreter_module.addImport("ztemporal", ztemporal_module);
     zinterpreter_module.addImport("zurlcode", zurlcode_module);
+
+    // Expose link-time Temporal ABI modules so downstream consumers (e.g. z-run)
+    // can build `libztemporal_builtin.{a,lib,so}` and `libztemporal_stub.{a,lib,so}`
+    // against the exact same Interpreter layout while keeping `libzrun-core` Temporal-free.
+    const temporal_builtin_mod = b.addModule("temporal_builtin_abi", .{
+        .root_source_file = b.path("src/temporal_builtin_abi.zig"),
+    });
+    temporal_builtin_mod.addImport("build_options", build_options_module);
+    if (ztoml_module) |m| temporal_builtin_mod.addImport("ztoml", m);
+    if (zyaml_module) |m| temporal_builtin_mod.addImport("zyaml", m);
+    if (zargs_module) |m| temporal_builtin_mod.addImport("zargs", m);
+    if (zvoca_module) |m| temporal_builtin_mod.addImport("zvoca", m);
+    if (zuuid_module) |m| temporal_builtin_mod.addImport("zuuid", m);
+    if (zcrypto_module) |m| temporal_builtin_mod.addImport("zcrypto", m);
+    temporal_builtin_mod.addImport("zparser", zparser_module);
+    temporal_builtin_mod.addImport("zstatements", zstatements_module);
+    temporal_builtin_mod.addImport("zfunctions", zfunctions_module);
+    temporal_builtin_mod.addImport("zvalue", zvalue_module);
+    temporal_builtin_mod.addImport("znumber", znumber_module);
+    temporal_builtin_mod.addImport("zmath", zmath_module);
+    temporal_builtin_mod.addImport("zjson", zjson_module);
+    temporal_builtin_mod.addImport("zstring", zstring_module);
+    temporal_builtin_mod.addImport("zdate", zdate_module);
+    temporal_builtin_mod.addImport("zregex", zregex_module);
+    temporal_builtin_mod.addImport("zarray", zarray_module);
+    temporal_builtin_mod.addImport("zobject", zobject_module);
+    temporal_builtin_mod.addImport("zmap", zmap_module);
+    temporal_builtin_mod.addImport("zset", zset_module);
+    temporal_builtin_mod.addImport("zerror", zerror_module);
+    temporal_builtin_mod.addImport("zsymbol", zsymbol_module);
+    temporal_builtin_mod.addImport("zbigint", zbigint_module);
+    temporal_builtin_mod.addImport("zbuffer", zbuffer_module);
+    temporal_builtin_mod.addImport("ztemporal", ztemporal_module);
+    temporal_builtin_mod.addImport("zurlcode", zurlcode_module);
+
+    _ = b.addModule("temporal_stub_abi", .{
+        .root_source_file = b.path("src/temporal_stub_abi.zig"),
+    });
 
     if (regex_sdk_dir != null) {
         var visited: std.AutoHashMapUnmanaged(*std.Build.Module, void) = .empty;

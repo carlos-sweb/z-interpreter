@@ -26,7 +26,7 @@ const zbuffer = @import("zbuffer");
 const JSValue = zvalue.JSValue;
 
 const interpreter_mod = @import("interpreter.zig");
-const temporal_builtins = @import("temporal_builtins.zig");
+const temporal_bridge = @import("temporal_bridge.zig");
 const Interpreter = interpreter_mod.Interpreter;
 const coercion = @import("coercion.zig");
 const inspect = @import("inspect.zig");
@@ -257,7 +257,7 @@ pub fn setupGlobals(self: *Interpreter) !void {
 
     try date_builtins.install(self);
 
-    try temporal_builtins.install(self);
+    try temporal_bridge.install(self);
 
     try proxy_builtins.install(self);
 
