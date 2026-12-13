@@ -25,7 +25,7 @@ export fn zrun_temporal_from_epoch_ms(interp_ptr: *anyopaque, ms: i64, out_bits:
     const self: *Interpreter = @ptrCast(@alignCast(interp_ptr));
     const instant = ztemporal.Instant.fromEpochMilliseconds(ms) catch return -1;
     const val = self.gcNewTemporal(.{ .instant = instant }) catch return -1;
-    out_bits.* = @bitCast(val);
+    out_bits.* = val.bits;
     return 0;
 }
 

@@ -14,10 +14,10 @@ const zvalue = @import("zvalue");
 const JSValue = zvalue.JSValue;
 const Interpreter = @import("interpreter.zig").Interpreter;
 
-extern "c" fn zrun_temporal_install(interp_ptr: *anyopaque) c_int;
-extern "c" fn zrun_temporal_install_tags(interp_ptr: *anyopaque, tag_ptr: [*]const u8, tag_len: usize) c_int;
-extern "c" fn zrun_temporal_from_epoch_ms(interp_ptr: *anyopaque, ms: i64, out_bits: *u64) c_int;
-extern "c" fn zrun_temporal_format_inspect(tv_ptr: *const anyopaque, buf: [*]u8, cap: usize) usize;
+extern fn zrun_temporal_install(interp_ptr: *anyopaque) c_int;
+extern fn zrun_temporal_install_tags(interp_ptr: *anyopaque, tag_ptr: [*]const u8, tag_len: usize) c_int;
+extern fn zrun_temporal_from_epoch_ms(interp_ptr: *anyopaque, ms: i64, out_bits: *u64) c_int;
+extern fn zrun_temporal_format_inspect(tv_ptr: *const anyopaque, buf: [*]u8, cap: usize) usize;
 
 pub fn install(self: *Interpreter) !void {
     if (comptime build_options.temporal_external) {
@@ -40,7 +40,7 @@ pub fn dateToTemporalInstant(self: *Interpreter, ms: i64) anyerror!JSValue {
         var bits: u64 = 0;
         const rc = zrun_temporal_from_epoch_ms(@ptrCast(self), ms, &bits);
         return switch (rc) {
-            0 => @bitCast(bits),
+            0 => JSValue{ .bits = bits },
             -2 => self.throwError(.reference_error, "Temporal is disabled (set temporal = true in zrun.toml)", .{}),
             else => self.throwError(.range_error, "Invalid Date", .{}),
         };
