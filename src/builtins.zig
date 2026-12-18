@@ -17,7 +17,6 @@ const Allocator = std.mem.Allocator;
 const zvalue = @import("zvalue");
 const znumber = @import("znumber");
 const zmath = @import("zmath");
-const zjson = @import("zjson");
 const zstring = @import("zstring");
 const zdate = @import("zdate");
 const zfunctions = @import("zfunctions");
@@ -113,7 +112,7 @@ pub const BoundCtx = function_builtins.BoundCtx;
 // single-function pull too: `globalBoolean` physically lived in the old
 // "Loose globals" grab-bag section, not next to Boolean.prototype).
 const math_builtins = @import("math_builtins.zig");
-const json_builtins = @import("json_builtins.zig");
+const json_bridge = @import("json_bridge.zig");
 const toml_builtins = @import("toml_builtins.zig");
 const boolean_builtins = @import("boolean_builtins.zig");
 const bigint_builtins = @import("bigint_builtins.zig");
@@ -249,7 +248,7 @@ pub fn setupGlobals(self: *Interpreter) !void {
 
     try reflect_builtins.install(self);
 
-    try json_builtins.install(self);
+    try json_bridge.install(self);
 
     try array_builtins.install(self);
 

@@ -8,7 +8,7 @@ const Allocator = std.mem.Allocator;
 const zparser = @import("zparser");
 const zstatements = @import("zstatements");
 const zfunctions = @import("zfunctions");
-const zjson = @import("zjson");
+const json_bridge = @import("json_bridge.zig");
 const zvalue = @import("zvalue");
 const JSValue = zvalue.JSValue;
 
@@ -452,14 +452,7 @@ fn loadSyntheticDataModule(self: *Interpreter, specifier: []const u8, referrer: 
     }
 
     const default_val: JSValue = switch (kind) {
-        .json => blk: {
-            const parsed = zjson.parse(gc, loaded.source) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return self.throwError(.syntax_error, "Unexpected token in JSON module '{s}'", .{specifier}),
-            };
-            try self.gcAdoptTree(parsed);
-            break :blk parsed;
-        },
+        .json => try json_bridge.parseModule(self, loaded.source, specifier),
         .text => try self.gcNewString(loaded.source),
         .bytes => blk: {
             const ab = try self.gcNewArrayBuffer(loaded.source.len);
