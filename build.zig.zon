@@ -42,8 +42,8 @@
             .hash = "zmath-0.1.0-Jp7-TqptAABCbOk5rAylx9riLtEhDwrRJOaIIAL5kqrN",
         },
         .zjson = .{
-            .url = "https://github.com/carlos-sweb/z-json/archive/refs/tags/v0.3.0.tar.gz",
-            .hash = "zjson-0.3.0-HTnR763aBAATw4DnU3pF0wcjy37Bh7WxHMwM2s5oMBJy",
+            .url = "https://github.com/carlos-sweb/z-json/archive/refs/tags/v1.0.0.tar.gz",
+            .hash = "zjson-1.0.0-HTnR7yPNAwD5nfHLT6Okxb-Hf47oOVQPuFhUedvTKq5q",
         },
         .zstring = .{
             .url = "https://github.com/carlos-sweb/z-string/archive/refs/tags/v0.4.8.tar.gz",

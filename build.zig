@@ -81,8 +81,10 @@ pub fn build(b: *std.Build) void {
     const zmath_dep = b.dependency("zmath", .{ .target = target, .optimize = optimize });
     const zmath_module = zmath_dep.module("zmath");
 
-    const zjson_dep = b.dependency("zjson", .{ .target = target, .optimize = optimize });
-    const zjson_module = zjson_dep.module("zjson");
+    const zjson_module: ?*std.Build.Module = if (!json_external)
+        b.dependency("zjson", .{ .target = target, .optimize = optimize }).module("zjson")
+    else
+        null;
 
     const zstring_dep = b.dependency("zstring", .{ .target = target, .optimize = optimize });
     const zstring_module = zstring_dep.module("zstring");
@@ -205,7 +207,7 @@ pub fn build(b: *std.Build) void {
     zinterpreter_module.addImport("zvalue", zvalue_module);
     zinterpreter_module.addImport("znumber", znumber_module);
     zinterpreter_module.addImport("zmath", zmath_module);
-    zinterpreter_module.addImport("zjson", zjson_module);
+    if (zjson_module) |m| zinterpreter_module.addImport("zjson", m);
     zinterpreter_module.addImport("zstring", zstring_module);
     zinterpreter_module.addImport("zdate", zdate_module);
     zinterpreter_module.addImport("zregex", zregex_module);
@@ -239,7 +241,7 @@ pub fn build(b: *std.Build) void {
     temporal_builtin_mod.addImport("zvalue", zvalue_module);
     temporal_builtin_mod.addImport("znumber", znumber_module);
     temporal_builtin_mod.addImport("zmath", zmath_module);
-    temporal_builtin_mod.addImport("zjson", zjson_module);
+    if (zjson_module) |m| temporal_builtin_mod.addImport("zjson", m);
     temporal_builtin_mod.addImport("zstring", zstring_module);
     temporal_builtin_mod.addImport("zdate", zdate_module);
     temporal_builtin_mod.addImport("zregex", zregex_module);
@@ -373,7 +375,7 @@ pub fn build(b: *std.Build) void {
         unit_tests.root_module.addImport("zvalue", zvalue_module);
         unit_tests.root_module.addImport("znumber", znumber_module);
         unit_tests.root_module.addImport("zmath", zmath_module);
-        unit_tests.root_module.addImport("zjson", zjson_module);
+        if (zjson_module) |m| unit_tests.root_module.addImport("zjson", m);
         unit_tests.root_module.addImport("zstring", zstring_module);
         unit_tests.root_module.addImport("zdate", zdate_module);
         unit_tests.root_module.addImport("zregex", zregex_module);
@@ -405,7 +407,7 @@ pub fn build(b: *std.Build) void {
     src_tests.root_module.addImport("zvalue", zvalue_module);
     src_tests.root_module.addImport("znumber", znumber_module);
     src_tests.root_module.addImport("zmath", zmath_module);
-    src_tests.root_module.addImport("zjson", zjson_module);
+    if (zjson_module) |m| src_tests.root_module.addImport("zjson", m);
     src_tests.root_module.addImport("zstring", zstring_module);
     src_tests.root_module.addImport("zdate", zdate_module);
     src_tests.root_module.addImport("zregex", zregex_module);
