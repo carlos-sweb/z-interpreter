@@ -258,40 +258,9 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/temporal_stub_abi.zig"),
     });
 
-    // Expose link-time JSON ABI modules so downstream consumers (e.g. z-run)
-    // can build `libzjson_builtin.{a,lib,so}` and `libzjson_stub.{a,lib,so}`
-    // against the exact same Interpreter layout while keeping `libzrun-core` JSON-free.
-    const json_builtin_mod = b.addModule("json_builtin_abi", .{
-        .root_source_file = b.path("src/json_builtin_abi.zig"),
-    });
-    json_builtin_mod.addImport("build_options", build_options_module);
-    if (ztoml_module) |m| json_builtin_mod.addImport("ztoml", m);
-    if (zyaml_module) |m| json_builtin_mod.addImport("zyaml", m);
-    if (zargs_module) |m| json_builtin_mod.addImport("zargs", m);
-    if (zvoca_module) |m| json_builtin_mod.addImport("zvoca", m);
-    if (zuuid_module) |m| json_builtin_mod.addImport("zuuid", m);
-    if (zcrypto_module) |m| json_builtin_mod.addImport("zcrypto", m);
-    json_builtin_mod.addImport("zparser", zparser_module);
-    json_builtin_mod.addImport("zstatements", zstatements_module);
-    json_builtin_mod.addImport("zfunctions", zfunctions_module);
-    json_builtin_mod.addImport("zvalue", zvalue_module);
-    json_builtin_mod.addImport("znumber", znumber_module);
-    json_builtin_mod.addImport("zmath", zmath_module);
-    json_builtin_mod.addImport("zjson", zjson_module);
-    json_builtin_mod.addImport("zstring", zstring_module);
-    json_builtin_mod.addImport("zdate", zdate_module);
-    json_builtin_mod.addImport("zregex", zregex_module);
-    json_builtin_mod.addImport("zarray", zarray_module);
-    json_builtin_mod.addImport("zobject", zobject_module);
-    json_builtin_mod.addImport("zmap", zmap_module);
-    json_builtin_mod.addImport("zset", zset_module);
-    json_builtin_mod.addImport("zerror", zerror_module);
-    json_builtin_mod.addImport("zsymbol", zsymbol_module);
-    json_builtin_mod.addImport("zbigint", zbigint_module);
-    json_builtin_mod.addImport("zbuffer", zbuffer_module);
-    json_builtin_mod.addImport("ztemporal", ztemporal_module);
-    json_builtin_mod.addImport("zurlcode", zurlcode_module);
-
+    // Expose link-time JSON stub ABI module so downstream consumers (e.g. z-run)
+    // can build `libzjson_stub.{a,lib,so}` (~1.2 KB) when `json = false`.
+    // The full `libzjson.{a,lib,so}` is built directly by the `z-json` repo.
     _ = b.addModule("json_stub_abi", .{
         .root_source_file = b.path("src/json_stub_abi.zig"),
     });
