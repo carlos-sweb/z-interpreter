@@ -1,7 +1,12 @@
 const std = @import("std");
 const testing = std.testing;
 const build_options = @import("build_options");
+const zinterpreter = @import("zinterpreter");
 const helpers = @import("helpers.zig");
+
+fn tomlEnabled() bool {
+    return zinterpreter.toml_bridge.isEnabled();
+}
 
 fn expectString(source: []const u8, expected: []const u8) !void {
     try helpers.runAndCheck(source, expected, struct {
@@ -21,8 +26,8 @@ fn expectBool(source: []const u8, expected: bool) !void {
     }.check);
 }
 
-test "TOML global respects -Dtoml compile-time flag" {
-    if (!build_options.enable_toml) {
+test "TOML global respects -Dtoml / -Dtoml-external + stub ABI version" {
+    if (!tomlEnabled()) {
         try expectString("typeof TOML", "undefined");
         try expectBool("'TOML' in globalThis", false);
         return;
@@ -32,11 +37,20 @@ test "TOML global respects -Dtoml compile-time flag" {
     try expectString("Object.prototype.toString.call(TOML)", "[object TOML]");
     try helpers.expectNumber("TOML.parse.length", 2);
     try helpers.expectNumber("TOML.stringify.length", 1);
+    try helpers.expectNumber("TOML.validate.length", 1);
     try expectBool("Object.getOwnPropertyDescriptor(globalThis, 'TOML').enumerable", false);
 }
 
+test "TOML.validate: valid and invalid TOML 1.0.0 inputs" {
+    if (!tomlEnabled()) return;
+
+    try expectBool("TOML.validate('a = 1\\n[t]\\nb = \"ok\"\\n')", true);
+    try expectBool("TOML.validate('= 1')", false);
+    try expectBool("TOML.validate('bad = { a = 1, }')", false);
+}
+
 test "TOML.parse: TOML 1.0.0 full feature coverage and ToString coercion" {
-    if (!build_options.enable_toml) return;
+    if (!tomlEnabled()) return;
 
     try expectString(
         \\const src = `
@@ -70,7 +84,7 @@ test "TOML.parse: TOML 1.0.0 full feature coverage and ToString coercion" {
 }
 
 test "TOML.parse: reviver callback" {
-    if (!build_options.enable_toml) return;
+    if (!tomlEnabled()) return;
 
     try helpers.expectNumber(
         \\const d = TOML.parse("a = 10\nb = 20", (k, v) => typeof v === "number" ? v * 2 : v);
@@ -80,8 +94,8 @@ test "TOML.parse: reviver callback" {
     );
 }
 
-test "TOML.parse: SyntaxError and DepthExceeded RangeError" {
-    if (!build_options.enable_toml) return;
+test "TOML.parse: SyntaxError and DepthExceeded" {
+    if (!tomlEnabled()) return;
 
     try expectString(
         \\try { TOML.parse("bad = { a = 1, }"); "ok"; } catch (e) { e.name; }
@@ -89,16 +103,17 @@ test "TOML.parse: SyntaxError and DepthExceeded RangeError" {
         "SyntaxError",
     );
 
+    const expected_limit_err = if (build_options.toml_external) "SyntaxError" else "RangeError";
     try expectString(
         \\const deep = "a = " + "[".repeat(1200) + "]".repeat(1200);
         \\try { TOML.parse(deep); "ok"; } catch (e) { e.name; }
     ,
-        "RangeError",
+        expected_limit_err,
     );
 }
 
 test "TOML.stringify: getters, Proxy, toJSON, BigInt, tables and arrays of tables" {
-    if (!build_options.enable_toml) return;
+    if (!tomlEnabled()) return;
 
     // Getters & toJSON
     try expectString(
@@ -131,11 +146,18 @@ test "TOML.stringify: getters, Proxy, toJSON, BigInt, tables and arrays of table
     );
 }
 
-test "TOML.stringify: errors on non-object root, cycles, and out-of-range BigInt" {
-    if (!build_options.enable_toml) return;
+test "TOML.stringify: errors on non-object root, cycles, out-of-range BigInt, and deep nesting" {
+    if (!tomlEnabled()) return;
 
     try expectString("try { TOML.stringify(123); 'ok'; } catch (e) { e.name; }", "TypeError");
     try expectString("try { TOML.stringify([1, 2]); 'ok'; } catch (e) { e.name; }", "TypeError");
     try expectString("try { const o = {}; o.self = o; TOML.stringify(o); 'ok'; } catch (e) { e.name; }", "TypeError");
     try expectString("try { TOML.stringify({ x: 999999999999999999999999n }); 'ok'; } catch (e) { e.name; }", "TypeError");
+    try expectString(
+        \\let o = { v: 1 };
+        \\for (let i = 0; i < 600; i++) o = { n: o };
+        \\try { TOML.stringify(o); "ok"; } catch (e) { e.name; }
+    ,
+        "RangeError",
+    );
 }

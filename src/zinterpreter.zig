@@ -16,6 +16,9 @@ pub const nan_box = @import("bytecode/nan_box.zig");
 
 pub const coercion = @import("coercion.zig");
 pub const inspect = @import("inspect.zig");
+pub const json_bridge = @import("json_bridge.zig");
+pub const yaml_bridge = @import("yaml_bridge.zig");
+pub const toml_bridge = @import("toml_bridge.zig");
 
 test {
     _ = @import("environment.zig");

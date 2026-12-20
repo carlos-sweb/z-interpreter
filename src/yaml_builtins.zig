@@ -1,31 +1,21 @@
-//! Native `YAML` global namespace (compiled in only when `-Dyaml=true`).
+//! Native `YAML` global namespace (compiled in when `-Dyaml=true` or `-Dyaml-external=true`).
 //!
-//! When `-Dyaml=false` (the default), `install()` is a compile-time no-op and
-//! `z-yaml` is neither fetched nor linked, keeping `z-interpreter` 100% pure
-//! ECMA-262 for Test262 and minimal builds.
-//!
-//! When `-Dyaml=true`, installs `YAML` as a first-class non-enumerable global
-//! namespace with `Symbol.toStringTag = "YAML"`:
-//! - `YAML.parse(text[, reviver])`: YAML 1.2 Core Schema via `zyaml.Document`,
-//!   iteratively materialized directly into GC-tracked JS values in a single
-//!   pass (no recursive `gcAdoptTree`), with JS `ToString` coercion, optional
-//!   `reviver`, `RangeError` on `DepthExceeded`/`AliasLimitExceeded`, and
-//!   `SyntaxError` on malformed YAML.
-//! - `YAML.parseAll(text)`: parses multi-document YAML streams into a JS Array.
-//! - `YAML.stringify(value)`: JS-aware block-style YAML 1.2 serializer respecting
-//!   getters, `Proxy` traps, `toJSON()`, `BigInt` (`i64` range), `Date`
-//!   (ISO-8601 string), cycle detection (`TypeError`), and SIMD-accelerated
-//!   scalar/number formatting via `zyaml.simd` and `zyaml.number_fmt`.
+//! Decoupled from `z-yaml` package internals: all parsing and validation delegate
+//! to `yaml_bridge.zig` (which supports both direct Zig `zyaml` v1.0.0 and external
+//! C-ABI v1 `libzyaml.{a,lib,so}` / `libzyaml_stub.{a,lib,so}`), while `YAML.stringify`
+//! handles JS semantics (getters, `Proxy`, `toJSON`, `BigInt`, `Date`, cycles, depth limit)
+//! with local YAML 1.2 Core Schema scalar quoting and `coercion.toDisplayString`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const build_options = @import("build_options");
 const zvalue = @import("zvalue");
-const zyaml = if (build_options.enable_yaml) @import("zyaml") else void;
 const JSValue = zvalue.JSValue;
 
 const interpreter_mod = @import("interpreter.zig");
 const Interpreter = interpreter_mod.Interpreter;
+const yaml_bridge = @import("yaml_bridge.zig");
+const coercion = @import("coercion.zig");
 const native_helpers = @import("native_helpers.zig");
 const builtin_helpers = @import("builtin_helpers.zig");
 const property_desc = @import("property_desc.zig");
@@ -36,9 +26,12 @@ const interp = native_helpers.interp;
 const arg = native_helpers.arg;
 const installBuiltin = builtin_helpers.installBuiltin;
 
-/// Installs the native `YAML` global when `-Dyaml=true`; no-op when false.
+const yaml_compiled = build_options.enable_yaml or build_options.yaml_external;
+const MAX_STRINGIFY_DEPTH: usize = 512;
+
+/// Installs the native `YAML` global (called by `yaml_bridge.install()` when enabled).
 pub fn install(self: *Interpreter) !void {
-    if (comptime !build_options.enable_yaml) return;
+    if (comptime !yaml_compiled) return;
 
     const yaml_obj = try installBuiltin(self, .{
         .name = "YAML",
@@ -46,6 +39,7 @@ pub fn install(self: *Interpreter) !void {
             .{ .name = "parse", .value = .{ .method = .{ .call = yamlParse, .arity = 2 } } },
             .{ .name = "parseAll", .value = .{ .method = .{ .call = yamlParseAll, .arity = 1 } } },
             .{ .name = "stringify", .value = .{ .method = .{ .call = yamlStringify, .arity = 1 } } },
+            .{ .name = "validate", .value = .{ .method = .{ .call = yamlValidate, .arity = 1 } } },
         },
     });
     const tag_key = try regex_builtins.wellKnownKey(self, "toStringTag");
@@ -58,7 +52,7 @@ pub fn install(self: *Interpreter) !void {
 }
 
 // ============================================================================
-// YAML.parse(text[, reviver]) & YAML.parseAll(text)
+// YAML.parse(text[, reviver]), YAML.parseAll(text), YAML.validate(text)
 // ============================================================================
 
 fn isInternalKey(k: []const u8) bool {
@@ -90,176 +84,16 @@ fn createDataProperty(self: *Interpreter, obj: JSValue, key: []const u8, val: JS
     return property_desc.defineOwnProperty(self, obj, key, &d);
 }
 
-fn insertFreshGCProp(obj_box: anytype, key: []const u8, val: JSValue) !void {
-    const o = &obj_box.value;
-    const gop = try o.properties.getOrPut(o.allocator, key);
-    if (gop.found_existing) {
-        gop.value_ptr.value.deinit();
-        gop.value_ptr.value = val;
-        return;
-    }
-    const key_copy = o.allocator.dupe(u8, key) catch |err| {
-        o.properties.swapRemoveAt(gop.index);
-        return err;
-    };
-    gop.key_ptr.* = key_copy;
-    gop.value_ptr.* = .{ .value = val };
-    if ((o.shape_id & 0x8000_0000) == 0) {
-        const seed = @as(u64, o.shape_id) ^ ((@as(u64, gop.index) << 8) | 0b111);
-        const h = std.hash.Wyhash.hash(seed, key);
-        const folded: u32 = @truncate(h ^ (h >> 32));
-        const clean = folded & 0x7FFF_FFFF;
-        o.shape_id = if (clean <= 1) clean | 2 else clean;
-    }
-}
-
-fn scalarNodeToGCValue(self: *Interpreter, doc: *const zyaml.Document, n: zyaml.Node) !JSValue {
-    return switch (n.rawTag()) {
-        .null_val => JSValue.NULL,
-        .bool_false => JSValue.fromBool(false),
-        .bool_true => JSValue.fromBool(true),
-        .int => JSValue.fromNumber(@floatFromInt(n.payload.i)),
-        .float => JSValue.fromNumber(n.payload.f),
-        .string => try self.gcNewString(doc.resolveString(n)),
-        else => unreachable,
-    };
-}
-
-/// Iteratively materialize a node of `zyaml.Document` directly into GC-tracked
-/// `JSValue` objects/arrays/strings (single pass, no C-stack recursion).
-fn nodeToGCValue(self: *Interpreter, allocator: Allocator, doc: *const zyaml.Document, root_nid: u32) !JSValue {
-    const Frame = struct {
-        is_map: bool,
-        src_id: u32,
-        cursor: usize,
-        dst: JSValue,
-    };
-
-    const rn = doc.nodes[root_nid];
-    var root_val: JSValue = undefined;
-    var stack: std.ArrayList(Frame) = .empty;
-    defer stack.deinit(allocator);
-
-    switch (rn.rawTag()) {
-        .map => {
-            const mid: u32 = @intCast(rn.payload.u);
-            root_val = try self.ordinaryObject();
-            errdefer root_val.deinit();
-            const len = doc.maps[mid].entries.items.len;
-            if (len > 0) {
-                try root_val.asObject().value.properties.ensureTotalCapacity(self.gc_allocator, len);
-            }
-            try stack.append(allocator, .{ .is_map = true, .src_id = mid, .cursor = 0, .dst = root_val });
-        },
-        .seq => {
-            const sid: u32 = @intCast(rn.payload.u);
-            root_val = try self.gcNewArray();
-            errdefer root_val.deinit();
-            try stack.append(allocator, .{ .is_map = false, .src_id = sid, .cursor = 0, .dst = root_val });
-        },
-        else => return scalarNodeToGCValue(self, doc, rn),
-    }
-
-    errdefer root_val.deinit();
-
-    while (stack.items.len > 0) {
-        const top = &stack.items[stack.items.len - 1];
-        if (top.is_map) {
-            const entries = doc.maps[top.src_id].entries.items;
-            if (top.cursor >= entries.len) {
-                _ = stack.pop();
-                continue;
-            }
-            const e = entries[top.cursor];
-            top.cursor += 1;
-            const key = doc.resolveKey(e.key);
-            const cn = doc.nodes[e.node_idx];
-            switch (cn.rawTag()) {
-                .map => {
-                    const child_mid: u32 = @intCast(cn.payload.u);
-                    const child_obj = try self.ordinaryObject();
-                    const clen = doc.maps[child_mid].entries.items.len;
-                    if (clen > 0) {
-                        child_obj.asObject().value.properties.ensureTotalCapacity(self.gc_allocator, clen) catch |err| {
-                            child_obj.deinit();
-                            return err;
-                        };
-                    }
-                    insertFreshGCProp(top.dst.asObject(), key, child_obj) catch |err| {
-                        child_obj.deinit();
-                        return err;
-                    };
-                    try stack.append(allocator, .{ .is_map = true, .src_id = child_mid, .cursor = 0, .dst = child_obj });
-                },
-                .seq => {
-                    const child_sid: u32 = @intCast(cn.payload.u);
-                    const child_arr = try self.gcNewArray();
-                    insertFreshGCProp(top.dst.asObject(), key, child_arr) catch |err| {
-                        child_arr.deinit();
-                        return err;
-                    };
-                    try stack.append(allocator, .{ .is_map = false, .src_id = child_sid, .cursor = 0, .dst = child_arr });
-                },
-                else => {
-                    const val = try scalarNodeToGCValue(self, doc, cn);
-                    insertFreshGCProp(top.dst.asObject(), key, val) catch |err| {
-                        val.deinit();
-                        return err;
-                    };
-                },
-            }
-        } else {
-            const items = doc.seqs[top.src_id].items.items;
-            if (top.cursor >= items.len) {
-                _ = stack.pop();
-                continue;
-            }
-            const child_nid = items[top.cursor];
-            top.cursor += 1;
-            const cn = doc.nodes[child_nid];
-            switch (cn.rawTag()) {
-                .map => {
-                    const child_mid: u32 = @intCast(cn.payload.u);
-                    const child_obj = try self.ordinaryObject();
-                    const clen = doc.maps[child_mid].entries.items.len;
-                    if (clen > 0) {
-                        child_obj.asObject().value.properties.ensureTotalCapacity(self.gc_allocator, clen) catch |err| {
-                            child_obj.deinit();
-                            return err;
-                        };
-                    }
-                    _ = top.dst.asArray().value.push(child_obj) catch |err| {
-                        child_obj.deinit();
-                        return err;
-                    };
-                    try stack.append(allocator, .{ .is_map = true, .src_id = child_mid, .cursor = 0, .dst = child_obj });
-                },
-                .seq => {
-                    const child_sid: u32 = @intCast(cn.payload.u);
-                    const child_arr = try self.gcNewArray();
-                    _ = top.dst.asArray().value.push(child_arr) catch |err| {
-                        child_arr.deinit();
-                        return err;
-                    };
-                    try stack.append(allocator, .{ .is_map = false, .src_id = child_sid, .cursor = 0, .dst = child_arr });
-                },
-                else => {
-                    const val = try scalarNodeToGCValue(self, doc, cn);
-                    _ = top.dst.asArray().value.push(val) catch |err| {
-                        val.deinit();
-                        return err;
-                    };
-                },
-            }
-        }
-    }
-
-    return root_val;
-}
-
-fn internalizeYamlProperty(self: *Interpreter, allocator: Allocator, holder: JSValue, name: []const u8, reviver: JSValue) anyerror!JSValue {
+fn internalizeYamlProperty(
+    self: *Interpreter,
+    allocator: Allocator,
+    holder: JSValue,
+    name: []const u8,
+    reviver: JSValue,
+) anyerror!JSValue {
     const val = try self.getProperty(holder, name);
     defer val.deinit();
+
     if (builtin_helpers.isObjectLike(val)) {
         if (try isArrayValue(self, val)) {
             const len_v = try self.getProperty(val, "length");
@@ -267,14 +101,14 @@ fn internalizeYamlProperty(self: *Interpreter, allocator: Allocator, holder: JSV
             const len = try builtin_helpers.toLength(self, len_v);
             var i: usize = 0;
             while (i < len) : (i += 1) {
-                var kbuf: [32]u8 = undefined;
-                const k = std.fmt.bufPrint(&kbuf, "{d}", .{i}) catch unreachable;
-                const new_el = try internalizeYamlProperty(self, allocator, val, k, reviver);
+                var idx_buf: [32]u8 = undefined;
+                const key = std.fmt.bufPrint(&idx_buf, "{d}", .{i}) catch unreachable;
+                const new_el = try internalizeYamlProperty(self, allocator, val, key, reviver);
                 defer new_el.deinit();
                 if (new_el.isUndefined()) {
-                    _ = try self.deletePropertyOnValue(val, k);
+                    _ = try self.deletePropertyOnValue(val, key);
                 } else {
-                    _ = try createDataProperty(self, val, k, new_el);
+                    _ = try createDataProperty(self, val, key, new_el);
                 }
             }
         } else {
@@ -302,23 +136,17 @@ fn internalizeYamlProperty(self: *Interpreter, allocator: Allocator, holder: JSV
 
 fn yamlParse(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
     _ = this_value;
-    if (comptime !build_options.enable_yaml) unreachable;
+    if (comptime !yaml_compiled) unreachable;
     const self = interp(ctx);
     const yaml_str = try self.toDisplayStringJS(allocator, arg(args, 0));
     defer allocator.free(yaml_str);
 
-    var doc = zyaml.Document.parse(allocator, yaml_str) catch |err| switch (err) {
+    const unfiltered = yaml_bridge.parseToJSValue(self, allocator, yaml_str) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.DepthExceeded => return self.throwError(.range_error, "YAML nesting depth exceeded", .{}),
         error.AliasLimitExceeded => return self.throwError(.range_error, "YAML alias expansion limit exceeded", .{}),
-        else => return self.throwError(.syntax_error, "Unexpected token in YAML: {t}", .{err}),
+        error.InvalidYaml => return self.throwError(.syntax_error, "Unexpected token in YAML", .{}),
     };
-    defer doc.deinit();
-
-    const unfiltered = if (doc.roots.len > 0)
-        try nodeToGCValue(self, allocator, &doc, doc.roots[0])
-    else
-        JSValue.NULL;
 
     const reviver = arg(args, 1);
     if (!property_desc.isCallable(reviver)) return unfiltered;
@@ -331,29 +159,138 @@ fn yamlParse(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: [
 
 fn yamlParseAll(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
     _ = this_value;
-    if (comptime !build_options.enable_yaml) unreachable;
+    if (comptime !yaml_compiled) unreachable;
     const self = interp(ctx);
     const yaml_str = try self.toDisplayStringJS(allocator, arg(args, 0));
     defer allocator.free(yaml_str);
 
-    var doc = zyaml.Document.parseAll(allocator, yaml_str) catch |err| switch (err) {
+    return yaml_bridge.parseAllToJSValue(self, allocator, yaml_str) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.DepthExceeded => return self.throwError(.range_error, "YAML nesting depth exceeded", .{}),
         error.AliasLimitExceeded => return self.throwError(.range_error, "YAML alias expansion limit exceeded", .{}),
-        else => return self.throwError(.syntax_error, "Unexpected token in YAML: {t}", .{err}),
+        error.InvalidYaml => return self.throwError(.syntax_error, "Unexpected token in YAML", .{}),
     };
-    defer doc.deinit();
+}
 
-    const arr = try self.gcNewArray();
-    errdefer arr.deinit();
-    for (doc.roots) |root_nid| {
-        const val = try nodeToGCValue(self, allocator, &doc, root_nid);
-        _ = arr.asArray().value.push(val) catch |err| {
-            val.deinit();
-            return err;
-        };
+fn yamlValidate(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
+    _ = this_value;
+    if (comptime !yaml_compiled) unreachable;
+    const self = interp(ctx);
+    const yaml_str = try self.toDisplayStringJS(allocator, arg(args, 0));
+    defer allocator.free(yaml_str);
+    return JSValue.fromBool(yaml_bridge.validate(allocator, yaml_str));
+}
+
+// ============================================================================
+// Local YAML 1.2 Core Schema scalar quoting & escaping (zero zyaml import)
+// ============================================================================
+
+const hex_lower: [16]u8 = "0123456789abcdef".*;
+
+inline fn checkedNeed(len: usize, mult: usize, add: usize) error{OutOfMemory}!usize {
+    const scaled = std.math.mul(usize, len, mult) catch return error.OutOfMemory;
+    return std.math.add(usize, scaled, add) catch return error.OutOfMemory;
+}
+
+fn isYamlKeyword(s: []const u8) bool {
+    return switch (s.len) {
+        4 => std.mem.eql(u8, s, "null") or std.mem.eql(u8, s, "Null") or std.mem.eql(u8, s, "NULL") or
+            std.mem.eql(u8, s, "true") or std.mem.eql(u8, s, "True") or std.mem.eql(u8, s, "TRUE"),
+        5 => std.mem.eql(u8, s, "false") or std.mem.eql(u8, s, "False") or std.mem.eql(u8, s, "FALSE"),
+        else => false,
+    };
+}
+
+/// Checks if a non-empty string starting with `'0'..'9'` matches a YAML 1.2 Core
+/// Schema integer (`0x..`, `0o..`, decimal) or float (`1.5`, `1e10`, `1.`).
+fn looksLikeYamlNumber(s: []const u8) bool {
+    if (s.len == 0) return false;
+    if (s[0] == '0' and s.len >= 3) {
+        if (s[1] == 'x') {
+            for (s[2..]) |c| {
+                if (!std.ascii.isHex(c)) return false;
+            }
+            return true;
+        }
+        if (s[1] == 'o') {
+            for (s[2..]) |c| {
+                if (c < '0' or c > '7') return false;
+            }
+            return true;
+        }
     }
-    return arr;
+    var i: usize = 0;
+    while (i < s.len and std.ascii.isDigit(s[i])) : (i += 1) {}
+    if (i == 0) return false;
+    if (i == s.len) return true;
+    if (s[i] == '.') {
+        i += 1;
+        while (i < s.len and std.ascii.isDigit(s[i])) : (i += 1) {}
+        if (i == s.len) return true;
+    }
+    if (s[i] == 'e' or s[i] == 'E') {
+        i += 1;
+        if (i < s.len and (s[i] == '+' or s[i] == '-')) i += 1;
+        const exp_start = i;
+        while (i < s.len and std.ascii.isDigit(s[i])) : (i += 1) {}
+        return i > exp_start and i == s.len;
+    }
+    return false;
+}
+
+fn canBeUnquotedYaml(s: []const u8) bool {
+    if (s.len == 0) return false;
+    const first = s[0];
+    const last = s[s.len - 1];
+    if (first == ' ' or first == '\t' or last == ' ' or last == '\t') return false;
+
+    switch (first) {
+        '-', '?', ':', ',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '\'', '"', '%', '@', '`', '~', '.', '+' => return false,
+        '0'...'9' => if (looksLikeYamlNumber(s)) return false,
+        't', 'T', 'f', 'F', 'n', 'N' => if (isYamlKeyword(s)) return false,
+        else => {},
+    }
+
+    for (s, 0..) |c, i| {
+        if (c < 0x20 or c == 0x7F) return false;
+        switch (c) {
+            ',', '[', ']', '{', '}' => return false,
+            ':' => if (i + 1 == s.len or s[i + 1] == ' ' or s[i + 1] == '\t') return false,
+            '#' => if (i == 0 or s[i - 1] == ' ' or s[i - 1] == '\t') return false,
+            else => {},
+        }
+    }
+    return true;
+}
+
+fn appendYamlScalar(allocator: Allocator, buf: *std.ArrayList(u8), s: []const u8) !void {
+    if (canBeUnquotedYaml(s)) {
+        try buf.appendSlice(allocator, s);
+        return;
+    }
+    const need = try checkedNeed(s.len, 4, 2);
+    try buf.ensureUnusedCapacity(allocator, need);
+    buf.appendAssumeCapacity('"');
+    for (s) |c| {
+        switch (c) {
+            0x00 => buf.appendSliceAssumeCapacity("\\0"),
+            0x07 => buf.appendSliceAssumeCapacity("\\a"),
+            0x08 => buf.appendSliceAssumeCapacity("\\b"),
+            0x09 => buf.appendSliceAssumeCapacity("\\t"),
+            0x0A => buf.appendSliceAssumeCapacity("\\n"),
+            0x0B => buf.appendSliceAssumeCapacity("\\v"),
+            0x0C => buf.appendSliceAssumeCapacity("\\f"),
+            0x0D => buf.appendSliceAssumeCapacity("\\r"),
+            0x1B => buf.appendSliceAssumeCapacity("\\e"),
+            '"' => buf.appendSliceAssumeCapacity("\\\""),
+            '\\' => buf.appendSliceAssumeCapacity("\\\\"),
+            0x01...0x06, 0x0E...0x1A, 0x1C...0x1F, 0x7F => {
+                buf.appendSliceAssumeCapacity(&.{ '\\', 'x', hex_lower[c >> 4], hex_lower[c & 0x0F] });
+            },
+            else => buf.appendAssumeCapacity(c),
+        }
+    }
+    buf.appendAssumeCapacity('"');
 }
 
 // ============================================================================
@@ -372,17 +309,19 @@ const YamlStringifyState = struct {
     }
 
     fn writeIndent(st: *YamlStringifyState, depth: usize) !void {
-        if (depth > 0) try st.buf.appendNTimes(st.allocator, ' ', depth * 2);
+        if (depth == 0) return;
+        const spaces = std.math.mul(usize, depth, 2) catch return error.OutOfMemory;
+        try st.buf.appendNTimes(st.allocator, ' ', spaces);
     }
 
     fn writeScalarString(st: *YamlStringifyState, s: []const u8) !void {
-        try st.buf.ensureUnusedCapacity(st.allocator, s.len * 6 + 2);
-        const dst = st.buf.items.ptr + st.buf.items.len;
-        const end = zyaml.simd.writeYamlScalarRaw(dst, s);
-        st.buf.items.len = @intFromPtr(end) - @intFromPtr(st.buf.items.ptr);
+        try appendYamlScalar(st.allocator, &st.buf, s);
     }
 
     fn pushSeen(st: *YamlStringifyState, value: JSValue) anyerror!bool {
+        if (st.stack.items.len >= MAX_STRINGIFY_DEPTH) {
+            return st.self.throwError(.range_error, "YAML stringify nesting depth exceeded", .{});
+        }
         const addr = Interpreter.heapBoxAddress(value) orelse return false;
         for (st.stack.items) |prev| {
             if (prev == addr) {
@@ -465,10 +404,17 @@ fn writeScalarValue(st: *YamlStringifyState, value: JSValue) anyerror!void {
         .undefined, .null, .symbol, .function => try st.buf.appendSlice(st.allocator, "null"),
         .boolean => |b| try st.buf.appendSlice(st.allocator, if (b) "true" else "false"),
         .number => |n| {
-            try st.buf.ensureUnusedCapacity(st.allocator, zyaml.number_fmt.MAX_NUMBER_BYTES);
-            const dst = st.buf.items.ptr + st.buf.items.len;
-            const end = zyaml.number_fmt.writeJsNumber(dst, n);
-            st.buf.items.len = @intFromPtr(end) - @intFromPtr(st.buf.items.ptr);
+            if (std.math.isNan(n)) {
+                try st.buf.appendSlice(st.allocator, ".nan");
+            } else if (std.math.isPositiveInf(n)) {
+                try st.buf.appendSlice(st.allocator, ".inf");
+            } else if (std.math.isNegativeInf(n)) {
+                try st.buf.appendSlice(st.allocator, "-.inf");
+            } else {
+                const s = try coercion.toDisplayString(st.allocator, value);
+                defer st.allocator.free(s);
+                try st.buf.appendSlice(st.allocator, s);
+            }
         },
         .bigint => |box| {
             const dec = try box.value.toString(st.allocator, 10);
@@ -476,10 +422,9 @@ fn writeScalarValue(st: *YamlStringifyState, value: JSValue) anyerror!void {
             const iv = std.fmt.parseInt(i64, dec, 10) catch {
                 return self.throwError(.type_error, "BigInt value out of YAML 64-bit signed integer range", .{});
             };
-            try st.buf.ensureUnusedCapacity(st.allocator, zyaml.number_fmt.MAX_NUMBER_BYTES);
-            const dst = st.buf.items.ptr + st.buf.items.len;
-            const end = zyaml.number_fmt.writeI64(dst, iv);
-            st.buf.items.len = @intFromPtr(end) - @intFromPtr(st.buf.items.ptr);
+            var num_buf: [32]u8 = undefined;
+            const num_s = std.fmt.bufPrint(&num_buf, "{d}", .{iv}) catch unreachable;
+            try st.buf.appendSlice(st.allocator, num_s);
         },
         .string => |box| try st.writeScalarString(box.value.data),
         .date => |box| {
@@ -565,7 +510,6 @@ fn writeBlockValue(st: *YamlStringifyState, value: JSValue, depth: usize, inline
                     try writeBlockValue(st, v, depth + 1, false);
                 }
             } else if (try isObjectLikeNonArray(self, v)) {
-                // Peek if empty object or non-empty via writeBlockValue after colon:
                 const save_len = st.buf.items.len;
                 try st.buf.appendSlice(st.allocator, ":\n");
                 const before_child = st.buf.items.len;
@@ -592,7 +536,7 @@ fn writeBlockValue(st: *YamlStringifyState, value: JSValue, depth: usize, inline
 
 fn yamlStringify(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
     _ = this_value;
-    if (comptime !build_options.enable_yaml) unreachable;
+    if (comptime !yaml_compiled) unreachable;
     const self = interp(ctx);
     var st = YamlStringifyState{
         .self = self,

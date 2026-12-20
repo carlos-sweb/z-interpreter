@@ -1,7 +1,12 @@
 const std = @import("std");
 const testing = std.testing;
 const build_options = @import("build_options");
+const zinterpreter = @import("zinterpreter");
 const helpers = @import("helpers.zig");
+
+fn yamlEnabled() bool {
+    return zinterpreter.yaml_bridge.isEnabled();
+}
 
 fn expectString(source: []const u8, expected: []const u8) !void {
     try helpers.runAndCheck(source, expected, struct {
@@ -21,8 +26,8 @@ fn expectBool(source: []const u8, expected: bool) !void {
     }.check);
 }
 
-test "YAML global respects -Dyaml compile-time flag" {
-    if (!build_options.enable_yaml) {
+test "YAML global respects -Dyaml / -Dyaml-external + stub ABI version" {
+    if (!yamlEnabled()) {
         try expectString("typeof YAML", "undefined");
         try expectBool("'YAML' in globalThis", false);
         return;
@@ -33,11 +38,20 @@ test "YAML global respects -Dyaml compile-time flag" {
     try helpers.expectNumber("YAML.parse.length", 2);
     try helpers.expectNumber("YAML.parseAll.length", 1);
     try helpers.expectNumber("YAML.stringify.length", 1);
+    try helpers.expectNumber("YAML.validate.length", 1);
     try expectBool("Object.getOwnPropertyDescriptor(globalThis, 'YAML').enumerable", false);
 }
 
+test "YAML.validate: valid and invalid YAML 1.2 inputs" {
+    if (!yamlEnabled()) return;
+
+    try expectBool("YAML.validate('a: 1\\nb: [2, 3]\\n')", true);
+    try expectBool("YAML.validate('a:\\n\\tb: 1')", false);
+    try expectBool("YAML.validate('[1, 2')", false);
+}
+
 test "YAML.parse: YAML 1.2 Core Schema full feature coverage and ToString coercion" {
-    if (!build_options.enable_yaml) return;
+    if (!yamlEnabled()) return;
 
     try expectString(
         \\const src = `
@@ -72,8 +86,8 @@ test "YAML.parse: YAML 1.2 Core Schema full feature coverage and ToString coerci
     try helpers.expectNumber("YAML.parse({ toString() { return 'a: 42'; } }).a", 42);
 }
 
-test "YAML.parseAll: multi-document streams" {
-    if (!build_options.enable_yaml) return;
+test "YAML.parseAll: multi-document and empty streams" {
+    if (!yamlEnabled()) return;
 
     try expectString(
         \\const docs = YAML.parseAll("---\na: 1\n---\n- x\n- y\n---\nhello\n");
@@ -81,10 +95,12 @@ test "YAML.parseAll: multi-document streams" {
     ,
         "3|1|y|hello",
     );
+
+    try helpers.expectNumber("YAML.parseAll('').length", 0);
 }
 
 test "YAML.parse: reviver callback" {
-    if (!build_options.enable_yaml) return;
+    if (!yamlEnabled()) return;
 
     try helpers.expectNumber(
         \\const d = YAML.parse("a: 10\nb: 20", (k, v) => typeof v === "number" ? v * 2 : v);
@@ -94,8 +110,8 @@ test "YAML.parse: reviver callback" {
     );
 }
 
-test "YAML.parse: SyntaxError, DepthExceeded RangeError, and Billion Laughs RangeError" {
-    if (!build_options.enable_yaml) return;
+test "YAML.parse: SyntaxError, DepthExceeded, and Billion Laughs" {
+    if (!yamlEnabled()) return;
 
     try expectString(
         \\try { YAML.parse("a:\n\tb: 1"); "ok"; } catch (e) { e.name; }
@@ -103,23 +119,25 @@ test "YAML.parse: SyntaxError, DepthExceeded RangeError, and Billion Laughs Rang
         "SyntaxError",
     );
 
+    const expected_limit_err = if (build_options.yaml_external) "SyntaxError" else "RangeError";
+
     try expectString(
         \\const deep = "[".repeat(1200) + "]".repeat(1200);
         \\try { YAML.parse(deep); "ok"; } catch (e) { e.name; }
     ,
-        "RangeError",
+        expected_limit_err,
     );
 
     try expectString(
         \\const bomb = "a: &a [1,1,1,1,1,1,1,1,1,1]\nb: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a,*a]\nc: &c [*b,*b,*b,*b,*b,*b,*b,*b,*b,*b]\nd: &d [*c,*c,*c,*c,*c,*c,*c,*c,*c,*c]\ne: &e [*d,*d,*d,*d,*d,*d,*d,*d,*d,*d]\n";
         \\try { YAML.parse(bomb); "ok"; } catch (e) { e.name; }
     ,
-        "RangeError",
+        expected_limit_err,
     );
 }
 
-test "YAML.stringify: getters, Proxy, toJSON, BigInt, arrays and nested objects" {
-    if (!build_options.enable_yaml) return;
+test "YAML.stringify: getters, Proxy, toJSON, BigInt, quoting, arrays and nested objects" {
+    if (!yamlEnabled()) return;
 
     try expectString(
         \\const obj = {
@@ -140,6 +158,15 @@ test "YAML.stringify: getters, Proxy, toJSON, BigInt, arrays and nested objects"
         "42|from-toJSON|8080|n2|true|0|0",
     );
 
+    // Numeric, boolean, indicator, and control strings must roundtrip as strings
+    try expectString(
+        \\const q = { a: "42", b: "-1", c: "0xFF", d: "TRUE", e: ".inf", f: "-dash", g: "x\u0000\u001By" };
+        \\const back = YAML.parse(YAML.stringify(q));
+        \\[typeof back.a, typeof back.b, typeof back.c, typeof back.d, typeof back.e, back.f, back.g === q.g].join("|");
+    ,
+        "string|string|string|string|string|-dash|true",
+    );
+
     // Proxy support
     try expectString(
         \\const target = { a: 1, b: "ok" };
@@ -157,9 +184,16 @@ test "YAML.stringify: getters, Proxy, toJSON, BigInt, arrays and nested objects"
     try expectString("YAML.stringify([1, 2])", "- 1\n- 2\n");
 }
 
-test "YAML.stringify: circular structure and out-of-range BigInt throw TypeError" {
-    if (!build_options.enable_yaml) return;
+test "YAML.stringify: circular structure, out-of-range BigInt, and deep nesting errors" {
+    if (!yamlEnabled()) return;
 
     try expectString("try { const o = {}; o.self = o; YAML.stringify(o); 'ok'; } catch (e) { e.name; }", "TypeError");
     try expectString("try { YAML.stringify({ x: 999999999999999999999999n }); 'ok'; } catch (e) { e.name; }", "TypeError");
+    try expectString(
+        \\let o = { v: 1 };
+        \\for (let i = 0; i < 600; i++) o = { n: o };
+        \\try { YAML.stringify(o); "ok"; } catch (e) { e.name; }
+    ,
+        "RangeError",
+    );
 }

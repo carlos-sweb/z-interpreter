@@ -113,7 +113,7 @@ pub const BoundCtx = function_builtins.BoundCtx;
 // "Loose globals" grab-bag section, not next to Boolean.prototype).
 const math_builtins = @import("math_builtins.zig");
 const json_bridge = @import("json_bridge.zig");
-const toml_builtins = @import("toml_builtins.zig");
+const toml_bridge = @import("toml_bridge.zig");
 const boolean_builtins = @import("boolean_builtins.zig");
 const bigint_builtins = @import("bigint_builtins.zig");
 const proxy_builtins = @import("proxy_builtins.zig");
@@ -210,7 +210,7 @@ const error_builtins = @import("error_builtins.zig");
 // globals_builtins.zig directly for globalParseInt/globalParseFloat
 // instead of through builtins.zig.
 const globals_builtins = @import("globals_builtins.zig");
-const yaml_builtins = @import("yaml_builtins.zig");
+const yaml_bridge = @import("yaml_bridge.zig");
 const args_builtins = @import("args_builtins.zig");
 const voca_builtins = @import("voca_builtins.zig");
 const crypto_builtins = @import("crypto_builtins.zig");
@@ -279,8 +279,8 @@ pub fn setupGlobals(self: *Interpreter) !void {
 
     try boolean_builtins.install(self);
     try bigint_builtins.install(self);
-    try toml_builtins.install(self);
-    try yaml_builtins.install(self);
+    try toml_bridge.install(self);
+    try yaml_bridge.install(self);
     try args_builtins.install(self);
     try voca_builtins.install(self);
     try crypto_builtins.install(self);

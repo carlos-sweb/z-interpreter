@@ -15,7 +15,8 @@ const ZJsonStr = extern struct {
 };
 
 const INVALID_INDEX: usize = std.math.maxInt(usize);
-const empty_str: ZJsonStr = .{ .ptr = "", .len = 0 };
+const INVALID_TAG: u32 = std.math.maxInt(u32);
+const null_str: ZJsonStr = .{ .ptr = null, .len = 0 };
 
 export fn zjson_abi_version() callconv(.c) u32 {
     return 0;
@@ -32,7 +33,7 @@ export fn zjson_doc_root(_: ?*const ZJsonDocument) callconv(.c) usize {
 }
 
 export fn zjson_node_tag(_: ?*const ZJsonDocument, _: usize) callconv(.c) u32 {
-    return 0;
+    return INVALID_TAG;
 }
 
 export fn zjson_node_i64(_: ?*const ZJsonDocument, _: usize) callconv(.c) i64 {
@@ -48,7 +49,7 @@ export fn zjson_node_f64(_: ?*const ZJsonDocument, _: usize) callconv(.c) f64 {
 }
 
 export fn zjson_node_str(_: ?*const ZJsonDocument, _: usize) callconv(.c) ZJsonStr {
-    return empty_str;
+    return null_str;
 }
 
 export fn zjson_array_first(_: ?*const ZJsonDocument, _: usize) callconv(.c) usize {
@@ -68,7 +69,7 @@ export fn zjson_object_next(_: ?*const ZJsonDocument, _: usize, _: usize) callco
 }
 
 export fn zjson_object_key(_: ?*const ZJsonDocument, _: usize) callconv(.c) ZJsonStr {
-    return empty_str;
+    return null_str;
 }
 
 export fn zjson_object_val(_: ?*const ZJsonDocument, _: usize) callconv(.c) usize {

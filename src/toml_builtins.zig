@@ -1,30 +1,21 @@
-//! Native `TOML` global namespace (compiled in only when `-Dtoml=true`).
+//! Native `TOML` global namespace (compiled in when `-Dtoml=true` or `-Dtoml-external=true`).
 //!
-//! When `-Dtoml=false` (the default), `install()` is a compile-time no-op and
-//! `z-toml` is neither fetched nor linked, keeping `z-interpreter` 100% pure
-//! ECMA-262 for Test262 and minimal builds.
-//!
-//! When `-Dtoml=true`, installs `TOML` as a first-class non-enumerable global
-//! namespace with `Symbol.toStringTag = "TOML"`:
-//! - `TOML.parse(text[, reviver])`: TOML 1.0.0 compliant via `ztoml.Document`,
-//!   iteratively materialized directly into GC-tracked JS values in a single
-//!   pass (no recursive `gcAdoptTree`), with JS `ToString` coercion, optional
-//!   `reviver`, `RangeError` on `DepthExceeded`, and `SyntaxError` on malformed
-//!   TOML.
-//! - `TOML.stringify(value)`: JS-aware serializer respecting getters, `Proxy`
-//!   traps, `toJSON()`, `BigInt` (exact `i64` range), `Date` (ISO-8601 string),
-//!   cycle detection (`TypeError`), and SIMD-accelerated key/string/number
-//!   formatting via `ztoml.simd` and `ztoml.number_fmt`.
+//! Decoupled from `z-toml` package internals: all parsing and validation delegate
+//! to `toml_bridge.zig` (which supports both direct Zig `ztoml` v1.0.0 and external
+//! C-ABI v1 `libztoml.{a,lib,so}` / `libztoml_stub.{a,lib,so}`), while `TOML.stringify`
+//! handles JS semantics (getters, `Proxy`, `toJSON`, `BigInt`, `Date`, cycles, depth limit)
+//! with local TOML 1.0.0 key/string quoting and `coercion.toDisplayString`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const build_options = @import("build_options");
 const zvalue = @import("zvalue");
-const ztoml = if (build_options.enable_toml) @import("ztoml") else void;
 const JSValue = zvalue.JSValue;
 
 const interpreter_mod = @import("interpreter.zig");
 const Interpreter = interpreter_mod.Interpreter;
+const toml_bridge = @import("toml_bridge.zig");
+const coercion = @import("coercion.zig");
 const native_helpers = @import("native_helpers.zig");
 const builtin_helpers = @import("builtin_helpers.zig");
 const property_desc = @import("property_desc.zig");
@@ -35,15 +26,19 @@ const interp = native_helpers.interp;
 const arg = native_helpers.arg;
 const installBuiltin = builtin_helpers.installBuiltin;
 
-/// Installs the native `TOML` global when `-Dtoml=true`; no-op when false.
+const toml_compiled = build_options.enable_toml or build_options.toml_external;
+const MAX_STRINGIFY_DEPTH: usize = 512;
+
+/// Installs the native `TOML` global (called by `toml_bridge.install()` when enabled).
 pub fn install(self: *Interpreter) !void {
-    if (comptime !build_options.enable_toml) return;
+    if (comptime !toml_compiled) return;
 
     const toml_obj = try installBuiltin(self, .{
         .name = "TOML",
         .statics = &.{
             .{ .name = "parse", .value = .{ .method = .{ .call = tomlParse, .arity = 2 } } },
             .{ .name = "stringify", .value = .{ .method = .{ .call = tomlStringify, .arity = 1 } } },
+            .{ .name = "validate", .value = .{ .method = .{ .call = tomlValidate, .arity = 1 } } },
         },
     });
     const tag_key = try regex_builtins.wellKnownKey(self, "toStringTag");
@@ -56,7 +51,7 @@ pub fn install(self: *Interpreter) !void {
 }
 
 // ============================================================================
-// TOML.parse(text[, reviver]) — single-pass iterative GC materialization
+// TOML.parse(text[, reviver]) & TOML.validate(text)
 // ============================================================================
 
 fn isInternalKey(k: []const u8) bool {
@@ -88,168 +83,16 @@ fn createDataProperty(self: *Interpreter, obj: JSValue, key: []const u8, val: JS
     return property_desc.defineOwnProperty(self, obj, key, &d);
 }
 
-fn insertFreshGCProp(obj_box: anytype, key: []const u8, val: JSValue) !void {
-    const o = &obj_box.value;
-    const gop = try o.properties.getOrPut(o.allocator, key);
-    if (gop.found_existing) {
-        gop.value_ptr.value.deinit();
-        gop.value_ptr.value = val;
-        return;
-    }
-    const key_copy = o.allocator.dupe(u8, key) catch |err| {
-        o.properties.swapRemoveAt(gop.index);
-        return err;
-    };
-    gop.key_ptr.* = key_copy;
-    gop.value_ptr.* = .{ .value = val };
-    if ((o.shape_id & 0x8000_0000) == 0) {
-        const seed = @as(u64, o.shape_id) ^ ((@as(u64, gop.index) << 8) | 0b111);
-        const h = std.hash.Wyhash.hash(seed, key);
-        const folded: u32 = @truncate(h ^ (h >> 32));
-        const clean = folded & 0x7FFF_FFFF;
-        o.shape_id = if (clean <= 1) clean | 2 else clean;
-    }
-}
-
-fn scalarNodeToGCValue(self: *Interpreter, doc: *const ztoml.Document, n: ztoml.Node) !JSValue {
-    return switch (n.rawTag()) {
-        .bool_false => JSValue.fromBool(false),
-        .bool_true => JSValue.fromBool(true),
-        .int => JSValue.fromNumber(@floatFromInt(n.payload.i)),
-        .float => JSValue.fromNumber(n.payload.f),
-        .string => try self.gcNewString(doc.resolveString(n)),
-        .offset_datetime, .local_datetime, .local_date, .local_time => blk: {
-            const dt = n.unpackDateTime();
-            var buf: [ztoml.datetime.MAX_DATETIME_BYTES]u8 = undefined;
-            const end = dt.writeRaw(&buf);
-            const slice = buf[0 .. @intFromPtr(end) - @intFromPtr(&buf)];
-            break :blk try self.gcNewString(slice);
-        },
-        else => unreachable,
-    };
-}
-
-/// Iteratively materialize a parsed `ztoml.Document` directly into GC-tracked
-/// `JSValue` objects/arrays/strings (no second `gcAdoptTree` pass, no C-stack
-/// recursion).
-fn documentToGCValue(self: *Interpreter, allocator: Allocator, doc: *const ztoml.Document) !JSValue {
-    const Frame = struct {
-        is_table: bool,
-        src_id: u32,
-        cursor: usize,
-        dst: JSValue,
-    };
-
-    const root_obj = try self.ordinaryObject();
-    errdefer root_obj.deinit();
-
-    const root_entries_len = doc.tables[0].entries.items.len;
-    if (root_entries_len > 0) {
-        try root_obj.asObject().value.properties.ensureTotalCapacity(self.gc_allocator, root_entries_len);
-    }
-
-    var stack: std.ArrayList(Frame) = .empty;
-    defer stack.deinit(allocator);
-    try stack.append(allocator, .{ .is_table = true, .src_id = 0, .cursor = 0, .dst = root_obj });
-
-    while (stack.items.len > 0) {
-        const top = &stack.items[stack.items.len - 1];
-        if (top.is_table) {
-            const entries = doc.tables[top.src_id].entries.items;
-            if (top.cursor >= entries.len) {
-                _ = stack.pop();
-                continue;
-            }
-            const e = entries[top.cursor];
-            top.cursor += 1;
-            const key = doc.resolveKey(e.key);
-            const cn = doc.nodes[e.node_idx];
-            switch (cn.rawTag()) {
-                .table => {
-                    const child_tid: u32 = @intCast(cn.payload.u);
-                    const child_obj = try self.ordinaryObject();
-                    const clen = doc.tables[child_tid].entries.items.len;
-                    if (clen > 0) {
-                        child_obj.asObject().value.properties.ensureTotalCapacity(self.gc_allocator, clen) catch |err| {
-                            child_obj.deinit();
-                            return err;
-                        };
-                    }
-                    insertFreshGCProp(top.dst.asObject(), key, child_obj) catch |err| {
-                        child_obj.deinit();
-                        return err;
-                    };
-                    try stack.append(allocator, .{ .is_table = true, .src_id = child_tid, .cursor = 0, .dst = child_obj });
-                },
-                .array, .array_of_tables => {
-                    const child_aid: u32 = @intCast(cn.payload.u);
-                    const child_arr = try self.gcNewArray();
-                    insertFreshGCProp(top.dst.asObject(), key, child_arr) catch |err| {
-                        child_arr.deinit();
-                        return err;
-                    };
-                    try stack.append(allocator, .{ .is_table = false, .src_id = child_aid, .cursor = 0, .dst = child_arr });
-                },
-                else => {
-                    const val = try scalarNodeToGCValue(self, doc, cn);
-                    insertFreshGCProp(top.dst.asObject(), key, val) catch |err| {
-                        val.deinit();
-                        return err;
-                    };
-                },
-            }
-        } else {
-            const items = doc.arrays[top.src_id].items.items;
-            if (top.cursor >= items.len) {
-                _ = stack.pop();
-                continue;
-            }
-            const child_nid = items[top.cursor];
-            top.cursor += 1;
-            const cn = doc.nodes[child_nid];
-            switch (cn.rawTag()) {
-                .table => {
-                    const child_tid: u32 = @intCast(cn.payload.u);
-                    const child_obj = try self.ordinaryObject();
-                    const clen = doc.tables[child_tid].entries.items.len;
-                    if (clen > 0) {
-                        child_obj.asObject().value.properties.ensureTotalCapacity(self.gc_allocator, clen) catch |err| {
-                            child_obj.deinit();
-                            return err;
-                        };
-                    }
-                    _ = top.dst.asArray().value.push(child_obj) catch |err| {
-                        child_obj.deinit();
-                        return err;
-                    };
-                    try stack.append(allocator, .{ .is_table = true, .src_id = child_tid, .cursor = 0, .dst = child_obj });
-                },
-                .array, .array_of_tables => {
-                    const child_aid: u32 = @intCast(cn.payload.u);
-                    const child_arr = try self.gcNewArray();
-                    _ = top.dst.asArray().value.push(child_arr) catch |err| {
-                        child_arr.deinit();
-                        return err;
-                    };
-                    try stack.append(allocator, .{ .is_table = false, .src_id = child_aid, .cursor = 0, .dst = child_arr });
-                },
-                else => {
-                    const val = try scalarNodeToGCValue(self, doc, cn);
-                    _ = top.dst.asArray().value.push(val) catch |err| {
-                        val.deinit();
-                        return err;
-                    };
-                },
-            }
-        }
-    }
-
-    return root_obj;
-}
-
-fn internalizeTomlProperty(self: *Interpreter, allocator: Allocator, holder: JSValue, name: []const u8, reviver: JSValue) anyerror!JSValue {
+fn internalizeTomlProperty(
+    self: *Interpreter,
+    allocator: Allocator,
+    holder: JSValue,
+    name: []const u8,
+    reviver: JSValue,
+) anyerror!JSValue {
     const val = try self.getProperty(holder, name);
     defer val.deinit();
+
     if (builtin_helpers.isObjectLike(val)) {
         if (try isArrayValue(self, val)) {
             const len_v = try self.getProperty(val, "length");
@@ -257,14 +100,14 @@ fn internalizeTomlProperty(self: *Interpreter, allocator: Allocator, holder: JSV
             const len = try builtin_helpers.toLength(self, len_v);
             var i: usize = 0;
             while (i < len) : (i += 1) {
-                var kbuf: [32]u8 = undefined;
-                const k = std.fmt.bufPrint(&kbuf, "{d}", .{i}) catch unreachable;
-                const new_el = try internalizeTomlProperty(self, allocator, val, k, reviver);
+                var idx_buf: [32]u8 = undefined;
+                const key = std.fmt.bufPrint(&idx_buf, "{d}", .{i}) catch unreachable;
+                const new_el = try internalizeTomlProperty(self, allocator, val, key, reviver);
                 defer new_el.deinit();
                 if (new_el.isUndefined()) {
-                    _ = try self.deletePropertyOnValue(val, k);
+                    _ = try self.deletePropertyOnValue(val, key);
                 } else {
-                    _ = try createDataProperty(self, val, k, new_el);
+                    _ = try createDataProperty(self, val, key, new_el);
                 }
             }
         } else {
@@ -292,19 +135,17 @@ fn internalizeTomlProperty(self: *Interpreter, allocator: Allocator, holder: JSV
 
 fn tomlParse(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
     _ = this_value;
-    if (comptime !build_options.enable_toml) unreachable;
+    if (comptime !toml_compiled) unreachable;
     const self = interp(ctx);
     const toml_str = try self.toDisplayStringJS(allocator, arg(args, 0));
     defer allocator.free(toml_str);
 
-    var doc = ztoml.Document.parse(allocator, toml_str) catch |err| switch (err) {
+    const unfiltered = toml_bridge.parseToJSValue(self, allocator, toml_str) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.DepthExceeded => return self.throwError(.range_error, "TOML nesting depth exceeded", .{}),
-        else => return self.throwError(.syntax_error, "Unexpected token in TOML: {t}", .{err}),
+        error.InvalidToml => return self.throwError(.syntax_error, "Unexpected token in TOML", .{}),
     };
-    defer doc.deinit();
 
-    const unfiltered = try documentToGCValue(self, allocator, &doc);
     const reviver = arg(args, 1);
     if (!property_desc.isCallable(reviver)) return unfiltered;
 
@@ -312,6 +153,66 @@ fn tomlParse(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: [
     defer root.deinit();
     try root.asObject().value.set("", unfiltered);
     return internalizeTomlProperty(self, allocator, root, "", reviver);
+}
+
+fn tomlValidate(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
+    _ = this_value;
+    if (comptime !toml_compiled) unreachable;
+    const self = interp(ctx);
+    const toml_str = try self.toDisplayStringJS(allocator, arg(args, 0));
+    defer allocator.free(toml_str);
+    return JSValue.fromBool(toml_bridge.validate(allocator, toml_str));
+}
+
+// ============================================================================
+// Local TOML 1.0.0 key & basic string quoting (zero ztoml import)
+// ============================================================================
+
+const hex_lower: [16]u8 = "0123456789abcdef".*;
+
+inline fn checkedNeed(len: usize, mult: usize, add: usize) error{OutOfMemory}!usize {
+    const scaled = std.math.mul(usize, len, mult) catch return error.OutOfMemory;
+    return std.math.add(usize, scaled, add) catch return error.OutOfMemory;
+}
+
+fn isBareTomlKey(key: []const u8) bool {
+    if (key.len == 0) return false;
+    for (key) |c| {
+        const ok = (c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z') or
+            (c >= '0' and c <= '9') or c == '_' or c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+fn appendTomlQuotedString(allocator: Allocator, buf: *std.ArrayList(u8), s: []const u8) !void {
+    const need = try checkedNeed(s.len, 6, 2);
+    try buf.ensureUnusedCapacity(allocator, need);
+    buf.appendAssumeCapacity('"');
+    for (s) |c| {
+        switch (c) {
+            '"' => buf.appendSliceAssumeCapacity("\\\""),
+            '\\' => buf.appendSliceAssumeCapacity("\\\\"),
+            0x08 => buf.appendSliceAssumeCapacity("\\b"),
+            0x0C => buf.appendSliceAssumeCapacity("\\f"),
+            '\n' => buf.appendSliceAssumeCapacity("\\n"),
+            '\r' => buf.appendSliceAssumeCapacity("\\r"),
+            '\t' => buf.appendSliceAssumeCapacity("\\t"),
+            0x00...0x07, 0x0B, 0x0E...0x1F, 0x7F => {
+                buf.appendSliceAssumeCapacity(&.{ '\\', 'u', '0', '0', hex_lower[c >> 4], hex_lower[c & 0x0F] });
+            },
+            else => buf.appendAssumeCapacity(c),
+        }
+    }
+    buf.appendAssumeCapacity('"');
+}
+
+fn appendTomlKey(allocator: Allocator, buf: *std.ArrayList(u8), key: []const u8) !void {
+    if (isBareTomlKey(key)) {
+        try buf.appendSlice(allocator, key);
+    } else {
+        try appendTomlQuotedString(allocator, buf, key);
+    }
 }
 
 // ============================================================================
@@ -330,17 +231,11 @@ const TomlStringifyState = struct {
     }
 
     fn writeKey(st: *TomlStringifyState, key: []const u8) !void {
-        try st.buf.ensureUnusedCapacity(st.allocator, key.len * 6 + 2);
-        const dst = st.buf.items.ptr + st.buf.items.len;
-        const end = ztoml.simd.writeKeyRaw(dst, key);
-        st.buf.items.len = @intFromPtr(end) - @intFromPtr(st.buf.items.ptr);
+        try appendTomlKey(st.allocator, &st.buf, key);
     }
 
     fn writeQuotedString(st: *TomlStringifyState, s: []const u8) !void {
-        try st.buf.ensureUnusedCapacity(st.allocator, s.len * 6 + 2);
-        const dst = st.buf.items.ptr + st.buf.items.len;
-        const end = ztoml.simd.writeQuotedStringRaw(dst, s);
-        st.buf.items.len = @intFromPtr(end) - @intFromPtr(st.buf.items.ptr);
+        try appendTomlQuotedString(st.allocator, &st.buf, s);
     }
 
     fn writeDottedPath(st: *TomlStringifyState, path: []const []const u8) !void {
@@ -351,6 +246,9 @@ const TomlStringifyState = struct {
     }
 
     fn pushSeen(st: *TomlStringifyState, value: JSValue) anyerror!bool {
+        if (st.stack.items.len >= MAX_STRINGIFY_DEPTH) {
+            return st.self.throwError(.range_error, "TOML stringify nesting depth exceeded", .{});
+        }
         const addr = Interpreter.heapBoxAddress(value) orelse return false;
         for (st.stack.items) |prev| {
             if (prev == addr) {
@@ -443,10 +341,17 @@ fn writeInlineResolved(st: *TomlStringifyState, value: JSValue) anyerror!void {
     switch (value.unpack()) {
         .boolean => |b| try st.buf.appendSlice(st.allocator, if (b) "true" else "false"),
         .number => |n| {
-            try st.buf.ensureUnusedCapacity(st.allocator, ztoml.number_fmt.MAX_NUMBER_BYTES);
-            const dst = st.buf.items.ptr + st.buf.items.len;
-            const end = ztoml.number_fmt.writeJsNumber(dst, n);
-            st.buf.items.len = @intFromPtr(end) - @intFromPtr(st.buf.items.ptr);
+            if (std.math.isNan(n)) {
+                try st.buf.appendSlice(st.allocator, "nan");
+            } else if (std.math.isPositiveInf(n)) {
+                try st.buf.appendSlice(st.allocator, "inf");
+            } else if (std.math.isNegativeInf(n)) {
+                try st.buf.appendSlice(st.allocator, "-inf");
+            } else {
+                const s = try coercion.toDisplayString(st.allocator, value);
+                defer st.allocator.free(s);
+                try st.buf.appendSlice(st.allocator, s);
+            }
         },
         .bigint => |box| {
             const dec = try box.value.toString(st.allocator, 10);
@@ -454,10 +359,9 @@ fn writeInlineResolved(st: *TomlStringifyState, value: JSValue) anyerror!void {
             const iv = std.fmt.parseInt(i64, dec, 10) catch {
                 return self.throwError(.type_error, "BigInt value out of TOML 64-bit signed integer range", .{});
             };
-            try st.buf.ensureUnusedCapacity(st.allocator, ztoml.number_fmt.MAX_NUMBER_BYTES);
-            const dst = st.buf.items.ptr + st.buf.items.len;
-            const end = ztoml.number_fmt.writeI64(dst, iv);
-            st.buf.items.len = @intFromPtr(end) - @intFromPtr(st.buf.items.ptr);
+            var num_buf: [32]u8 = undefined;
+            const num_s = std.fmt.bufPrint(&num_buf, "{d}", .{iv}) catch unreachable;
+            try st.buf.appendSlice(st.allocator, num_s);
         },
         .string => |box| try st.writeQuotedString(box.value.data),
         .date => |box| {
@@ -554,7 +458,6 @@ fn writeTableSection(st: *TomlStringifyState, obj: JSValue, path: *std.ArrayList
         st.allocator.free(keys);
     }
 
-    // Evaluate every property ONCE (so getters and Proxy traps fire exactly once per key).
     var resolved: std.ArrayList(ResolvedEntry) = .empty;
     defer {
         for (resolved.items) |*e| e.val.deinit();
@@ -640,7 +543,7 @@ fn writeTableSection(st: *TomlStringifyState, obj: JSValue, path: *std.ArrayList
 
 fn tomlStringify(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
     _ = this_value;
-    if (comptime !build_options.enable_toml) unreachable;
+    if (comptime !toml_compiled) unreachable;
     const self = interp(ctx);
     var st = TomlStringifyState{
         .self = self,

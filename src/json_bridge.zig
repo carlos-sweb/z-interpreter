@@ -70,7 +70,7 @@ fn cStrSlice(s: ZJsonStr) []const u8 {
 
 pub fn isEnabled() bool {
     if (comptime build_options.json_external) {
-        return zjson_abi_version() != 0;
+        return zjson_abi_version() == 1;
     } else {
         return true;
     }

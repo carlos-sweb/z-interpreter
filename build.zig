@@ -28,8 +28,12 @@ pub fn build(b: *std.Build) void {
     const temporal_intl = b.option(bool, "temporal-intl", "Enable ICU calendars in z-temporal") orelse false;
     const temporal_external = b.option(bool, "temporal-external", "Decouple Temporal behind link-time C-ABI hooks (for libzrun-core + libztemporal_builtin/stub)") orelse false;
     const json_external = b.option(bool, "json-external", "Decouple JSON behind link-time C-ABI hooks (for libzrun-core + libzjson_builtin/stub)") orelse false;
-    const enable_toml = b.option(bool, "toml", "Enable native TOML global (TOML.parse/stringify)") orelse false;
-    const enable_yaml = b.option(bool, "yaml", "Enable native YAML global (YAML.parse/parseAll/stringify)") orelse false;
+    const toml_external = b.option(bool, "toml-external", "Decouple TOML behind link-time C-ABI v1 hooks (for libzrun-core + libztoml/stub)") orelse false;
+    const yaml_external = b.option(bool, "yaml-external", "Decouple YAML behind link-time C-ABI v1 hooks (for libzrun-core + libzyaml/stub)") orelse false;
+    const toml_lib_path = b.option([]const u8, "toml-lib", "Path to precompiled libztoml.a to link in tests when -Dtoml-external=true");
+    const yaml_lib_path = b.option([]const u8, "yaml-lib", "Path to precompiled libzyaml.a to link in tests when -Dyaml-external=true");
+    const enable_toml = (b.option(bool, "toml", "Enable native TOML global (TOML.parse/stringify/validate)") orelse false) and !toml_external;
+    const enable_yaml = (b.option(bool, "yaml", "Enable native YAML global (YAML.parse/parseAll/stringify/validate)") orelse false) and !yaml_external;
     const enable_args = b.option(bool, "args", "Enable native ParseArgs global (Tiers 1-4 via z-args)") orelse false;
     const enable_voca = b.option(bool, "voca", "Enable native Voca global (voca.js string API via z-voca)") orelse false;
     const enable_crypto = b.option(bool, "crypto", "Enable native Crypto global (master switch via z-crypto/z-uuid)") orelse false;
@@ -47,6 +51,8 @@ pub fn build(b: *std.Build) void {
     const build_options = b.addOptions();
     build_options.addOption(bool, "temporal_external", temporal_external);
     build_options.addOption(bool, "json_external", json_external);
+    build_options.addOption(bool, "toml_external", toml_external);
+    build_options.addOption(bool, "yaml_external", yaml_external);
     build_options.addOption(bool, "enable_toml", enable_toml);
     build_options.addOption(bool, "enable_yaml", enable_yaml);
     build_options.addOption(bool, "enable_args", enable_args);
@@ -260,12 +266,52 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/temporal_stub_abi.zig"),
     });
 
-    // Expose link-time JSON stub ABI module so downstream consumers (e.g. z-run)
-    // can build `libzjson_stub.{a,lib,so}` (~1.2 KB) when `json = false`.
-    // The full `libzjson.{a,lib,so}` is built directly by the `z-json` repo.
+    // Expose link-time JSON/YAML/TOML stub ABI modules so downstream consumers
+    // (e.g. z-run) can build ~1.2 KB stub libraries when a feature is disabled.
+    // The full standalone libraries are built directly by z-json, z-yaml, z-toml.
     _ = b.addModule("json_stub_abi", .{
         .root_source_file = b.path("src/json_stub_abi.zig"),
     });
+    _ = b.addModule("yaml_stub_abi", .{
+        .root_source_file = b.path("src/yaml_stub_abi.zig"),
+    });
+    _ = b.addModule("toml_stub_abi", .{
+        .root_source_file = b.path("src/toml_stub_abi.zig"),
+    });
+
+    const yaml_lib_lp: ?std.Build.LazyPath = if (yaml_external)
+        if (yaml_lib_path) |p| .{ .cwd_relative = p } else null
+    else
+        null;
+    const yaml_stub_lib: ?*std.Build.Step.Compile = if (yaml_external and yaml_lib_lp == null)
+        b.addLibrary(.{
+            .name = "zyaml_stub",
+            .linkage = .static,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/yaml_stub_abi.zig"),
+                .target = target,
+                .optimize = optimize,
+            }),
+        })
+    else
+        null;
+
+    const toml_lib_lp: ?std.Build.LazyPath = if (toml_external)
+        if (toml_lib_path) |p| .{ .cwd_relative = p } else null
+    else
+        null;
+    const toml_stub_lib: ?*std.Build.Step.Compile = if (toml_external and toml_lib_lp == null)
+        b.addLibrary(.{
+            .name = "ztoml_stub",
+            .linkage = .static,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/toml_stub_abi.zig"),
+                .target = target,
+                .optimize = optimize,
+            }),
+        })
+    else
+        null;
 
     if (regex_sdk_dir != null) {
         var visited: std.AutoHashMapUnmanaged(*std.Build.Module, void) = .empty;
@@ -284,6 +330,10 @@ pub fn build(b: *std.Build) void {
     });
     vm_bench.root_module.addImport("zinterpreter", zinterpreter_module);
     if (regex_lib_lp) |lp| vm_bench.root_module.addObjectFile(lp);
+    if (yaml_lib_lp) |lp| vm_bench.root_module.addObjectFile(lp);
+    if (yaml_stub_lib) |lib| vm_bench.root_module.linkLibrary(lib);
+    if (toml_lib_lp) |lp| vm_bench.root_module.addObjectFile(lp);
+    if (toml_stub_lib) |lib| vm_bench.root_module.linkLibrary(lib);
     const run_vm_bench = b.addRunArtifact(vm_bench);
     const bench_vm_step = b.step("bench-vm", "Benchmark VM and AST walker on fib");
     bench_vm_step.dependOn(&run_vm_bench.step);
@@ -381,6 +431,10 @@ pub fn build(b: *std.Build) void {
         unit_tests.root_module.addImport("zregex", zregex_module);
         unit_tests.root_module.addImport("ztemporal", ztemporal_module);
         if (regex_lib_lp) |lp| unit_tests.root_module.addObjectFile(lp);
+        if (yaml_lib_lp) |lp| unit_tests.root_module.addObjectFile(lp);
+        if (yaml_stub_lib) |lib| unit_tests.root_module.linkLibrary(lib);
+        if (toml_lib_lp) |lp| unit_tests.root_module.addObjectFile(lp);
+        if (toml_stub_lib) |lib| unit_tests.root_module.linkLibrary(lib);
 
         const run_unit_tests = b.addRunArtifact(unit_tests);
         test_step.dependOn(&run_unit_tests.step);
@@ -422,6 +476,10 @@ pub fn build(b: *std.Build) void {
     src_tests.root_module.addImport("ztemporal", ztemporal_module);
     src_tests.root_module.addImport("zurlcode", zurlcode_module);
     if (regex_lib_lp) |lp| src_tests.root_module.addObjectFile(lp);
+    if (yaml_lib_lp) |lp| src_tests.root_module.addObjectFile(lp);
+    if (yaml_stub_lib) |lib| src_tests.root_module.linkLibrary(lib);
+    if (toml_lib_lp) |lp| src_tests.root_module.addObjectFile(lp);
+    if (toml_stub_lib) |lib| src_tests.root_module.linkLibrary(lib);
     const run_src_tests = b.addRunArtifact(src_tests);
     test_step.dependOn(&run_src_tests.step);
 
