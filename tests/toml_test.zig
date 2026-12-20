@@ -1,6 +1,5 @@
 const std = @import("std");
 const testing = std.testing;
-const build_options = @import("build_options");
 const zinterpreter = @import("zinterpreter");
 const helpers = @import("helpers.zig");
 
@@ -94,21 +93,55 @@ test "TOML.parse: reviver callback" {
     );
 }
 
-test "TOML.parse: SyntaxError and DepthExceeded" {
+test "TOML.parse: structured SyntaxError and RangeError (DepthExceeded)" {
     if (!tomlEnabled()) return;
 
+    // 1. DUPLICATE_KEY on line 2
     try expectString(
-        \\try { TOML.parse("bad = { a = 1, }"); "ok"; } catch (e) { e.name; }
+        \\try {
+        \\  TOML.parse("port = 80\nport = 90\n");
+        \\  "ok";
+        \\} catch (e) {
+        \\  [
+        \\    e instanceof SyntaxError,
+        \\    e instanceof Error,
+        \\    e.name,
+        \\    e.code,
+        \\    e.format,
+        \\    e.line,
+        \\    e.column >= 1,
+        \\    e.offset >= 10,
+        \\    e.message.includes("DUPLICATE_KEY"),
+        \\    Object.getOwnPropertyDescriptor(e, "message").enumerable,
+        \\  ].join("|");
+        \\}
     ,
-        "SyntaxError",
+        "true|true|SyntaxError|DUPLICATE_KEY|toml|2|true|true|true|false",
     );
 
-    const expected_limit_err = if (build_options.toml_external) "SyntaxError" else "RangeError";
+    // 2. INVALID_DATETIME on line 2
+    try expectString(
+        \\try {
+        \\  TOML.parse("ok = 1\nd = 2026-13-40T00:00:00Z\n");
+        \\  "ok";
+        \\} catch (e) {
+        \\  [e instanceof SyntaxError, e.code, e.format, e.line].join("|");
+        \\}
+    ,
+        "true|INVALID_DATETIME|toml|2",
+    );
+
+    // 3. DEPTH_EXCEEDED -> RangeError in BOTH Direct Zig and External C-ABI modes!
     try expectString(
         \\const deep = "a = " + "[".repeat(1200) + "]".repeat(1200);
-        \\try { TOML.parse(deep); "ok"; } catch (e) { e.name; }
+        \\try {
+        \\  TOML.parse(deep);
+        \\  "ok";
+        \\} catch (e) {
+        \\  [e instanceof RangeError, e.name, e.code, e.format, e.line].join("|");
+        \\}
     ,
-        expected_limit_err,
+        "true|RangeError|DEPTH_EXCEEDED|toml|1",
     );
 }
 
@@ -146,18 +179,56 @@ test "TOML.stringify: getters, Proxy, toJSON, BigInt, tables and arrays of table
     );
 }
 
-test "TOML.stringify: errors on non-object root, cycles, out-of-range BigInt, and deep nesting" {
+test "TOML.stringify: structured errors on non-object root, cycles, BigInt, and deep nesting" {
     if (!tomlEnabled()) return;
 
-    try expectString("try { TOML.stringify(123); 'ok'; } catch (e) { e.name; }", "TypeError");
-    try expectString("try { TOML.stringify([1, 2]); 'ok'; } catch (e) { e.name; }", "TypeError");
-    try expectString("try { const o = {}; o.self = o; TOML.stringify(o); 'ok'; } catch (e) { e.name; }", "TypeError");
-    try expectString("try { TOML.stringify({ x: 999999999999999999999999n }); 'ok'; } catch (e) { e.name; }", "TypeError");
+    try expectString(
+        \\try { TOML.stringify(123); "ok"; } catch (e) {
+        \\  [e instanceof TypeError, e.name, e.code, e.format, e.line === undefined].join("|");
+        \\}
+    ,
+        "true|TypeError|TOP_LEVEL_NOT_OBJECT|toml|true",
+    );
+
+    try expectString(
+        \\try { TOML.stringify([1, 2]); "ok"; } catch (e) {
+        \\  [e instanceof TypeError, e.code, e.format].join("|");
+        \\}
+    ,
+        "true|TOP_LEVEL_NOT_OBJECT|toml",
+    );
+
+    try expectString(
+        \\try { const o = {}; o.self = o; TOML.stringify(o); "ok"; } catch (e) {
+        \\  [e instanceof TypeError, e.code, e.format].join("|");
+        \\}
+    ,
+        "true|CIRCULAR_STRUCTURE|toml",
+    );
+
+    try expectString(
+        \\try { TOML.stringify({ x: 999999999999999999999999n }); "ok"; } catch (e) {
+        \\  [e instanceof TypeError, e.code, e.format].join("|");
+        \\}
+    ,
+        "true|BIGINT_OUT_OF_RANGE|toml",
+    );
+
+    try expectString(
+        \\try { TOML.stringify({ arr: [1, undefined] }); "ok"; } catch (e) {
+        \\  [e instanceof TypeError, e.code, e.format].join("|");
+        \\}
+    ,
+        "true|UNSERIALIZABLE|toml",
+    );
+
     try expectString(
         \\let o = { v: 1 };
         \\for (let i = 0; i < 600; i++) o = { n: o };
-        \\try { TOML.stringify(o); "ok"; } catch (e) { e.name; }
+        \\try { TOML.stringify(o); "ok"; } catch (e) {
+        \\  [e instanceof RangeError, e.name, e.code, e.format].join("|");
+        \\}
     ,
-        "RangeError",
+        "true|RangeError|DEPTH_EXCEEDED|toml",
     );
 }

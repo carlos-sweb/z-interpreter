@@ -1,6 +1,5 @@
 const std = @import("std");
 const testing = std.testing;
-const build_options = @import("build_options");
 const zinterpreter = @import("zinterpreter");
 const helpers = @import("helpers.zig");
 
@@ -110,29 +109,80 @@ test "YAML.parse: reviver callback" {
     );
 }
 
-test "YAML.parse: SyntaxError, DepthExceeded, and Billion Laughs" {
+test "YAML.parse: structured SyntaxError, RangeError (DepthExceeded & Billion Laughs)" {
     if (!yamlEnabled()) return;
 
+    // 1. TAB_INDENTATION on line 2, col 1 (exact parity across Direct Zig and External C-ABI)
     try expectString(
-        \\try { YAML.parse("a:\n\tb: 1"); "ok"; } catch (e) { e.name; }
+        \\try {
+        \\  YAML.parse("a:\n\tb: 1");
+        \\  "ok";
+        \\} catch (e) {
+        \\  [
+        \\    e instanceof SyntaxError,
+        \\    e instanceof Error,
+        \\    e.name,
+        \\    e.code,
+        \\    e.format,
+        \\    e.line,
+        \\    e.column,
+        \\    e.offset,
+        \\    e.message.includes("TAB_INDENTATION"),
+        \\    Object.getOwnPropertyDescriptor(e, "message").enumerable,
+        \\  ].join("|");
+        \\}
     ,
-        "SyntaxError",
+        "true|true|SyntaxError|TAB_INDENTATION|yaml|2|1|3|true|false",
     );
 
-    const expected_limit_err = if (build_options.yaml_external) "SyntaxError" else "RangeError";
+    // 2. UNKNOWN_ALIAS on line 2
+    try expectString(
+        \\try {
+        \\  YAML.parse("a: 1\nb: *missing\n");
+        \\  "ok";
+        \\} catch (e) {
+        \\  [e instanceof SyntaxError, e.code, e.format, e.line, e.column >= 4].join("|");
+        \\}
+    ,
+        "true|UNKNOWN_ALIAS|yaml|2|true",
+    );
 
+    // 3. DEPTH_EXCEEDED -> RangeError in BOTH Direct Zig and External C-ABI modes!
     try expectString(
         \\const deep = "[".repeat(1200) + "]".repeat(1200);
-        \\try { YAML.parse(deep); "ok"; } catch (e) { e.name; }
+        \\try {
+        \\  YAML.parse(deep);
+        \\  "ok";
+        \\} catch (e) {
+        \\  [e instanceof RangeError, e.name, e.code, e.format, e.line].join("|");
+        \\}
     ,
-        expected_limit_err,
+        "true|RangeError|DEPTH_EXCEEDED|yaml|1",
     );
 
+    // 4. ALIAS_LIMIT_EXCEEDED -> RangeError in BOTH modes!
     try expectString(
         \\const bomb = "a: &a [1,1,1,1,1,1,1,1,1,1]\nb: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a,*a]\nc: &c [*b,*b,*b,*b,*b,*b,*b,*b,*b,*b]\nd: &d [*c,*c,*c,*c,*c,*c,*c,*c,*c,*c]\ne: &e [*d,*d,*d,*d,*d,*d,*d,*d,*d,*d]\n";
-        \\try { YAML.parse(bomb); "ok"; } catch (e) { e.name; }
+        \\try {
+        \\  YAML.parse(bomb);
+        \\  "ok";
+        \\} catch (e) {
+        \\  [e instanceof RangeError, e.name, e.code, e.format].join("|");
+        \\}
     ,
-        expected_limit_err,
+        "true|RangeError|ALIAS_LIMIT_EXCEEDED|yaml",
+    );
+
+    // 5. YAML.parseAll propagates the same structured error
+    try expectString(
+        \\try {
+        \\  YAML.parseAll("---\na: 1\n---\nb:\n\tc: 2\n");
+        \\  "ok";
+        \\} catch (e) {
+        \\  [e instanceof SyntaxError, e.code, e.format, e.line].join("|");
+        \\}
+    ,
+        "true|TAB_INDENTATION|yaml|5",
     );
 }
 
@@ -184,16 +234,42 @@ test "YAML.stringify: getters, Proxy, toJSON, BigInt, quoting, arrays and nested
     try expectString("YAML.stringify([1, 2])", "- 1\n- 2\n");
 }
 
-test "YAML.stringify: circular structure, out-of-range BigInt, and deep nesting errors" {
+test "YAML.stringify: circular structure, out-of-range BigInt, and deep nesting structured errors" {
     if (!yamlEnabled()) return;
 
-    try expectString("try { const o = {}; o.self = o; YAML.stringify(o); 'ok'; } catch (e) { e.name; }", "TypeError");
-    try expectString("try { YAML.stringify({ x: 999999999999999999999999n }); 'ok'; } catch (e) { e.name; }", "TypeError");
+    try expectString(
+        \\try {
+        \\  const o = {}; o.self = o;
+        \\  YAML.stringify(o);
+        \\  "ok";
+        \\} catch (e) {
+        \\  [e instanceof TypeError, e.name, e.code, e.format, e.line === undefined].join("|");
+        \\}
+    ,
+        "true|TypeError|CIRCULAR_STRUCTURE|yaml|true",
+    );
+
+    try expectString(
+        \\try {
+        \\  YAML.stringify({ x: 999999999999999999999999n });
+        \\  "ok";
+        \\} catch (e) {
+        \\  [e instanceof TypeError, e.name, e.code, e.format].join("|");
+        \\}
+    ,
+        "true|TypeError|BIGINT_OUT_OF_RANGE|yaml",
+    );
+
     try expectString(
         \\let o = { v: 1 };
         \\for (let i = 0; i < 600; i++) o = { n: o };
-        \\try { YAML.stringify(o); "ok"; } catch (e) { e.name; }
+        \\try {
+        \\  YAML.stringify(o);
+        \\  "ok";
+        \\} catch (e) {
+        \\  [e instanceof RangeError, e.name, e.code, e.format].join("|");
+        \\}
     ,
-        "RangeError",
+        "true|RangeError|DEPTH_EXCEEDED|yaml",
     );
 }

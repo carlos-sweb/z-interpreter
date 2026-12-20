@@ -54,6 +54,57 @@ pub fn install(self: *Interpreter) !void {
 // TOML.parse(text[, reviver]) & TOML.validate(text)
 // ============================================================================
 
+const ErrorLocation = struct {
+    line: u32,
+    column: u32,
+    offset: usize,
+};
+
+fn throwFormatError(
+    self: *Interpreter,
+    kind: zvalue.ErrorKind,
+    code: []const u8,
+    msg: []const u8,
+    loc: ?ErrorLocation,
+) anyerror {
+    var o = try self.gcNewObject();
+    var owned = true;
+    errdefer if (owned) o.deinit();
+    const proto = self.protos.errorProtoFor(kind);
+    if (proto.tag() == .object) {
+        try o.asObject().value.setPrototype(&proto.asObject().value);
+    }
+    o.asObject().value.is_error_data = true;
+    const hidden = zvalue.PropertyDescriptor{ .writable = true, .enumerable = false, .configurable = true };
+    try o.asObject().value.defineProperty("message", try self.gcNewString(msg), hidden);
+    try o.asObject().value.set("code", try self.gcNewString(code));
+    try o.asObject().value.set("format", try self.gcNewString("toml"));
+    if (loc) |l| {
+        try o.asObject().value.set("line", JSValue.fromNumber(@floatFromInt(l.line)));
+        try o.asObject().value.set("column", JSValue.fromNumber(@floatFromInt(l.column)));
+        try o.asObject().value.set("offset", JSValue.fromNumber(@floatFromInt(l.offset)));
+    }
+    owned = false;
+    return self.throwValue(o);
+}
+
+fn throwBridgeError(self: *Interpreter, err: toml_bridge.ParseError, diag: *const toml_bridge.ErrorDiagnostic) anyerror {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    if (diag.code_len > 0) {
+        const loc: ?ErrorLocation = if (diag.has_loc) .{
+            .line = diag.line,
+            .column = diag.column,
+            .offset = diag.offset,
+        } else null;
+        return throwFormatError(self, diag.kind, diag.codeSlice(), diag.messageSlice(), loc);
+    }
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.DepthExceeded => throwFormatError(self, .range_error, "DEPTH_EXCEEDED", "TOML [DEPTH_EXCEEDED]: maximum TOML nesting depth exceeded", null),
+        error.InvalidToml => throwFormatError(self, .syntax_error, "UNEXPECTED_TOKEN", "TOML [UNEXPECTED_TOKEN]: unexpected token in TOML", null),
+    };
+}
+
 fn isInternalKey(k: []const u8) bool {
     return k.len > 0 and k[0] == 0;
 }
@@ -62,7 +113,7 @@ fn isArrayValue(self: *Interpreter, v: JSValue) anyerror!bool {
     var cur = v;
     while (cur.isProxy()) {
         if (cur.asProxy().value.handler.isNull()) {
-            return self.throwError(.type_error, "Cannot perform 'IsArray' on a proxy that has been revoked", .{});
+            return throwFormatError(self, .type_error, "REVOKED_PROXY", "TOML [REVOKED_PROXY]: Cannot perform 'IsArray' on a proxy that has been revoked", null);
         }
         cur = cur.asProxy().value.target;
     }
@@ -140,10 +191,9 @@ fn tomlParse(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: [
     const toml_str = try self.toDisplayStringJS(allocator, arg(args, 0));
     defer allocator.free(toml_str);
 
-    const unfiltered = toml_bridge.parseToJSValue(self, allocator, toml_str) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.DepthExceeded => return self.throwError(.range_error, "TOML nesting depth exceeded", .{}),
-        error.InvalidToml => return self.throwError(.syntax_error, "Unexpected token in TOML", .{}),
+    var diag: toml_bridge.ErrorDiagnostic = .{};
+    const unfiltered = toml_bridge.parseToJSValue(self, allocator, toml_str, &diag) catch |err| {
+        return throwBridgeError(self, err, &diag);
     };
 
     const reviver = arg(args, 1);
@@ -247,12 +297,12 @@ const TomlStringifyState = struct {
 
     fn pushSeen(st: *TomlStringifyState, value: JSValue) anyerror!bool {
         if (st.stack.items.len >= MAX_STRINGIFY_DEPTH) {
-            return st.self.throwError(.range_error, "TOML stringify nesting depth exceeded", .{});
+            return throwFormatError(st.self, .range_error, "DEPTH_EXCEEDED", "TOML [DEPTH_EXCEEDED]: maximum TOML nesting depth exceeded", null);
         }
         const addr = Interpreter.heapBoxAddress(value) orelse return false;
         for (st.stack.items) |prev| {
             if (prev == addr) {
-                return st.self.throwError(.type_error, "Converting circular structure to TOML", .{});
+                return throwFormatError(st.self, .type_error, "CIRCULAR_STRUCTURE", "TOML [CIRCULAR_STRUCTURE]: converting circular structure to TOML", null);
             }
         }
         try st.stack.append(st.allocator, addr);
@@ -279,7 +329,7 @@ fn isTableLike(self: *Interpreter, v: JSValue) anyerror!bool {
         var cur = v;
         while (cur.isProxy()) {
             if (cur.asProxy().value.handler.isNull()) {
-                return self.throwError(.type_error, "Cannot serialize a revoked Proxy to TOML", .{});
+                return throwFormatError(self, .type_error, "REVOKED_PROXY", "TOML [REVOKED_PROXY]: cannot serialize a revoked Proxy to TOML", null);
             }
             cur = cur.asProxy().value.target;
         }
@@ -336,7 +386,7 @@ fn resolveValue(st: *TomlStringifyState, key: []const u8, initial: JSValue) anye
 fn writeInlineResolved(st: *TomlStringifyState, value: JSValue) anyerror!void {
     const self = st.self;
     if (isOmittedInTable(value)) {
-        return self.throwError(.type_error, "Cannot stringify value to TOML", .{});
+        return throwFormatError(self, .type_error, "UNSERIALIZABLE", "TOML [UNSERIALIZABLE]: value cannot be serialized to TOML", null);
     }
     switch (value.unpack()) {
         .boolean => |b| try st.buf.appendSlice(st.allocator, if (b) "true" else "false"),
@@ -357,7 +407,7 @@ fn writeInlineResolved(st: *TomlStringifyState, value: JSValue) anyerror!void {
             const dec = try box.value.toString(st.allocator, 10);
             defer st.allocator.free(dec);
             const iv = std.fmt.parseInt(i64, dec, 10) catch {
-                return self.throwError(.type_error, "BigInt value out of TOML 64-bit signed integer range", .{});
+                return throwFormatError(self, .type_error, "BIGINT_OUT_OF_RANGE", "TOML [BIGINT_OUT_OF_RANGE]: BigInt value out of TOML 64-bit signed integer range", null);
             };
             var num_buf: [32]u8 = undefined;
             const num_s = std.fmt.bufPrint(&num_buf, "{d}", .{iv}) catch unreachable;
@@ -418,7 +468,7 @@ fn writeInlineResolved(st: *TomlStringifyState, value: JSValue) anyerror!void {
                 try st.buf.append(st.allocator, '}');
                 return;
             }
-            return self.throwError(.type_error, "Cannot stringify value to TOML", .{});
+            return throwFormatError(self, .type_error, "UNSERIALIZABLE", "TOML [UNSERIALIZABLE]: value cannot be serialized to TOML", null);
         },
     }
 }
@@ -555,7 +605,7 @@ fn tomlStringify(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, arg
     defer root_val.deinit();
 
     if (!try isTableLike(self, root_val)) {
-        return self.throwError(.type_error, "Cannot stringify value to TOML: top-level value must be an object", .{});
+        return throwFormatError(self, .type_error, "TOP_LEVEL_NOT_OBJECT", "TOML [TOP_LEVEL_NOT_OBJECT]: top-level value must be an object", null);
     }
 
     var path: std.ArrayList([]const u8) = .empty;

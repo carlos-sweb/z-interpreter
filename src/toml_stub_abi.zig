@@ -27,6 +27,14 @@ const ZTomlDateTime = extern struct {
     offset_minutes: i16,
     nanosecond: u32,
 };
+const ZTomlErrorInfo = extern struct {
+    code: u32,
+    name: [*:0]const u8,
+    message: [*:0]const u8,
+    offset: usize,
+    line: u32,
+    column: u32,
+};
 
 const INVALID_INDEX: usize = std.math.maxInt(usize);
 const INVALID_TAG: u32 = std.math.maxInt(u32);
@@ -34,6 +42,22 @@ const null_str: ZTomlStr = .{ .ptr = null, .len = 0 };
 
 export fn ztoml_abi_version() callconv(.c) u32 {
     return 0;
+}
+
+export fn ztoml_last_error_code() callconv(.c) u32 {
+    return 0;
+}
+
+export fn ztoml_error_name(_: u32) callconv(.c) [*:0]const u8 {
+    return "";
+}
+
+export fn ztoml_last_error_message() callconv(.c) [*:0]const u8 {
+    return "";
+}
+
+export fn ztoml_last_error_info(_: ?*ZTomlErrorInfo) callconv(.c) bool {
+    return false;
 }
 
 export fn ztoml_validate(_: ?[*]const u8, _: usize) callconv(.c) bool {

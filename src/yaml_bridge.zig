@@ -22,12 +22,62 @@ pub const ParseError = error{
     InvalidYaml,
 };
 
+pub const ErrorDiagnostic = struct {
+    kind: zvalue.ErrorKind = .syntax_error,
+    code: [48]u8 = @splat(0),
+    code_len: usize = 0,
+    message: [256]u8 = @splat(0),
+    msg_len: usize = 0,
+    has_loc: bool = false,
+    offset: usize = 0,
+    line: u32 = 0,
+    column: u32 = 0,
+
+    pub fn codeSlice(self: *const ErrorDiagnostic) []const u8 {
+        return self.code[0..self.code_len];
+    }
+
+    pub fn messageSlice(self: *const ErrorDiagnostic) []const u8 {
+        return self.message[0..self.msg_len];
+    }
+
+    fn setSlices(
+        self: *ErrorDiagnostic,
+        kind: zvalue.ErrorKind,
+        code_s: []const u8,
+        msg_s: []const u8,
+        line: u32,
+        column: u32,
+        offset: usize,
+    ) void {
+        self.kind = kind;
+        const cn = @min(code_s.len, self.code.len);
+        @memcpy(self.code[0..cn], code_s[0..cn]);
+        self.code_len = cn;
+        const mn = @min(msg_s.len, self.message.len);
+        @memcpy(self.message[0..mn], msg_s[0..mn]);
+        self.msg_len = mn;
+        self.has_loc = line > 0;
+        self.line = line;
+        self.column = column;
+        self.offset = offset;
+    }
+};
+
 // ── External C-ABI v1 declarations (exact match with z-yaml/include/zyaml.h) ─
 
 const ZYamlDocument = opaque {};
 const ZYamlStr = extern struct {
     ptr: ?[*]const u8,
     len: usize,
+};
+const ZYamlErrorInfo = extern struct {
+    code: u32,
+    name: [*:0]const u8,
+    message: [*:0]const u8,
+    offset: usize,
+    line: u32,
+    column: u32,
 };
 
 const ZYAML_INVALID_INDEX: usize = std.math.maxInt(usize);
@@ -41,7 +91,14 @@ const ZYAML_TAG_STRING: u32 = 4;
 const ZYAML_TAG_SEQ: u32 = 5;
 const ZYAML_TAG_MAP: u32 = 6;
 
+const ZYAML_ERR_DEPTH_EXCEEDED: u32 = 9;
+const ZYAML_ERR_CIRCULAR_STRUCTURE: u32 = 10;
+const ZYAML_ERR_ALIAS_LIMIT_EXCEEDED: u32 = 11;
+const ZYAML_ERR_OUT_OF_MEMORY: u32 = 14;
+const ZYAML_ERR_INVALID_ARGUMENT: u32 = 15;
+
 extern fn zyaml_abi_version() callconv(.c) u32;
+extern fn zyaml_last_error_info(out: ?*ZYamlErrorInfo) callconv(.c) bool;
 extern fn zyaml_validate(input: ?[*]const u8, input_len: usize) callconv(.c) bool;
 extern fn zyaml_parse(input: ?[*]const u8, input_len: usize) callconv(.c) ?*ZYamlDocument;
 extern fn zyaml_parse_all(input: ?[*]const u8, input_len: usize) callconv(.c) ?*ZYamlDocument;
@@ -87,21 +144,50 @@ pub fn validate(allocator: Allocator, source: []const u8) bool {
     }
 }
 
-pub fn parseToJSValue(self: *Interpreter, allocator: Allocator, source: []const u8) ParseError!JSValue {
+fn kindFromYamlCode(code: u32) zvalue.ErrorKind {
+    return switch (code) {
+        ZYAML_ERR_DEPTH_EXCEEDED, ZYAML_ERR_ALIAS_LIMIT_EXCEEDED, ZYAML_ERR_OUT_OF_MEMORY => .range_error,
+        ZYAML_ERR_CIRCULAR_STRUCTURE, ZYAML_ERR_INVALID_ARGUMENT => .type_error,
+        else => .syntax_error,
+    };
+}
+
+fn mapYamlCodeToParseError(code: u32) ParseError {
+    return switch (code) {
+        ZYAML_ERR_OUT_OF_MEMORY => error.OutOfMemory,
+        ZYAML_ERR_DEPTH_EXCEEDED => error.DepthExceeded,
+        ZYAML_ERR_ALIAS_LIMIT_EXCEEDED => error.AliasLimitExceeded,
+        else => error.InvalidYaml,
+    };
+}
+
+pub fn parseToJSValue(
+    self: *Interpreter,
+    allocator: Allocator,
+    source: []const u8,
+    out_diag: ?*ErrorDiagnostic,
+) ParseError!JSValue {
+    if (out_diag) |d| d.* = .{};
     if (comptime build_options.yaml_external) {
-        return parseExternalCAbi(self, allocator, source);
+        return parseExternalCAbi(self, allocator, source, out_diag);
     } else if (comptime build_options.enable_yaml) {
-        return parseDirectZig(self, allocator, source);
+        return parseDirectZig(self, allocator, source, out_diag);
     } else {
         unreachable;
     }
 }
 
-pub fn parseAllToJSValue(self: *Interpreter, allocator: Allocator, source: []const u8) ParseError!JSValue {
+pub fn parseAllToJSValue(
+    self: *Interpreter,
+    allocator: Allocator,
+    source: []const u8,
+    out_diag: ?*ErrorDiagnostic,
+) ParseError!JSValue {
+    if (out_diag) |d| d.* = .{};
     if (comptime build_options.yaml_external) {
-        return parseAllExternalCAbi(self, allocator, source);
+        return parseAllExternalCAbi(self, allocator, source, out_diag);
     } else if (comptime build_options.enable_yaml) {
-        return parseAllDirectZig(self, allocator, source);
+        return parseAllDirectZig(self, allocator, source, out_diag);
     } else {
         unreachable;
     }
@@ -280,17 +366,50 @@ fn nodeToGCValueDirect(self: *Interpreter, allocator: Allocator, doc: anytype, r
     return root_val;
 }
 
-fn parseDirectZig(self: *Interpreter, allocator: Allocator, source: []const u8) ParseError!JSValue {
+fn copyDirectYamlDiag(lib_diag: anytype, out_diag: ?*ErrorDiagnostic) void {
+    const d = out_diag orelse return;
+    if (lib_diag.code == .ok) return;
+    var msg_buf: [256]u8 = @splat(0);
+    const msg = lib_diag.formatMessage(&msg_buf);
+    d.setSlices(
+        kindFromYamlCode(@backingInt(lib_diag.code)),
+        lib_diag.code.name(),
+        msg,
+        lib_diag.line,
+        lib_diag.column,
+        lib_diag.offset,
+    );
+}
+
+fn parseDirectZig(
+    self: *Interpreter,
+    allocator: Allocator,
+    source: []const u8,
+    out_diag: ?*ErrorDiagnostic,
+) ParseError!JSValue {
     const zyaml = @import("zyaml");
-    var doc = zyaml.Document.parse(allocator, source) catch |err| return mapZigYamlError(err);
+    var lib_diag: zyaml.Diagnostic = .{};
+    var doc = zyaml.Document.parseWithOptions(allocator, source, .{ .diagnostic = &lib_diag }) catch |err| {
+        copyDirectYamlDiag(lib_diag, out_diag);
+        return mapZigYamlError(err);
+    };
     defer doc.deinit();
     if (doc.roots.len == 0) return JSValue.NULL;
     return nodeToGCValueDirect(self, allocator, &doc, doc.roots[0]);
 }
 
-fn parseAllDirectZig(self: *Interpreter, allocator: Allocator, source: []const u8) ParseError!JSValue {
+fn parseAllDirectZig(
+    self: *Interpreter,
+    allocator: Allocator,
+    source: []const u8,
+    out_diag: ?*ErrorDiagnostic,
+) ParseError!JSValue {
     const zyaml = @import("zyaml");
-    var doc = zyaml.Document.parseAll(allocator, source) catch |err| return mapZigYamlError(err);
+    var lib_diag: zyaml.Diagnostic = .{};
+    var doc = zyaml.Document.parseAllWithOptions(allocator, source, .{ .diagnostic = &lib_diag }) catch |err| {
+        copyDirectYamlDiag(lib_diag, out_diag);
+        return mapZigYamlError(err);
+    };
     defer doc.deinit();
 
     const arr = self.gcNewArray() catch return error.OutOfMemory;
@@ -453,16 +572,44 @@ fn nodeToGCValueExternal(self: *Interpreter, allocator: Allocator, doc: *const Z
     return root_val;
 }
 
-fn parseExternalCAbi(self: *Interpreter, allocator: Allocator, source: []const u8) ParseError!JSValue {
-    const doc = zyaml_parse(source.ptr, source.len) orelse return error.InvalidYaml;
+fn captureExternalYamlError(out_diag: ?*ErrorDiagnostic) ParseError {
+    var info: ZYamlErrorInfo = undefined;
+    if (zyaml_last_error_info(&info)) {
+        if (out_diag) |d| {
+            d.setSlices(
+                kindFromYamlCode(info.code),
+                std.mem.span(info.name),
+                std.mem.span(info.message),
+                info.line,
+                info.column,
+                info.offset,
+            );
+        }
+        return mapYamlCodeToParseError(info.code);
+    }
+    return error.InvalidYaml;
+}
+
+fn parseExternalCAbi(
+    self: *Interpreter,
+    allocator: Allocator,
+    source: []const u8,
+    out_diag: ?*ErrorDiagnostic,
+) ParseError!JSValue {
+    const doc = zyaml_parse(source.ptr, source.len) orelse return captureExternalYamlError(out_diag);
     defer zyaml_free(doc);
     const root_idx = zyaml_doc_root(doc);
     if (root_idx == ZYAML_INVALID_INDEX) return JSValue.NULL;
     return nodeToGCValueExternal(self, allocator, doc, root_idx);
 }
 
-fn parseAllExternalCAbi(self: *Interpreter, allocator: Allocator, source: []const u8) ParseError!JSValue {
-    const doc = zyaml_parse_all(source.ptr, source.len) orelse return error.InvalidYaml;
+fn parseAllExternalCAbi(
+    self: *Interpreter,
+    allocator: Allocator,
+    source: []const u8,
+    out_diag: ?*ErrorDiagnostic,
+) ParseError!JSValue {
+    const doc = zyaml_parse_all(source.ptr, source.len) orelse return captureExternalYamlError(out_diag);
     defer zyaml_free(doc);
 
     const count = zyaml_doc_count(doc);

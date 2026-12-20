@@ -55,6 +55,58 @@ pub fn install(self: *Interpreter) !void {
 // YAML.parse(text[, reviver]), YAML.parseAll(text), YAML.validate(text)
 // ============================================================================
 
+const ErrorLocation = struct {
+    line: u32,
+    column: u32,
+    offset: usize,
+};
+
+fn throwFormatError(
+    self: *Interpreter,
+    kind: zvalue.ErrorKind,
+    code: []const u8,
+    msg: []const u8,
+    loc: ?ErrorLocation,
+) anyerror {
+    var o = try self.gcNewObject();
+    var owned = true;
+    errdefer if (owned) o.deinit();
+    const proto = self.protos.errorProtoFor(kind);
+    if (proto.tag() == .object) {
+        try o.asObject().value.setPrototype(&proto.asObject().value);
+    }
+    o.asObject().value.is_error_data = true;
+    const hidden = zvalue.PropertyDescriptor{ .writable = true, .enumerable = false, .configurable = true };
+    try o.asObject().value.defineProperty("message", try self.gcNewString(msg), hidden);
+    try o.asObject().value.set("code", try self.gcNewString(code));
+    try o.asObject().value.set("format", try self.gcNewString("yaml"));
+    if (loc) |l| {
+        try o.asObject().value.set("line", JSValue.fromNumber(@floatFromInt(l.line)));
+        try o.asObject().value.set("column", JSValue.fromNumber(@floatFromInt(l.column)));
+        try o.asObject().value.set("offset", JSValue.fromNumber(@floatFromInt(l.offset)));
+    }
+    owned = false;
+    return self.throwValue(o);
+}
+
+fn throwBridgeError(self: *Interpreter, err: yaml_bridge.ParseError, diag: *const yaml_bridge.ErrorDiagnostic) anyerror {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    if (diag.code_len > 0) {
+        const loc: ?ErrorLocation = if (diag.has_loc) .{
+            .line = diag.line,
+            .column = diag.column,
+            .offset = diag.offset,
+        } else null;
+        return throwFormatError(self, diag.kind, diag.codeSlice(), diag.messageSlice(), loc);
+    }
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.DepthExceeded => throwFormatError(self, .range_error, "DEPTH_EXCEEDED", "YAML [DEPTH_EXCEEDED]: maximum YAML nesting depth exceeded", null),
+        error.AliasLimitExceeded => throwFormatError(self, .range_error, "ALIAS_LIMIT_EXCEEDED", "YAML [ALIAS_LIMIT_EXCEEDED]: YAML alias expansion limit exceeded", null),
+        error.InvalidYaml => throwFormatError(self, .syntax_error, "UNEXPECTED_TOKEN", "YAML [UNEXPECTED_TOKEN]: unexpected token in YAML", null),
+    };
+}
+
 fn isInternalKey(k: []const u8) bool {
     return k.len > 0 and k[0] == 0;
 }
@@ -63,7 +115,7 @@ fn isArrayValue(self: *Interpreter, v: JSValue) anyerror!bool {
     var cur = v;
     while (cur.isProxy()) {
         if (cur.asProxy().value.handler.isNull()) {
-            return self.throwError(.type_error, "Cannot perform 'IsArray' on a proxy that has been revoked", .{});
+            return throwFormatError(self, .type_error, "REVOKED_PROXY", "YAML [REVOKED_PROXY]: Cannot perform 'IsArray' on a proxy that has been revoked", null);
         }
         cur = cur.asProxy().value.target;
     }
@@ -141,11 +193,9 @@ fn yamlParse(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: [
     const yaml_str = try self.toDisplayStringJS(allocator, arg(args, 0));
     defer allocator.free(yaml_str);
 
-    const unfiltered = yaml_bridge.parseToJSValue(self, allocator, yaml_str) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.DepthExceeded => return self.throwError(.range_error, "YAML nesting depth exceeded", .{}),
-        error.AliasLimitExceeded => return self.throwError(.range_error, "YAML alias expansion limit exceeded", .{}),
-        error.InvalidYaml => return self.throwError(.syntax_error, "Unexpected token in YAML", .{}),
+    var diag: yaml_bridge.ErrorDiagnostic = .{};
+    const unfiltered = yaml_bridge.parseToJSValue(self, allocator, yaml_str, &diag) catch |err| {
+        return throwBridgeError(self, err, &diag);
     };
 
     const reviver = arg(args, 1);
@@ -164,11 +214,9 @@ fn yamlParseAll(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args
     const yaml_str = try self.toDisplayStringJS(allocator, arg(args, 0));
     defer allocator.free(yaml_str);
 
-    return yaml_bridge.parseAllToJSValue(self, allocator, yaml_str) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.DepthExceeded => return self.throwError(.range_error, "YAML nesting depth exceeded", .{}),
-        error.AliasLimitExceeded => return self.throwError(.range_error, "YAML alias expansion limit exceeded", .{}),
-        error.InvalidYaml => return self.throwError(.syntax_error, "Unexpected token in YAML", .{}),
+    var diag: yaml_bridge.ErrorDiagnostic = .{};
+    return yaml_bridge.parseAllToJSValue(self, allocator, yaml_str, &diag) catch |err| {
+        return throwBridgeError(self, err, &diag);
     };
 }
 
@@ -320,12 +368,12 @@ const YamlStringifyState = struct {
 
     fn pushSeen(st: *YamlStringifyState, value: JSValue) anyerror!bool {
         if (st.stack.items.len >= MAX_STRINGIFY_DEPTH) {
-            return st.self.throwError(.range_error, "YAML stringify nesting depth exceeded", .{});
+            return throwFormatError(st.self, .range_error, "DEPTH_EXCEEDED", "YAML [DEPTH_EXCEEDED]: maximum YAML nesting depth exceeded", null);
         }
         const addr = Interpreter.heapBoxAddress(value) orelse return false;
         for (st.stack.items) |prev| {
             if (prev == addr) {
-                return st.self.throwError(.type_error, "Converting circular structure to YAML", .{});
+                return throwFormatError(st.self, .type_error, "CIRCULAR_STRUCTURE", "YAML [CIRCULAR_STRUCTURE]: converting circular structure to YAML", null);
             }
         }
         try st.stack.append(st.allocator, addr);
@@ -344,7 +392,7 @@ fn isObjectLikeNonArray(self: *Interpreter, v: JSValue) anyerror!bool {
         var cur = v;
         while (cur.isProxy()) {
             if (cur.asProxy().value.handler.isNull()) {
-                return self.throwError(.type_error, "Cannot serialize a revoked Proxy to YAML", .{});
+                return throwFormatError(self, .type_error, "REVOKED_PROXY", "YAML [REVOKED_PROXY]: cannot serialize a revoked Proxy to YAML", null);
             }
             cur = cur.asProxy().value.target;
         }
@@ -420,7 +468,7 @@ fn writeScalarValue(st: *YamlStringifyState, value: JSValue) anyerror!void {
             const dec = try box.value.toString(st.allocator, 10);
             defer st.allocator.free(dec);
             const iv = std.fmt.parseInt(i64, dec, 10) catch {
-                return self.throwError(.type_error, "BigInt value out of YAML 64-bit signed integer range", .{});
+                return throwFormatError(self, .type_error, "BIGINT_OUT_OF_RANGE", "YAML [BIGINT_OUT_OF_RANGE]: BigInt value out of YAML 64-bit signed integer range", null);
             };
             var num_buf: [32]u8 = undefined;
             const num_s = std.fmt.bufPrint(&num_buf, "{d}", .{iv}) catch unreachable;

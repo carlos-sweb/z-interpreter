@@ -1,6 +1,6 @@
 .{
     .name = .zinterpreter,
-    .version = "0.4.49",
+    .version = "0.4.50",
     .minimum_zig_version = "0.17.0",
     .fingerprint = 0x6e1d38a16b4567c5,
     .description = "A minimal tree-walking interpreter for the z-* ECMAScript engine",
@@ -94,13 +94,13 @@
             .hash = "zurlcode-0.1.0-LPErohdAAABn6aKHZX0xcDjIL2k4pJHK2jXcgpvn21hz",
         },
         .ztoml = .{
-            .url = "https://github.com/carlos-sweb/z-toml/archive/refs/tags/v1.0.0.tar.gz",
-            .hash = "ztoml-1.0.0-uwXZ6IcnBAD2l9eth4__Nt_HRRCM0cCfVRr_hjHNl2jj",
+            .url = "https://github.com/carlos-sweb/z-toml/archive/refs/tags/v1.0.1.tar.gz",
+            .hash = "ztoml-1.0.1-uwXZ6KtlBAC7Ffj8ENhHl9eZb9heyNMVHIpYziCGT12E",
             .lazy = true,
         },
         .zyaml = .{
-            .url = "https://github.com/carlos-sweb/z-yaml/archive/refs/tags/v1.0.0.tar.gz",
-            .hash = "zyaml-1.0.0-XOM84obhBABA4QOzjiRFp-8hjVl6A3N52rw7yjM088M6",
+            .url = "https://github.com/carlos-sweb/z-yaml/archive/refs/tags/v1.0.1.tar.gz",
+            .hash = "zyaml-1.0.1-XOM84o4mBQByuHWYOZVUqldoPVEqR6svp7Up5NuPTOlO",
             .lazy = true,
         },
         .zargs = .{

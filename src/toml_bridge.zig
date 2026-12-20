@@ -21,12 +21,62 @@ pub const ParseError = error{
     InvalidToml,
 };
 
+pub const ErrorDiagnostic = struct {
+    kind: zvalue.ErrorKind = .syntax_error,
+    code: [48]u8 = @splat(0),
+    code_len: usize = 0,
+    message: [256]u8 = @splat(0),
+    msg_len: usize = 0,
+    has_loc: bool = false,
+    offset: usize = 0,
+    line: u32 = 0,
+    column: u32 = 0,
+
+    pub fn codeSlice(self: *const ErrorDiagnostic) []const u8 {
+        return self.code[0..self.code_len];
+    }
+
+    pub fn messageSlice(self: *const ErrorDiagnostic) []const u8 {
+        return self.message[0..self.msg_len];
+    }
+
+    fn setSlices(
+        self: *ErrorDiagnostic,
+        kind: zvalue.ErrorKind,
+        code_s: []const u8,
+        msg_s: []const u8,
+        line: u32,
+        column: u32,
+        offset: usize,
+    ) void {
+        self.kind = kind;
+        const cn = @min(code_s.len, self.code.len);
+        @memcpy(self.code[0..cn], code_s[0..cn]);
+        self.code_len = cn;
+        const mn = @min(msg_s.len, self.message.len);
+        @memcpy(self.message[0..mn], msg_s[0..mn]);
+        self.msg_len = mn;
+        self.has_loc = line > 0;
+        self.line = line;
+        self.column = column;
+        self.offset = offset;
+    }
+};
+
 // ── External C-ABI v1 declarations (exact match with z-toml/include/ztoml.h) ─
 
 const ZTomlDocument = opaque {};
 const ZTomlStr = extern struct {
     ptr: ?[*]const u8,
     len: usize,
+};
+const ZTomlErrorInfo = extern struct {
+    code: u32,
+    name: [*:0]const u8,
+    message: [*:0]const u8,
+    offset: usize,
+    line: u32,
+    column: u32,
 };
 
 const ZTomlDateTime = extern struct {
@@ -66,7 +116,14 @@ const ZTOML_DT_LOCAL_DATETIME: u8 = 1;
 const ZTOML_DT_LOCAL_DATE: u8 = 2;
 const ZTOML_DT_LOCAL_TIME: u8 = 3;
 
+const ZTOML_ERR_DEPTH_EXCEEDED: u32 = 9;
+const ZTOML_ERR_UNSERIALIZABLE: u32 = 11;
+const ZTOML_ERR_CIRCULAR_STRUCTURE: u32 = 12;
+const ZTOML_ERR_OUT_OF_MEMORY: u32 = 13;
+const ZTOML_ERR_INVALID_ARGUMENT: u32 = 14;
+
 extern fn ztoml_abi_version() callconv(.c) u32;
+extern fn ztoml_last_error_info(out: ?*ZTomlErrorInfo) callconv(.c) bool;
 extern fn ztoml_validate(input: ?[*]const u8, input_len: usize) callconv(.c) bool;
 extern fn ztoml_parse(input: ?[*]const u8, input_len: usize) callconv(.c) ?*ZTomlDocument;
 extern fn ztoml_free(doc: ?*ZTomlDocument) callconv(.c) void;
@@ -110,11 +167,33 @@ pub fn validate(allocator: Allocator, source: []const u8) bool {
     }
 }
 
-pub fn parseToJSValue(self: *Interpreter, allocator: Allocator, source: []const u8) ParseError!JSValue {
+fn kindFromTomlCode(code: u32) zvalue.ErrorKind {
+    return switch (code) {
+        ZTOML_ERR_DEPTH_EXCEEDED, ZTOML_ERR_OUT_OF_MEMORY => .range_error,
+        ZTOML_ERR_UNSERIALIZABLE, ZTOML_ERR_CIRCULAR_STRUCTURE, ZTOML_ERR_INVALID_ARGUMENT => .type_error,
+        else => .syntax_error,
+    };
+}
+
+fn mapTomlCodeToParseError(code: u32) ParseError {
+    return switch (code) {
+        ZTOML_ERR_OUT_OF_MEMORY => error.OutOfMemory,
+        ZTOML_ERR_DEPTH_EXCEEDED => error.DepthExceeded,
+        else => error.InvalidToml,
+    };
+}
+
+pub fn parseToJSValue(
+    self: *Interpreter,
+    allocator: Allocator,
+    source: []const u8,
+    out_diag: ?*ErrorDiagnostic,
+) ParseError!JSValue {
+    if (out_diag) |d| d.* = .{};
     if (comptime build_options.toml_external) {
-        return parseExternalCAbi(self, allocator, source);
+        return parseExternalCAbi(self, allocator, source, out_diag);
     } else if (comptime build_options.enable_toml) {
-        return parseDirectZig(self, allocator, source);
+        return parseDirectZig(self, allocator, source, out_diag);
     } else {
         unreachable;
     }
@@ -231,12 +310,36 @@ fn scalarNodeDirect(self: *Interpreter, doc: anytype, n: anytype) ParseError!JSV
     };
 }
 
-fn parseDirectZig(self: *Interpreter, allocator: Allocator, source: []const u8) ParseError!JSValue {
+fn copyDirectTomlDiag(lib_diag: anytype, out_diag: ?*ErrorDiagnostic) void {
+    const d = out_diag orelse return;
+    if (lib_diag.code == .ok) return;
+    var msg_buf: [256]u8 = @splat(0);
+    const msg = lib_diag.formatMessage(&msg_buf);
+    d.setSlices(
+        kindFromTomlCode(@backingInt(lib_diag.code)),
+        lib_diag.code.name(),
+        msg,
+        lib_diag.line,
+        lib_diag.column,
+        lib_diag.offset,
+    );
+}
+
+fn parseDirectZig(
+    self: *Interpreter,
+    allocator: Allocator,
+    source: []const u8,
+    out_diag: ?*ErrorDiagnostic,
+) ParseError!JSValue {
     const ztoml = @import("ztoml");
-    var doc = ztoml.Document.parse(allocator, source) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.DepthExceeded => return error.DepthExceeded,
-        else => return error.InvalidToml,
+    var lib_diag: ztoml.Diagnostic = .{};
+    var doc = ztoml.Document.parseWithOptions(allocator, source, .{ .diagnostic = &lib_diag }) catch |err| {
+        copyDirectTomlDiag(lib_diag, out_diag);
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.DepthExceeded => error.DepthExceeded,
+            else => error.InvalidToml,
+        };
     };
     defer doc.deinit();
 
@@ -376,8 +479,31 @@ fn scalarNodeExternal(self: *Interpreter, doc: *const ZTomlDocument, idx: usize,
     };
 }
 
-fn parseExternalCAbi(self: *Interpreter, allocator: Allocator, source: []const u8) ParseError!JSValue {
-    const doc = ztoml_parse(source.ptr, source.len) orelse return error.InvalidToml;
+fn captureExternalTomlError(out_diag: ?*ErrorDiagnostic) ParseError {
+    var info: ZTomlErrorInfo = undefined;
+    if (ztoml_last_error_info(&info)) {
+        if (out_diag) |d| {
+            d.setSlices(
+                kindFromTomlCode(info.code),
+                std.mem.span(info.name),
+                std.mem.span(info.message),
+                info.line,
+                info.column,
+                info.offset,
+            );
+        }
+        return mapTomlCodeToParseError(info.code);
+    }
+    return error.InvalidToml;
+}
+
+fn parseExternalCAbi(
+    self: *Interpreter,
+    allocator: Allocator,
+    source: []const u8,
+    out_diag: ?*ErrorDiagnostic,
+) ParseError!JSValue {
+    const doc = ztoml_parse(source.ptr, source.len) orelse return captureExternalTomlError(out_diag);
     defer ztoml_free(doc);
 
     const root_idx = ztoml_doc_root(doc);
