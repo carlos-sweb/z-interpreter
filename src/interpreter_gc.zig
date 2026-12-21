@@ -488,6 +488,13 @@ pub fn gcOnBoxDestroyed(ctx: *anyopaque, box: *anyopaque) void {
             kv.value.s.deinit();
         }
     }
+    if (!self.tearing_down) {
+        if (self.host_box_destroy_fn) |hook| {
+            if (self.host_box_destroy_ctx) |hctx| {
+                hook(hctx, @intFromPtr(box));
+            }
+        }
+    }
 }
 
 /// Registers a container-shaped JSValue (leaves are silently ignored --

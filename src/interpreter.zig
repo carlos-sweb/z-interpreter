@@ -886,6 +886,8 @@ pub const CompileOptions = struct {
 };
 
 pub const Interpreter = struct {
+    pub const HostBoxDestroyFn = *const fn (ctx: *anyopaque, box_addr: usize) void;
+
     arena_state: std.heap.ArenaAllocator,
     /// Backs every GC-participating allocation (JSValue's container-shaped
     /// boxed variants, plus leaves for symmetry; Environment; ClosureCtx;
@@ -899,6 +901,12 @@ pub const Interpreter = struct {
     /// The "all live GC objects" registry (phase 4) -- see `GcNode`/
     /// `GcRegistry`'s own doc comments.
     gc_registry: GcRegistry = .empty,
+    /// Optional host hook fired from `gcOnBoxDestroyed` when a tracked box is
+    /// destroyed mid-run (refcount -> 0 or `collectGarbage()`), never during
+    /// `deinit()` (`self.tearing_down == true`). Receives only the box address
+    /// as an opaque key (payload is already torn down).
+    host_box_destroy_ctx: ?*anyopaque = null,
+    host_box_destroy_fn: ?HostBoxDestroyFn = null,
     global_env: *Environment,
     strict_mode: bool = false,
     in_sloppy_eval: bool = false,
@@ -1658,6 +1666,11 @@ pub const Interpreter = struct {
     pub const freeGarbageNode = interpreter_gc.freeGarbageNode;
     pub const collectGarbage = interpreter_gc.collectGarbage;
     pub const freeAllGcNodes = interpreter_gc.freeAllGcNodes;
+
+    pub fn setHostBoxDestroyHook(self: *Interpreter, ctx: ?*anyopaque, hook: ?HostBoxDestroyFn) void {
+        self.host_box_destroy_ctx = ctx;
+        self.host_box_destroy_fn = hook;
+    }
 
     pub const run = interpreter_runtime.run;
     pub const evalSource = interpreter_runtime.evalSource;
@@ -2479,6 +2492,61 @@ test "collectGarbage reclaims a plain object-object cycle" {
     try testing.expectEqual(baseline + 2, interp.gc_registry.count());
     interp.collectGarbage();
     try testing.expectEqual(baseline, interp.gc_registry.count());
+}
+
+test "host_box_destroy_fn fires on refcount->0 and collectGarbage, never during deinit" {
+    const testing = std.testing;
+    const HookState = struct {
+        watched_rc: usize = 0,
+        watched_cycle: usize = 0,
+        watched_live: usize = 0,
+        rc_hits: usize = 0,
+        cycle_hits: usize = 0,
+        live_hits: usize = 0,
+        fn onDestroy(ctx: *anyopaque, box_addr: usize) void {
+            const st: *@This() = @ptrCast(@alignCast(ctx));
+            if (box_addr == st.watched_rc) st.rc_hits += 1;
+            if (box_addr == st.watched_cycle) st.cycle_hits += 1;
+            if (box_addr == st.watched_live) st.live_hits += 1;
+        }
+    };
+
+    var st: HookState = .{};
+    {
+        var allocating = std.Io.Writer.Allocating.init(testing.allocator);
+        defer allocating.deinit();
+        var interp = try gcTestInterp(&allocating);
+        defer interp.deinit();
+        interp.setHostBoxDestroyHook(&st, HookState.onDestroy);
+
+        // 1. Acyclic refcount -> 0 mid-run fires hook once
+        const rc_obj = try interp.gcNewObject();
+        st.watched_rc = @intFromPtr(rc_obj.asObject());
+        rc_obj.deinit();
+        try testing.expectEqual(@as(usize, 1), st.rc_hits);
+
+        // 2. Cyclic object reclaimed by collectGarbage() fires hook once
+        const cyc_a = try interp.gcNewObject();
+        const cyc_b = try interp.gcNewObject();
+        st.watched_cycle = @intFromPtr(cyc_a.asObject());
+        try cyc_a.asObject().value.set("peer", cyc_b.retain());
+        try cyc_b.asObject().value.set("peer", cyc_a.retain());
+        cyc_a.deinit();
+        cyc_b.deinit();
+        try testing.expectEqual(@as(usize, 0), st.cycle_hits);
+        interp.collectGarbage();
+        try testing.expectEqual(@as(usize, 1), st.cycle_hits);
+
+        // 3. Live object torn down during interp.deinit() must NOT fire hook (tearing_down == true)
+        const live_obj = try interp.gcNewObject();
+        st.watched_live = @intFromPtr(live_obj.asObject());
+        try interp.defineGlobal("__hostHookLive", live_obj);
+        live_obj.deinit();
+        try testing.expectEqual(@as(usize, 0), st.live_hits);
+    }
+    try testing.expectEqual(@as(usize, 1), st.rc_hits);
+    try testing.expectEqual(@as(usize, 1), st.cycle_hits);
+    try testing.expectEqual(@as(usize, 0), st.live_hits);
 }
 
 test "collectGarbage reclaims the function<->prototype cycle every ordinary function has" {
