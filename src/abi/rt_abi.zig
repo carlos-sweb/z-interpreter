@@ -251,8 +251,18 @@ pub extern fn zrt_throw_err(rt: *RtHandle, err_kind: u8, msg_ptr: [*]const u8, m
 pub extern fn zrt_set_pending_exception(rt: *RtHandle, thrown: JsBits) callconv(.c) void;
 pub extern fn zrt_take_pending_exception(rt: *RtHandle, out: *JsBits) callconv(.c) u8;
 pub extern fn zrt_throw_if_gap(rt: *RtHandle, is_not_implemented: u8) callconv(.c) u32;
+pub const ZrtFastFnInfo = extern struct {
+    func: NativeFastFn,
+    user_ctx: ?*anyopaque = null,
+    flags: NativeFastFlags = .{},
+    _pad: u32 = 0,
+};
+
 pub extern fn zrt_env_resolve_this(env: ?*EnvHandle) callconv(.c) JsBits;
 pub extern fn zrt_global_object_box_ptr(rt: *const RtHandle) callconv(.c) usize;
+pub extern fn zrt_inspect_fast_fn(callee: JsBits, out: *ZrtFastFnInfo) callconv(.c) u8;
+pub extern fn zrt_fast_fn_guard_enter(rt: *RtHandle, flags: NativeFastFlags) callconv(.c) void;
+pub extern fn zrt_fast_fn_guard_leave(rt: *RtHandle, flags: NativeFastFlags) callconv(.c) void;
 
 // ---------------------------------------------------------------------------
 // Bytecode VM (`bytecode.o`) C-ABI v1 entrypoints (Corte 1A-4c)

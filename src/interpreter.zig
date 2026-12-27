@@ -1226,6 +1226,11 @@ pub const Interpreter = struct {
     /// Thread-safe queue of tasks posted via `ZIntHostApi.post_loop_task`.
     host_loop_mutex: @import("agent_cluster.zig").FutexMutex = .{},
     host_loop_tasks: std.ArrayListUnmanaged(HostLoopTask) = .empty,
+    /// Contexts allocated for `ZIntHostApi.new_fast_fn` (freed on `deinit`).
+    host_fast_fns: std.ArrayListUnmanaged(*HostFastFnCtx) = .empty,
+    /// Active `NativeFastFn` contract guards (Debug-checked in GC and JS call entry).
+    no_gc_depth: u32 = 0,
+    no_reenter_js_depth: u32 = 0,
     /// The boxed primitive inside a `new String()`/`new Number()`/
     /// `new Boolean()` wrapper object -- these constructors return an
     /// ordinary object (no internal-slot concept exists on JSValue's
@@ -1603,6 +1608,9 @@ pub const Interpreter = struct {
     }
 
     pub inline fn invokeFunctionAlloc(self: *Interpreter, fn_val: JSValue, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
+        if (@import("builtin").mode == .debug and self.no_reenter_js_depth > 0) {
+            @panic("JS reentry attempted while inside a NativeFastFn marked no_reenter_js");
+        }
         if (self.realms.items.len <= 1) {
             return fn_val.asFunction().value.call(fn_val.asFunction().value.ctx, allocator, this_value, args);
         }
@@ -1660,6 +1668,13 @@ pub const Interpreter = struct {
     pub const HostLoopTask = struct {
         task: abi_rt.LoopTaskFn,
         user_ctx: ?*anyopaque,
+    };
+
+    pub const HostFastFnCtx = struct {
+        interp: *Interpreter,
+        func: abi_rt.NativeFastFn,
+        user_ctx: ?*anyopaque,
+        flags: abi_rt.NativeFastFlags,
     };
 
     pub fn drainHostLoopTasks(self: *Interpreter) bool {

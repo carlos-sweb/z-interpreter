@@ -1329,6 +1329,22 @@ inline fn isPurePrimitiveVal(v: JSValue) bool {
 
 noinline fn callNativeFallback(allocator: Allocator, frame: *CallFrame, frame_regs: []JSValue, op_a: u8, callee: JSValue, this_value: JSValue, args_slice: []const JSValue) !void {
     @branchHint(.cold);
+    if (frame.interp) |it| {
+        if (callee.isFunction()) {
+            var info: abi_rt.ZrtFastFnInfo = undefined;
+            if (abi_rt.zrt_inspect_fast_fn(callee.bits, &info) != 0) {
+                abi_rt.zrt_fast_fn_guard_enter(it, info.flags);
+                defer abi_rt.zrt_fast_fn_guard_leave(it, info.flags);
+                var dummy: [1]abi_rt.JsBits = .{0};
+                const args_ptr: [*]const abi_rt.JsBits = if (args_slice.len > 0) @ptrCast(args_slice.ptr) else &dummy;
+                const cr = info.func(it, info.user_ctx, this_value.bits, args_ptr, @intCast(args_slice.len));
+                if (info.flags.mutates_env) clearGlobalCache();
+                if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+                try setRegValue(frame, frame_regs, op_a, .{ .bits = cr.val });
+                return;
+            }
+        }
+    }
     if (callee.isFunction() and isPurePrimitiveVal(this_value)) {
         const fn_val = &callee.asFunction().value;
         const call_ptr = fn_val.call;

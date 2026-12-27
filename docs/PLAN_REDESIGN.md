@@ -159,15 +159,15 @@ Para cargas con 100k–1M objetos/strings JS (SQLite, DOM/HTML, JSON/Pug):
 - [ ] **Criterio de cierre:** `builtins.o` en `cached` al editar `runtime.o`; benchmarks `ReleaseFast` sin regresión y Test262 100% verde.
 
 ### Fase 1C — Plugin Host ABI "al metal"
-- [ ] Implementar `ZIntHostApi` completa en `runtime.o`: `ObjectSlots.native_external`, `zrt_root_*`, `zrt_scope_enter`/`leave`, `define_prop`/`define_accessor`, `take_exception`/`clear_exception`, `construct`/`new.target`, `get_buffer_view` + `new_external_buffer`, `new_promise`/`promise_resolve`/`promise_reject`/`enqueue_microtask` + `post_loop_task` thread-safe.
-- [ ] Implementar batch `new_object_template` / `new_object_from_template_move` / `new_array_with_elems_move` con contrato de liberación OOM total en `runtime.o`.
-- [ ] Implementar `NativeFastFn` (`no_gc` sin spill + guard Debug `no_gc_depth == 0`, y `no_reenter_js` con `emitFlushCached`) en `bytecode.o` y `jit.o`.
+- [x] Implementar `ZIntHostApi` completa en `runtime.o`: `ObjectSlots.native_external`, `zrt_root_*`, `zrt_scope_enter`/`leave`, `define_prop`/`define_accessor`, `take_exception`/`clear_exception`, `construct`/`new.target`, `get_buffer_view` + `new_external_buffer`, `new_promise`/`promise_resolve`/`promise_reject`/`enqueue_microtask` + `post_loop_task` thread-safe. *(Pendiente `register_native_module` → Fase 3D.)*
+- [x] Implementar batch `new_object_template` / `new_object_from_template_move` / `new_array_with_elems_move` con contrato de liberación OOM total en `runtime.o`.
+- [x] Implementar `NativeFastFn` (`no_gc` sin spill + guard Debug `no_gc_depth == 0`, y `no_reenter_js` con `emitFlushCached`) en `bytecode.o` y `jit.o`. *(En `jit.o`: bailout seguro hacia `bytecode.o`.)*
 - [ ] Migrar `~/z-run/src/c_api.zig` como fachada delgada sobre `ZIntHostApi` y adaptar `~/z-run/build.zig` para enlazar `libzinterpreter.a` (los `.o`) con `-Dexternal-shape-counter=true` (sin duplicar mutadores de `zobject`) + activar `want_lto = true` en `ReleaseFast` para `.a`. *(Espejo C `include/zint_abi.h` / `~/z-run/include/zrun.h` solo si se exponen plugins C/C++/Rust.)*
 - [ ] **Criterio de cierre:** tests C-ABI (incluyendo OOM en `*_move`, GC forzado durante `no_reenter_js`, panic Debug al violar `no_gc`, múltiples plugins en `ObjectSlots.native_external`, Promises async desde hilo nativo y 0 leaks en `std.testing.allocator`) 100% verdes.
 
 ### Fase 2 — Cobertura VM Trivial + Media + `Opcode.wide` + tabla `ExceptionRange`
 - [ ] Implementar `Opcode.wide` y `jump_wide` eliminando límites `u8` de registros, constantes, `array_literal` y `call_sites`.
-- [ ] Reemplazar `setup_catch`/`end_catch` por tabla estática `ExceptionRange` e implementar `try/finally`.
+- [ ] Reemplazar `setup_catch`/`end_catch` por tabla estática `ExceptionRange` e implementar `try/finally` *(nota: preservar completion value de `try/catch` top-level en `emitter.zig:344-361`)*.
 - [ ] Implementar sintaxis Trivial: `switch_stmt`, `labelled`, `break`/`continue` con label, `debugger`, `+x`, `&&=`/`||=`/`??=`, `++`/`--` en `.member`, claves numéricas en object literal, comparación bool `<`/`>`.
 - [ ] Implementar sintaxis Media: `template_literal`, `tagged_template`, `bigint_literal`, `regex_literal`, `delete`, `instanceof`, `in`, optional chaining (`?.`), `spread` (array/object/call/new), elisiones, destructuring completo (declaración/params/defaults/rest/assignment), `for..of` (`Symbol.iterator` + `IteratorClose`), `for..in`, object literals (computed/`method`/`get`/`set`/`__proto__`), `arguments`, `new.target`, `import.meta`/`import()`.
 - [ ] **Criterio de cierre:** `UnsupportedSyntax` solo persiste en los 7 ejes de Fase 3; `jit.o` y `runtime.o` permanecen `cached` al añadir opcodes `128..255`; unit tests + Test262 verde.

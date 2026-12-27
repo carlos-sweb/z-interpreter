@@ -350,6 +350,8 @@ pub fn deinit(self: *Interpreter) void {
     self.host_loop_mutex.lock();
     self.host_loop_tasks.deinit(self.gc_allocator);
     self.host_loop_mutex.unlock();
+    for (self.host_fast_fns.items) |fc| self.gc_allocator.destroy(fc);
+    self.host_fast_fns.deinit(self.gc_allocator);
 
     self.freeAllGcNodes();
     self.gc_registry.deinit(self.gc_allocator);
@@ -1342,6 +1344,9 @@ pub fn freeGarbageNode(self: *Interpreter, node: GcNode, sweeper: *Sweeper) void
 /// node NOT reached: real cycles (the whole reason this exists) and
 /// any node with no reachable path at all, regardless of refcount.
 pub fn collectGarbage(self: *Interpreter) void {
+    if (@import("builtin").mode == .debug and self.no_gc_depth > 0) {
+        @panic("GC triggered while inside a NativeFastFn marked no_gc");
+    }
     var marker = Marker{ .interp = self };
     defer marker.reached.deinit(self.gc_allocator);
     self.markRoots(&marker);

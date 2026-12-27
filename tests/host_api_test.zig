@@ -306,3 +306,74 @@ test "host_api enqueue_microtask and post_loop_task" {
     defer mt.deinit();
     try std.testing.expectEqual(@as(f64, 123), mt.asNumber());
 }
+
+test "host_api new_fast_fn guards, bytecode VM dispatch, and exception restore" {
+    const Ctx = struct {
+        scale: f64,
+        observed_no_gc: u32 = 0,
+        observed_no_reenter: u32 = 0,
+        calls: usize = 0,
+
+        fn addScaled(rt: *abi_rt.RtHandle, user_ctx: ?*anyopaque, _: abi_rt.JsBits, args: [*]const abi_rt.JsBits, argc: u32) callconv(.c) abi_rt.CallResult {
+            const self: *@This() = @ptrCast(@alignCast(user_ctx.?));
+            const it: *Interpreter = @ptrCast(@alignCast(rt));
+            self.observed_no_gc = it.no_gc_depth;
+            self.observed_no_reenter = it.no_reenter_js_depth;
+            self.calls += 1;
+            if (argc < 2) {
+                const api = abi_rt.zrt_host_api();
+                const msg = api.new_string_utf8(rt, "need 2 args", 11);
+                if (msg.err_code != @backingInt(abi_rt.ErrCode.ok)) return msg;
+                defer (JSValue{ .bits = msg.val }).deinit();
+                return .{ .err_code = api.throw_value(rt, msg.val) };
+            }
+            const a = (JSValue{ .bits = args[0] }).asNumber();
+            const b = (JSValue{ .bits = args[1] }).asNumber();
+            return .{ .val = JSValue.fromNumber((a + b) * self.scale).bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+        }
+    };
+
+    var ctx: Ctx = .{ .scale = 10 };
+    for ([_]bool{ false, true }) |use_vm| {
+        ctx.calls = 0;
+        ctx.observed_no_gc = 0;
+        ctx.observed_no_reenter = 0;
+        var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+        defer out.deinit();
+        var interp = try Interpreter.init(std.testing.allocator, &out.writer);
+        defer interp.deinit();
+        interp.compile_options.use_bytecode_vm = use_vm;
+        const rt: *abi_rt.RtHandle = @ptrCast(&interp);
+        const api = abi_rt.zrt_host_api();
+
+        const fn_res = api.new_fast_fn(rt, "addScaled", 9, 2, Ctx.addScaled, @ptrCast(&ctx), .{
+            .no_gc = true,
+            .no_reenter_js = true,
+            .mutates_env = false,
+        });
+        try std.testing.expectEqual(@backingInt(abi_rt.ErrCode.ok), fn_res.err_code);
+        defer (JSValue{ .bits = fn_res.val }).deinit();
+
+        const global_obj = try interp.run("globalThis");
+        defer global_obj.deinit();
+        try std.testing.expectEqual(@backingInt(abi_rt.ErrCode.ok), api.set_prop(rt, global_obj.bits, "addScaled", 9, fn_res.val));
+
+        const ok_res = try interp.run("addScaled(2, 3);");
+        defer ok_res.deinit();
+        try std.testing.expectEqual(@as(f64, 50), ok_res.asNumber());
+        try std.testing.expectEqual(@as(usize, 1), ctx.calls);
+        try std.testing.expect(ctx.observed_no_gc > 0);
+        try std.testing.expect(ctx.observed_no_reenter > 0);
+        // Guards must be cleanly restored after returning
+        try std.testing.expectEqual(@as(u32, 0), interp.no_gc_depth);
+        try std.testing.expectEqual(@as(u32, 0), interp.no_reenter_js_depth);
+
+        // Exception propagation must still restore guards cleanly
+        const caught = try interp.run("let caughtVal; try { addScaled(1); } catch (e) { caughtVal = e; } caughtVal;");
+        defer caught.deinit();
+        try std.testing.expect(caught.isString());
+        try std.testing.expectEqualStrings("need 2 args", caught.asString().value.data);
+        try std.testing.expectEqual(@as(u32, 0), interp.no_gc_depth);
+        try std.testing.expectEqual(@as(u32, 0), interp.no_reenter_js_depth);
+    }
+}

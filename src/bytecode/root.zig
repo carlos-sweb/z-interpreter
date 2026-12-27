@@ -166,6 +166,11 @@ const _test_stubs = if (builtin.is_test) struct {
     export fn zrt_throw_if_gap(_: *abi_rt.RtHandle, _: u8) callconv(.c) u32 {
         return 7;
     }
+    export fn zrt_inspect_fast_fn(_: abi_rt.JsBits, _: *abi_rt.ZrtFastFnInfo) callconv(.c) u8 {
+        return 0;
+    }
+    export fn zrt_fast_fn_guard_enter(_: *abi_rt.RtHandle, _: abi_rt.NativeFastFlags) callconv(.c) void {}
+    export fn zrt_fast_fn_guard_leave(_: *abi_rt.RtHandle, _: abi_rt.NativeFastFlags) callconv(.c) void {}
     var g_shape_id: std.atomic.Value(u32) = std.atomic.Value(u32).init(2);
     export fn zobject_next_shape_id() callconv(.c) u32 {
         return 0x8000_0000 | (g_shape_id.fetchAdd(1, .monotonic) & 0x7FFF_FFFF);

@@ -406,17 +406,89 @@ fn getExternal(val_bits: abi_rt.JsBits, expected_tag: u64) callconv(.c) ?*anyopa
     return ext.ptr;
 }
 
-/// TODO(1C-3): `NativeFastFn` registration (`no_gc` / `no_reenter_js`).
+fn hostFastFnTrampoline(
+    ctx_ptr: *anyopaque,
+    _: std.mem.Allocator,
+    this_value: JSValue,
+    args: []const JSValue,
+) anyerror!JSValue {
+    const fc: *Interpreter.HostFastFnCtx = @ptrCast(@alignCast(ctx_ptr));
+    const it = fc.interp;
+    if (fc.flags.no_gc) it.no_gc_depth += 1;
+    if (fc.flags.no_reenter_js) it.no_reenter_js_depth += 1;
+    defer {
+        if (fc.flags.no_reenter_js) it.no_reenter_js_depth -= 1;
+        if (fc.flags.no_gc) it.no_gc_depth -= 1;
+    }
+    var dummy: [1]abi_rt.JsBits = .{0};
+    const args_ptr: [*]const abi_rt.JsBits = if (args.len > 0) @ptrCast(args.ptr) else &dummy;
+    const res = fc.func(@ptrCast(it), fc.user_ctx, this_value.bits, args_ptr, @intCast(args.len));
+    if (res.err_code != @backingInt(abi_rt.ErrCode.ok)) {
+        return switch (@as(abi_rt.ErrCode, @fromBackingInt(res.err_code))) {
+            .js_throw => error.JsThrow,
+            .out_of_memory => error.OutOfMemory,
+            .not_implemented => error.NotImplemented,
+            .stack_overflow => error.StackOverflow,
+            else => error.UnsupportedOpcode,
+        };
+    }
+    return .{ .bits = res.val };
+}
+
 fn newFastFn(
-    _: *abi_rt.RtHandle,
-    _: [*]const u8,
-    _: usize,
-    _: u16,
-    _: abi_rt.NativeFastFn,
-    _: ?*anyopaque,
-    _: abi_rt.NativeFastFlags,
+    rt: *abi_rt.RtHandle,
+    name_ptr: [*]const u8,
+    name_len: usize,
+    arity: u16,
+    func: abi_rt.NativeFastFn,
+    user_ctx: ?*anyopaque,
+    flags: abi_rt.NativeFastFlags,
 ) callconv(.c) abi_rt.CallResult {
-    return .{ .err_code = @backingInt(abi_rt.ErrCode.unsupported) };
+    const it = interpFromRt(rt);
+    const fc = it.gc_allocator.create(Interpreter.HostFastFnCtx) catch |err| return errResult(err);
+    fc.* = .{
+        .interp = it,
+        .func = func,
+        .user_ctx = user_ctx,
+        .flags = flags,
+    };
+    it.host_fast_fns.append(it.gc_allocator, fc) catch |err| {
+        it.gc_allocator.destroy(fc);
+        return errResult(err);
+    };
+    const fn_val = it.gcNewFunction(.{
+        .call = hostFastFnTrampoline,
+        .ctx = @ptrCast(fc),
+        .arity = arity,
+        .name = name_ptr[0..name_len],
+    }) catch |err| return errResult(err);
+    return okResult(fn_val);
+}
+
+pub export fn zrt_inspect_fast_fn(callee_bits: abi_rt.JsBits, out: *abi_rt.ZrtFastFnInfo) callconv(.c) u8 {
+    const val: JSValue = .{ .bits = callee_bits };
+    if (!val.isFunction()) return 0;
+    const callable = &val.asFunction().value;
+    if (callable.call != hostFastFnTrampoline) return 0;
+    const fc: *const Interpreter.HostFastFnCtx = @ptrCast(@alignCast(callable.ctx));
+    out.* = .{
+        .func = fc.func,
+        .user_ctx = fc.user_ctx,
+        .flags = fc.flags,
+    };
+    return 1;
+}
+
+pub export fn zrt_fast_fn_guard_enter(rt: *abi_rt.RtHandle, flags: abi_rt.NativeFastFlags) callconv(.c) void {
+    const it = interpFromRt(rt);
+    if (flags.no_gc) it.no_gc_depth += 1;
+    if (flags.no_reenter_js) it.no_reenter_js_depth += 1;
+}
+
+pub export fn zrt_fast_fn_guard_leave(rt: *abi_rt.RtHandle, flags: abi_rt.NativeFastFlags) callconv(.c) void {
+    const it = interpFromRt(rt);
+    if (flags.no_reenter_js) it.no_reenter_js_depth -= 1;
+    if (flags.no_gc) it.no_gc_depth -= 1;
 }
 
 fn callFn(

@@ -1839,6 +1839,9 @@ fn evalTaggedTemplateTail(self: *Interpreter, env: *Environment, node: *zparser.
 /// no-trap proxy chain can still hit if its target (transitively)
 /// isn't callable -- e.g. `(new Proxy({}, {}))()`.
 pub fn callValue(self: *Interpreter, callee: JSValue, this_value: JSValue, args: []const JSValue, callee_name: []const u8) anyerror!JSValue {
+    if (@import("builtin").mode == .debug and self.no_reenter_js_depth > 0) {
+        @panic("JS reentry attempted while inside a NativeFastFn marked no_reenter_js");
+    }
     try self.checkStack();
     if (callee.isProxy()) {
         const box = callee.asProxy();
