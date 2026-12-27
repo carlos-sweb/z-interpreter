@@ -1,5 +1,6 @@
 //! FastIntAscii tier (int32 + ASCII string ops) for whole-function JIT.
 
+const jit_common = @import("jit_common.zig");
 const Allocator = @import("jit_common.zig").Allocator;
 const abi_jit = @import("jit_common.zig").abi_jit;
 const JSValue = @import("jit_common.zig").JSValue;
@@ -9,13 +10,6 @@ const Masm = @import("jit_common.zig").Masm;
 const Gpr = @import("jit_common.zig").Gpr;
 const Label = @import("jit_common.zig").Label;
 const HEADER_STRING = @import("jit_common.zig").HEADER_STRING;
-const str_data_ptr_off = @import("jit_common.zig").str_data_ptr_off;
-const str_data_len_off = @import("jit_common.zig").str_data_len_off;
-const zobj_shape_id_offset = @import("jit_common.zig").zobj_shape_id_offset;
-const zobj_cached_len_offset = @import("jit_common.zig").zobj_cached_len_offset;
-const zobj_entries_bytes_offset = @import("jit_common.zig").zobj_entries_bytes_offset;
-const prop_val_offset = @import("jit_common.zig").prop_val_offset;
-const prop_desc_offset = @import("jit_common.zig").prop_desc_offset;
 const MAX_WHOLE_FN_STRING_OPS = @import("whole_fn.zig").MAX_WHOLE_FN_STRING_OPS;
 const WholeFnStringAnalysis = @import("whole_fn.zig").WholeFnStringAnalysis;
 const opUseDefMasks = @import("osr_analysis.zig").opUseDefMasks;
@@ -516,24 +510,24 @@ pub noinline fn emitInlineCharCodeAtGuard(
     slow_lbl: Label,
 ) !void {
     try m.movImm64(.r0, guard.sproto_box_addr);
-    try m.load32(.r7, .r0, zobj_shape_id_offset);
+    try m.load32(.r7, .r0, jit_common.zobj_shape_id_offset);
     try m.cmpImm32(.r7, @bitCast(guard.expected_shape_id));
     try m.branch(.ne, slow_lbl);
 
-    try m.loadZeroExt16(.r7, .r0, zobj_cached_len_offset);
+    try m.loadZeroExt16(.r7, .r0, jit_common.zobj_cached_len_offset);
     try m.test64(.r7, .r7);
     try m.branch(.ne, slow_lbl);
 
-    try m.load64(.r7, .r0, zobj_entries_bytes_offset);
+    try m.load64(.r7, .r0, jit_common.zobj_entries_bytes_offset);
     try m.movImm64(.r8, guard.expected_bytes_addr);
     try m.cmp64(.r7, .r8);
     try m.branch(.ne, slow_lbl);
 
     try m.movImm64(.r0, guard.rec_addr);
-    try m.testMem32Imm32(.r0, prop_desc_offset, 8);
+    try m.testMem32Imm32(.r0, jit_common.prop_desc_offset, 8);
     try m.branch(.ne, slow_lbl);
 
-    try m.load64(.r7, .r0, prop_val_offset);
+    try m.load64(.r7, .r0, jit_common.prop_val_offset);
     try m.movImm64(.r8, guard.expected_val_bits);
     try m.cmp64(.r7, .r8);
     try m.branch(.ne, slow_lbl);
@@ -592,8 +586,8 @@ pub noinline fn emitFastIntAsciiTier(
     try m.branch(.ne, fast_bailout);
 
     try m.extractHeapPtr(.r0, .r7);
-    try m.load64(.r5, .r0, str_data_ptr_off); // str_data_ptr
-    try m.load64(.r6, .r0, str_data_len_off); // str_data_len
+    try m.load64(.r5, .r0, jit_common.str_data_ptr_off); // str_data_ptr
+    try m.load64(.r6, .r0, jit_common.str_data_len_off); // str_data_len
     try m.cmpImm64(.r6, 64);
     try m.branch(.u_gt, restore_args_and_general_entry);
 

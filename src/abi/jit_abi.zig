@@ -75,6 +75,9 @@ pub const OP_TO_PROP_KEY: u8 = 62;
 pub const OP_RETURN_VALUE: u8 = 63;
 pub const OP_RETURN_UNDEFINED: u8 = 64;
 
+pub const HOT_THRESHOLD: u32 = 32;
+pub const OSR_THRESHOLD: u32 = 64;
+
 pub const JitOp = extern struct {
     opcode: u8,
     a: u8 = 0,
@@ -230,9 +233,11 @@ pub const JitConstantView = extern struct {
 };
 
 pub const JitCallSiteView = extern struct {
+    raw_cs: ?*const anyopaque = null,
     callee_bits: JsBits = 0,
     callee_fn_ptr: ?*const anyopaque = null,
-    target_block: ?*const anyopaque = null,
+    target_block: ?*const JitCodeBlockView = null,
+    target_raw_block: ?*const anyopaque = null,
     global_name_ptr: ?[*]const u8 = null,
     global_name_len: usize = 0,
     global_version: u64 = 0,
@@ -245,6 +250,7 @@ pub const JitCallSiteView = extern struct {
 };
 
 pub const JitCodeBlockView = extern struct {
+    raw_block: ?*const anyopaque = null,
     ops_ptr: [*]const JitOp,
     ops_len: usize = 0,
     consts_ptr: ?[*]const JitConstantView = null,
@@ -253,16 +259,42 @@ pub const JitCodeBlockView = extern struct {
     call_sites_len: usize = 0,
     name_ptr: ?[*]const u8 = null,
     name_len: usize = 0,
-    register_count: u8 = 0,
-    param_count: u8 = 0,
-    local_count: u8 = 0,
+    register_count: u16 = 0,
+    param_count: u16 = 0,
+    local_count: u16 = 0,
+    capture_count: u16 = 0,
+    is_async: bool = false,
+    is_generator: bool = false,
+    needs_arguments: bool = false,
+    lexical_this: bool = false,
+    has_super: bool = false,
     has_try: bool = false,
     has_exception_table: bool = false,
     jit_failed: bool = false,
     jit_pure_leaf: bool = false,
-    _pad: u8 = 0,
     jit_fn: ?*const anyopaque = null,
     jit_string_param_mask: u64 = 0,
+};
+
+pub const JitCompileFnResult = extern struct {
+    code: JitCodeAllocation = .{},
+    fn_ptr: ?*const anyopaque = null,
+    global_slots_ptr: ?[*]JitGlobalSlot = null,
+    global_slots_len: usize = 0,
+    jit_pure_leaf: bool = false,
+    _pad: [7]u8 = .{ 0, 0, 0, 0, 0, 0, 0 },
+    jit_string_param_mask: u64 = 0,
+};
+
+pub const JitCompileOsrResult = extern struct {
+    code: JitCodeAllocation = .{},
+    fn_ptr: ?*const anyopaque = null,
+    header_ip: u32 = 0,
+    end_ip: u32 = 0,
+    prop_ics_ptr: ?[*]OsrPropIC = null,
+    prop_ics_len: usize = 0,
+    global_slots_ptr: ?[*]JitGlobalSlot = null,
+    global_slots_len: usize = 0,
 };
 
 pub const StringCharCodeAtGuard = extern struct {
@@ -415,6 +447,21 @@ pub const OsrFn = *const fn (regs: [*]JsBits, ctx: *OsrContext) callconv(.c) u32
 
 pub extern fn zjit_init(layout: *const JitLayoutTable, helpers: *const JitHelperTable) callconv(.c) void;
 pub extern fn zjit_free_code(code: JitCodeAllocation) callconv(.c) void;
+pub extern fn zjit_compile_fn(
+    alloc: *const value_abi.ZIntAlloc,
+    view: *const JitCodeBlockView,
+    out: *JitCompileFnResult,
+) callconv(.c) bool;
+pub extern fn zjit_compile_osr(
+    alloc: *const value_abi.ZIntAlloc,
+    view: *const JitCodeBlockView,
+    start_ip: usize,
+    end_ip: usize,
+    prop_ic_ptr: ?*const anyopaque,
+    frame_regs_ptr: ?[*]const JsBits,
+    frame_regs_len: usize,
+    out: *JitCompileOsrResult,
+) callconv(.c) bool;
 
 comptime {
     std.debug.assert(@sizeOf(JitOp) == 4);

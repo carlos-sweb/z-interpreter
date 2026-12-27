@@ -222,7 +222,7 @@ pub noinline fn findCharCodeAtGetProp(
     for (start_ip..end_ip + 1) |j_ip| {
         const j_op = block.ops[j_ip];
         const maybe_tgt: ?usize = switch (j_op.opcode) {
-            .jump, .jump_if_false, .jump_if_true, .jump_if_not_nullish, .setup_catch => (@as(usize, j_op.b) << 8) | j_op.c,
+            .jump, .jump_if_false, .jump_if_true, .jump_if_not_nullish => (@as(usize, j_op.b) << 8) | j_op.c,
             .jeq_local_const_false, .jlt_local_const_false, .jle_local_const_false, .jgt_local_const_false, .jge_local_const_false => j_ip + @as(usize, j_op.c),
             else => null,
         };
@@ -273,12 +273,12 @@ pub noinline fn isTempDeadOutsideSpan(
             pc -= 1;
             const op = block.ops[pc];
             const out: bool = switch (op.opcode) {
-                .return_value, .return_undefined, .throw_value => false,
+                .return_value, .return_undefined => false,
                 .jump => blk: {
                     const t = (@as(usize, op.b) << 8) | op.c;
                     break :blk if (t < len) live_in[t] else false;
                 },
-                .jump_if_false, .jump_if_true, .jump_if_not_nullish, .setup_catch => blk: {
+                .jump_if_false, .jump_if_true, .jump_if_not_nullish => blk: {
                     const t = (@as(usize, op.b) << 8) | op.c;
                     const fall = if (pc + 1 < len) live_in[pc + 1] else false;
                     const br = if (t < len) live_in[t] else false;
@@ -353,7 +353,7 @@ pub noinline fn analyzeWholeFnStrings(block: *const codeblock.CodeBlock) ?WholeF
                         var is_tgt = false;
                         for (block.ops, 0..) |jop, j_ip| {
                             const maybe_t: ?usize = switch (jop.opcode) {
-                                .jump, .jump_if_false, .jump_if_true, .jump_if_not_nullish, .setup_catch => (@as(usize, jop.b) << 8) | jop.c,
+                                .jump, .jump_if_false, .jump_if_true, .jump_if_not_nullish => (@as(usize, jop.b) << 8) | jop.c,
                                 .jeq_local_const_false, .jlt_local_const_false, .jle_local_const_false, .jgt_local_const_false, .jge_local_const_false => j_ip + @as(usize, jop.c),
                                 else => null,
                             };
@@ -626,7 +626,10 @@ pub noinline fn compileFastSelfRec(
             if (op.c < checked_cs.len and !checked_cs[op.c]) {
                 checked_cs[op.c] = true;
                 const cs = &block.call_target_cache[op.c];
-                const cs_gver_addr: u64 = @intFromPtr(&cs.global_version);
+                const cs_gver_addr: u64 = if (cs.raw_cs) |raw|
+                    @intFromPtr(raw) + @as(u64, @intCast(@import("jit_common.zig").g_layout.cs_global_version_off))
+                else
+                    @intFromPtr(&cs.global_version);
                 try m.load64(.r0, .s0, jit_rt_global_ver_ptr_off);
                 try m.load64(.r0, .r0, 0);
                 try m.movImm64(.r7, cs_gver_addr);
@@ -926,11 +929,12 @@ pub noinline fn compileImpl(
     if (use_fast_int_ascii) {
         var guard_opt: ?abi_jit.StringCharCodeAtGuard = null;
         if (str_analysis.has_char_code_at) {
-            const GetGuardFn = *const fn (*const codeblock.CodeBlock, *abi_jit.StringCharCodeAtGuard) callconv(.c) u8;
+            const GetGuardFn = *const fn (*const anyopaque, *abi_jit.StringCharCodeAtGuard) callconv(.c) u8;
             if (@import("jit_common.zig").g_helpers.get_string_char_code_at_guard) |fp| {
                 const get_guard: GetGuardFn = @ptrCast(@alignCast(fp));
                 var g: abi_jit.StringCharCodeAtGuard = .{};
-                if (get_guard(block, &g) == 0) {
+                const raw_b: *const anyopaque = block.raw_block orelse @ptrCast(block);
+                if (get_guard(raw_b, &g) == 0) {
                     guard_opt = g;
                 }
             }
@@ -1024,7 +1028,7 @@ pub noinline fn compileImpl(
     if (single_str_param) |sp| {
         try m.loadJsSlot(.r3, sp);
         try m.callC(@intFromPtr(@import("jit_common.zig").g_helpers.prepare_whole_fn_string.?), &.{
-            .{ .imm64 = @intFromPtr(block) },
+            .{ .imm64 = @intFromPtr(block.raw_block orelse @as(*const anyopaque, @ptrCast(block))) },
             .{ .gpr = .r3 },
             .{ .imm32 = @intFromBool(str_analysis.has_char_code_at) },
         }, true);
@@ -1034,7 +1038,7 @@ pub noinline fn compileImpl(
         try m.branch(.ne, bailout_label);
     } else if (str_analysis.has_char_code_at) {
         try m.callC(@intFromPtr(@import("jit_common.zig").g_helpers.check_string_char_code_at_block.?), &.{
-            .{ .imm64 = @intFromPtr(block) },
+            .{ .imm64 = @intFromPtr(block.raw_block orelse @as(*const anyopaque, @ptrCast(block))) },
         }, true);
         try m.test64(.r0, .r0);
         try m.branch(.ne, bailout_label);

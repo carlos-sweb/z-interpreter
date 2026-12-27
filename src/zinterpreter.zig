@@ -25,6 +25,11 @@ pub const jit_common = @import("jit/jit_common.zig");
 pub const jit_masm = @import("jit/masm.zig");
 pub const jit_x64_asm = @import("jit/x64_asm.zig");
 
+// TODO(3C-5): remove once src/jit/ is compiled as standalone jit.o via b.addObject.
+comptime {
+    _ = @import("jit/baseline.zig");
+}
+
 test {
     _ = @import("environment.zig");
     _ = @import("completion.zig");

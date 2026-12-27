@@ -1,6 +1,7 @@
 //! Baseline x86-64 JIT: public facade. Shared types/constants live in
 //! jit_common.zig; tiers and OSR are split into sibling modules.
 
+const jit_common = @import("jit_common.zig");
 const std = @import("jit_common.zig").std;
 const Allocator = @import("jit_common.zig").Allocator;
 const JSValue = @import("jit_common.zig").JSValue;
@@ -16,7 +17,6 @@ pub const JitGlobalSlot = @import("jit_common.zig").JitGlobalSlot;
 pub const HOT_THRESHOLD = @import("jit_common.zig").HOT_THRESHOLD;
 pub const OSR_THRESHOLD = @import("jit_common.zig").OSR_THRESHOLD;
 const PropIC = @import("jit_common.zig").PropIC;
-const prop_size = @import("jit_common.zig").prop_size;
 const constantName = @import("jit_common.zig").constantName;
 inline fn toJitCodeAlloc(exec: CodeAllocation) @import("jit_common.zig").abi_jit.JitCodeAllocation {
     return .{
@@ -277,6 +277,140 @@ pub noinline fn compileOsr(allocator: Allocator, block: *codeblock.CodeBlock, en
     return true;
 }
 
+fn buildLocalBlockFromView(
+    allocator: Allocator,
+    view: *const @import("jit_common.zig").abi_jit.JitCodeBlockView,
+) !codeblock.CodeBlock {
+    const ops: []const codeblock.Op = @as([*]const codeblock.Op, @ptrCast(view.ops_ptr))[0..view.ops_len];
+    var consts: []codeblock.Constant = &.{};
+    if (view.consts_len > 0 and view.consts_ptr != null) {
+        consts = try allocator.alloc(codeblock.Constant, view.consts_len);
+        const src_c = view.consts_ptr.?[0..view.consts_len];
+        for (src_c, 0..) |sc, i| {
+            consts[i] = switch (sc.kind) {
+                .number => .{ .number = sc.num_val },
+                .boolean => .{ .boolean = sc.bool_val },
+                .string => .{ .string = if (sc.ptr) |p| p[0..sc.len] else "" },
+                .property_key => .{ .property_key = if (sc.ptr) |p| p[0..sc.len] else "" },
+                .other => .{ .other = {} },
+            };
+        }
+    }
+    errdefer if (consts.len > 0) allocator.free(consts);
+
+    var csc: []codeblock.CallSiteCache = &.{};
+    if (view.call_sites_len > 0 and view.call_sites_ptr != null) {
+        csc = try allocator.alloc(codeblock.CallSiteCache, view.call_sites_len);
+        const src_cs = view.call_sites_ptr.?[0..view.call_sites_len];
+        for (src_cs, 0..) |s, i| {
+            var tb_ptr: ?*const codeblock.CodeBlock = null;
+            if (s.target_block) |tbv| {
+                const tb = try allocator.create(codeblock.CodeBlock);
+                tb.* = try buildLocalBlockFromView(allocator, tbv);
+                tb_ptr = tb;
+            }
+            csc[i] = .{
+                .raw_cs = s.raw_cs,
+                .arg_count = s.arg_count,
+                .this_reg = if (s.has_this_reg) s.this_reg else null,
+                .callee = if (s.has_callee) .{ .bits = s.callee_bits } else null,
+                .target_block = tb_ptr,
+                .global_name = if (s.global_name_ptr) |p| p[0..s.global_name_len] else null,
+                .global_version = s.global_version,
+            };
+        }
+    }
+
+    return .{
+        .raw_block = view.raw_block,
+        .name = if (view.name_ptr) |p| p[0..view.name_len] else null,
+        .ops = ops,
+        .constants = consts,
+        .call_target_cache = csc,
+        .exception_table = if (view.has_exception_table) &[_]u8{1} else &.{},
+        .register_count = view.register_count,
+        .param_count = view.param_count,
+        .local_count = view.local_count,
+        .capture_count = view.capture_count,
+        .flags = .{
+            .is_async = view.is_async,
+            .is_generator = view.is_generator,
+            .needs_arguments = view.needs_arguments,
+            .lexical_this = view.lexical_this,
+            .has_super = view.has_super,
+            .has_try = view.has_try,
+        },
+        .jit_failed = view.jit_failed,
+        .jit_pure_leaf = view.jit_pure_leaf,
+        .jit_string_param_mask = @intCast(view.jit_string_param_mask),
+        .jit_fn = if (view.jit_fn) |p| @ptrCast(@alignCast(p)) else null,
+    };
+}
+
+fn freeLocalBlock(allocator: Allocator, cb: *codeblock.CodeBlock) void {
+    for (cb.call_target_cache) |cs| {
+        if (cs.target_block) |tb| {
+            const mut_tb: *codeblock.CodeBlock = @constCast(tb);
+            freeLocalBlock(allocator, mut_tb);
+            allocator.destroy(mut_tb);
+        }
+    }
+    if (cb.call_target_cache.len > 0) allocator.free(@constCast(cb.call_target_cache));
+    if (cb.constants.len > 0) allocator.free(@constCast(cb.constants));
+}
+
+pub export fn zjit_compile_fn(
+    alloc_za: *const @import("jit_common.zig").abi_value.ZIntAlloc,
+    view: *const @import("jit_common.zig").abi_jit.JitCodeBlockView,
+    out: *@import("jit_common.zig").abi_jit.JitCompileFnResult,
+) callconv(.c) bool {
+    const allocator = @import("jit_common.zig").allocatorFromZInt(alloc_za);
+    var cb = buildLocalBlockFromView(allocator, view) catch return false;
+    defer freeLocalBlock(allocator, &cb);
+    if (!compile(allocator, &cb)) return false;
+    out.* = .{
+        .code = cb.jit_code orelse .{},
+        .fn_ptr = if (cb.jit_fn) |p| @ptrCast(p) else null,
+        .global_slots_ptr = if (cb.jit_global_slots) |gs| gs.ptr else null,
+        .global_slots_len = if (cb.jit_global_slots) |gs| gs.len else 0,
+        .jit_pure_leaf = cb.jit_pure_leaf,
+        .jit_string_param_mask = cb.jit_string_param_mask,
+    };
+    return true;
+}
+
+pub export fn zjit_compile_osr(
+    alloc_za: *const @import("jit_common.zig").abi_value.ZIntAlloc,
+    view: *const @import("jit_common.zig").abi_jit.JitCodeBlockView,
+    start_ip: usize,
+    end_ip: usize,
+    prop_ic_ptr: ?*const anyopaque,
+    frame_regs_ptr: ?[*]const @import("jit_common.zig").abi_value.JsBits,
+    frame_regs_len: usize,
+    out: *@import("jit_common.zig").abi_jit.JitCompileOsrResult,
+) callconv(.c) bool {
+    const allocator = @import("jit_common.zig").allocatorFromZInt(alloc_za);
+    var cb = buildLocalBlockFromView(allocator, view) catch return false;
+    defer freeLocalBlock(allocator, &cb);
+    var entry: codeblock.OsrEntry = .{};
+    const fregs_opt: ?[]const JSValue = if (frame_regs_ptr) |p|
+        @as([*]const JSValue, @ptrCast(p))[0..frame_regs_len]
+    else
+        null;
+    if (!compileOsr(allocator, &cb, &entry, start_ip, end_ip, prop_ic_ptr, fregs_opt)) return false;
+    out.* = .{
+        .code = entry.code orelse .{},
+        .fn_ptr = if (entry.fn_ptr) |p| @ptrCast(p) else null,
+        .header_ip = entry.header_ip,
+        .end_ip = entry.end_ip,
+        .prop_ics_ptr = if (entry.prop_ics) |pics| pics.ptr else null,
+        .prop_ics_len = if (entry.prop_ics) |pics| pics.len else 0,
+        .global_slots_ptr = if (entry.global_slots) |gs| gs.ptr else null,
+        .global_slots_len = if (entry.global_slots) |gs| gs.len else 0,
+    };
+    return true;
+}
+
 pub noinline fn compileOsrImpl(
     allocator: Allocator,
     block: *const codeblock.CodeBlock,
@@ -373,15 +507,15 @@ pub noinline fn compileOsrImpl(
             switch (op.opcode) {
                 .get_prop, .set_prop, .set_prop_transition => {
                     if (prop_ic) |table| {
-                        const ic_idx: u8 = @intCast(((@intFromPtr(block) >> 4) +% ip) & 255);
+                        const ic_idx: u8 = @intCast(((@intFromPtr(block.raw_block orelse @as(*const anyopaque, @ptrCast(block))) >> 4) +% ip) & 255);
                         const entry = table[ic_idx];
                         const key_c = if (op.opcode == .get_prop) op.c else op.b;
                         const k_opt = constantName(block, key_c);
-                        if (k_opt != null and entry.block == block and entry.pc == ip and @intFromPtr(entry.key_ptr) == @intFromPtr(k_opt.?.ptr) and entry.shape_id != 0) {
+                        if (k_opt != null and entry.block == (block.raw_block orelse @as(?*const anyopaque, @ptrCast(block))) and entry.pc == ip and @intFromPtr(entry.key_ptr) == @intFromPtr(k_opt.?.ptr) and entry.shape_id != 0) {
                             pics[site_k] = .{
                                 .shape_id = entry.shape_id,
                                 .slot_idx = entry.slot_idx,
-                                .slot_byte_off = @as(u64, entry.slot_idx) * @as(u64, @intCast(prop_size)),
+                                .slot_byte_off = @as(u64, entry.slot_idx) * @as(u64, @intCast(jit_common.prop_size)),
                                 .next_shape = entry.next_shape,
                                 .cached_shape_id = entry.cached_shape_id,
                             };
@@ -397,14 +531,14 @@ pub noinline fn compileOsrImpl(
                         for (tb.ops, 0..) |c_op, c_ip| {
                             if (c_op.opcode == .get_prop) {
                                 if (prop_ic) |table| {
-                                    const c_ic_idx: u8 = @intCast(((@intFromPtr(tb) >> 4) +% c_ip) & 255);
+                                    const c_ic_idx: u8 = @intCast(((@intFromPtr(tb.raw_block orelse @as(*const anyopaque, @ptrCast(tb))) >> 4) +% c_ip) & 255);
                                     const entry = table[c_ic_idx];
                                     const k_opt = constantName(tb, c_op.c);
-                                    if (k_opt != null and entry.block == tb and entry.pc == c_ip and @intFromPtr(entry.key_ptr) == @intFromPtr(k_opt.?.ptr) and entry.shape_id != 0) {
+                                    if (k_opt != null and entry.block == (tb.raw_block orelse @as(?*const anyopaque, @ptrCast(tb))) and entry.pc == c_ip and @intFromPtr(entry.key_ptr) == @intFromPtr(k_opt.?.ptr) and entry.shape_id != 0) {
                                         pics[site_k] = .{
                                             .shape_id = entry.shape_id,
                                             .slot_idx = entry.slot_idx,
-                                            .slot_byte_off = @as(u64, entry.slot_idx) * @as(u64, @intCast(prop_size)),
+                                            .slot_byte_off = @as(u64, entry.slot_idx) * @as(u64, @intCast(jit_common.prop_size)),
                                             .next_shape = entry.next_shape,
                                             .cached_shape_id = entry.cached_shape_id,
                                         };

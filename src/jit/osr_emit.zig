@@ -17,20 +17,8 @@ const HEADER_OBJECT = @import("jit_common.zig").HEADER_OBJECT;
 const HEADER_STRING = @import("jit_common.zig").HEADER_STRING;
 const HEADER_TYPED_ARRAY_BITS = @import("jit_common.zig").HEADER_TYPED_ARRAY_BITS;
 const PropIC = @import("jit_common.zig").PropIC;
-const value_byte_offset_multiplier = @import("jit_common.zig").value_byte_offset_multiplier;
-const zobj_shape_id_offset = @import("jit_common.zig").zobj_shape_id_offset;
-const zobj_cached_len_offset = @import("jit_common.zig").zobj_cached_len_offset;
-const zobj_is_frozen_offset = @import("jit_common.zig").zobj_is_frozen_offset;
-const zobj_entries_bytes_offset = @import("jit_common.zig").zobj_entries_bytes_offset;
-const zobj_entries_len_offset = @import("jit_common.zig").zobj_entries_len_offset;
-const zobj_entries_cap_offset = @import("jit_common.zig").zobj_entries_cap_offset;
-const prop_val_offset = @import("jit_common.zig").prop_val_offset;
-const prop_desc_offset = @import("jit_common.zig").prop_desc_offset;
-const prop_size = @import("jit_common.zig").prop_size;
 const ctx_global_obj_offset = @import("jit_common.zig").ctx_global_obj_offset;
 const ArrayBox = @import("jit_common.zig").ArrayBox;
-const arr_items_ptr_off = @import("jit_common.zig").arr_items_ptr_off;
-const arr_items_len_off = @import("jit_common.zig").arr_items_len_off;
 const constantName = @import("jit_common.zig").constantName;
 const isMathSqrtCall = @import("osr_analysis.zig").isMathSqrtCall;
 const isMathImulCall = @import("osr_analysis.zig").isMathImulCall;
@@ -48,18 +36,18 @@ const OsrCachedAnalysis = @import("osr_analysis.zig").OsrCachedAnalysis;
 pub noinline fn emitFlushPromoted(m: *Masm, promoted: *const PromotedPropsAnalysis) !void {
     for (0..promoted.count) |p| {
         if (!promoted.written[p]) continue;
-        const slot_byte_off: i32 = @intCast(@as(usize, promoted.slots[p]) * @as(usize, @intCast(prop_size)));
+        const slot_byte_off: i32 = @intCast(@as(usize, promoted.slots[p]) * @as(usize, @intCast(jit_common.prop_size)));
         const fp_p = promoted.fp_regs[p];
         try m.canonicalizeF64ToGpr(.r1, fp_p, .r2);
-        try m.store64(.s0, slot_byte_off + prop_val_offset, .r1);
+        try m.store64(.s0, slot_byte_off + jit_common.prop_val_offset, .r1);
     }
 }
 
 pub noinline fn emitReloadPromoted(m: *Masm, promoted: *const PromotedPropsAnalysis) !void {
     for (0..promoted.count) |p| {
-        const slot_byte_off: i32 = @intCast(@as(usize, promoted.slots[p]) * @as(usize, @intCast(prop_size)));
+        const slot_byte_off: i32 = @intCast(@as(usize, promoted.slots[p]) * @as(usize, @intCast(jit_common.prop_size)));
         const fp_p = promoted.fp_regs[p];
-        try m.loadF64(fp_p, .s0, slot_byte_off + prop_val_offset);
+        try m.loadF64(fp_p, .s0, slot_byte_off + jit_common.prop_val_offset);
     }
 }
 
@@ -463,8 +451,8 @@ pub noinline fn emitRefreshDenseHoisted(
         const m_reg = hoisted_arrs.regs[h_i];
         try m.loadJsSlot(.r0, m_reg);
         try m.extractHeapPtr(.r0, .r1);
-        try m.load64(.r2, .r0, arr_items_ptr_off);
-        try m.load64(.r1, .r0, arr_items_len_off);
+        try m.load64(.r2, .r0, jit_common.arr_items_ptr_off);
+        try m.load64(.r1, .r0, jit_common.arr_items_len_off);
         try m.store64(.sp, @intCast(h_i * 16), .r2);
         try m.store64(.sp, @intCast(h_i * 16 + 8), .r1);
         if (h_i == 0 and hoisted_arrs.primary_in_regs) {
@@ -789,34 +777,34 @@ pub const OsrCompiler = struct {
             try m.cmpMem64(.r0, abi.REG_CTX, ctx_global_obj_offset);
             try m.branch(.eq, preheader_bailout);
 
-            try m.loadZeroExt16(.r1, .r0, zobj_cached_len_offset);
+            try m.loadZeroExt16(.r1, .r0, jit_common.zobj_cached_len_offset);
             try m.test64(.r1, .r1);
             try m.branch(.ne, preheader_bailout);
 
-            try m.loadZeroExt8(.r1, .r0, zobj_is_frozen_offset);
+            try m.loadZeroExt8(.r1, .r0, jit_common.zobj_is_frozen_offset);
             try m.test64(.r1, .r1);
             try m.branch(.ne, preheader_bailout);
 
-            try m.load32(.r1, .r0, zobj_shape_id_offset);
+            try m.load32(.r1, .r0, jit_common.zobj_shape_id_offset);
             try m.cmpImm32(.r1, @bitCast(promoted.shape_id));
             try m.branch(.ne, preheader_bailout);
 
-            try m.load64(.r1, .r0, zobj_entries_len_offset);
+            try m.load64(.r1, .r0, jit_common.zobj_entries_len_offset);
             try m.cmpImm64(.r1, @intCast(promoted.max_slot));
             try m.branch(.u_le, preheader_bailout);
 
-            try m.load64(.s0, .r0, zobj_entries_bytes_offset);
-            try m.load64(.r3, .r0, zobj_entries_cap_offset);
-            if (comptime value_byte_offset_multiplier == 16) {
+            try m.load64(.s0, .r0, jit_common.zobj_entries_bytes_offset);
+            try m.load64(.r3, .r0, jit_common.zobj_entries_cap_offset);
+            if (jit_common.value_byte_offset_multiplier == 16) {
                 try m.shlImm64(.r3, 4);
             } else {
-                try m.imulImm64(.r3, .r3, @intCast(value_byte_offset_multiplier));
+                try m.imulImm64(.r3, .r3, @intCast(jit_common.value_byte_offset_multiplier));
             }
             try m.add64(.s0, .r3); // s0 = prop_array
 
             for (0..promoted.count) |p| {
-                const slot_byte_off: i32 = @intCast(@as(usize, promoted.slots[p]) * @as(usize, @intCast(prop_size)));
-                try m.load32(.r1, .s0, slot_byte_off + prop_desc_offset);
+                const slot_byte_off: i32 = @intCast(@as(usize, promoted.slots[p]) * @as(usize, @intCast(jit_common.prop_size)));
+                try m.load32(.r1, .s0, slot_byte_off + jit_common.prop_desc_offset);
                 if (promoted.written[p]) {
                     try m.andImm8(.r1, 9);
                     try m.cmpImm64(.r1, 1);
@@ -826,7 +814,7 @@ pub const OsrCompiler = struct {
                     try m.test32(.r1, .r1);
                     try m.branch(.ne, preheader_bailout);
                 }
-                try m.load64(.r0, .s0, slot_byte_off + prop_val_offset);
+                try m.load64(.r0, .s0, slot_byte_off + jit_common.prop_val_offset);
                 try m.branchIfNotNumber(.r0, preheader_bailout);
                 try m.bitcastGprToFpr(promoted.fp_regs[p], .r0);
             }
@@ -878,8 +866,8 @@ pub const OsrCompiler = struct {
                     try m.branch(.ne, preheader_bailout);
 
                     if (is_dense) {
-                        try m.load64(.r0, .s1, arr_items_ptr_off);
-                        try m.load64(.r1, .s1, arr_items_len_off);
+                        try m.load64(.r0, .s1, jit_common.arr_items_ptr_off);
+                        try m.load64(.r1, .s1, jit_common.arr_items_len_off);
                         try m.store64(.sp, @intCast(h_idx * 16), .r0);
                         try m.store64(.sp, @intCast(h_idx * 16 + 8), .r1);
                     } else {

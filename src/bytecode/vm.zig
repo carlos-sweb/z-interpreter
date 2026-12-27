@@ -9,7 +9,6 @@ const JSValue = zvalue.JSValue;
 const environment_mod = @import("../environment.zig");
 const Environment = environment_mod.Environment;
 const codeblock = @import("codeblock.zig");
-const baseline_jit = @import("../jit/baseline.zig");
 const interpreter_class = @import("../interpreter_class.zig");
 const interpreter_mod = @import("../interpreter.zig");
 const string_builtins = @import("../string_builtins.zig");
@@ -230,6 +229,173 @@ pub inline fn ensureJitInitialized() void {
     zvm_fill_jit_helpers(&helpers);
     zjit_init(&layout, &helpers);
     tl_jit_initialized = true;
+}
+
+fn zIntAllocFromAllocator(alloc_ptr: *const Allocator) @import("abi_value").ZIntAlloc {
+    const S = struct {
+        fn allocFn(ctx: ?*anyopaque, len: usize, log2_align: u8) callconv(.c) ?[*]u8 {
+            const a: *const Allocator = @ptrCast(@alignCast(ctx.?));
+            const align_enum: std.mem.Alignment = @fromBackingInt(@intCast(log2_align));
+            return a.rawAlloc(len, align_enum, @returnAddress());
+        }
+        fn freeFn(ctx: ?*anyopaque, ptr: [*]u8, len: usize, log2_align: u8) callconv(.c) void {
+            const a: *const Allocator = @ptrCast(@alignCast(ctx.?));
+            const align_enum: std.mem.Alignment = @fromBackingInt(@intCast(log2_align));
+            a.rawFree(ptr[0..len], align_enum, @returnAddress());
+        }
+    };
+    return .{
+        .ctx = @ptrCast(@constCast(alloc_ptr)),
+        .alloc = S.allocFn,
+        .free = S.freeFn,
+    };
+}
+
+fn buildJitView(allocator: Allocator, cb: *const codeblock.CodeBlock, depth: u8) !abi_jit.JitCodeBlockView {
+    var consts_ptr: ?[*]const abi_jit.JitConstantView = null;
+    if (cb.constants.len > 0) {
+        const dst = try allocator.alloc(abi_jit.JitConstantView, cb.constants.len);
+        for (cb.constants, 0..) |c, i| {
+            dst[i] = switch (c) {
+                .number => |n| .{ .kind = .number, .num_val = n },
+                .boolean => |b| .{ .kind = .boolean, .bool_val = b },
+                .string => |s| .{ .kind = .string, .ptr = s.ptr, .len = s.len },
+                .property_key => |s| .{ .kind = .property_key, .ptr = s.ptr, .len = s.len },
+                else => .{ .kind = .other },
+            };
+        }
+        consts_ptr = dst.ptr;
+    }
+
+    var cs_ptr: ?[*]const abi_jit.JitCallSiteView = null;
+    if (cb.call_target_cache.len > 0) {
+        const dst = try allocator.alloc(abi_jit.JitCallSiteView, cb.call_target_cache.len);
+        for (cb.call_target_cache, 0..) |*cs, i| {
+            var tb_view: ?*const abi_jit.JitCodeBlockView = null;
+            if (depth < 2) {
+                if (cs.target_block) |tb| {
+                    const v = try allocator.create(abi_jit.JitCodeBlockView);
+                    v.* = try buildJitView(allocator, tb, depth + 1);
+                    tb_view = v;
+                }
+            }
+            dst[i] = .{
+                .raw_cs = cs,
+                .callee_bits = if (cs.callee) |cal| cal.bits else 0,
+                .target_block = tb_view,
+                .target_raw_block = if (cs.target_block) |tb| tb else null,
+                .global_name_ptr = if (cs.global_name) |gn| gn.ptr else null,
+                .global_name_len = if (cs.global_name) |gn| gn.len else 0,
+                .global_version = cs.global_version,
+                .arg_count = cs.arg_count,
+                .this_reg = cs.this_reg orelse 0,
+                .has_this_reg = cs.this_reg != null,
+                .has_callee = cs.callee != null,
+                .is_function_callee = if (cs.callee) |cal| cal.isFunction() else false,
+            };
+        }
+        cs_ptr = dst.ptr;
+    }
+
+    return .{
+        .raw_block = cb,
+        .ops_ptr = @ptrCast(cb.ops.ptr),
+        .ops_len = cb.ops.len,
+        .consts_ptr = consts_ptr,
+        .consts_len = cb.constants.len,
+        .call_sites_ptr = cs_ptr,
+        .call_sites_len = cb.call_target_cache.len,
+        .name_ptr = if (cb.name) |n| n.ptr else null,
+        .name_len = if (cb.name) |n| n.len else 0,
+        .register_count = cb.register_count,
+        .param_count = cb.param_count,
+        .local_count = cb.local_count,
+        .capture_count = cb.capture_count,
+        .is_async = cb.flags.is_async,
+        .is_generator = cb.flags.is_generator,
+        .needs_arguments = cb.flags.needs_arguments,
+        .lexical_this = cb.flags.lexical_this,
+        .has_super = cb.flags.has_super,
+        .has_try = cb.flags.has_try,
+        .has_exception_table = cb.exception_table.len > 0,
+        .jit_failed = cb.jit_failed,
+        .jit_pure_leaf = cb.jit_pure_leaf,
+        .jit_fn = if (cb.jit_fn) |p| @ptrCast(p) else null,
+        .jit_string_param_mask = cb.jit_string_param_mask,
+    };
+}
+
+fn freeJitView(allocator: Allocator, v: *const abi_jit.JitCodeBlockView) void {
+    if (v.call_sites_ptr) |csp| {
+        const csc = csp[0..v.call_sites_len];
+        for (csc) |s| {
+            if (s.target_block) |tbv| {
+                freeJitView(allocator, tbv);
+                allocator.destroy(@constCast(tbv));
+            }
+        }
+        allocator.free(@constCast(csc));
+    }
+    if (v.consts_ptr) |cp| {
+        allocator.free(@constCast(cp[0..v.consts_len]));
+    }
+}
+
+fn compileFnViaAbi(allocator: Allocator, mut_cb: *codeblock.CodeBlock) bool {
+    if (mut_cb.jit_fn != null) return true;
+    if (mut_cb.jit_failed) return false;
+    ensureJitInitialized();
+    const view = buildJitView(allocator, mut_cb, 0) catch {
+        mut_cb.jit_failed = true;
+        return false;
+    };
+    defer freeJitView(allocator, &view);
+    const za = zIntAllocFromAllocator(&allocator);
+    var res: abi_jit.JitCompileFnResult = .{};
+    if (!abi_jit.zjit_compile_fn(&za, &view, &res)) {
+        mut_cb.jit_failed = true;
+        return false;
+    }
+    mut_cb.jit_code = res.code;
+    mut_cb.jit_fn = if (res.fn_ptr) |p| @ptrCast(@alignCast(p)) else null;
+    mut_cb.jit_global_slots = if (res.global_slots_ptr) |p| @as([*]codeblock.JitGlobalSlot, @ptrCast(@alignCast(p)))[0..res.global_slots_len] else null;
+    mut_cb.jit_pure_leaf = res.jit_pure_leaf;
+    mut_cb.jit_string_param_mask = @intCast(res.jit_string_param_mask);
+    return true;
+}
+
+fn compileOsrViaAbi(
+    allocator: Allocator,
+    mut_cb: *codeblock.CodeBlock,
+    entry: *codeblock.OsrEntry,
+    start_ip: usize,
+    end_ip: usize,
+    prop_ic: ?*const anyopaque,
+    frame_regs: ?[]const JSValue,
+) bool {
+    if (entry.fn_ptr != null) return true;
+    if (entry.failed) return false;
+    ensureJitInitialized();
+    const view = buildJitView(allocator, mut_cb, 0) catch {
+        entry.failed = true;
+        return false;
+    };
+    defer freeJitView(allocator, &view);
+    const za = zIntAllocFromAllocator(&allocator);
+    var res: abi_jit.JitCompileOsrResult = .{};
+    const fr_ptr: ?[*]const u64 = if (frame_regs) |fr| @ptrCast(fr.ptr) else null;
+    const fr_len: usize = if (frame_regs) |fr| fr.len else 0;
+    if (!abi_jit.zjit_compile_osr(&za, &view, start_ip, end_ip, prop_ic, fr_ptr, fr_len, &res)) {
+        entry.failed = true;
+        return false;
+    }
+    entry.header_ip = res.header_ip;
+    entry.end_ip = res.end_ip;
+    entry.code = res.code;
+    entry.fn_ptr = if (res.fn_ptr) |p| @ptrCast(@alignCast(p)) else null;
+    entry.prop_ics = if (res.prop_ics_ptr) |p| @as([*]codeblock.OsrPropIC, @ptrCast(@alignCast(p)))[0..res.prop_ics_len] else null;
+    entry.global_slots = if (res.global_slots_ptr) |p| @as([*]codeblock.JitGlobalSlot, @ptrCast(@alignCast(p)))[0..res.global_slots_len] else null;
+    return true;
 }
 
 /// Populates `JitHelperTable` once at startup with `callconv(.c)` VM helper
@@ -1423,7 +1589,7 @@ noinline fn tryInvokeJitTopLevel(
     @branchHint(.cold);
     if (mut_cb.jit_fn == null) {
         ensureJitInitialized();
-        if (!baseline_jit.compile(allocator, mut_cb)) return null;
+        if (!compileFnViaAbi(allocator, mut_cb)) return null;
     }
     const jfn = mut_cb.jit_fn orelse return null;
     if (args.len != mut_cb.param_count) return null;
@@ -1471,7 +1637,7 @@ noinline fn tryInvokeJit(
     if (dst_reg >= frame_regs.len) return false;
     if (mut_cb.jit_fn == null) {
         ensureJitInitialized();
-        if (!baseline_jit.compile(allocator, mut_cb)) return false;
+        if (!compileFnViaAbi(allocator, mut_cb)) return false;
     }
     const jfn = mut_cb.jit_fn orelse return false;
     if (arg_count != mut_cb.param_count or param_count != mut_cb.param_count) return false;
@@ -2308,9 +2474,9 @@ noinline fn tryEnterOsr(
     if (entry.failed) return start_ip;
     if (entry.fn_ptr == null) {
         entry.count +%= 1;
-        if (entry.count < baseline_jit.OSR_THRESHOLD) return start_ip;
+        if (entry.count < abi_jit.OSR_THRESHOLD) return start_ip;
         ensureJitInitialized();
-        if (!baseline_jit.compileOsr(allocator.*, mut_cb, entry, start_ip, end_ip, prop_ic, frame_regs)) return start_ip;
+        if (!compileOsrViaAbi(allocator.*, mut_cb, entry, start_ip, end_ip, prop_ic, frame_regs)) return start_ip;
     }
     const ofn = entry.fn_ptr orelse return start_ip;
     frame.has_rc = true;
@@ -2359,7 +2525,7 @@ pub fn vmCall(allocator: Allocator, block: *const codeblock.CodeBlock, closure_e
         const mut_cb = @constCast(block);
         if (interp) |itp| mut_cb.jit_interp = itp;
         mut_cb.call_count +%= 1;
-        if (mut_cb.jit_fn != null or mut_cb.call_count >= baseline_jit.HOT_THRESHOLD) {
+        if (mut_cb.jit_fn != null or mut_cb.call_count >= abi_jit.HOT_THRESHOLD) {
             if (tryInvokeJitTopLevel(allocator, mut_cb, closure_env, args, registers)) |res| {
                 return res;
             }
@@ -3234,7 +3400,7 @@ noinline fn vmExecLoop(
                 if (!callee_block.jit_failed) {
                     const mut_cb = @constCast(callee_block);
                     mut_cb.call_count +%= 1;
-                    if (mut_cb.jit_fn != null or mut_cb.call_count >= baseline_jit.HOT_THRESHOLD) {
+                    if (mut_cb.jit_fn != null or mut_cb.call_count >= abi_jit.HOT_THRESHOLD) {
                         const cenv: ?*Environment = if (cache.closure_env) |ce| @ptrCast(@alignCast(ce)) else frame.closure_env;
                         if (tryInvokeJit(allocator, mut_cb, cenv, registers, callee_reg_base, frame_count, frame_regs, start, arg_count, param_count, op.a, callee_has_rc)) {
                             ip += 1;
@@ -3330,7 +3496,7 @@ noinline fn vmExecLoop(
                 if (!callee_block.jit_failed) {
                     const mut_cb = @constCast(callee_block);
                     mut_cb.call_count +%= 1;
-                    if (mut_cb.jit_fn != null or mut_cb.call_count >= baseline_jit.HOT_THRESHOLD) {
+                    if (mut_cb.jit_fn != null or mut_cb.call_count >= abi_jit.HOT_THRESHOLD) {
                         const cenv: ?*Environment = if (cache.closure_env) |ce| @ptrCast(@alignCast(ce)) else frame.closure_env;
                         if (tryInvokeJit(allocator, mut_cb, cenv, registers, callee_reg_base, frame_count, frame_regs, start, arg_count, param_count, op.a, callee_has_rc)) {
                             ip += 1;

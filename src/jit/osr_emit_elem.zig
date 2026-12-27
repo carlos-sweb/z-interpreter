@@ -12,15 +12,6 @@ const Label = @import("jit_common.zig").Label;
 const HEADER_ARRAY = @import("jit_common.zig").HEADER_ARRAY;
 const ArrayBox = @import("jit_common.zig").ArrayBox;
 const ZArr = @import("jit_common.zig").ZArr;
-const arr_rc_off = @import("jit_common.zig").arr_rc_off;
-const arr_val_off = @import("jit_common.zig").arr_val_off;
-const arr_holey_off = @import("jit_common.zig").arr_holey_off;
-const arr_items_ptr_off = @import("jit_common.zig").arr_items_ptr_off;
-const arr_items_len_off = @import("jit_common.zig").arr_items_len_off;
-const arr_items_cap_off = @import("jit_common.zig").arr_items_cap_off;
-const h_mask_ptr_off = @import("jit_common.zig").h_mask_ptr_off;
-const h_mask_len_off = @import("jit_common.zig").h_mask_len_off;
-const h_is_holey_off = @import("jit_common.zig").h_is_holey_off;
 const emitFlushPromoted = @import("osr_emit.zig").emitFlushPromoted;
 const emitReloadPromoted = @import("osr_emit.zig").emitReloadPromoted;
 const asExactInt32 = @import("osr_emit.zig").asExactInt32;
@@ -99,15 +90,15 @@ pub noinline fn emitGetElem(
         try m.extractHeapPtr(.r0, .r1);
 
         // guard box.holey == null and elem_idx < box.items.len
-        try m.load64(.r1, .r0, arr_holey_off);
+        try m.load64(.r1, .r0, jit_common.arr_holey_off);
         try m.test64(.r1, .r1);
         try m.branch(.ne, slow_lbl);
-        try m.load64(.r1, .r0, arr_items_len_off);
+        try m.load64(.r1, .r0, jit_common.arr_items_len_off);
         try m.cmpImm64(.r1, @intCast(elem_idx));
         try m.branch(.u_le, slow_lbl);
 
         // elem = box.items.ptr[elem_idx]; guard elem < BASE_TAG
-        try m.load64(.r1, .r0, arr_items_ptr_off);
+        try m.load64(.r1, .r0, jit_common.arr_items_ptr_off);
         try m.load64(.r0, .r1, @intCast(@as(usize, elem_idx) * 8));
         try m.branchIfNotNumber(.r0, slow_lbl);
 
@@ -271,13 +262,13 @@ pub noinline fn emitGetElem(
     }
 
     // guard idx < box.items.len
-    try m.load64(.r2, box_reg, arr_items_len_off);
+    try m.load64(.r2, box_reg, jit_common.arr_items_len_off);
     try m.cmp64(.r1, .r2);
     try m.branch(.u_ge, bail_lbl);
 
     // Fast path when box.holey == null; otherwise verify non-hole in hole_mask
     const dense_ok_lbl = try m.createLabel();
-    try m.load64(.r2, box_reg, arr_holey_off);
+    try m.load64(.r2, box_reg, jit_common.arr_holey_off);
     try m.test64(.r2, .r2);
     try m.branch(.eq, dense_ok_lbl);
     if (!is_hoisted) {
@@ -298,24 +289,24 @@ pub noinline fn emitGetElem(
         try m.test64(.r0, .r0);
         try m.branch(.ne, bail_lbl);
         try m.mov64(.r1, .r5);
-        try m.load64(.r2, box_reg, arr_holey_off);
+        try m.load64(.r2, box_reg, jit_common.arr_holey_off);
     }
-    try m.loadZeroExt8(.r0, .r2, h_is_holey_off);
+    try m.loadZeroExt8(.r0, .r2, jit_common.h_is_holey_off);
     try m.test64(.r0, .r0);
     try m.branch(.eq, dense_ok_lbl);
     try m.mov64(.r0, .r1);
     try m.shrImm64(.r0, 6);
-    try m.load64(.r8, .r2, h_mask_len_off);
+    try m.load64(.r8, .r2, jit_common.h_mask_len_off);
     try m.cmp64(.r0, .r8);
     try m.branch(.u_ge, dense_ok_lbl);
-    try m.load64(.r8, .r2, h_mask_ptr_off);
+    try m.load64(.r8, .r2, jit_common.h_mask_ptr_off);
     try m.loadIndexed64(.r8, .r8, .r0, 0);
     try m.bt64(.r8, .r1);
     try m.branch(.u_lt, bail_lbl);
     m.bindLabel(dense_ok_lbl);
 
     // elem = box.items.ptr[idx]
-    try m.load64(.r0, box_reg, arr_items_ptr_off);
+    try m.load64(.r0, box_reg, jit_common.arr_items_ptr_off);
     try m.loadIndexed64(.r0, .r0, .r1, 0);
 
     if (op.a < 64 and reg_to_fp[op.a] != null) {
@@ -356,24 +347,24 @@ pub noinline fn emitSetElem(
 
         try m.extractHeapPtr(.r0, .r1);
 
-        try m.load64(.r1, .r0, arr_rc_off);
+        try m.load64(.r1, .r0, jit_common.arr_rc_off);
         try m.cmpImm64(.r1, 1);
         try m.branch(.ne, slow_lbl);
 
-        try m.load64(.r1, .r0, arr_holey_off);
+        try m.load64(.r1, .r0, jit_common.arr_holey_off);
         try m.test64(.r1, .r1);
         try m.branch(.ne, slow_lbl);
 
-        try m.load64(.r1, .r0, arr_items_cap_off);
+        try m.load64(.r1, .r0, jit_common.arr_items_cap_off);
         try m.cmpImm64(.r1, cap_min);
         try m.branch(.u_lt, slow_lbl);
         try m.cmpImm64(.r1, 32);
         try m.branch(.u_gt, slow_lbl);
 
-        try m.load64(.r1, .r0, arr_items_len_off);
+        try m.load64(.r1, .r0, jit_common.arr_items_len_off);
         try m.test64(.r1, .r1);
         try m.branch(.eq, clear_len_lbl);
-        try m.load64(.r2, .r0, arr_items_ptr_off);
+        try m.load64(.r2, .r0, jit_common.arr_items_ptr_off);
         m.bindLabel(loop_lbl);
         try m.dec64(.r1);
         try m.loadIndexed64(.r3, .r2, .r1, 0);
@@ -384,7 +375,7 @@ pub noinline fn emitSetElem(
 
         m.bindLabel(clear_len_lbl);
         try m.zero64(.r1);
-        try m.store64(.r0, arr_items_len_off, .r1);
+        try m.store64(.r0, jit_common.arr_items_len_off, .r1);
         try m.jmp(done_lbl);
 
         m.bindLabel(slow_lbl);
@@ -431,23 +422,23 @@ pub noinline fn emitSetElem(
         try m.extractHeapPtr(.r0, .r1);
 
         // guard box.holey == null
-        try m.load64(.r1, .r0, arr_holey_off);
+        try m.load64(.r1, .r0, jit_common.arr_holey_off);
         try m.test64(.r1, .r1);
         try m.branch(.ne, slow_lbl);
 
         // guard box.items.len == op.b and op.b < box.items.capacity
-        try m.load64(.r1, .r0, arr_items_len_off);
+        try m.load64(.r1, .r0, jit_common.arr_items_len_off);
         try m.cmpImm64(.r1, op.b);
         try m.branch(.ne, slow_lbl);
-        try m.load64(.r1, .r0, arr_items_cap_off);
+        try m.load64(.r1, .r0, jit_common.arr_items_cap_off);
         try m.cmpImm64(.r1, op.b);
         try m.branch(.u_le, slow_lbl);
 
         // box.items.ptr[op.b] = val; box.items.len = op.b + 1
-        try m.load64(.r1, .r0, arr_items_ptr_off);
+        try m.load64(.r1, .r0, jit_common.arr_items_ptr_off);
         try m.store64(.r1, @intCast(@as(usize, op.b) * 8), .r2);
         try m.movImm32(.r1, @as(u32, op.b) + 1);
-        try m.store64(.r0, arr_items_len_off, .r1);
+        try m.store64(.r0, jit_common.arr_items_len_off, .r1);
         try m.jmp(done_lbl);
 
         m.bindLabel(slow_lbl);
@@ -548,16 +539,16 @@ pub noinline fn emitSetElem(
         } else {
             try m.loadJsSlot(.r0, eff_arr);
             try m.extractHeapPtr(.r0, .r2);
-            try m.load64(.r2, .r0, arr_items_len_off);
+            try m.load64(.r2, .r0, jit_common.arr_items_len_off);
             try m.cmp64(.r1, .r2);
             try m.branch(.ne, bail_lbl);
-            try m.load64(.r8, .r0, arr_items_cap_off);
+            try m.load64(.r8, .r0, jit_common.arr_items_cap_off);
             try m.cmp64(.r1, .r8);
             try m.branch(.u_ge, helper_lbl);
-            try m.load64(.r8, .r0, arr_items_ptr_off);
+            try m.load64(.r8, .r0, jit_common.arr_items_ptr_off);
             try m.storeIndexed64(.r8, .r1, 0, .r7);
             try m.addImm64(.r2, 1);
-            try m.store64(.r0, arr_items_len_off, .r2);
+            try m.store64(.r0, jit_common.arr_items_len_off, .r2);
             try emitRefreshDenseHoisted(m, hoisted_arrs);
             try m.jmp(done_dense_lbl);
 
@@ -600,7 +591,7 @@ pub noinline fn emitSetElem(
             try emitLoadNumToFpr(m, reg_to_fp, op.b, .fp0, bail_lbl);
             try m.truncF64ToI32(.r1, .fp0);
         }
-        try m.load64(.r8, .s0, arr_items_ptr_off);
+        try m.load64(.r8, .s0, jit_common.arr_items_ptr_off);
         try m.loadIndexed64(.r2, .r8, .r1, 0);
         try m.cmp64(.r2, abi.REG_HEAP_BASE);
         try m.branch(.u_ge, bail_lbl);
@@ -658,38 +649,38 @@ pub noinline fn emitSetElem(
     }
 
     // len = box.items.len
-    try m.load64(.r2, box_reg, arr_items_len_off);
+    try m.load64(.r2, box_reg, jit_common.arr_items_len_off);
     try m.cmp64(.r1, .r2);
     try m.branch(.u_ge, grow_or_holey_lbl);
 
     // Overwrite: idx < len
     if (!is_hoisted) {
         const non_hoisted_dense = try m.createLabel();
-        try m.load64(.r2, box_reg, arr_holey_off);
+        try m.load64(.r2, box_reg, jit_common.arr_holey_off);
         try m.test64(.r2, .r2);
         try m.branch(.eq, non_hoisted_dense);
         try m.jmp(helper_lbl);
         m.bindLabel(non_hoisted_dense);
     }
-    try m.load64(.r8, box_reg, arr_items_ptr_off);
+    try m.load64(.r8, box_reg, jit_common.arr_items_ptr_off);
     try m.loadIndexed64(.r2, .r8, .r1, 0);
     try m.cmp64(.r2, abi.REG_HEAP_BASE);
     try m.branch(.u_ge, bail_lbl);
     try m.storeIndexed64(.r8, .r1, 0, .r7);
     // If hoisted array has holey state, clear hole bit in hole_mask
     if (is_hoisted) {
-        try m.load64(.r2, box_reg, arr_holey_off);
+        try m.load64(.r2, box_reg, jit_common.arr_holey_off);
         try m.test64(.r2, .r2);
         try m.branch(.eq, done_lbl);
-        try m.loadZeroExt8(.r0, .r2, h_is_holey_off);
+        try m.loadZeroExt8(.r0, .r2, jit_common.h_is_holey_off);
         try m.test64(.r0, .r0);
         try m.branch(.eq, done_lbl);
         try m.mov64(.r0, .r1);
         try m.shrImm64(.r0, 6);
-        try m.load64(.r8, .r2, h_mask_len_off);
+        try m.load64(.r8, .r2, jit_common.h_mask_len_off);
         try m.cmp64(.r0, .r8);
         try m.branch(.u_ge, done_lbl);
-        try m.load64(.r8, .r2, h_mask_ptr_off);
+        try m.load64(.r8, .r2, jit_common.h_mask_ptr_off);
         try m.loadIndexed64(.r2, .r8, .r0, 0);
         try m.btr64(.r2, .r1);
         try m.storeIndexed64(.r8, .r0, 0, .r2);
@@ -700,16 +691,16 @@ pub noinline fn emitSetElem(
     m.bindLabel(grow_or_holey_lbl);
     try m.cmp64(.r1, .r2);
     try m.branch(.ne, helper_lbl);
-    try m.load64(.r0, box_reg, arr_holey_off);
+    try m.load64(.r0, box_reg, jit_common.arr_holey_off);
     try m.test64(.r0, .r0);
     try m.branch(.ne, helper_lbl);
-    try m.load64(.r8, box_reg, arr_items_cap_off);
+    try m.load64(.r8, box_reg, jit_common.arr_items_cap_off);
     try m.cmp64(.r1, .r8);
     try m.branch(.u_ge, helper_lbl);
-    try m.load64(.r8, box_reg, arr_items_ptr_off);
+    try m.load64(.r8, box_reg, jit_common.arr_items_ptr_off);
     try m.storeIndexed64(.r8, .r1, 0, .r7);
     try m.addImm64(.r2, 1);
-    try m.store64(box_reg, arr_items_len_off, .r2);
+    try m.store64(box_reg, jit_common.arr_items_len_off, .r2);
     try m.jmp(done_lbl);
 
     m.bindLabel(helper_lbl);

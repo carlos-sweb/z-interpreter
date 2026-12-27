@@ -305,9 +305,10 @@ pub noinline fn analyzePromotedProps(
                     return .{};
                 }
                 const key = constantName(block, key_c) orelse return .{};
-                const ic_idx: u8 = @intCast(((@intFromPtr(block) >> 4) +% ip) & 255);
+                const block_id: ?*const anyopaque = block.raw_block orelse @ptrCast(block);
+                const ic_idx: u8 = @intCast(((@intFromPtr(block_id) >> 4) +% ip) & 255);
                 const entry = table[ic_idx];
-                if (entry.block != block or entry.pc != ip or @intFromPtr(entry.key_ptr) != @intFromPtr(key.ptr) or entry.shape_id == 0 or entry.next_shape != 0) {
+                if (entry.block != block_id or entry.pc != ip or @intFromPtr(entry.key_ptr) != @intFromPtr(key.ptr) or entry.shape_id == 0 or entry.next_shape != 0) {
                     return .{};
                 }
                 if (res.count == 0 and res.shape_id == 0) {
@@ -569,12 +570,12 @@ pub noinline fn computeBlockLiveOut(allocator: Allocator, block: *const codebloc
             pc -= 1;
             const op = block.ops[pc];
             const out: u64 = switch (op.opcode) {
-                .return_value, .return_undefined, .throw_value => 0,
+                .return_value, .return_undefined => 0,
                 .jump => blk: {
                     const t = (@as(usize, op.b) << 8) | op.c;
                     break :blk if (t < len) live_in[t] else 0;
                 },
-                .jump_if_false, .jump_if_true, .jump_if_not_nullish, .setup_catch => blk: {
+                .jump_if_false, .jump_if_true, .jump_if_not_nullish => blk: {
                     const t = (@as(usize, op.b) << 8) | op.c;
                     const fall = if (pc + 1 < len) live_in[pc + 1] else 0;
                     const br = if (t < len) live_in[t] else 0;
@@ -694,7 +695,7 @@ pub const OsrPrePass = struct {
 
         for (block.ops, 0..) |op, pc| {
             const maybe_t: ?usize = switch (op.opcode) {
-                .jump, .jump_if_false, .jump_if_true, .jump_if_not_nullish, .setup_catch => (@as(usize, op.b) << 8) | op.c,
+                .jump, .jump_if_false, .jump_if_true, .jump_if_not_nullish => (@as(usize, op.b) << 8) | op.c,
                 .jeq_local_const_false, .jlt_local_const_false, .jle_local_const_false, .jgt_local_const_false, .jge_local_const_false => pc + @as(usize, op.c),
                 else => null,
             };

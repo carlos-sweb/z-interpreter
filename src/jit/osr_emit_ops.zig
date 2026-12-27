@@ -14,25 +14,6 @@ const HEADER_FUNCTION = @import("jit_common.zig").HEADER_FUNCTION;
 const HEADER_ARRAY = @import("jit_common.zig").HEADER_ARRAY;
 const HEADER_OBJECT = @import("jit_common.zig").HEADER_OBJECT;
 const HEADER_STRING = @import("jit_common.zig").HEADER_STRING;
-const str_data_ptr_off = @import("jit_common.zig").str_data_ptr_off;
-const str_data_len_off = @import("jit_common.zig").str_data_len_off;
-const value_byte_offset_multiplier = @import("jit_common.zig").value_byte_offset_multiplier;
-const zobj_shape_id_offset = @import("jit_common.zig").zobj_shape_id_offset;
-const zobj_cached_shape_id_offset = @import("jit_common.zig").zobj_cached_shape_id_offset;
-const zobj_cached_len_offset = @import("jit_common.zig").zobj_cached_len_offset;
-const zobj_active_len_offset = @import("jit_common.zig").zobj_active_len_offset;
-const zobj_is_frozen_offset = @import("jit_common.zig").zobj_is_frozen_offset;
-const zobj_is_extensible_offset = @import("jit_common.zig").zobj_is_extensible_offset;
-const zobj_prototype_offset = @import("jit_common.zig").zobj_prototype_offset;
-const raw_zobj_shape_id_offset = @import("jit_common.zig").raw_zobj_shape_id_offset;
-const raw_zobj_cached_len_offset = @import("jit_common.zig").raw_zobj_cached_len_offset;
-const raw_zobj_entries_bytes_offset = @import("jit_common.zig").raw_zobj_entries_bytes_offset;
-const zobj_entries_bytes_offset = @import("jit_common.zig").zobj_entries_bytes_offset;
-const zobj_entries_len_offset = @import("jit_common.zig").zobj_entries_len_offset;
-const zobj_entries_cap_offset = @import("jit_common.zig").zobj_entries_cap_offset;
-const prop_val_offset = @import("jit_common.zig").prop_val_offset;
-const prop_desc_offset = @import("jit_common.zig").prop_desc_offset;
-const prop_size = @import("jit_common.zig").prop_size;
 const ctx_frame_ptr_offset = @import("jit_common.zig").ctx_frame_ptr_offset;
 const ctx_jit_rt_off = @import("jit_common.zig").ctx_jit_rt_off;
 const ctx_global_ver_ptr_off = @import("jit_common.zig").ctx_global_ver_ptr_off;
@@ -44,13 +25,6 @@ const osr_ic_slot_off = @import("jit_common.zig").osr_ic_slot_off;
 const osr_ic_slot_byte_off = @import("jit_common.zig").osr_ic_slot_byte_off;
 const osr_ic_next_shape_off = @import("jit_common.zig").osr_ic_next_shape_off;
 const osr_ic_cached_shape_off = @import("jit_common.zig").osr_ic_cached_shape_off;
-const obj_rc_off = @import("jit_common.zig").obj_rc_off;
-const zobj_is_sealed_offset = @import("jit_common.zig").zobj_is_sealed_offset;
-const zobj_is_error_data_offset = @import("jit_common.zig").zobj_is_error_data_offset;
-const arr_holey_off = @import("jit_common.zig").arr_holey_off;
-const arr_items_ptr_off = @import("jit_common.zig").arr_items_ptr_off;
-const arr_items_len_off = @import("jit_common.zig").arr_items_len_off;
-const h_log_len_off = @import("jit_common.zig").h_log_len_off;
 const constantName = @import("jit_common.zig").constantName;
 const emitCmpToBool = @import("jit_common.zig").emitCmpToBool;
 const emitCondJump = @import("jit_common.zig").emitCondJump;
@@ -204,84 +178,84 @@ pub noinline fn emitSetObjectProp(
         try m.branch(.ne, slow_lbl);
 
         try m.extractHeapPtr(.r0, .r1);
-        try m.load64(.r1, .r0, obj_rc_off);
+        try m.load64(.r1, .r0, jit_common.obj_rc_off);
         try m.cmpImm64(.r1, 1);
         try m.branch(.ne, slow_lbl);
 
-        try m.loadZeroExt16(.r1, .r0, zobj_cached_len_offset);
+        try m.loadZeroExt16(.r1, .r0, jit_common.zobj_cached_len_offset);
         try m.test64(.r1, .r1);
         try m.branch(.ne, slow_lbl);
 
-        try m.loadZeroExt8(.r1, .r0, zobj_is_frozen_offset);
+        try m.loadZeroExt8(.r1, .r0, jit_common.zobj_is_frozen_offset);
         try m.test64(.r1, .r1);
         try m.branch(.ne, slow_lbl);
 
-        try m.loadZeroExt8(.r1, .r0, zobj_is_sealed_offset);
+        try m.loadZeroExt8(.r1, .r0, jit_common.zobj_is_sealed_offset);
         try m.test64(.r1, .r1);
         try m.branch(.ne, slow_lbl);
 
-        try m.loadZeroExt8(.r1, .r0, zobj_is_extensible_offset);
+        try m.loadZeroExt8(.r1, .r0, jit_common.zobj_is_extensible_offset);
         try m.test64(.r1, .r1);
         try m.branch(.eq, slow_lbl);
 
-        try m.loadZeroExt8(.r1, .r0, zobj_is_error_data_offset);
+        try m.loadZeroExt8(.r1, .r0, jit_common.zobj_is_error_data_offset);
         try m.test64(.r1, .r1);
         try m.branch(.ne, slow_lbl);
 
-        try m.load32(.r1, .r0, zobj_shape_id_offset);
+        try m.load32(.r1, .r0, jit_common.zobj_shape_id_offset);
         try m.cmpImm32(.r1, 1);
         try m.branch(.u_le, slow_lbl);
         try m.shrImm64(.r1, 31);
         try m.test64(.r1, .r1);
         try m.branch(.ne, slow_lbl);
 
-        try m.load64(.r3, .r0, zobj_entries_cap_offset);
+        try m.load64(.r3, .r0, jit_common.zobj_entries_cap_offset);
         try m.cmpImm64(.r3, 16);
         try m.branch(.u_gt, slow_lbl);
 
-        try m.load64(.r1, .r0, zobj_entries_len_offset);
+        try m.load64(.r1, .r0, jit_common.zobj_entries_len_offset);
         try m.test64(.r1, .r1);
         try m.branch(.eq, slow_lbl);
         try m.cmpImm64(.r1, 8);
         try m.branch(.u_gt, slow_lbl);
 
-        try m.load64(.r2, .r0, zobj_entries_bytes_offset);
-        if (comptime value_byte_offset_multiplier == 16) {
+        try m.load64(.r2, .r0, jit_common.zobj_entries_bytes_offset);
+        if (jit_common.value_byte_offset_multiplier == 16) {
             try m.shlImm64(.r3, 4);
         } else {
-            try m.imulImm64(.r3, .r3, @intCast(value_byte_offset_multiplier));
+            try m.imulImm64(.r3, .r3, @intCast(jit_common.value_byte_offset_multiplier));
         }
         try m.add64(.r2, .r3);
 
         try m.mov64(.r5, .r1);
         try m.mov64(.r6, .r2);
         m.bindLabel(check_loop_lbl);
-        try m.load32(.r3, .r6, prop_desc_offset);
+        try m.load32(.r3, .r6, jit_common.prop_desc_offset);
         try m.andImm8(.r3, 0x1F);
         try m.cmpImm64(.r3, 0x17);
         try m.branch(.ne, slow_lbl);
-        try m.load64(.r3, .r6, prop_val_offset);
+        try m.load64(.r3, .r6, jit_common.prop_val_offset);
         try m.cmp64(.r3, abi.REG_HEAP_BASE);
         try m.branch(.u_ge, slow_lbl);
-        try m.addImm64(.r6, prop_size);
+        try m.addImm64(.r6, jit_common.prop_size);
         try m.dec64(.r5);
         try m.branch(.ne, check_loop_lbl);
 
         try m.mov64(.r5, .r1);
         try m.mov64(.r6, .r2);
         m.bindLabel(clear_loop_lbl);
-        try m.store64(.r6, prop_val_offset, abi.REG_BASE_TAG);
-        try m.addImm64(.r6, prop_size);
+        try m.store64(.r6, jit_common.prop_val_offset, abi.REG_BASE_TAG);
+        try m.addImm64(.r6, jit_common.prop_size);
         try m.dec64(.r5);
         try m.branch(.ne, clear_loop_lbl);
 
-        try m.load32(.r3, .r0, zobj_shape_id_offset);
-        try m.store32(.r0, zobj_cached_shape_id_offset, .r3);
-        try m.store16(.r0, zobj_cached_len_offset, .r1);
+        try m.load32(.r3, .r0, jit_common.zobj_shape_id_offset);
+        try m.store32(.r0, jit_common.zobj_cached_shape_id_offset, .r3);
+        try m.store16(.r0, jit_common.zobj_cached_len_offset, .r1);
         try m.zero32(.r3);
-        try m.store16(.r0, zobj_active_len_offset, .r3);
+        try m.store16(.r0, jit_common.zobj_active_len_offset, .r3);
         try m.movImm32(.r3, 1);
-        try m.store32(.r0, zobj_shape_id_offset, .r3);
+        try m.store32(.r0, jit_common.zobj_shape_id_offset, .r3);
         try m.jmp(done_lbl);
 
         m.bindLabel(slow_lbl);
@@ -303,7 +277,7 @@ pub noinline fn emitSetObjectProp(
         return;
     }
 
-    const ic_idx: u8 = @intCast(((@intFromPtr(block) >> 4) +% ip) & 255);
+    const ic_idx: u8 = @intCast(((@intFromPtr(block.raw_block orelse @as(*const anyopaque, @ptrCast(block))) >> 4) +% ip) & 255);
     if (promoted.count > 0 and op.opcode == .set_prop) {
         const slot_idx = self.prop_ic.?[ic_idx].slot_idx;
         const p_idx = promoted.findSlot(slot_idx).?;
@@ -374,12 +348,12 @@ pub noinline fn emitSetObjectProp(
             try m.branch(.eq, slow_path);
 
             const slot_off: i32 = @intCast(compile_ic.slot_byte_off);
-            try m.load32(.r1, ptr_gpr, slot_off + prop_desc_offset);
+            try m.load32(.r1, ptr_gpr, slot_off + jit_common.prop_desc_offset);
             try m.andImm8(.r1, 9);
             try m.cmpImm64(.r1, 1);
             try m.branch(.ne, slow_path);
 
-            try emitStoreSlotValOrSlow(m, ptr_gpr, slot_off + prop_val_offset, .r5, slow_path);
+            try emitStoreSlotValOrSlow(m, ptr_gpr, slot_off + jit_common.prop_val_offset, .r5, slow_path);
             try m.jmp(done_lbl);
         } else if (self.trySetupCachedObjPtr(idx, eff_obj, compile_ic.shape_id, compile_ic.slot_idx, true)) |setup| {
             try m.zero32(setup.reg);
@@ -392,38 +366,38 @@ pub noinline fn emitSetObjectProp(
 
             try m.extractHeapPtr(.r0, .r1);
 
-            try m.loadZeroExt8(.r1, .r0, zobj_is_frozen_offset);
+            try m.loadZeroExt8(.r1, .r0, jit_common.zobj_is_frozen_offset);
             try m.test64(.r1, .r1);
             try m.branch(.ne, slow_path);
 
-            try m.loadZeroExt16(.r1, .r0, zobj_cached_len_offset);
+            try m.loadZeroExt16(.r1, .r0, jit_common.zobj_cached_len_offset);
             try m.test64(.r1, .r1);
             try m.branch(.ne, slow_path);
 
-            try m.load32(.r2, .r0, zobj_shape_id_offset);
+            try m.load32(.r2, .r0, jit_common.zobj_shape_id_offset);
             try m.cmpImm32(.r2, @bitCast(compile_ic.shape_id));
             try m.branch(.ne, slow_path);
 
-            try m.load64(.r2, .r0, zobj_entries_len_offset);
+            try m.load64(.r2, .r0, jit_common.zobj_entries_len_offset);
             try m.cmpImm64(.r2, @intCast(setup.max_slot));
             try m.branch(.u_le, slow_path);
 
-            try m.load64(.r2, .r0, zobj_entries_bytes_offset);
-            try m.load64(.r1, .r0, zobj_entries_cap_offset);
-            if (comptime value_byte_offset_multiplier == 16) {
+            try m.load64(.r2, .r0, jit_common.zobj_entries_bytes_offset);
+            try m.load64(.r1, .r0, jit_common.zobj_entries_cap_offset);
+            if (jit_common.value_byte_offset_multiplier == 16) {
                 try m.shlImm64(.r1, 4);
             } else {
-                try m.imulImm64(.r1, .r1, @intCast(value_byte_offset_multiplier));
+                try m.imulImm64(.r1, .r1, @intCast(jit_common.value_byte_offset_multiplier));
             }
             try m.add64(.r2, .r1);
 
             const slot_off: i32 = @intCast(compile_ic.slot_byte_off);
-            try m.load32(.r1, .r2, slot_off + prop_desc_offset);
+            try m.load32(.r1, .r2, slot_off + jit_common.prop_desc_offset);
             try m.andImm8(.r1, 9);
             try m.cmpImm64(.r1, 1);
             try m.branch(.ne, slow_path);
 
-            try emitStoreSlotValOrSlow(m, .r2, slot_off + prop_val_offset, .r5, slow_path);
+            try emitStoreSlotValOrSlow(m, .r2, slot_off + jit_common.prop_val_offset, .r5, slow_path);
             try m.mov64(setup.reg, .r2);
             try m.jmp(done_lbl);
         } else {
@@ -438,11 +412,11 @@ pub noinline fn emitSetObjectProp(
             try m.cmpMem64(.r0, abi.REG_CTX, ctx_global_obj_offset);
             try m.branch(.eq, slow_path);
 
-            try m.loadZeroExt8(.r1, .r0, zobj_is_frozen_offset);
+            try m.loadZeroExt8(.r1, .r0, jit_common.zobj_is_frozen_offset);
             try m.test64(.r1, .r1);
             try m.branch(.ne, slow_path);
 
-            try m.loadZeroExt16(.r1, .r0, zobj_cached_len_offset);
+            try m.loadZeroExt16(.r1, .r0, jit_common.zobj_cached_len_offset);
             try m.test64(.r1, .r1);
             try m.branch(.ne, slow_path);
 
@@ -452,32 +426,32 @@ pub noinline fn emitSetObjectProp(
             try m.branch(.ne, slow_path);
 
             try m.load32(.r1, .r3, osr_ic_shape_off);
-            try m.load32(.r2, .r0, zobj_shape_id_offset);
+            try m.load32(.r2, .r0, jit_common.zobj_shape_id_offset);
             try m.cmp32(.r2, .r1);
             try m.branch(.ne, slow_path);
 
             try m.load32(.r1, .r3, osr_ic_slot_off);
-            try m.load64(.r2, .r0, zobj_entries_len_offset);
+            try m.load64(.r2, .r0, jit_common.zobj_entries_len_offset);
             try m.cmp64(.r1, .r2);
             try m.branch(.u_ge, slow_path);
 
-            try m.load64(.r2, .r0, zobj_entries_bytes_offset);
-            try m.load64(.r1, .r0, zobj_entries_cap_offset);
-            if (comptime value_byte_offset_multiplier == 16) {
+            try m.load64(.r2, .r0, jit_common.zobj_entries_bytes_offset);
+            try m.load64(.r1, .r0, jit_common.zobj_entries_cap_offset);
+            if (jit_common.value_byte_offset_multiplier == 16) {
                 try m.shlImm64(.r1, 4);
             } else {
-                try m.imulImm64(.r1, .r1, @intCast(value_byte_offset_multiplier));
+                try m.imulImm64(.r1, .r1, @intCast(jit_common.value_byte_offset_multiplier));
             }
             try m.add64(.r2, .r1);
             try m.load64(.r1, .r3, osr_ic_slot_byte_off);
             try m.add64(.r2, .r1);
 
-            try m.load32(.r1, .r2, prop_desc_offset);
+            try m.load32(.r1, .r2, jit_common.prop_desc_offset);
             try m.andImm8(.r1, 9);
             try m.cmpImm64(.r1, 1);
             try m.branch(.ne, slow_path);
 
-            try emitStoreSlotValOrSlow(m, .r2, prop_val_offset, .r5, slow_path);
+            try emitStoreSlotValOrSlow(m, .r2, jit_common.prop_val_offset, .r5, slow_path);
             try m.jmp(done_lbl);
         }
     } else {
@@ -492,11 +466,11 @@ pub noinline fn emitSetObjectProp(
         try m.cmpMem64(.r0, abi.REG_CTX, ctx_global_obj_offset);
         try m.branch(.eq, slow_path);
 
-        try m.loadZeroExt8(.r1, .r0, zobj_is_frozen_offset);
+        try m.loadZeroExt8(.r1, .r0, jit_common.zobj_is_frozen_offset);
         try m.test64(.r1, .r1);
         try m.branch(.ne, slow_path);
 
-        try m.loadZeroExt8(.r1, .r0, zobj_is_extensible_offset);
+        try m.loadZeroExt8(.r1, .r0, jit_common.zobj_is_extensible_offset);
         try m.test64(.r1, .r1);
         try m.branch(.eq, slow_path);
 
@@ -508,68 +482,68 @@ pub noinline fn emitSetObjectProp(
         try m.load32(.r1, .r3, osr_ic_cached_shape_off);
         try m.test32(.r1, .r1);
         try m.branch(.eq, slow_path);
-        try m.load32(.r2, .r0, zobj_cached_shape_id_offset);
+        try m.load32(.r2, .r0, jit_common.zobj_cached_shape_id_offset);
         try m.cmp32(.r2, .r1);
         try m.branch(.ne, slow_path);
 
         try m.load32(.r1, .r3, osr_ic_shape_off);
-        try m.load32(.r2, .r0, zobj_shape_id_offset);
+        try m.load32(.r2, .r0, jit_common.zobj_shape_id_offset);
         try m.cmp32(.r2, .r1);
         try m.branch(.ne, slow_path);
 
         try m.load32(.r1, .r3, osr_ic_slot_off);
-        try m.loadZeroExt16(.r2, .r0, zobj_active_len_offset);
+        try m.loadZeroExt16(.r2, .r0, jit_common.zobj_active_len_offset);
         try m.cmp64(.r2, .r1);
         try m.branch(.ne, slow_path);
 
-        try m.loadZeroExt16(.r2, .r0, zobj_cached_len_offset);
+        try m.loadZeroExt16(.r2, .r0, jit_common.zobj_cached_len_offset);
         try m.cmp64(.r1, .r2);
         try m.branch(.u_ge, slow_path);
 
-        try m.load64(.r2, .r0, zobj_entries_len_offset);
+        try m.load64(.r2, .r0, jit_common.zobj_entries_len_offset);
         try m.cmp64(.r1, .r2);
         try m.branch(.u_ge, slow_path);
 
-        try m.load64(.r2, .r0, zobj_entries_bytes_offset);
-        try m.load64(.r1, .r0, zobj_entries_cap_offset);
-        if (comptime value_byte_offset_multiplier == 16) {
+        try m.load64(.r2, .r0, jit_common.zobj_entries_bytes_offset);
+        try m.load64(.r1, .r0, jit_common.zobj_entries_cap_offset);
+        if (jit_common.value_byte_offset_multiplier == 16) {
             try m.shlImm64(.r1, 4);
         } else {
-            try m.imulImm64(.r1, .r1, @intCast(value_byte_offset_multiplier));
+            try m.imulImm64(.r1, .r1, @intCast(jit_common.value_byte_offset_multiplier));
         }
         try m.add64(.r2, .r1);
         try m.load64(.r1, .r3, osr_ic_slot_byte_off);
         try m.add64(.r2, .r1);
 
-        try m.load32(.r1, .r2, prop_desc_offset);
+        try m.load32(.r1, .r2, jit_common.prop_desc_offset);
         try m.andImm8(.r1, 9);
         try m.cmpImm64(.r1, 1);
         try m.branch(.ne, slow_path);
 
-        try m.load64(.r1, .r2, prop_val_offset);
+        try m.load64(.r1, .r2, jit_common.prop_val_offset);
         try m.cmp64(.r1, abi.REG_HEAP_BASE);
         try m.branch(.u_ge, slow_path);
 
-        try m.store64(.r2, prop_val_offset, .r5);
+        try m.store64(.r2, jit_common.prop_val_offset, .r5);
 
         try m.load32(.r6, .r3, osr_ic_next_shape_off);
-        try m.store32(.r0, zobj_shape_id_offset, .r6);
+        try m.store32(.r0, jit_common.zobj_shape_id_offset, .r6);
 
         try m.load32(.r1, .r3, osr_ic_slot_off);
         try m.addImm64(.r1, 1);
-        try m.loadZeroExt16(.r2, .r0, zobj_cached_len_offset);
+        try m.loadZeroExt16(.r2, .r0, jit_common.zobj_cached_len_offset);
         const not_full_lbl = try m.createLabel();
         try m.cmp64(.r1, .r2);
         try m.branch(.ne, not_full_lbl);
 
         try m.zero32(.r6);
-        try m.store16(.r0, zobj_cached_len_offset, .r6);
-        try m.store32(.r0, zobj_cached_shape_id_offset, .r6);
-        try m.store16(.r0, zobj_active_len_offset, .r6);
+        try m.store16(.r0, jit_common.zobj_cached_len_offset, .r6);
+        try m.store32(.r0, jit_common.zobj_cached_shape_id_offset, .r6);
+        try m.store16(.r0, jit_common.zobj_active_len_offset, .r6);
         try m.jmp(done_lbl);
 
         m.bindLabel(not_full_lbl);
-        try m.store16(.r0, zobj_active_len_offset, .r1);
+        try m.store16(.r0, jit_common.zobj_active_len_offset, .r1);
         try m.jmp(done_lbl);
     }
 
@@ -715,7 +689,7 @@ pub noinline fn emitGetPropOrGlobal(
         return;
     }
 
-    const ic_idx: u8 = @intCast(((@intFromPtr(block) >> 4) +% ip) & 255);
+    const ic_idx: u8 = @intCast(((@intFromPtr(block.raw_block orelse @as(*const anyopaque, @ptrCast(block))) >> 4) +% ip) & 255);
     if (promoted.count > 0) {
         const slot_idx = self.prop_ic.?[ic_idx].slot_idx;
         const p_idx = promoted.findSlot(slot_idx).?;
@@ -758,16 +732,16 @@ pub noinline fn emitGetPropOrGlobal(
                 };
                 const holey_len_lbl = try m.createLabel();
                 const store_len_lbl = try m.createLabel();
-                try m.load64(.r2, box_r, arr_holey_off);
+                try m.load64(.r2, box_r, jit_common.arr_holey_off);
                 try m.test64(.r2, .r2);
                 try m.branch(.ne, holey_len_lbl);
-                try m.load64(.r0, box_r, arr_items_len_off);
+                try m.load64(.r0, box_r, jit_common.arr_items_len_off);
                 try m.jmp(store_len_lbl);
                 m.bindLabel(holey_len_lbl);
                 if (jit_common.g_layout.h_log_len_size == 8) {
-                    try m.load64(.r0, .r2, h_log_len_off);
+                    try m.load64(.r0, .r2, jit_common.h_log_len_off);
                 } else {
-                    try m.load32(.r0, .r2, h_log_len_off);
+                    try m.load32(.r0, .r2, jit_common.h_log_len_off);
                 }
                 m.bindLabel(store_len_lbl);
                 const dst_fp: Fpr = if (op.a < 64 and reg_to_fp[op.a] != null) reg_to_fp[op.a].? else .fp0;
@@ -800,10 +774,10 @@ pub noinline fn emitGetPropOrGlobal(
         try m.cmpImm64(.r1, HEADER_ARRAY);
         try m.branch(.ne, not_arr_lbl);
         try m.extractHeapPtr(.r0, .r1);
-        try m.load64(.r1, .r0, arr_holey_off);
+        try m.load64(.r1, .r0, jit_common.arr_holey_off);
         try m.test64(.r1, .r1);
         try m.branch(.ne, bail_lbl);
-        try m.load64(.r0, .r0, arr_items_len_off);
+        try m.load64(.r0, .r0, jit_common.arr_items_len_off);
         const dst_fp: Fpr = if (dst_cached) reg_to_fp[op.a].? else .fp0;
         try m.int64ToF64(dst_fp, .r0);
         if (!dst_cached) {
@@ -822,10 +796,10 @@ pub noinline fn emitGetPropOrGlobal(
         try m.branch(.ne, not_str_lbl);
         try m.extractHeapPtr(.r0, .r1);
 
-        try m.load64(.r2, .r0, str_data_len_off);
+        try m.load64(.r2, .r0, jit_common.str_data_len_off);
         try m.cmpImm64(.r2, 8);
         try m.branch(.ne, str_slow_lbl);
-        try m.load64(.r1, .r0, str_data_ptr_off);
+        try m.load64(.r1, .r0, jit_common.str_data_ptr_off);
         try m.load64(.r1, .r1, 0);
         try m.movImm64(.r3, 0x8080_8080_8080_8080);
         try m.test64(.r1, .r3);
@@ -866,10 +840,10 @@ pub noinline fn emitGetPropOrGlobal(
         try m.branch(.eq, slow_path);
 
         const slot_off: i32 = @intCast(compile_ic.slot_byte_off);
-        try m.testMem32Imm32(ptr_gpr, slot_off + prop_desc_offset, 8);
+        try m.testMem32Imm32(ptr_gpr, slot_off + jit_common.prop_desc_offset, 8);
         try m.branch(.ne, slow_path);
 
-        try m.load64(.r0, ptr_gpr, slot_off + prop_val_offset);
+        try m.load64(.r0, ptr_gpr, slot_off + jit_common.prop_val_offset);
         if (dst_cached) {
             try m.branchIfNotNumber(.r0, slow_path);
             try m.bitcastGprToFpr(reg_to_fp[op.a].?, .r0);
@@ -899,38 +873,38 @@ pub noinline fn emitGetPropOrGlobal(
 
         try m.extractHeapPtr(.r0, .r1);
 
-        try m.loadZeroExt16(.r1, .r0, zobj_cached_len_offset);
+        try m.loadZeroExt16(.r1, .r0, jit_common.zobj_cached_len_offset);
         try m.test64(.r1, .r1);
         try m.branch(.ne, slow_path);
 
         if (setup.any_written) {
-            try m.loadZeroExt8(.r1, .r0, zobj_is_frozen_offset);
+            try m.loadZeroExt8(.r1, .r0, jit_common.zobj_is_frozen_offset);
             try m.test64(.r1, .r1);
             try m.branch(.ne, slow_path);
         }
 
-        try m.load32(.r2, .r0, zobj_shape_id_offset);
+        try m.load32(.r2, .r0, jit_common.zobj_shape_id_offset);
         try m.cmpImm32(.r2, @bitCast(compile_ic.shape_id));
         try m.branch(.ne, slow_path);
 
-        try m.load64(.r2, .r0, zobj_entries_len_offset);
+        try m.load64(.r2, .r0, jit_common.zobj_entries_len_offset);
         try m.cmpImm64(.r2, @intCast(setup.max_slot));
         try m.branch(.u_le, slow_path);
 
-        try m.load64(.r2, .r0, zobj_entries_bytes_offset);
-        try m.load64(.r1, .r0, zobj_entries_cap_offset);
-        if (comptime value_byte_offset_multiplier == 16) {
+        try m.load64(.r2, .r0, jit_common.zobj_entries_bytes_offset);
+        try m.load64(.r1, .r0, jit_common.zobj_entries_cap_offset);
+        if (jit_common.value_byte_offset_multiplier == 16) {
             try m.shlImm64(.r1, 4);
         } else {
-            try m.imulImm64(.r1, .r1, @intCast(value_byte_offset_multiplier));
+            try m.imulImm64(.r1, .r1, @intCast(jit_common.value_byte_offset_multiplier));
         }
         try m.add64(.r2, .r1);
 
         const slot_off: i32 = @intCast(compile_ic.slot_byte_off);
-        try m.testMem32Imm32(.r2, slot_off + prop_desc_offset, 8);
+        try m.testMem32Imm32(.r2, slot_off + jit_common.prop_desc_offset, 8);
         try m.branch(.ne, slow_path);
 
-        try m.load64(.r0, .r2, slot_off + prop_val_offset);
+        try m.load64(.r0, .r2, slot_off + jit_common.prop_val_offset);
         if (dst_cached) {
             try m.branchIfNotNumber(.r0, slow_path);
             try m.bitcastGprToFpr(reg_to_fp[op.a].?, .r0);
@@ -961,36 +935,36 @@ pub noinline fn emitGetPropOrGlobal(
         try m.cmpMem64(.r0, abi.REG_CTX, ctx_global_obj_offset);
         try m.branch(.eq, slow_path);
 
-        try m.loadZeroExt16(.r1, .r0, zobj_cached_len_offset);
+        try m.loadZeroExt16(.r1, .r0, jit_common.zobj_cached_len_offset);
         try m.test64(.r1, .r1);
         try m.branch(.ne, slow_path);
 
         try m.movImm64(.r3, site_ic_addr);
         try m.load32(.r1, .r3, osr_ic_shape_off);
-        try m.load32(.r2, .r0, zobj_shape_id_offset);
+        try m.load32(.r2, .r0, jit_common.zobj_shape_id_offset);
         try m.cmp32(.r2, .r1);
         try m.branch(.ne, slow_path);
 
         try m.load32(.r1, .r3, osr_ic_slot_off);
-        try m.load64(.r2, .r0, zobj_entries_len_offset);
+        try m.load64(.r2, .r0, jit_common.zobj_entries_len_offset);
         try m.cmp64(.r1, .r2);
         try m.branch(.u_ge, slow_path);
 
-        try m.load64(.r2, .r0, zobj_entries_bytes_offset);
-        try m.load64(.r1, .r0, zobj_entries_cap_offset);
-        if (comptime value_byte_offset_multiplier == 16) {
+        try m.load64(.r2, .r0, jit_common.zobj_entries_bytes_offset);
+        try m.load64(.r1, .r0, jit_common.zobj_entries_cap_offset);
+        if (jit_common.value_byte_offset_multiplier == 16) {
             try m.shlImm64(.r1, 4);
         } else {
-            try m.imulImm64(.r1, .r1, @intCast(value_byte_offset_multiplier));
+            try m.imulImm64(.r1, .r1, @intCast(jit_common.value_byte_offset_multiplier));
         }
         try m.add64(.r2, .r1);
         try m.load64(.r1, .r3, osr_ic_slot_byte_off);
         try m.add64(.r2, .r1);
 
-        try m.testMem32Imm32(.r2, prop_desc_offset, 8);
+        try m.testMem32Imm32(.r2, jit_common.prop_desc_offset, 8);
         try m.branch(.ne, slow_path);
 
-        try m.load64(.r0, .r2, prop_val_offset);
+        try m.load64(.r0, .r2, jit_common.prop_val_offset);
         if (dst_cached) {
             try m.branchIfNotNumber(.r0, slow_path);
             try m.bitcastGprToFpr(reg_to_fp[op.a].?, .r0);
@@ -1084,13 +1058,13 @@ pub noinline fn emitOsrStringCharCodeAt(
         try m.branch(.ne, slow_lbl);
     }
 
-    try m.load64(.r1, .r0, str_data_len_off);
+    try m.load64(.r1, .r0, jit_common.str_data_len_off);
     try m.cmpImm64(.r1, 8);
     try m.branch(.ne, slow_lbl);
     try m.cmp64(.r2, .r1);
     try m.branch(.u_ge, slow_lbl);
 
-    try m.load64(.r1, .r0, str_data_ptr_off);
+    try m.load64(.r1, .r0, jit_common.str_data_ptr_off);
     try m.load64(.r3, .r1, 0);
     try m.movImm64(.r4, 0x8080_8080_8080_8080);
     try m.test64(.r3, .r4);
@@ -1318,9 +1292,9 @@ pub noinline fn emitCallOp(
         return;
     }
 
-    const cache_addr: u64 = @intFromPtr(cs);
+    const cache_addr: u64 = @intFromPtr(cs.raw_cs orelse @as(*const anyopaque, @ptrCast(cs)));
     const tb = cs.target_block.?;
-    const target_addr: u64 = @intFromPtr(tb);
+    const target_addr: u64 = @intFromPtr(tb.raw_block orelse @as(*const anyopaque, @ptrCast(tb)));
     const arg_count = cs.arg_count;
     const caller_regs = block.register_count;
     const callee_regs_off: i32 = @intCast(@as(usize, caller_regs) * 8);
@@ -1521,7 +1495,7 @@ pub noinline fn emitInlinedCall(
     if (op.opcode == .call_global) {
         try m.load64(.r1, abi.REG_CTX, global_ver_ptr_off);
         try m.load64(.r0, .r1, 0);
-        try m.movImm64(.r2, @intFromPtr(cs));
+        try m.movImm64(.r2, @intFromPtr(cs.raw_cs orelse @as(*const anyopaque, @ptrCast(cs))));
         try m.load64(.r2, .r2, jit_common.g_layout.cs_global_version_off);
         try m.cmp64(.r0, .r2);
         try m.branch(.ne, bail_lbl);
@@ -1538,60 +1512,60 @@ pub noinline fn emitInlinedCall(
         try m.cmpMem64(.r0, abi.REG_CTX, ctx_global_obj_offset);
         try m.branch(.eq, bail_lbl);
 
-        try m.loadZeroExt16(.r1, .r0, zobj_cached_len_offset);
+        try m.loadZeroExt16(.r1, .r0, jit_common.zobj_cached_len_offset);
         try m.test64(.r1, .r1);
         try m.branch(.ne, bail_lbl);
 
-        try m.load32(.r1, .r0, zobj_shape_id_offset);
+        try m.load32(.r1, .r0, jit_common.zobj_shape_id_offset);
         try m.cmpImm32(.r1, @bitCast(ime.receiver_shape_id));
         try m.branch(.ne, bail_lbl);
 
         if (ime.is_proto) {
-            try m.load64(.r1, .r0, zobj_prototype_offset);
+            try m.load64(.r1, .r0, jit_common.zobj_prototype_offset);
             try m.movImm64(.r2, ime.proto_ptr);
             try m.cmp64(.r1, .r2);
             try m.branch(.ne, bail_lbl);
 
-            try m.loadZeroExt16(.r2, .r1, raw_zobj_cached_len_offset);
+            try m.loadZeroExt16(.r2, .r1, jit_common.raw_zobj_cached_len_offset);
             try m.test64(.r2, .r2);
             try m.branch(.ne, bail_lbl);
 
-            try m.load32(.r2, .r1, raw_zobj_shape_id_offset);
+            try m.load32(.r2, .r1, jit_common.raw_zobj_shape_id_offset);
             try m.cmpImm32(.r2, @bitCast(ime.proto_shape_id));
             try m.branch(.ne, bail_lbl);
 
-            try m.load64(.r2, .r1, raw_zobj_entries_bytes_offset);
+            try m.load64(.r2, .r1, jit_common.raw_zobj_entries_bytes_offset);
             try m.movImm64(.r3, ime.proto_bytes_ptr);
             try m.cmp64(.r2, .r3);
             try m.branch(.ne, bail_lbl);
 
             try m.movImm64(.r2, ime.proto_rec_addr);
-            try m.testMem32Imm32(.r2, prop_desc_offset, 8);
+            try m.testMem32Imm32(.r2, jit_common.prop_desc_offset, 8);
             try m.branch(.ne, bail_lbl);
 
-            try m.load64(.r0, .r2, prop_val_offset);
+            try m.load64(.r0, .r2, jit_common.prop_val_offset);
             try m.movImm64(.r1, ime.expected_callee_bits);
             try m.cmp64(.r0, .r1);
             try m.branch(.ne, bail_lbl);
         } else {
-            try m.load64(.r1, .r0, zobj_entries_len_offset);
+            try m.load64(.r1, .r0, jit_common.zobj_entries_len_offset);
             try m.cmpImm64(.r1, @intCast(ime.own_slot_idx));
             try m.branch(.u_le, bail_lbl);
 
-            try m.load64(.r2, .r0, zobj_entries_bytes_offset);
-            try m.load64(.r1, .r0, zobj_entries_cap_offset);
-            if (comptime value_byte_offset_multiplier == 16) {
+            try m.load64(.r2, .r0, jit_common.zobj_entries_bytes_offset);
+            try m.load64(.r1, .r0, jit_common.zobj_entries_cap_offset);
+            if (jit_common.value_byte_offset_multiplier == 16) {
                 try m.shlImm64(.r1, 4);
             } else {
-                try m.imulImm64(.r1, .r1, @intCast(value_byte_offset_multiplier));
+                try m.imulImm64(.r1, .r1, @intCast(jit_common.value_byte_offset_multiplier));
             }
             try m.add64(.r2, .r1);
 
             const slot_off: i32 = @intCast(ime.own_slot_byte_off);
-            try m.testMem32Imm32(.r2, slot_off + prop_desc_offset, 8);
+            try m.testMem32Imm32(.r2, slot_off + jit_common.prop_desc_offset, 8);
             try m.branch(.ne, bail_lbl);
 
-            try m.load64(.r0, .r2, slot_off + prop_val_offset);
+            try m.load64(.r0, .r2, slot_off + jit_common.prop_val_offset);
             try m.movImm64(.r1, ime.expected_callee_bits);
             try m.cmp64(.r0, .r1);
             try m.branch(.ne, bail_lbl);
@@ -1804,10 +1778,10 @@ pub noinline fn emitInlinedCall(
                     try m.branch(.eq, gp_slow_lbl);
 
                     const slot_off: i32 = @intCast(c_ic_init.slot_byte_off);
-                    try m.testMem32Imm32(ptr_gpr, slot_off + prop_desc_offset, 8);
+                    try m.testMem32Imm32(ptr_gpr, slot_off + jit_common.prop_desc_offset, 8);
                     try m.branch(.ne, gp_slow_lbl);
 
-                    try m.load64(.r0, ptr_gpr, slot_off + prop_val_offset);
+                    try m.load64(.r0, ptr_gpr, slot_off + jit_common.prop_val_offset);
                     try m.branchIfNotNumber(.r0, gp_slow_lbl);
                     try m.bitcastGprToFpr(.fp0, .r0);
                     try m.jmp(gp_done_lbl);
@@ -1823,36 +1797,36 @@ pub noinline fn emitInlinedCall(
                     try m.cmpMem64(.r0, abi.REG_CTX, ctx_global_obj_offset);
                     try m.branch(.eq, gp_slow_lbl);
 
-                    try m.loadZeroExt16(.r1, .r0, zobj_cached_len_offset);
+                    try m.loadZeroExt16(.r1, .r0, jit_common.zobj_cached_len_offset);
                     try m.test64(.r1, .r1);
                     try m.branch(.ne, gp_slow_lbl);
 
                     try m.movImm64(.r3, c_ic_addr);
                     try m.load32(.r1, .r3, osr_ic_shape_off);
-                    try m.load32(.r2, .r0, zobj_shape_id_offset);
+                    try m.load32(.r2, .r0, jit_common.zobj_shape_id_offset);
                     try m.cmp32(.r2, .r1);
                     try m.branch(.ne, gp_slow_lbl);
 
                     try m.load32(.r1, .r3, osr_ic_slot_off);
-                    try m.load64(.r2, .r0, zobj_entries_len_offset);
+                    try m.load64(.r2, .r0, jit_common.zobj_entries_len_offset);
                     try m.cmp64(.r1, .r2);
                     try m.branch(.u_ge, gp_slow_lbl);
 
-                    try m.load64(.r2, .r0, zobj_entries_bytes_offset);
-                    try m.load64(.r1, .r0, zobj_entries_cap_offset);
-                    if (comptime value_byte_offset_multiplier == 16) {
+                    try m.load64(.r2, .r0, jit_common.zobj_entries_bytes_offset);
+                    try m.load64(.r1, .r0, jit_common.zobj_entries_cap_offset);
+                    if (jit_common.value_byte_offset_multiplier == 16) {
                         try m.shlImm64(.r1, 4);
                     } else {
-                        try m.imulImm64(.r1, .r1, @intCast(value_byte_offset_multiplier));
+                        try m.imulImm64(.r1, .r1, @intCast(jit_common.value_byte_offset_multiplier));
                     }
                     try m.add64(.r2, .r1);
                     try m.load64(.r1, .r3, osr_ic_slot_byte_off);
                     try m.add64(.r2, .r1);
 
-                    try m.testMem32Imm32(.r2, prop_desc_offset, 8);
+                    try m.testMem32Imm32(.r2, jit_common.prop_desc_offset, 8);
                     try m.branch(.ne, gp_slow_lbl);
 
-                    try m.load64(.r0, .r2, prop_val_offset);
+                    try m.load64(.r0, .r2, jit_common.prop_val_offset);
                     try m.branchIfNotNumber(.r0, gp_slow_lbl);
                     try m.bitcastGprToFpr(.fp0, .r0);
                     try m.jmp(gp_done_lbl);
@@ -1941,15 +1915,15 @@ pub noinline fn emitInlinedCall(
 
                     try m.extractHeapPtr(.r0, .r2);
 
-                    try m.load64(.r2, .r0, arr_holey_off);
+                    try m.load64(.r2, .r0, jit_common.arr_holey_off);
                     try m.test64(.r2, .r2);
                     try m.branch(.ne, bail_lbl);
 
-                    try m.load64(.r2, .r0, arr_items_len_off);
+                    try m.load64(.r2, .r0, jit_common.arr_items_len_off);
                     try m.cmp64(.r1, .r2);
                     try m.branch(.u_ge, bail_lbl);
 
-                    try m.load64(.r0, .r0, arr_items_ptr_off);
+                    try m.load64(.r0, .r0, jit_common.arr_items_ptr_off);
                     try m.loadIndexed64(.r0, .r0, .r1, 0);
                 }
 
@@ -2277,12 +2251,11 @@ pub noinline fn emitLoopOp(
             }
             try self.emitCallOp(idx, op, bail_lbl, next_live_r8_i32);
         },
-        .throw_value => {
-            try self.m.jmp(bail_lbl);
-        },
         else => {
             self.cached_obj_ptrs = .{ null, null };
-            if (!(try emitSharedOp(self.m, self.block, op, true, bail_lbl))) unreachable;
+            if (!(try emitSharedOp(self.m, self.block, op, true, bail_lbl))) {
+                try self.m.jmp(bail_lbl);
+            }
         },
     }
 }

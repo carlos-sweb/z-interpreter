@@ -8,7 +8,6 @@ const JSValue = @import("zvalue").JSValue;
 const vm = zinterpreter.bytecode_vm;
 const masm = zinterpreter.jit_masm;
 const x64_asm = zinterpreter.jit_x64_asm;
-const ArrayBox = jit_common.ArrayBox;
 
 test "baseline JIT compiles and executes fib(20), NaN arithmetic, string bailout, global reassignment, and stack overflow" {
     if (!comptime masm.is_supported_host) return;
@@ -1858,6 +1857,7 @@ test "baseline JIT Phase J2.4B: FastIntAscii tier for rut_dv, borrowed string ar
 
 test "baseline JIT string layout offsets, charCodeAt bounds-check NaN, and OSR 8-byte fast-path" {
     if (!comptime masm.is_supported_host) return;
+    vm.ensureJitInitialized();
     const base_str_ptr = jit_common.str_data_ptr_off;
     _ = base_str_ptr;
     const Interpreter_unused = Interpreter;

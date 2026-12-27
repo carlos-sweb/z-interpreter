@@ -5,11 +5,116 @@ pub const std = @import("std");
 pub const Allocator = std.mem.Allocator;
 pub const abi_jit = @import("abi_jit");
 pub const abi_value = @import("abi_value");
-// TODO(3C-5): finish replacing zvalue/codeblock re-exports with JitCodeBlockView/g_layout
-// when compiling src/jit/ as standalone jit.o via b.addObject.
-pub const zvalue = @import("zvalue");
-pub const JSValue = zvalue.JSValue;
-pub const codeblock = @import("../bytecode/codeblock.zig");
+
+/// Pure NaN-box facade backed 100% by `abi_value` (zero `zvalue` import).
+pub const JSValue = extern struct {
+    bits: abi_value.JsBits,
+
+    pub const CANONICAL_NAN: abi_value.JsBits = abi_value.CANONICAL_NAN;
+    pub const BASE_TAG: abi_value.JsBits = abi_value.BASE_TAG;
+    pub const HEAP_BASE: abi_value.JsBits = abi_value.HEAP_BASE;
+    pub const PTR_MASK: abi_value.JsBits = abi_value.PTR_MASK;
+    pub const ALIGNED_PTR_MASK: abi_value.JsBits = abi_value.ALIGNED_PTR_MASK;
+    pub const TAG15_MASK: abi_value.JsBits = abi_value.TAG15_MASK;
+
+    pub const UNDEFINED: JSValue = .{ .bits = abi_value.UNDEFINED };
+    pub const NULL: JSValue = .{ .bits = abi_value.NULL };
+    pub const TRUE: JSValue = .{ .bits = abi_value.TRUE };
+    pub const FALSE: JSValue = .{ .bits = abi_value.FALSE };
+
+    pub inline fn fromNumber(n: f64) JSValue {
+        return .{ .bits = abi_value.fromNumber(n) };
+    }
+    pub inline fn fromBool(b: bool) JSValue {
+        return .{ .bits = abi_value.fromBool(b) };
+    }
+    pub inline fn isNumber(self: JSValue) bool {
+        return abi_value.isNumber(self.bits);
+    }
+    pub inline fn isUndefined(self: JSValue) bool {
+        return abi_value.isUndefined(self.bits);
+    }
+    pub inline fn asNumber(self: JSValue) f64 {
+        return abi_value.asNumber(self.bits);
+    }
+};
+
+/// Pure bytecode IR facade backed 100% by `abi_jit` (zero `codeblock.zig` import).
+pub const codeblock = struct {
+    pub const Opcode = abi_jit.JitOpcode;
+    pub const Op = extern struct {
+        opcode: Opcode,
+        a: u8 = 0,
+        b: u8 = 0,
+        c: u8 = 0,
+    };
+    pub const Constant = union(enum) {
+        number: f64,
+        string: []const u8,
+        boolean: bool,
+        bigint: []const u8,
+        property_key: []const u8,
+        other: void,
+    };
+    pub const Flags = packed struct(u16) {
+        is_arrow: bool = false,
+        is_generator: bool = false,
+        is_async: bool = false,
+        needs_arguments: bool = false,
+        lexical_this: bool = false,
+        has_try: bool = false,
+        is_strict: bool = false,
+        has_super: bool = false,
+        has_nested_fn: bool = false,
+        _reserved: u7 = 0,
+    };
+    pub const CallSiteCache = struct {
+        raw_cs: ?*const anyopaque = null,
+        arg_count: u8 = 0,
+        this_reg: ?u8 = null,
+        callee: ?JSValue = null,
+        target_block: ?*const CodeBlock = null,
+        closure_env: ?*anyopaque = null,
+        interp: ?*anyopaque = null,
+        global_name: ?[]const u8 = null,
+        global_version: u64 = 0,
+    };
+    pub const CodeBlock = struct {
+        raw_block: ?*const anyopaque = null,
+        name: ?[]const u8 = null,
+        ops: []const Op = &.{},
+        constants: []const Constant = &.{},
+        call_target_cache: []const CallSiteCache = &.{},
+        exception_table: []const u8 = &.{},
+        register_count: u16 = 0,
+        param_count: u16 = 0,
+        local_count: u16 = 0,
+        capture_count: u16 = 0,
+        flags: Flags = .{},
+        jit_failed: bool = false,
+        jit_pure_leaf: bool = false,
+        jit_string_param_mask: u32 = 0,
+        jit_code: ?abi_jit.JitCodeAllocation = null,
+        jit_fn: ?abi_jit.JitFn = null,
+        jit_global_slots: ?[]abi_jit.JitGlobalSlot = null,
+    };
+    pub const OsrEntry = struct {
+        header_ip: u32 = 0,
+        end_ip: u32 = 0,
+        failed: bool = false,
+        code: ?abi_jit.JitCodeAllocation = null,
+        fn_ptr: ?abi_jit.OsrFn = null,
+        prop_ics: ?[]OsrPropIC = null,
+        global_slots: ?[]abi_jit.JitGlobalSlot = null,
+    };
+    pub const OsrPropIC = abi_jit.OsrPropIC;
+    pub const OsrContext = abi_jit.OsrContext;
+    pub const JitRuntimeContext = abi_jit.JitRuntimeContext;
+    pub const JitGlobalSlot = abi_jit.JitGlobalSlot;
+    pub const JitFn = abi_jit.JitFn;
+    pub const OsrFn = abi_jit.OsrFn;
+};
+
 pub const abi = @import("abi.zig");
 pub const masm = @import("masm.zig");
 pub const Masm = masm.Masm;
@@ -24,105 +129,64 @@ pub var g_layout: abi_jit.JitLayoutTable = .{};
 pub var g_helpers: abi_jit.JitHelperTable = .{};
 pub var g_jit_initialized: bool = false;
 
-pub export fn zjit_init(layout: *const abi_jit.JitLayoutTable, helpers: *const abi_jit.JitHelperTable) callconv(.c) void {
-    g_layout = layout.*;
-    g_helpers = helpers.*;
-    g_jit_initialized = true;
-}
-
-pub const JitFn = codeblock.JitFn;
-pub const OsrFn = codeblock.OsrFn;
-pub const JitGlobalSlot = codeblock.JitGlobalSlot;
-pub const JitRuntimeContext = codeblock.JitRuntimeContext;
+pub const JitFn = abi_jit.JitFn;
+pub const OsrFn = abi_jit.OsrFn;
+pub const JitGlobalSlot = abi_jit.JitGlobalSlot;
+pub const JitRuntimeContext = abi_jit.JitRuntimeContext;
 pub const HOT_THRESHOLD: u32 = 32;
 pub const OSR_THRESHOLD: u32 = 64;
-pub const HEADER_FUNCTION: u32 = blk: {
-    const dummy: JSValue = JSValue.fromHeap(.function, @as(*zvalue.Rc(zvalue.Callable), @ptrFromInt(8)));
-    break :blk @intCast(dummy.bits >> 47);
-};
-pub const HEADER_ARRAY: u32 = blk: {
-    const dummy: JSValue = JSValue.fromHeap(.array, @as(*zvalue.Rc(zvalue.ZArray(JSValue)), @ptrFromInt(8)));
-    break :blk @intCast(dummy.bits >> 47);
-};
-pub const HEADER_OBJECT: u32 = blk: {
-    const dummy: JSValue = JSValue.fromHeap(.object, @as(*zvalue.Rc(zvalue.ZObject(JSValue)), @ptrFromInt(8)));
-    break :blk @intCast(dummy.bits >> 47);
-};
-pub const HEADER_STRING: u32 = blk: {
-    const dummy: JSValue = JSValue.fromHeap(.string, @as(*anyopaque, @ptrFromInt(8)));
-    break :blk @intCast(dummy.bits >> 47);
-};
-pub const HEADER_TYPED_ARRAY_BITS: u64 = blk: {
-    const dummy: JSValue = JSValue.fromHeap(.typed_array, @as(*zvalue.Rc(zvalue.TypedArrayBox), @ptrFromInt(8)));
-    break :blk dummy.bits & JSValue.TAG15_MASK;
-};
 
-pub const str_val_off: i32 = @intCast(@offsetOf(zvalue.Rc(zvalue.ZArray(JSValue)), "value"));
-pub const str_data_ptr_off: i32 = str_val_off;
-pub const str_data_len_off: i32 = str_data_ptr_off + @as(i32, @intCast(@sizeOf(usize)));
+pub const HEADER_FUNCTION: u32 = @intCast(abi_value.HEADER_FUNCTION >> 47);
+pub const HEADER_ARRAY: u32 = @intCast(abi_value.HEADER_ARRAY >> 47);
+pub const HEADER_OBJECT: u32 = @intCast(abi_value.HEADER_OBJECT >> 47);
+pub const HEADER_STRING: u32 = @intCast(abi_value.HEADER_STRING >> 47);
+pub const HEADER_TYPED_ARRAY_BITS: u64 = abi_value.HEADER_TYPED_ARRAY;
 
-pub const ObjectBox = zvalue.Rc(zvalue.ZObject(JSValue));
-pub const ZObj = zvalue.ZObject(JSValue);
-pub const PropMap = @TypeOf(@as(ZObj, undefined).properties);
-pub const PropDataList = PropMap.DataList;
-pub const PropEntry = PropMap.Data;
-pub const Prop = @TypeOf(@as(PropEntry, undefined).value);
-pub const KeySlice = @TypeOf(@as(PropEntry, undefined).key);
+// Populated once by `zjit_init` from `JitLayoutTable` (zero zvalue/zobject/zarray imports).
+pub var str_val_off: i32 = 0;
+pub var str_data_ptr_off: i32 = 0;
+pub var str_data_len_off: i32 = 0;
 
-pub const PropIC = struct {
-    block: ?*const codeblock.CodeBlock = null,
-    key_ptr: [*]const u8 = undefined,
-    interned_key_ptr: ?[*]const u8 = null,
-    pc: u32 = 0,
-    shape_id: u32 = 0,
-    next_shape: u32 = 0,
-    cached_shape_id: u32 = 0,
-    slot_idx: u32 = 0,
-};
+pub var key_byte_offset_multiplier: usize = 0;
+pub var key_size: i32 = 0;
+pub var key_ptr_offset: i32 = 0;
+pub var value_byte_offset_multiplier: usize = 0;
 
-pub const key_byte_offset_multiplier: usize = blk: {
-    var dummy: PropDataList = .empty;
-    dummy.capacity = 1;
-    dummy.len = 1;
-    dummy.bytes = @ptrFromInt(0x1000);
-    const slice_ptr = @intFromPtr(dummy.items(.key).ptr);
-    break :blk slice_ptr - 0x1000;
-};
-pub const key_size: i32 = @intCast(@sizeOf(KeySlice));
-pub const key_ptr_offset: i32 = blk: {
-    const dummy_key: *KeySlice = @ptrFromInt(0x1000);
-    break :blk @intCast(@intFromPtr(&dummy_key.ptr) - 0x1000);
-};
+pub var box_val_offset: i32 = 0;
+pub var zobj_shape_id_offset: i32 = 0;
+pub var zobj_cached_shape_id_offset: i32 = 0;
+pub var zobj_cached_len_offset: i32 = 0;
+pub var zobj_active_len_offset: i32 = 0;
+pub var zobj_is_frozen_offset: i32 = 0;
+pub var zobj_is_extensible_offset: i32 = 0;
+pub var zobj_prototype_offset: i32 = 0;
+pub var raw_zobj_shape_id_offset: i32 = 0;
+pub var raw_zobj_cached_len_offset: i32 = 0;
+pub var raw_zobj_entries_bytes_offset: i32 = 0;
+pub var zobj_entries_bytes_offset: i32 = 0;
+pub var zobj_entries_len_offset: i32 = 0;
+pub var zobj_entries_cap_offset: i32 = 0;
 
-pub const value_byte_offset_multiplier: usize = blk: {
-    var dummy: PropDataList = .empty;
-    dummy.capacity = 1;
-    dummy.len = 1;
-    dummy.bytes = @ptrFromInt(0x1000);
-    const slice_ptr = @intFromPtr(dummy.items(.value).ptr);
-    break :blk slice_ptr - 0x1000;
-};
+pub var prop_val_offset: i32 = 0;
+pub var prop_desc_offset: i32 = 0;
+pub var prop_size: i32 = 0;
 
-pub const box_val_offset: i32 = @offsetOf(ObjectBox, "value");
-pub const zobj_shape_id_offset: i32 = box_val_offset + @offsetOf(ZObj, "shape_id");
-pub const zobj_cached_shape_id_offset: i32 = box_val_offset + @offsetOf(ZObj, "cached_shape_id");
-pub const zobj_cached_len_offset: i32 = box_val_offset + @offsetOf(ZObj, "cached_len");
-pub const zobj_active_len_offset: i32 = box_val_offset + @offsetOf(ZObj, "active_len");
-pub const zobj_is_frozen_offset: i32 = box_val_offset + @offsetOf(ZObj, "is_frozen");
-pub const zobj_is_extensible_offset: i32 = box_val_offset + @offsetOf(ZObj, "is_extensible");
-pub const zobj_prototype_offset: i32 = box_val_offset + @offsetOf(ZObj, "prototype");
-pub const raw_zobj_shape_id_offset: i32 = @offsetOf(ZObj, "shape_id");
-pub const raw_zobj_cached_len_offset: i32 = @offsetOf(ZObj, "cached_len");
-pub const raw_zobj_entries_bytes_offset: i32 = @offsetOf(ZObj, "properties") + @offsetOf(PropMap, "entries") + @offsetOf(PropDataList, "bytes");
-pub const zobj_entries_offset: i32 = box_val_offset + @offsetOf(ZObj, "properties") + @offsetOf(PropMap, "entries");
-pub const zobj_entries_bytes_offset: i32 = zobj_entries_offset + @offsetOf(PropDataList, "bytes");
-pub const zobj_entries_len_offset: i32 = zobj_entries_offset + @offsetOf(PropDataList, "len");
-pub const zobj_entries_cap_offset: i32 = zobj_entries_offset + @offsetOf(PropDataList, "capacity");
+pub var obj_rc_off: i32 = 0;
+pub var zobj_is_sealed_offset: i32 = 0;
+pub var zobj_is_error_data_offset: i32 = 0;
 
-pub const prop_val_offset: i32 = @offsetOf(Prop, "value");
-pub const prop_desc_offset: i32 = @offsetOf(Prop, "descriptor");
-pub const prop_size: i32 = @intCast(@sizeOf(Prop));
+pub var arr_rc_off: i32 = 0;
+pub var arr_val_off: i32 = 0;
+pub var arr_holey_off: i32 = 0;
+pub var arr_items_ptr_off: i32 = 0;
+pub var arr_items_len_off: i32 = 0;
+pub var arr_items_cap_off: i32 = 0;
+pub var h_mask_ptr_off: i32 = 0;
+pub var h_mask_len_off: i32 = 0;
+pub var h_is_holey_off: i32 = 0;
+pub var h_log_len_off: i32 = 0;
 
+pub const PropIC = abi_jit.PropIC;
 pub const ic_size: i32 = @intCast(@sizeOf(PropIC));
 pub const ic_block_offset: i32 = @offsetOf(PropIC, "block");
 pub const ic_key_ptr_offset: i32 = @offsetOf(PropIC, "key_ptr");
@@ -133,14 +197,94 @@ pub const ic_next_shape_offset: i32 = @offsetOf(PropIC, "next_shape");
 pub const ic_cached_shape_id_offset: i32 = @offsetOf(PropIC, "cached_shape_id");
 pub const ic_slot_idx_offset: i32 = @offsetOf(PropIC, "slot_idx");
 
-pub const jit_rt_global_ver_ptr_off: i32 = @offsetOf(codeblock.JitRuntimeContext, "global_version_ptr");
-pub const jit_rt_env_struct_ver_ptr_off: i32 = @offsetOf(codeblock.JitRuntimeContext, "env_struct_version_ptr");
-pub const ctx_frame_ptr_offset: i32 = @offsetOf(codeblock.OsrContext, "frame_ptr");
-pub const ctx_prop_ic_ptr_offset: i32 = @offsetOf(codeblock.OsrContext, "prop_ic_ptr");
-pub const ctx_jit_rt_off: i32 = @offsetOf(codeblock.OsrContext, "jit_rt");
+pub const jit_rt_global_ver_ptr_off: i32 = @offsetOf(abi_jit.JitRuntimeContext, "global_version_ptr");
+pub const jit_rt_env_struct_ver_ptr_off: i32 = @offsetOf(abi_jit.JitRuntimeContext, "env_struct_version_ptr");
+pub const ctx_frame_ptr_offset: i32 = @offsetOf(abi_jit.OsrContext, "frame_ptr");
+pub const ctx_prop_ic_ptr_offset: i32 = @offsetOf(abi_jit.OsrContext, "prop_ic_ptr");
+pub const ctx_jit_rt_off: i32 = @offsetOf(abi_jit.OsrContext, "jit_rt");
 pub const ctx_global_ver_ptr_off: i32 = ctx_jit_rt_off + jit_rt_global_ver_ptr_off;
 pub const ctx_env_struct_ver_ptr_off: i32 = ctx_jit_rt_off + jit_rt_env_struct_ver_ptr_off;
-pub const ctx_global_obj_offset: i32 = @offsetOf(codeblock.OsrContext, "global_obj_box_ptr");
+pub const ctx_global_obj_offset: i32 = @offsetOf(abi_jit.OsrContext, "global_obj_box_ptr");
+
+pub const osr_ic_shape_off: i32 = @offsetOf(abi_jit.OsrPropIC, "shape_id");
+pub const osr_ic_slot_off: i32 = @offsetOf(abi_jit.OsrPropIC, "slot_idx");
+pub const osr_ic_slot_byte_off: i32 = @offsetOf(abi_jit.OsrPropIC, "slot_byte_off");
+pub const osr_ic_next_shape_off: i32 = @offsetOf(abi_jit.OsrPropIC, "next_shape");
+pub const osr_ic_cached_shape_off: i32 = @offsetOf(abi_jit.OsrPropIC, "cached_shape_id");
+
+pub export fn zjit_init(layout: *const abi_jit.JitLayoutTable, helpers: *const abi_jit.JitHelperTable) callconv(.c) void {
+    g_layout = layout.*;
+    g_helpers = helpers.*;
+
+    str_val_off = layout.rc_value_off;
+    str_data_ptr_off = layout.str_data_ptr_off;
+    str_data_len_off = layout.str_data_len_off;
+
+    key_byte_offset_multiplier = layout.key_byte_offset_mul;
+    key_size = layout.key_stride;
+    key_ptr_offset = layout.key_ptr_off;
+    value_byte_offset_multiplier = layout.value_byte_offset_mul;
+
+    box_val_offset = layout.obj_val_off;
+    zobj_shape_id_offset = layout.obj_shape_id_off;
+    zobj_cached_shape_id_offset = layout.obj_cached_shape_id_off;
+    zobj_cached_len_offset = layout.obj_cached_len_off;
+    zobj_active_len_offset = layout.obj_active_len_off;
+    zobj_is_frozen_offset = layout.obj_is_frozen_off;
+    zobj_is_extensible_offset = layout.obj_is_extensible_off;
+    zobj_prototype_offset = layout.obj_proto_off;
+    raw_zobj_shape_id_offset = layout.raw_obj_shape_id_off;
+    raw_zobj_cached_len_offset = layout.raw_obj_cached_len_off;
+    raw_zobj_entries_bytes_offset = layout.raw_obj_entries_bytes_off;
+    zobj_entries_bytes_offset = layout.obj_entries_bytes_off;
+    zobj_entries_len_offset = layout.obj_entries_len_off;
+    zobj_entries_cap_offset = layout.obj_entries_cap_off;
+
+    prop_val_offset = layout.prop_value_off;
+    prop_desc_offset = layout.prop_desc_off;
+    prop_size = layout.prop_entry_stride;
+
+    obj_rc_off = layout.obj_rc_off;
+    zobj_is_sealed_offset = layout.obj_is_sealed_off;
+    zobj_is_error_data_offset = layout.obj_is_error_data_off;
+
+    arr_rc_off = layout.arr_rc_off;
+    arr_val_off = layout.arr_val_off;
+    arr_holey_off = layout.arr_holey_off;
+    arr_items_ptr_off = layout.arr_items_ptr_off;
+    arr_items_len_off = layout.arr_items_len_off;
+    arr_items_cap_off = layout.arr_items_cap_off;
+    h_mask_ptr_off = layout.h_mask_ptr_off;
+    h_mask_len_off = layout.h_mask_len_off;
+    h_is_holey_off = layout.h_is_holey_off;
+    h_log_len_off = layout.h_log_len_off;
+
+    g_jit_initialized = true;
+}
+
+/// Adapts `abi_value.ZIntAlloc` to `std.mem.Allocator` preserving exact `len` and `log2_align`.
+pub fn allocatorFromZInt(za: *const abi_value.ZIntAlloc) Allocator {
+    const S = struct {
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
+            const a: *const abi_value.ZIntAlloc = @ptrCast(@alignCast(ctx));
+            return a.alloc(a.ctx, len, @backingInt(alignment));
+        }
+        fn freeFn(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, _: usize) void {
+            const a: *const abi_value.ZIntAlloc = @ptrCast(@alignCast(ctx));
+            a.free(a.ctx, buf.ptr, buf.len, @backingInt(alignment));
+        }
+        const vtable: Allocator.VTable = .{
+            .alloc = allocFn,
+            .resize = Allocator.noResize,
+            .remap = Allocator.noRemap,
+            .free = freeFn,
+        };
+    };
+    return .{
+        .ptr = @ptrCast(@constCast(za)),
+        .vtable = &S.vtable,
+    };
+}
 
 pub noinline fn jitMathRound(bits: u64, mode: u32) callconv(.c) u64 {
     const val: f64 = @bitCast(bits);
@@ -157,32 +301,6 @@ pub const MathIntrinsicGuard = struct {
     prop_name: []const u8 = "",
     expected_bits: u64 = 0,
 };
-pub const osr_ic_shape_off: i32 = @offsetOf(codeblock.OsrPropIC, "shape_id");
-pub const osr_ic_slot_off: i32 = @offsetOf(codeblock.OsrPropIC, "slot_idx");
-pub const osr_ic_slot_byte_off: i32 = @offsetOf(codeblock.OsrPropIC, "slot_byte_off");
-pub const osr_ic_next_shape_off: i32 = @offsetOf(codeblock.OsrPropIC, "next_shape");
-pub const osr_ic_cached_shape_off: i32 = @offsetOf(codeblock.OsrPropIC, "cached_shape_id");
-pub const obj_rc_off: i32 = @intCast(@offsetOf(ObjectBox, "_count"));
-pub const zobj_is_sealed_offset: i32 = box_val_offset + @offsetOf(ZObj, "is_sealed");
-pub const zobj_is_error_data_offset: i32 = box_val_offset + @offsetOf(ZObj, "is_error_data");
-
-pub const ArrayBox = zvalue.Rc(zvalue.ZArray(JSValue));
-pub const ZArr = zvalue.ZArray(JSValue);
-pub const ArrList = @FieldType(ZArr, "items");
-pub const HoleyState = ZArr.HoleyState;
-pub const HoleMaskList = @FieldType(HoleyState, "hole_mask");
-pub const arr_rc_off: i32 = @intCast(@offsetOf(ArrayBox, "_count"));
-pub const arr_val_off: i32 = @intCast(@offsetOf(ArrayBox, "value"));
-pub const arr_holey_off: i32 = arr_val_off + @as(i32, @intCast(@offsetOf(ZArr, "holey")));
-pub const arr_list_off: i32 = arr_val_off + @as(i32, @intCast(@offsetOf(ZArr, "items")));
-pub const arr_items_ptr_off: i32 = arr_list_off + @as(i32, @intCast(@offsetOf(ArrList, "items")));
-pub const arr_items_len_off: i32 = arr_items_ptr_off + 8;
-pub const arr_items_cap_off: i32 = arr_list_off + @as(i32, @intCast(@offsetOf(ArrList, "capacity")));
-pub const h_mask_off: i32 = @intCast(@offsetOf(HoleyState, "hole_mask"));
-pub const h_mask_ptr_off: i32 = h_mask_off + @as(i32, @intCast(@offsetOf(HoleMaskList, "items")));
-pub const h_mask_len_off: i32 = h_mask_ptr_off + 8;
-pub const h_is_holey_off: i32 = @intCast(@offsetOf(HoleyState, "is_holey"));
-pub const h_log_len_off: i32 = @intCast(@offsetOf(HoleyState, "logical_length"));
 
 pub fn constantName(block: *const codeblock.CodeBlock, idx: u8) ?[]const u8 {
     if (idx >= block.constants.len) return null;
