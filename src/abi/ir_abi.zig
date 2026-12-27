@@ -123,6 +123,13 @@ pub const Opcode = enum(u8) {
     direct_eval = 166,
     yield_value = 167,
     await_value = 168,
+    load_bigint = 169,
+    new_regex = 170,
+    delete_prop = 171,
+    delete_elem = 172,
+    instanceof_op = 173,
+    in_op = 174,
+    get_template_obj = 175,
 };
 
 pub const Op = extern struct {
@@ -140,6 +147,7 @@ pub const ConstantKind = enum(u8) {
     property_key = 4,
     func_index = 5,
     regex = 6,
+    template_obj = 7,
 };
 
 pub const ConstantDesc = extern struct {

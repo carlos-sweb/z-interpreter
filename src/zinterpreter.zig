@@ -61,6 +61,13 @@ comptime {
     _ = rt.zrt_set_pending_exception;
     _ = rt.zrt_take_pending_exception;
     _ = rt.zrt_throw_if_gap;
+    _ = rt.zrt_new_bigint;
+    _ = rt.zrt_new_regex;
+    _ = rt.zrt_delete_prop;
+    _ = rt.zrt_delete_elem;
+    _ = rt.zrt_instanceof;
+    _ = rt.zrt_in_op;
+    _ = rt.zrt_get_template_object;
     _ = rt.zrt_env_resolve_this;
     _ = rt.zrt_global_object_box_ptr;
     _ = rt.zrt_fill_jit_layout;

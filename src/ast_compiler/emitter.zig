@@ -27,6 +27,10 @@ const codeblock = struct {
         bigint: []const u8,
         property_key: []const u8,
         function_node: *zfunctions.FunctionNode,
+        template_obj: struct {
+            site_key: usize,
+            packed_data: []const u8,
+        },
     };
 
     pub const CallSiteCache = struct {
@@ -60,6 +64,9 @@ pub const CompiledCodeBlock = struct {
 
     pub fn deinit(self: *CompiledCodeBlock, allocator: Allocator) void {
         allocator.free(self.block.ops);
+        for (self.block.constants) |c| {
+            if (c == .template_obj) allocator.free(c.template_obj.packed_data);
+        }
         allocator.free(self.block.constants);
         allocator.free(self.block.exception_ranges);
         for (self.block.captured_names) |name| {
@@ -104,6 +111,12 @@ fn fillIrBlock(allocator: Allocator, compiled: *CompiledCodeBlock, out: *abi_ir.
 
     const consts = try allocator.alloc(abi_ir.ConstantDesc, b.constants.len);
     errdefer allocator.free(consts);
+    var filled_consts: usize = 0;
+    errdefer for (consts[0..filled_consts]) |sc| {
+        if (sc.kind == .template_obj) {
+            if (sc.ptr) |p| allocator.free(@constCast(p[0..sc.len]));
+        }
+    };
     for (b.constants, 0..) |c, i| {
         consts[i] = switch (c) {
             .number => |n| .{ .kind = .number, .num_val = n },
@@ -112,7 +125,17 @@ fn fillIrBlock(allocator: Allocator, compiled: *CompiledCodeBlock, out: *abi_ir.
             .bigint => |s| .{ .kind = .bigint, .ptr = s.ptr, .len = s.len },
             .property_key => |s| .{ .kind = .property_key, .ptr = s.ptr, .len = s.len },
             .function_node => |fn_ptr| .{ .kind = .func_index, .func_node_handle = @ptrCast(fn_ptr) },
+            .template_obj => |to| blk: {
+                const copy = try allocator.dupe(u8, to.packed_data);
+                break :blk .{
+                    .kind = .template_obj,
+                    .ptr = if (copy.len > 0) copy.ptr else null,
+                    .len = copy.len,
+                    .func_node_handle = @ptrFromInt(to.site_key),
+                };
+            },
         };
+        filled_consts += 1;
     }
 
     const cs = try allocator.alloc(abi_ir.IrCallSite, b.call_target_cache.len);
@@ -222,7 +245,15 @@ pub export fn zint_free_chunk(
     if (chunk.exception_ranges_ptr) |p| allocator.free(p[0..chunk.exception_ranges_len]);
     if (chunk.captured_is_lexical_ptr) |p| allocator.free(p[0..chunk.captured_is_lexical_len]);
     if (chunk.call_sites_ptr) |p| allocator.free(p[0..chunk.call_sites_len]);
-    if (chunk.constants_ptr) |p| allocator.free(p[0..chunk.constants_len]);
+    if (chunk.constants_ptr) |p| {
+        const cs = p[0..chunk.constants_len];
+        for (cs) |sc| {
+            if (sc.kind == .template_obj) {
+                if (sc.ptr) |tp| allocator.free(@constCast(tp[0..sc.len]));
+            }
+        }
+        allocator.free(cs);
+    }
     if (chunk.ops_ptr) |p| allocator.free(p[0..chunk.ops_len]);
     chunk.* = .{};
 }
@@ -305,7 +336,12 @@ pub const BytecodeEmitter = struct {
             if (self.scope.capturesLocal(param.pattern.identifier.name)) return error.UnsupportedSyntax;
         }
         errdefer self.ops.deinit(allocator);
-        errdefer self.constants.deinit(allocator);
+        errdefer {
+            for (self.constants.items) |c| {
+                if (c == .template_obj) allocator.free(c.template_obj.packed_data);
+            }
+            self.constants.deinit(allocator);
+        }
         errdefer self.exception_ranges.deinit(allocator);
 
         try self.initRootBindings();
@@ -373,7 +409,12 @@ pub const BytecodeEmitter = struct {
             self.finally_stack.deinit(allocator);
         }
         errdefer self.ops.deinit(allocator);
-        errdefer self.constants.deinit(allocator);
+        errdefer {
+            for (self.constants.items) |c| {
+                if (c == .template_obj) allocator.free(c.template_obj.packed_data);
+            }
+            self.constants.deinit(allocator);
+        }
         errdefer self.exception_ranges.deinit(allocator);
 
         try self.initRootBindings();
@@ -1269,6 +1310,325 @@ pub const BytecodeEmitter = struct {
         for (lctx.breaks.items) |bj| try self.patchJump(bj, after);
     }
 
+    fn emitDelete(self: *BytecodeEmitter, operand: *const zparser.Node) anyerror!u8 {
+        const cur = unwrapParen(operand);
+        if (cur.data == .identifier) {
+            // Unqualified identifier delete is a SyntaxError in strict mode (always-strict here).
+            return error.UnsupportedSyntax;
+        }
+        if (cur.data == .member) {
+            const m = cur.data.member;
+            if (m.object.data == .super_expr) return error.UnsupportedSyntax;
+            if (!m.computed and m.property.data == .identifier) {
+                const prop_name = m.property.data.identifier;
+                if (prop_name.len > 0 and prop_name[0] == '#') return error.UnsupportedSyntax;
+                const obj_reg = try self.emitReadOperand(m.object);
+                const key_const = try self.addConstant(.{ .property_key = prop_name });
+                const dst = try self.allocRegister();
+                try self.emitOp(.{ .opcode = .delete_prop, .a = dst, .b = obj_reg, .c = key_const });
+                self.freeRegister(obj_reg);
+                return dst;
+            }
+            const obj_reg = try self.emitExpression(m.object);
+            var safe_obj = obj_reg;
+            if (obj_reg < self.scope.local_count) {
+                safe_obj = try self.allocRegister();
+                try self.emitOp(.{ .opcode = .load_local, .a = safe_obj, .b = obj_reg });
+            }
+            const key_reg = try self.emitExpression(m.property);
+            const dst = try self.allocRegister();
+            try self.emitOp(.{ .opcode = .delete_elem, .a = dst, .b = safe_obj, .c = key_reg });
+            self.freeRegister(key_reg);
+            self.freeRegister(safe_obj);
+            return dst;
+        }
+        const evaluated = try self.emitExpression(cur);
+        self.freeRegister(evaluated);
+        return self.emitSimple(.load_true);
+    }
+
+    fn emitTemplateLiteral(self: *BytecodeEmitter, tl: anytype) anyerror!u8 {
+        if (tl.expressions.len == 0) {
+            return self.emitConstant(.{ .string = tl.quasis[0] });
+        }
+        var acc: ?u8 = null;
+        for (tl.expressions, 0..) |expr, i| {
+            const q = tl.quasis[i];
+            if (q.len > 0) {
+                const q_reg = try self.emitConstant(.{ .string = q });
+                if (acc) |a| {
+                    const next = try self.allocRegister();
+                    try self.emitOp(.{ .opcode = .add, .a = next, .b = a, .c = q_reg });
+                    self.freeRegister(q_reg);
+                    self.freeRegister(a);
+                    acc = next;
+                } else {
+                    acc = q_reg;
+                }
+            }
+            const expr_reg = try self.emitReadOperand(expr);
+            if (acc) |a| {
+                const next = try self.allocRegister();
+                try self.emitOp(.{ .opcode = .add, .a = next, .b = a, .c = expr_reg });
+                self.freeRegister(expr_reg);
+                self.freeRegister(a);
+                acc = next;
+            } else {
+                // Force ToString via `"" + expr` when first quasi is empty.
+                const empty_reg = try self.emitConstant(.{ .string = "" });
+                const next = try self.allocRegister();
+                try self.emitOp(.{ .opcode = .add, .a = next, .b = empty_reg, .c = expr_reg });
+                self.freeRegister(expr_reg);
+                self.freeRegister(empty_reg);
+                acc = next;
+            }
+        }
+        const last_q = tl.quasis[tl.expressions.len];
+        if (last_q.len > 0) {
+            const q_reg = try self.emitConstant(.{ .string = last_q });
+            const next = try self.allocRegister();
+            try self.emitOp(.{ .opcode = .add, .a = next, .b = acc.?, .c = q_reg });
+            self.freeRegister(q_reg);
+            self.freeRegister(acc.?);
+            acc = next;
+        }
+        return acc.?;
+    }
+
+    fn packTemplateStrings(allocator: Allocator, cooked: []const ?[]const u8, raw: []const []const u8) ![]u8 {
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer buf.deinit(allocator);
+        var u32_bytes: [4]u8 = undefined;
+        std.mem.writeInt(u32, &u32_bytes, @intCast(cooked.len), .little);
+        try buf.appendSlice(allocator, &u32_bytes);
+        for (cooked, raw) |c_opt, r_str| {
+            if (c_opt) |s| {
+                try buf.append(allocator, 1);
+                std.mem.writeInt(u32, &u32_bytes, @intCast(s.len), .little);
+                try buf.appendSlice(allocator, &u32_bytes);
+                try buf.appendSlice(allocator, s);
+            } else {
+                try buf.append(allocator, 0);
+            }
+            std.mem.writeInt(u32, &u32_bytes, @intCast(r_str.len), .little);
+            try buf.appendSlice(allocator, &u32_bytes);
+            try buf.appendSlice(allocator, r_str);
+        }
+        return buf.toOwnedSlice(allocator);
+    }
+
+    fn emitTaggedTemplate(self: *BytecodeEmitter, node: *const zparser.Node, tt: anytype) anyerror!u8 {
+        return self.emitTaggedTemplateImpl(node, tt, false);
+    }
+
+    fn emitTaggedTemplateImpl(self: *BytecodeEmitter, node: *const zparser.Node, tt: anytype, is_tail: bool) anyerror!u8 {
+        const tag = unwrapParen(tt.tag);
+        if (tag.data == .member and tag.data.member.object.data == .super_expr) return error.UnsupportedSyntax;
+        if (tag.data == .member and !tag.data.member.computed and tag.data.member.property.data == .identifier and tag.data.member.property.data.identifier.len > 0 and tag.data.member.property.data.identifier[0] == '#') {
+            return error.UnsupportedSyntax;
+        }
+
+        const total_args: u16 = std.math.cast(u16, 1 + tt.expressions.len) orelse return error.TooManyRegisters;
+        const arg_count = try small(total_args);
+
+        var this_reg: ?u8 = null;
+        var callee_val: u8 = undefined;
+        if (tag.data == .member) {
+            const m = tag.data.member;
+            const obj_reg = try self.emitExpression(m.object);
+            this_reg = obj_reg;
+            callee_val = try self.allocTopRegister();
+            if (!m.computed) {
+                if (m.property.data != .identifier) return error.UnsupportedSyntax;
+                const key_const = try self.addConstant(.{ .property_key = m.property.data.identifier });
+                try self.emitOp(.{ .opcode = .get_prop, .a = callee_val, .b = obj_reg, .c = key_const });
+            } else {
+                const key_reg = try self.emitReadOperand(m.property);
+                try self.emitOp(.{ .opcode = .get_elem, .a = callee_val, .b = obj_reg, .c = key_reg });
+                self.freeRegister(key_reg);
+            }
+        } else {
+            const raw_callee = try self.emitExpression(tag);
+            if (raw_callee < self.scope.local_count) {
+                callee_val = try self.allocTopRegister();
+                try self.emitOp(.{ .opcode = .load_local, .a = callee_val, .b = raw_callee });
+            } else {
+                callee_val = raw_callee;
+            }
+        }
+
+        const callee_slot = try self.allocTopRegister();
+        if (callee_val != callee_slot) {
+            try self.emitOp(.{ .opcode = .move, .a = callee_slot, .b = callee_val });
+        }
+        const arg_base = self.next_register;
+        self.next_register = arg_base + total_args;
+        self.max_register = @max(self.max_register, self.next_register);
+
+        // arg 0: cached template object
+        const packed_data = try packTemplateStrings(self.allocator, tt.cooked, tt.raw);
+        var owns_packed = true;
+        errdefer if (owns_packed) self.allocator.free(packed_data);
+        const tmpl_const = try self.addConstant(.{ .template_obj = .{
+            .site_key = @intFromPtr(node),
+            .packed_data = packed_data,
+        } });
+        owns_packed = false;
+        const tmpl_slot = try small(arg_base);
+        try self.emitOp(.{ .opcode = .get_template_obj, .a = tmpl_slot, .b = tmpl_const });
+
+        // args 1..N: interpolated expressions
+        for (tt.expressions, 0..) |expr, i| {
+            const target_slot = try small(arg_base + 1 + @as(u16, @intCast(i)));
+            const v = try self.emitExpression(expr);
+            if (v != target_slot) {
+                try self.emitOp(.{ .opcode = .move, .a = target_slot, .b = v });
+                self.freeRegister(v);
+            }
+        }
+
+        for (0..total_args) |i| self.freeRegister(@intCast(arg_base + total_args - 1 - i));
+        const slot = std.math.cast(u8, self.call_sites.items.len) orelse return error.UnsupportedSyntax;
+        try self.call_sites.append(self.allocator, .{ .arg_count = arg_count, .this_reg = this_reg, .global_name = null });
+        const call_op: codeblock.Opcode = if (is_tail) .tail_call else .call;
+        try self.emitOp(.{ .opcode = call_op, .a = callee_slot, .b = callee_slot, .c = slot });
+        if (this_reg) |r| self.freeRegister(r);
+        self.freeRegister(callee_val);
+        return callee_slot;
+    }
+
+    fn isOptionalChain(node: *const zparser.Node) bool {
+        var cur = node;
+        while (true) {
+            switch (cur.data) {
+                .paren => |inner| cur = inner,
+                .member => |m| {
+                    if (m.optional) return true;
+                    cur = m.object;
+                },
+                .call => |c| {
+                    if (c.optional) return true;
+                    cur = c.callee;
+                },
+                else => return false,
+            }
+        }
+    }
+
+    fn emitOptionalChain(self: *BytecodeEmitter, root: *const zparser.Node) anyerror!u8 {
+        var steps: std.ArrayListUnmanaged(*const zparser.Node) = .empty;
+        defer steps.deinit(self.allocator);
+        var cur = root;
+        while (true) {
+            switch (cur.data) {
+                .member => |m| {
+                    try steps.append(self.allocator, cur);
+                    cur = m.object;
+                },
+                .call => |c| {
+                    try steps.append(self.allocator, cur);
+                    cur = c.callee;
+                },
+                else => break,
+            }
+        }
+        std.mem.reverse(*const zparser.Node, steps.items);
+
+        var short_jumps: std.ArrayListUnmanaged(usize) = .empty;
+        defer short_jumps.deinit(self.allocator);
+
+        var val_reg = try self.emitExpression(cur);
+        var this_reg: ?u8 = null;
+        if (val_reg < self.scope.local_count) {
+            const tmp = try self.allocRegister();
+            try self.emitOp(.{ .opcode = .load_local, .a = tmp, .b = val_reg });
+            val_reg = tmp;
+        }
+
+        for (steps.items) |step| {
+            switch (step.data) {
+                .member => |m| {
+                    if (m.optional) {
+                        const ok_jump = try self.emitJump(.jump_if_not_nullish, val_reg);
+                        const nil_jump = try self.emitJump(.jump, 0);
+                        try short_jumps.append(self.allocator, nil_jump);
+                        try self.patchJump(ok_jump, self.ops.items.len);
+                    }
+                    if (this_reg) |tr| {
+                        if (tr != val_reg) self.freeRegister(tr);
+                    }
+                    this_reg = val_reg;
+                    const next_reg = try self.allocRegister();
+                    if (!m.computed) {
+                        if (m.property.data != .identifier) return error.UnsupportedSyntax;
+                        const prop_name = m.property.data.identifier;
+                        if (prop_name.len > 0 and prop_name[0] == '#') return error.UnsupportedSyntax;
+                        const key_const = try self.addConstant(.{ .property_key = prop_name });
+                        try self.emitOp(.{ .opcode = .get_prop, .a = next_reg, .b = val_reg, .c = key_const });
+                    } else if (asIntegerIndex(m.property)) |num| {
+                        const const_idx = try self.addConstant(.{ .number = num });
+                        try self.emitOp(.{ .opcode = .get_elem_const, .a = next_reg, .b = val_reg, .c = const_idx });
+                    } else {
+                        const key_reg = try self.emitReadOperand(m.property);
+                        try self.emitOp(.{ .opcode = .get_elem, .a = next_reg, .b = val_reg, .c = key_reg });
+                        self.freeRegister(key_reg);
+                    }
+                    val_reg = next_reg;
+                },
+                .call => |c| {
+                    if (c.optional) {
+                        const ok_jump = try self.emitJump(.jump_if_not_nullish, val_reg);
+                        const nil_jump = try self.emitJump(.jump, 0);
+                        try short_jumps.append(self.allocator, nil_jump);
+                        try self.patchJump(ok_jump, self.ops.items.len);
+                    }
+                    const argument_slots: u16 = std.math.cast(u16, c.args.len) orelse return error.TooManyRegisters;
+                    const arg_count = try small(argument_slots);
+                    const callee_slot = try self.allocTopRegister();
+                    if (val_reg != callee_slot) {
+                        try self.emitOp(.{ .opcode = .move, .a = callee_slot, .b = val_reg });
+                    }
+                    const arg_base = self.next_register;
+                    self.next_register = arg_base + argument_slots;
+                    self.max_register = @max(self.max_register, self.next_register);
+                    for (c.args, 0..) |arg, idx| {
+                        if (arg.data == .spread) return error.UnsupportedSyntax;
+                        const target_slot = try small(arg_base + @as(u16, @intCast(idx)));
+                        const v = try self.emitExpression(arg);
+                        if (v != target_slot) {
+                            try self.emitOp(.{ .opcode = .move, .a = target_slot, .b = v });
+                            self.freeRegister(v);
+                        }
+                    }
+                    for (0..argument_slots) |i| self.freeRegister(@intCast(arg_base + argument_slots - 1 - i));
+                    const slot = std.math.cast(u8, self.call_sites.items.len) orelse return error.UnsupportedSyntax;
+                    try self.call_sites.append(self.allocator, .{ .arg_count = arg_count, .this_reg = this_reg, .global_name = null });
+                    try self.emitOp(.{ .opcode = .call, .a = callee_slot, .b = callee_slot, .c = slot });
+                    if (this_reg) |tr| {
+                        self.freeRegister(tr);
+                        this_reg = null;
+                    }
+                    self.freeRegister(val_reg);
+                    val_reg = callee_slot;
+                },
+                else => unreachable,
+            }
+        }
+
+        const res_reg = try self.allocRegister();
+        if (val_reg != res_reg) {
+            try self.emitOp(.{ .opcode = .move, .a = res_reg, .b = val_reg });
+        }
+        if (this_reg) |tr| self.freeRegister(tr);
+        self.freeRegister(val_reg);
+        const end_jump = try self.emitJump(.jump, 0);
+        const nil_pc = self.ops.items.len;
+        for (short_jumps.items) |sj| try self.patchJump(sj, nil_pc);
+        try self.emitOp(.{ .opcode = .load_undefined, .a = res_reg });
+        try self.patchJump(end_jump, self.ops.items.len);
+        return res_reg;
+    }
+
     fn emitThrow(self: *BytecodeEmitter, arg: *const zparser.Node) anyerror!void {
         const val = try self.emitExpression(arg);
         try self.emitOp(.{ .opcode = .throw_value, .a = val });
@@ -1545,11 +1905,26 @@ pub const BytecodeEmitter = struct {
             },
             .conditional => |conditional| return self.emitConditional(conditional),
             .logical => |logical| return self.emitLogical(logical),
-            .call => |call| return self.emitCall(call),
+            .call => |call| return if (isOptionalChain(expression)) self.emitOptionalChain(expression) else self.emitCall(call),
             .new_expr => |ne| return self.emitNewExpr(ne),
             .object_literal => |items| return self.emitObjectLiteral(items),
             .array_literal => |items| return self.emitArrayLiteral(items),
-            .member => |member| return self.emitMember(member),
+            .member => |member| return if (isOptionalChain(expression)) self.emitOptionalChain(expression) else self.emitMember(member),
+            .bigint_literal => |raw| {
+                const idx = try self.addConstant(.{ .bigint = raw });
+                const dst = try self.allocRegister();
+                try self.emitOp(.{ .opcode = .load_bigint, .a = dst, .b = idx });
+                return dst;
+            },
+            .regex_literal => |r| {
+                const pat_idx = try self.addConstant(.{ .string = r.pattern });
+                const flags_idx = try self.addConstant(.{ .string = r.flags });
+                const dst = try self.allocRegister();
+                try self.emitOp(.{ .opcode = .new_regex, .a = dst, .b = pat_idx, .c = flags_idx });
+                return dst;
+            },
+            .template_literal => |tl| return self.emitTemplateLiteral(tl),
+            .tagged_template => |tt| return self.emitTaggedTemplate(expression, tt),
             .this_expr => return self.emitSimple(.load_this),
             .function_like => |ptr| return self.emitFunctionLike(ptr),
             .yield_expr, .await_expr => return error.UnsupportedSyntax,
@@ -1646,6 +2021,7 @@ pub const BytecodeEmitter = struct {
                 try self.emitOp(.{ .opcode = .load_undefined, .a = operand });
                 return operand;
             },
+            .delete => return self.emitDelete(unary.operand),
             .typeof => {
                 const unwrap = unwrapParen(unary.operand);
                 if (unwrap.data == .identifier) {
@@ -1760,7 +2136,6 @@ pub const BytecodeEmitter = struct {
                 self.freeRegister(if (ret == old_reg) new_reg else old_reg);
                 return ret;
             },
-            else => return error.UnsupportedSyntax,
         }
     }
 
@@ -1840,7 +2215,13 @@ pub const BytecodeEmitter = struct {
             .shl => .shl,
             .shr => .shr,
             .ushr => .ushr,
-            else => return error.UnsupportedSyntax,
+            .instanceof => .instanceof_op,
+            .in => blk: {
+                if (binary.left.data == .identifier and binary.left.data.identifier.len > 0 and binary.left.data.identifier[0] == '#') {
+                    return error.UnsupportedSyntax;
+                }
+                break :blk .in_op;
+            },
         };
         const rhs_mutates = exprMayMutateLocal(binary.right);
         var left = if (!rhs_mutates)
@@ -1994,6 +2375,11 @@ pub const BytecodeEmitter = struct {
                 try self.patchJump(short_jump, self.ops.items.len);
                 try self.emitOp(.{ .opcode = .return_value, .a = left_reg });
                 self.freeRegister(left_reg);
+            },
+            .tagged_template => |tt| {
+                const reg = try self.emitTaggedTemplateImpl(expression, tt, true);
+                self.freeRegister(reg);
+                return;
             },
             .call => |call| {
                 const unwrapped = unwrapParen(call.callee);

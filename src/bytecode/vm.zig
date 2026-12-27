@@ -4231,6 +4231,96 @@ noinline fn vmExecLoop(
             if (ip >= code.len) return error.MissingReturn;
             continue :dispatch code[ip].opcode;
         },
+        .load_bigint => {
+            const op = code[ip];
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            if (op.b >= frame.block.constants.len) return error.InvalidConstant;
+            const c = frame.block.constants[op.b];
+            if (c != .bigint) return error.InvalidConstant;
+            const cr = abi_rt.zrt_new_bigint(it, c.bigint.ptr, c.bigint.len);
+            if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+            try setRegTracked(frame, frame_regs, op.a, .{ .bits = cr.val });
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
+        .new_regex => {
+            const op = code[ip];
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            if (op.b >= frame.block.constants.len or op.c >= frame.block.constants.len) return error.InvalidConstant;
+            const cp = frame.block.constants[op.b];
+            const cf = frame.block.constants[op.c];
+            if (cp != .string or cf != .string) return error.InvalidConstant;
+            const cr = abi_rt.zrt_new_regex(it, cp.string.ptr, cp.string.len, cf.string.ptr, cf.string.len);
+            if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+            try setRegTracked(frame, frame_regs, op.a, .{ .bits = cr.val });
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
+        .delete_prop => {
+            const op = code[ip];
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            if (op.c >= frame.block.constants.len) return error.InvalidConstant;
+            const c = frame.block.constants[op.c];
+            if (c != .property_key) return error.InvalidConstant;
+            const obj = try getRegister(frame_regs, op.b);
+            const ec = abi_rt.zrt_delete_prop(it, obj.bits, c.property_key.ptr, c.property_key.len);
+            if (ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(ec);
+            try setRegister(frame_regs, op.a, JSValue.fromBool(true));
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
+        .delete_elem => {
+            const op = code[ip];
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            const obj = try getRegister(frame_regs, op.b);
+            const key = try getRegister(frame_regs, op.c);
+            const ec = abi_rt.zrt_delete_elem(it, obj.bits, key.bits);
+            if (ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(ec);
+            try setRegister(frame_regs, op.a, JSValue.fromBool(true));
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
+        .instanceof_op => {
+            const op = code[ip];
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            const lhs = try getRegister(frame_regs, op.b);
+            const rhs = try getRegister(frame_regs, op.c);
+            const cr = abi_rt.zrt_instanceof(it, lhs.bits, rhs.bits);
+            if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+            try setRegTracked(frame, frame_regs, op.a, .{ .bits = cr.val });
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
+        .in_op => {
+            const op = code[ip];
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            const lhs = try getRegister(frame_regs, op.b);
+            const rhs = try getRegister(frame_regs, op.c);
+            const cr = abi_rt.zrt_in_op(it, lhs.bits, rhs.bits);
+            if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+            try setRegTracked(frame, frame_regs, op.a, .{ .bits = cr.val });
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
+        .get_template_obj => {
+            const op = code[ip];
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            if (op.b >= frame.block.constants.len) return error.InvalidConstant;
+            const c = frame.block.constants[op.b];
+            if (c != .template_obj) return error.InvalidConstant;
+            const cr = abi_rt.zrt_get_template_object(it, c.template_obj.site_key, c.template_obj.packed_data.ptr, c.template_obj.packed_data.len);
+            if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+            try setRegTracked(frame, frame_regs, op.a, .{ .bits = cr.val });
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
         .make_closure => {
             try makeClosureOp(frame, frame_regs, code[ip]);
             ip += 1;
@@ -4871,7 +4961,7 @@ fn constantValue(allocator: Allocator, block: *const codeblock.CodeBlock, index:
         .number => |number| JSValue.fromNumber(number),
         .boolean => |boolean| JSValue.fromBool(boolean),
         .string, .property_key, .bigint => |text| try JSValue.newString(allocator, text),
-        .function_node => return error.InvalidConstant,
+        .function_node, .template_obj => return error.InvalidConstant,
     };
 }
 
@@ -4911,7 +5001,7 @@ noinline fn execWideOp(
                     }
                     break :blk s;
                 },
-                .function_node => return error.InvalidConstant,
+                .function_node, .template_obj => return error.InvalidConstant,
             };
             if (needsDeinit(frame_regs[a])) deinitSlot(&frame_regs[a]);
             frame_regs[a] = v;

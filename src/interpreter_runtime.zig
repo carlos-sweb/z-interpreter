@@ -641,6 +641,137 @@ pub export fn zrt_throw_if_gap(rt: *abi_rt.RtHandle, is_not_implemented: u8) cal
     return @backingInt(zrtErrCode(err));
 }
 
+pub export fn zrt_new_bigint(rt: *abi_rt.RtHandle, raw_ptr: [*]const u8, raw_len: usize) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const val = it.gcNewBigInt(raw_ptr[0..raw_len]) catch |err| {
+        return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    return .{ .val = val.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
+pub export fn zrt_new_regex(rt: *abi_rt.RtHandle, pat_ptr: [*]const u8, pat_len: usize, flags_ptr: [*]const u8, flags_len: usize) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const val = it.makeRegex(pat_ptr[0..pat_len], flags_ptr[0..flags_len]) catch |err| {
+        return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    return .{ .val = val.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
+pub export fn zrt_delete_prop(rt: *abi_rt.RtHandle, obj_bits: abi_rt.JsBits, key_ptr: [*]const u8, key_len: usize) callconv(.c) u32 {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const obj: JSValue = .{ .bits = obj_bits };
+    if (obj.isNull() or obj.isUndefined()) {
+        const err = it.throwError(.type_error, "Cannot convert undefined or null to object", .{});
+        return @backingInt(zrtErrCode(err));
+    }
+    const key = key_ptr[0..key_len];
+    const ok = it.deletePropertyOnValue(obj, key) catch |err| return @backingInt(zrtErrCode(err));
+    if (!ok) {
+        const err = it.throwError(.type_error, "Cannot delete property '{s}'", .{key});
+        return @backingInt(zrtErrCode(err));
+    }
+    return @backingInt(abi_rt.ErrCode.ok);
+}
+
+pub export fn zrt_delete_elem(rt: *abi_rt.RtHandle, obj_bits: abi_rt.JsBits, key_bits: abi_rt.JsBits) callconv(.c) u32 {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const obj: JSValue = .{ .bits = obj_bits };
+    if (obj.isNull() or obj.isUndefined()) {
+        const err = it.throwError(.type_error, "Cannot convert undefined or null to object", .{});
+        return @backingInt(zrtErrCode(err));
+    }
+    const key_val: JSValue = .{ .bits = key_bits };
+    const pk = it.encodeKey(key_val) catch |err| return @backingInt(zrtErrCode(err));
+    defer it.gc_allocator.free(pk);
+    const ok = it.deletePropertyOnValue(obj, pk) catch |err| return @backingInt(zrtErrCode(err));
+    if (!ok) {
+        const err = it.throwError(.type_error, "Cannot delete property '{s}'", .{pk});
+        return @backingInt(zrtErrCode(err));
+    }
+    return @backingInt(abi_rt.ErrCode.ok);
+}
+
+pub export fn zrt_instanceof(rt: *abi_rt.RtHandle, lhs_bits: abi_rt.JsBits, rhs_bits: abi_rt.JsBits) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const res = it.evalInstanceof(.{ .bits = lhs_bits }, .{ .bits = rhs_bits }) catch |err| {
+        return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
+pub export fn zrt_in_op(rt: *abi_rt.RtHandle, lhs_bits: abi_rt.JsBits, rhs_bits: abi_rt.JsBits) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const res = it.evalIn(.{ .bits = lhs_bits }, .{ .bits = rhs_bits }) catch |err| {
+        return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
+fn getTemplateObjectFromPacked(it: *Interpreter, site_key: usize, buf: []const u8) !JSValue {
+    if (it.template_objects.get(site_key)) |cached| {
+        return cached.retain();
+    }
+    if (buf.len < 4) return error.InvalidArgument;
+    const count = std.mem.readInt(u32, buf[0..4], .little);
+    var pos: usize = 4;
+
+    var template_arr = try it.gcNewArray();
+    errdefer template_arr.deinit();
+    var raw_arr = try it.gcNewArray();
+    errdefer raw_arr.deinit();
+
+    var i: u32 = 0;
+    while (i < count) : (i += 1) {
+        if (pos >= buf.len) return error.InvalidArgument;
+        const has_cooked = buf[pos];
+        pos += 1;
+        const c_val: JSValue = if (has_cooked != 0) blk: {
+            if (pos + 4 > buf.len) return error.InvalidArgument;
+            const clen = std.mem.readInt(u32, buf[pos..][0..4], .little);
+            pos += 4;
+            if (pos + clen > buf.len) return error.InvalidArgument;
+            const s = buf[pos .. pos + clen];
+            pos += clen;
+            break :blk try it.gcNewString(s);
+        } else JSValue.UNDEFINED;
+        _ = template_arr.asArray().value.push(c_val) catch |err| {
+            c_val.deinit();
+            return err;
+        };
+
+        if (pos + 4 > buf.len) return error.InvalidArgument;
+        const rlen = std.mem.readInt(u32, buf[pos..][0..4], .little);
+        pos += 4;
+        if (pos + rlen > buf.len) return error.InvalidArgument;
+        const rstr = buf[pos .. pos + rlen];
+        pos += rlen;
+        const r_val = try it.gcNewString(rstr);
+        _ = raw_arr.asArray().value.push(r_val) catch |err| {
+            r_val.deinit();
+            return err;
+        };
+    }
+
+    raw_arr.asArray().value.setLengthWritable(false) catch {};
+    (try it.arrayPropsObject(raw_arr)).asObject().value.freeze();
+
+    const tmpl_bag = try it.arrayPropsObject(template_arr);
+    try tmpl_bag.objectDefine("raw", raw_arr, .{ .writable = false, .enumerable = false, .configurable = false });
+    template_arr.asArray().value.setLengthWritable(false) catch {};
+    tmpl_bag.asObject().value.freeze();
+
+    try it.template_objects.put(it.gc_allocator, site_key, template_arr.retain());
+    return template_arr;
+}
+
+pub export fn zrt_get_template_object(rt: *abi_rt.RtHandle, site_key: usize, packed_ptr: [*]const u8, packed_len: usize) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const res = getTemplateObjectFromPacked(it, site_key, packed_ptr[0..packed_len]) catch |err| {
+        return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
 pub export fn zrt_env_resolve_this(env_h: ?*abi_rt.EnvHandle) callconv(.c) abi_rt.JsBits {
     var cur: ?*Environment = if (env_h) |h| @ptrCast(@alignCast(h)) else null;
     while (cur) |e| : (cur = e.parent) {

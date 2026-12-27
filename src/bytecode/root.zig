@@ -166,6 +166,27 @@ const _test_stubs = if (builtin.is_test) struct {
     export fn zrt_throw_if_gap(_: *abi_rt.RtHandle, _: u8) callconv(.c) u32 {
         return 7;
     }
+    export fn zrt_new_bigint(_: *abi_rt.RtHandle, _: [*]const u8, _: usize) callconv(.c) abi_rt.CallResult {
+        return .{};
+    }
+    export fn zrt_new_regex(_: *abi_rt.RtHandle, _: [*]const u8, _: usize, _: [*]const u8, _: usize) callconv(.c) abi_rt.CallResult {
+        return .{};
+    }
+    export fn zrt_delete_prop(_: *abi_rt.RtHandle, _: abi_rt.JsBits, _: [*]const u8, _: usize) callconv(.c) u32 {
+        return 0;
+    }
+    export fn zrt_delete_elem(_: *abi_rt.RtHandle, _: abi_rt.JsBits, _: abi_rt.JsBits) callconv(.c) u32 {
+        return 0;
+    }
+    export fn zrt_instanceof(_: *abi_rt.RtHandle, _: abi_rt.JsBits, _: abi_rt.JsBits) callconv(.c) abi_rt.CallResult {
+        return .{};
+    }
+    export fn zrt_in_op(_: *abi_rt.RtHandle, _: abi_rt.JsBits, _: abi_rt.JsBits) callconv(.c) abi_rt.CallResult {
+        return .{};
+    }
+    export fn zrt_get_template_object(_: *abi_rt.RtHandle, _: usize, _: [*]const u8, _: usize) callconv(.c) abi_rt.CallResult {
+        return .{};
+    }
     export fn zrt_inspect_fast_fn(_: abi_rt.JsBits, _: *abi_rt.ZrtFastFnInfo) callconv(.c) u8 {
         return 0;
     }

@@ -580,3 +580,79 @@ test "trivial syntax parity: switch, labelled, break/continue label, debugger, +
     try testing.expectEqual(@as(f64, 1), try runNumber(script, false));
     try testing.expectEqual(@as(f64, 1), try runNumber(script, true));
 }
+
+test "medium syntax part 1 parity: templates, tagged templates, bigint, regex, delete, instanceof, in, optional chaining" {
+    const script =
+        \\// 1. template_literal
+        \\var name = "world";
+        \\var t1 = `hello ${name}! ${2 + 3}`;
+        \\var t2 = `${42}`;
+        \\var t3 = `plain`;
+        \\var ok_tmpl = t1 === "hello world! 5" && t2 === "42" && t3 === "plain";
+        \\
+        \\// 2. tagged_template (cooked + raw frozen + cached identity)
+        \\function tag(strings, a, b) {
+        \\  return strings[0] + "|" + strings.raw[0] + "|" + a + "|" + b;
+        \\}
+        \\var tag_out = tag`a\nb${10}c${20}`;
+        \\var ok_tag = tag_out === "a\nb|a\\nb|10|20";
+        \\function getSite() { return (function(s) { return s; })`same`; }
+        \\var s1 = getSite();
+        \\var s2 = getSite();
+        \\var ok_tag_cache = (s1 === s2) && Object.isFrozen(s1) && Object.isFrozen(s1.raw);
+        \\
+        \\// 3. bigint_literal (decimal/hex/bin/octal)
+        \\var bi1 = 9007199254740993n;
+        \\var bi2 = 0x10n;
+        \\var bi3 = 0b1010n;
+        \\var bi4 = 0o12n;
+        \\var ok_bi = (bi1 + 1n === 9007199254740994n) && (bi2 === 16n) && (bi3 === 10n) && (bi4 === 10n);
+        \\
+        \\// 4. regex_literal (fresh instance per evaluation)
+        \\function makeRe() { return /ab/g; }
+        \\var r1 = makeRe();
+        \\var r2 = makeRe();
+        \\var ok_re = (r1 !== r2) && r1.test("ab") && !r1.test("ab") && r2.test("ab");
+        \\
+        \\// 5. delete (fixed, computed, primitive true, null TypeError)
+        \\var o = { a: 1, b: 2 };
+        \\var d1 = delete o.a;
+        \\var d2 = delete o["b"];
+        \\var d3 = delete 42;
+        \\var del_null_err = false;
+        \\try { var dn = null; delete dn.x; } catch (e) { del_null_err = e instanceof TypeError; }
+        \\var ok_del = d1 && d2 && d3 && !("a" in o) && !("b" in o) && del_null_err;
+        \\
+        \\// 6. instanceof (prototype chain + Symbol.hasInstance)
+        \\function Foo() {}
+        \\var foo = new Foo();
+        \\var customHas = { [Symbol.hasInstance]: function(x) { return x === 7; } };
+        \\var ok_inst = (foo instanceof Foo) && !(foo instanceof Array) && (7 instanceof customHas) && !(8 instanceof customHas);
+        \\
+        \\// 7. in (own + inherited + TypeError on primitive RHS)
+        \\var proto = { inherited: 1 };
+        \\var child = Object.create(proto);
+        \\child.own = 2;
+        \\var in_err = false;
+        \\try { "x" in 123; } catch (e) { in_err = e instanceof TypeError; }
+        \\var ok_in = ("own" in child) && ("inherited" in child) && !("missing" in child) && in_err;
+        \\
+        \\// 8. optional chaining (short-circuit side effects + preserves `this`)
+        \\var calls = 0;
+        \\function bump() { calls++; return 1; }
+        \\var nil = null;
+        \\var undef = undefined;
+        \\var oc1 = nil?.a?.b;
+        \\var oc2 = undef?.[bump()];
+        \\var oc3 = nil?.(bump());
+        \\var holder = { v: 41, get: function(x) { return this.v + x; } };
+        \\var oc4 = holder?.get(1);
+        \\var oc5 = holder?.missing?.(bump());
+        \\var ok_oc = (oc1 === undefined) && (oc2 === undefined) && (oc3 === undefined) &&
+        \\            (oc4 === 42) && (oc5 === undefined) && (calls === 0);
+        \\
+        \\(ok_tmpl && ok_tag && ok_tag_cache && ok_bi && ok_re && ok_del && ok_inst && ok_in && ok_oc) ? 1 : 0;
+    ;
+    try testing.expectEqual(@as(f64, 1), try runNumber(script, false));
+    try testing.expectEqual(@as(f64, 1), try runNumber(script, true));
+}

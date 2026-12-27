@@ -97,6 +97,13 @@ pub const Opcode = enum(u8) {
     tail_call_global = 143,
     wide = 144,
     jump_wide = 145,
+    load_bigint = 169,
+    new_regex = 170,
+    delete_prop = 171,
+    delete_elem = 172,
+    instanceof_op = 173,
+    in_op = 174,
+    get_template_obj = 175,
 };
 
 comptime {
@@ -212,6 +219,10 @@ pub const Constant = union(enum) {
     property_key: []const u8,
     /// TODO(Fase 4): opaque `*zfunctions.FunctionNode` handle until AST Tree-Walker is removed.
     function_node: ?*anyopaque,
+    template_obj: struct {
+        site_key: usize,
+        packed_data: []const u8,
+    },
 };
 
 pub const Flags = packed struct(u16) {
@@ -426,6 +437,10 @@ pub fn disassemble(allocator: Allocator, block: *const CodeBlock) ![]u8 {
             .setup_catch => try output.print(allocator, " r{d}, {d}", .{ op.a, jumpTarget(op) }),
             .end_catch => {},
             .load_this => try output.print(allocator, " r{d}", .{op.a}),
+            .load_bigint, .get_template_obj => try output.print(allocator, " r{d}, #{d}", .{ op.a, op.b }),
+            .new_regex => try output.print(allocator, " r{d}, #{d}, #{d}", .{ op.a, op.b, op.c }),
+            .delete_prop => try output.print(allocator, " r{d}, r{d}, #{d}", .{ op.a, op.b, op.c }),
+            .delete_elem, .instanceof_op, .in_op => try output.print(allocator, " r{d}, r{d}, r{d}", .{ op.a, op.b, op.c }),
             .throw_value => try output.print(allocator, " r{d}", .{op.a}),
             .return_value => try output.print(allocator, " r{d}", .{op.a}),
             else => {},
@@ -461,6 +476,9 @@ pub const CompiledCodeBlock = struct {
     pub fn deinit(self: *CompiledCodeBlock, allocator: Allocator) void {
         self.block.deinitJit(allocator);
         allocator.free(self.block.ops);
+        for (self.block.constants) |c| {
+            if (c == .template_obj) allocator.free(c.template_obj.packed_data);
+        }
         allocator.free(self.block.constants);
         allocator.free(self.block.exception_table);
         allocator.free(self.block.exception_ranges);
@@ -507,6 +525,14 @@ pub const CompiledCodeBlock = struct {
                     .bigint => .{ .bigint = if (sc.ptr) |p| p[0..sc.len] else "" },
                     .property_key => .{ .property_key = if (sc.ptr) |p| p[0..sc.len] else "" },
                     .func_index => .{ .function_node = sc.func_node_handle },
+                    .template_obj => blk: {
+                        const raw = if (sc.ptr) |p| p[0..sc.len] else "";
+                        const copy = try allocator.dupe(u8, raw);
+                        break :blk .{ .template_obj = .{
+                            .site_key = @intFromPtr(sc.func_node_handle),
+                            .packed_data = copy,
+                        } };
+                    },
                     else => .{ .boolean = false },
                 };
             }

@@ -251,6 +251,14 @@ pub extern fn zrt_throw_err(rt: *RtHandle, err_kind: u8, msg_ptr: [*]const u8, m
 pub extern fn zrt_set_pending_exception(rt: *RtHandle, thrown: JsBits) callconv(.c) void;
 pub extern fn zrt_take_pending_exception(rt: *RtHandle, out: *JsBits) callconv(.c) u8;
 pub extern fn zrt_throw_if_gap(rt: *RtHandle, is_not_implemented: u8) callconv(.c) u32;
+// Corte 2-4a: BigInt, RegExp, delete, instanceof, in, tagged template object
+pub extern fn zrt_new_bigint(rt: *RtHandle, raw_ptr: [*]const u8, raw_len: usize) callconv(.c) CallResult;
+pub extern fn zrt_new_regex(rt: *RtHandle, pat_ptr: [*]const u8, pat_len: usize, flags_ptr: [*]const u8, flags_len: usize) callconv(.c) CallResult;
+pub extern fn zrt_delete_prop(rt: *RtHandle, obj: JsBits, key_ptr: [*]const u8, key_len: usize) callconv(.c) u32;
+pub extern fn zrt_delete_elem(rt: *RtHandle, obj: JsBits, key: JsBits) callconv(.c) u32;
+pub extern fn zrt_instanceof(rt: *RtHandle, lhs: JsBits, rhs: JsBits) callconv(.c) CallResult;
+pub extern fn zrt_in_op(rt: *RtHandle, lhs: JsBits, rhs: JsBits) callconv(.c) CallResult;
+pub extern fn zrt_get_template_object(rt: *RtHandle, site_key: usize, packed_ptr: [*]const u8, packed_len: usize) callconv(.c) CallResult;
 pub const ZrtFastFnInfo = extern struct {
     func: NativeFastFn,
     user_ctx: ?*anyopaque = null,
