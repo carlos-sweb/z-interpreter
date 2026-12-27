@@ -62,4 +62,5 @@ test {
     _ = @import("realm_test.zig");
     _ = @import("shadowrealm_test.zig");
     _ = @import("jit_baseline_test.zig");
+    _ = @import("host_api_test.zig");
 }

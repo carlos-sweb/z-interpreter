@@ -64,6 +64,7 @@ comptime {
     _ = rt.zrt_env_resolve_this;
     _ = rt.zrt_global_object_box_ptr;
     _ = rt.zrt_fill_jit_layout;
+    _ = @import("host_api.zig").zrt_host_api;
 }
 
 test {

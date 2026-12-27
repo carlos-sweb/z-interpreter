@@ -332,6 +332,16 @@ pub fn deinit(self: *Interpreter) void {
     }
     self.compiled_bytecode.deinit(self.gc_allocator);
 
+    var hrit = self.host_roots.keyIterator();
+    while (hrit.next()) |slot_ptr| {
+        const slot = slot_ptr.*;
+        slot.val.deinit();
+        self.gc_allocator.destroy(slot);
+    }
+    self.host_roots.deinit(self.gc_allocator);
+    for (self.host_scope_values.items) |v| v.deinit();
+    self.host_scope_values.deinit(self.gc_allocator);
+
     self.freeAllGcNodes();
     self.gc_registry.deinit(self.gc_allocator);
 
@@ -984,6 +994,9 @@ pub fn markRoots(self: *Interpreter, marker: *Marker) void {
     }
     for (self.timers.items) |timer| marker.value(timer.callback);
     for (self.async_waiters.items) |aw| marker.value(aw.promise);
+    var hrit = self.host_roots.keyIterator();
+    while (hrit.next()) |slot_ptr| marker.value(slot_ptr.*.val);
+    for (self.host_scope_values.items) |v| marker.value(v);
     if (self.owns_agent_cluster) {
         if (self.agent_cluster) |cluster| {
             for (cluster.broadcast_sabs.items) |sab| marker.value(sab);

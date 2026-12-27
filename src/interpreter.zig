@@ -1217,6 +1217,10 @@ pub const Interpreter = struct {
         .alloc = zintGcAllocFn,
         .free = zintGcFreeFn,
     },
+    /// Explicit C-ABI persistent GC roots owned by `host_api.zig` (`ZIntHostApi`).
+    host_roots: std.AutoHashMapUnmanaged(*HostRootSlot, void) = .empty,
+    /// Stacked C-ABI handle scope values owned by `host_api.zig` (`scope_enter`/`scope_leave`).
+    host_scope_values: std.ArrayListUnmanaged(JSValue) = .empty,
     /// The boxed primitive inside a `new String()`/`new Number()`/
     /// `new Boolean()` wrapper object -- these constructors return an
     /// ordinary object (no internal-slot concept exists on JSValue's
@@ -1639,6 +1643,10 @@ pub const Interpreter = struct {
         const a: *const Allocator = @ptrCast(@alignCast(ctx.?));
         a.rawFree(ptr[0..len], @fromBackingInt(@intCast(log2_align)), @returnAddress());
     }
+
+    pub const HostRootSlot = struct {
+        val: JSValue,
+    };
 
     pub inline fn gcZIntAlloc(self: *Interpreter) *const abi_value.ZIntAlloc {
         self.zint_gc_alloc.ctx = @ptrCast(&self.gc_allocator);
