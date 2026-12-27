@@ -125,6 +125,7 @@ pub const ScopeAnalyzer = struct {
     has_super: bool = false,
     has_nested_fn: bool = false,
     has_dynamic_scope: bool = false,
+    in_class_eval: bool = false,
 
     pub fn analyze(allocator: Allocator, function: *const zfunctions.FunctionNode) anyerror!ScopeAnalysis {
         var self = ScopeAnalyzer{ .allocator = allocator };
@@ -544,7 +545,11 @@ pub const ScopeAnalyzer = struct {
     }
 
     fn addFree(self: *ScopeAnalyzer, name: []const u8) anyerror!void {
-        if (self.resolveActive(name) != null or self.free_names.contains(name)) return;
+        if (self.resolveActive(name) != null) {
+            if (self.in_class_eval) try self.markCaptured(name);
+            return;
+        }
+        if (self.free_names.contains(name)) return;
         try self.free_names.put(self.allocator, name, {});
         try self.free.append(self.allocator, name);
     }
@@ -768,8 +773,14 @@ pub const ScopeAnalyzer = struct {
     }
 
     fn scanClass(self: *ScopeAnalyzer, class: *const zfunctions.ClassNode) anyerror!void {
+        self.has_nested_fn = true;
+        const prev_in_class_eval = self.in_class_eval;
+        self.in_class_eval = true;
+        defer self.in_class_eval = prev_in_class_eval;
         for (class.decorators) |dec| try self.scanNode(dec);
         if (class.superclass) |superclass| try self.scanNode(superclass);
+        const saved_has_super = self.has_super;
+        defer self.has_super = saved_has_super;
         for (class.elements) |element| {
             for (element.decorators) |dec| try self.scanNode(dec);
             switch (element.key) {
@@ -777,6 +788,8 @@ pub const ScopeAnalyzer = struct {
                 else => {},
             }
             if (element.value) |value| try self.scanNode(value);
+            self.in_class_eval = prev_in_class_eval;
+            defer self.in_class_eval = true;
             if (element.function) |function| try self.scanNested(function);
         }
     }

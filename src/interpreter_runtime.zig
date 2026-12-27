@@ -1185,6 +1185,16 @@ pub export fn zrt_pop_env(env_h: *abi_rt.EnvHandle) callconv(.c) ?*abi_rt.EnvHan
     return if (env.parent) |p| @ptrCast(p) else null;
 }
 
+pub export fn zrt_define_class(rt: *abi_rt.RtHandle, env_h: *abi_rt.EnvHandle, class_node_ptr: *anyopaque) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const env: *Environment = @ptrCast(@alignCast(env_h));
+    const cnode = zfunctions.asClassNode(class_node_ptr);
+    const res = @import("interpreter_class.zig").evalClass(it, env, cnode) catch |err| {
+        return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
 pub export fn zrt_env_resolve_this(env_h: ?*abi_rt.EnvHandle) callconv(.c) abi_rt.JsBits {
     var cur: ?*Environment = if (env_h) |h| @ptrCast(@alignCast(h)) else null;
     while (cur) |e| : (cur = e.parent) {

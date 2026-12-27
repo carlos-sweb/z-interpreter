@@ -624,7 +624,20 @@ pub const BytecodeEmitter = struct {
                         try self.prebindVariableLexical(variable);
                     }
                 },
-                .class_declaration => return error.UnsupportedSyntax,
+                .class_declaration => |ptr| {
+                    const cnode = zfunctions.asClassNode(ptr);
+                    if (cnode.name) |name| {
+                        const slot = self.scope.localSlot(name) orelse return error.UnsupportedSyntax;
+                        try self.bindings.append(self.allocator, .{
+                            .name = name,
+                            .slot = slot,
+                            .kind = .class,
+                            .depth = self.scope_depth,
+                            .captured = self.scope.capturesLocal(name),
+                            .initialized = false,
+                        });
+                    }
+                },
                 .function_declaration => {
                     if (self.scope_depth > 0) return error.UnsupportedSyntax;
                 },
@@ -708,6 +721,7 @@ pub const BytecodeEmitter = struct {
             .do_while => |item| try self.emitDoWhile(item),
             .for_stmt => |item| try self.emitFor(item.head, item.body),
             .function_declaration => |ptr| try self.emitFunctionDeclaration(ptr),
+            .class_declaration => |ptr| try self.emitClassDeclaration(ptr),
             .try_stmt => |item| try self.emitTry(item),
             .throw_stmt => |arg| try self.emitThrow(arg),
             .switch_stmt => |item| try self.emitSwitch(item),
@@ -1399,6 +1413,57 @@ pub const BytecodeEmitter = struct {
         try self.emitOp(.{ .opcode = .make_closure, .a = fn_reg, .b = const_idx });
         try self.emitStore(name, fn_reg);
         self.freeRegister(fn_reg);
+    }
+
+    fn validateClassFor3B1(cnode: *const zfunctions.ClassNode) !void {
+        if (cnode.decorators.len > 0) return error.UnsupportedSyntax;
+        for (cnode.elements) |el| {
+            if (el.decorators.len > 0) return error.UnsupportedSyntax;
+            switch (el.kind) {
+                .field, .static_block => return error.UnsupportedSyntax,
+                .method, .get, .set => {},
+            }
+            if (el.key == .private) return error.UnsupportedSyntax;
+        }
+    }
+
+    fn emitClassDeclaration(self: *BytecodeEmitter, ptr: anytype) anyerror!void {
+        const cnode = zfunctions.asClassNode(ptr);
+        try validateClassFor3B1(cnode);
+        const const_idx = try self.addConstant(.{ .function_node = @ptrCast(cnode) });
+        const cls_reg = try self.allocRegister();
+        try self.emitOp(.{ .opcode = .define_class, .a = cls_reg, .b = const_idx });
+        if (cnode.name) |name| {
+            if (self.resolveBinding(name)) |b| {
+                const b_idx = self.findBindingIndexBySlot(b.slot) orelse return error.UnsupportedSyntax;
+                if (!b.captured) {
+                    const local_slot = try small(b.slot);
+                    try self.emitOp(.{ .opcode = .store_local, .a = local_slot, .b = cls_reg });
+                    self.bindings.items[b_idx].initialized = true;
+                } else if (self.scope_depth > 0) {
+                    self.bindings.items[b_idx].initialized = true;
+                    const constant = try self.addConstant(.{ .property_key = name });
+                    try self.emitOp(.{ .opcode = .push_env_var, .a = constant, .b = 0, .c = cls_reg });
+                    self.block_env_depth += 1;
+                } else {
+                    self.bindings.items[b_idx].initialized = true;
+                    const constant = try self.addConstant(.{ .property_key = name });
+                    try self.emitOp(.{ .opcode = .store_global, .a = constant, .b = cls_reg, .c = 1 });
+                }
+            } else {
+                try self.emitStore(name, cls_reg);
+            }
+        }
+        self.freeRegister(cls_reg);
+    }
+
+    fn emitClassLike(self: *BytecodeEmitter, ptr: anytype) anyerror!u8 {
+        const cnode = zfunctions.asClassNode(ptr);
+        try validateClassFor3B1(cnode);
+        const const_idx = try self.addConstant(.{ .function_node = @ptrCast(cnode) });
+        const cls_reg = try self.allocRegister();
+        try self.emitOp(.{ .opcode = .define_class, .a = cls_reg, .b = const_idx });
+        return cls_reg;
     }
 
     fn emitFunctionLike(self: *BytecodeEmitter, ptr: anytype) anyerror!u8 {
@@ -2443,6 +2508,7 @@ pub const BytecodeEmitter = struct {
             .this_expr => return self.emitSimple(.load_this),
             .new_target => return self.emitSimple(.load_new_target),
             .function_like => |ptr| return self.emitFunctionLike(ptr),
+            .class_like => |ptr| return self.emitClassLike(ptr),
             .yield_expr, .await_expr => return error.UnsupportedSyntax,
             else => return error.UnsupportedSyntax,
         }

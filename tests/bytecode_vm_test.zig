@@ -922,3 +922,81 @@ test "phase 3A-3 parity: per-iteration for(let), for..of(let), for..in(let), and
     try testing.expectEqual(@as(f64, 1), try runNumber(script, false));
     try testing.expectEqual(@as(f64, 1), try runNumber(script, true));
 }
+
+test "phase 3B-1 parity: classes, constructors, static/get/set/computed, extends, super, instanceof, new.target" {
+    const script =
+        \\// 1. class declaration (explicit ctor + method + get/set)
+        \\var backing = 0;
+        \\class Base {
+        \\  constructor(v) {
+        \\    this.v = v;
+        \\    this.ntName = new.target === Base ? "Base" : "Sub";
+        \\  }
+        \\  get value() { return backing + this.v; }
+        \\  set value(nv) { backing = nv; }
+        \\  greet(x) { return this.v + x; }
+        \\  ["comp"]() { return 7; }
+        \\  static kind() { return "base"; }
+        \\  static get tag() { return backing; }
+        \\  static set tag(nv) { backing = nv; }
+        \\}
+        \\var b = new Base(10);
+        \\b.value = 5;
+        \\var ok_decl = b.greet(2) === 12 && b.value === 15 && b.comp() === 7;
+        \\
+        \\// 2. class expression (anonymous & named)
+        \\var Anon = class { double(x) { return x * 2; } };
+        \\var Named = class Inner { id() { return typeof Inner; } };
+        \\var ok_expr = new Anon().double(21) === 42 && new Named().id() === "function";
+        \\
+        \\// 3. default constructor (base & derived)
+        \\class EmptyBase {}
+        \\class EmptySub extends EmptyBase {}
+        \\var ok_def = (new EmptyBase() instanceof EmptyBase) && (new EmptySub() instanceof EmptyBase);
+        \\
+        \\// 4. calling class without `new` throws TypeError
+        \\var no_new_err = false;
+        \\try { Base(1); } catch (e) { no_new_err = e instanceof TypeError; }
+        \\var ok_no_new = no_new_err;
+        \\
+        \\// 5. static methods + static get/set + computed
+        \\Base.tag = 9;
+        \\var ok_static = Base.kind() === "base" && Base.tag === 9;
+        \\
+        \\// 6. extends + super(...) + super.method() + super[k]
+        \\class Sub extends Base {
+        \\  constructor(v, extra) {
+        \\    super(v);
+        \\    this.extra = extra;
+        \\  }
+        \\  greet(x) { return super.greet(x) + this.extra; }
+        \\  callComp() { return super["comp"](); }
+        \\}
+        \\var s = new Sub(10, 100);
+        \\var ok_super = s.greet(5) === 115 && s.callComp() === 7 && Sub.kind() === "base";
+        \\
+        \\// 7. instanceof chain
+        \\var ok_inst = (s instanceof Sub) && (s instanceof Base) && !(b instanceof Sub);
+        \\
+        \\// 8. new.target in base & derived constructors
+        \\var ok_nt = b.ntName === "Base" && s.ntName === "Sub";
+        \\
+        \\// 9. classes inside a bytecode function (computed key + extends + super)
+        \\function testFnClasses() {
+        \\  const k = "m";
+        \\  class A {
+        \\    constructor(n) { this.n = n; }
+        \\    [k]() { return this.n + 1; }
+        \\  }
+        \\  class B extends A {
+        \\    [k]() { return super[k]() * 2; }
+        \\  }
+        \\  return new B(20).m();
+        \\}
+        \\var ok_fn = testFnClasses() === 42;
+        \\
+        \\!ok_decl ? 601 : !ok_expr ? 602 : !ok_def ? 603 : !ok_no_new ? 604 : !ok_static ? 605 : !ok_super ? 606 : !ok_inst ? 607 : !ok_nt ? 608 : !ok_fn ? 609 : 1;
+    ;
+    try testing.expectEqual(@as(f64, 1), try runNumber(script, false));
+    try testing.expectEqual(@as(f64, 1), try runNumber(script, true));
+}

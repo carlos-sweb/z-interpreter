@@ -250,6 +250,9 @@ const _test_stubs = if (builtin.is_test) struct {
     export fn zrt_pop_env(env: *abi_rt.EnvHandle) callconv(.c) ?*abi_rt.EnvHandle {
         return env;
     }
+    export fn zrt_define_class(_: *abi_rt.RtHandle, _: *abi_rt.EnvHandle, _: *anyopaque) callconv(.c) abi_rt.CallResult {
+        return .{};
+    }
     export fn zrt_inspect_fast_fn(_: abi_rt.JsBits, _: *abi_rt.ZrtFastFnInfo) callconv(.c) u8 {
         return 0;
     }

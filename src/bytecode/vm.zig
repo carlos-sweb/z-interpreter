@@ -4653,6 +4653,22 @@ noinline fn vmExecLoop(
             if (ip >= code.len) return error.MissingReturn;
             continue :dispatch code[ip].opcode;
         },
+        .define_class => {
+            const op = code[ip];
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            const env = frame.closure_env orelse return error.UnsupportedOpcode;
+            if (op.b >= frame.block.constants.len) return error.InvalidConstant;
+            const cnode_ptr = switch (frame.block.constants[op.b]) {
+                .function_node => |p| p orelse return error.InvalidConstant,
+                else => return error.InvalidConstant,
+            };
+            const cr = abi_rt.zrt_define_class(it, env, cnode_ptr);
+            if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+            try setRegTracked(frame, frame_regs, op.a, .{ .bits = cr.val });
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
         .setup_catch => {
             try setupCatchOp(catch_stack, &catch_top, frame_count, reg_top, frame.block, code[ip]);
             ip += 1;
