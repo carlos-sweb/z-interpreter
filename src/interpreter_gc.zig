@@ -341,6 +341,15 @@ pub fn deinit(self: *Interpreter) void {
     self.host_roots.deinit(self.gc_allocator);
     for (self.host_scope_values.items) |v| v.deinit();
     self.host_scope_values.deinit(self.gc_allocator);
+    for (self.host_templates.items) |tmpl| {
+        for (tmpl.keys) |k| self.gc_allocator.free(k);
+        self.gc_allocator.free(tmpl.keys);
+        self.gc_allocator.destroy(tmpl);
+    }
+    self.host_templates.deinit(self.gc_allocator);
+    self.host_loop_mutex.lock();
+    self.host_loop_tasks.deinit(self.gc_allocator);
+    self.host_loop_mutex.unlock();
 
     self.freeAllGcNodes();
     self.gc_registry.deinit(self.gc_allocator);

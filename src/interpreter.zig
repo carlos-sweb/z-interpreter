@@ -1221,6 +1221,11 @@ pub const Interpreter = struct {
     host_roots: std.AutoHashMapUnmanaged(*HostRootSlot, void) = .empty,
     /// Stacked C-ABI handle scope values owned by `host_api.zig` (`scope_enter`/`scope_leave`).
     host_scope_values: std.ArrayListUnmanaged(JSValue) = .empty,
+    /// Pre-interned object shape templates owned by `host_api.zig`.
+    host_templates: std.ArrayListUnmanaged(*HostObjectTemplate) = .empty,
+    /// Thread-safe queue of tasks posted via `ZIntHostApi.post_loop_task`.
+    host_loop_mutex: @import("agent_cluster.zig").FutexMutex = .{},
+    host_loop_tasks: std.ArrayListUnmanaged(HostLoopTask) = .empty,
     /// The boxed primitive inside a `new String()`/`new Number()`/
     /// `new Boolean()` wrapper object -- these constructors return an
     /// ordinary object (no internal-slot concept exists on JSValue's
@@ -1647,6 +1652,32 @@ pub const Interpreter = struct {
     pub const HostRootSlot = struct {
         val: JSValue,
     };
+
+    pub const HostObjectTemplate = struct {
+        keys: [][]const u8,
+    };
+
+    pub const HostLoopTask = struct {
+        task: abi_rt.LoopTaskFn,
+        user_ctx: ?*anyopaque,
+    };
+
+    pub fn drainHostLoopTasks(self: *Interpreter) bool {
+        var batch: std.ArrayListUnmanaged(HostLoopTask) = .empty;
+        self.host_loop_mutex.lock();
+        if (self.host_loop_tasks.items.len > 0) {
+            batch = self.host_loop_tasks;
+            self.host_loop_tasks = .empty;
+        }
+        self.host_loop_mutex.unlock();
+        if (batch.items.len == 0) return false;
+        defer batch.deinit(self.gc_allocator);
+        const rt: *abi_rt.RtHandle = @ptrCast(self);
+        for (batch.items) |item| {
+            item.task(rt, item.user_ctx);
+        }
+        return true;
+    }
 
     pub inline fn gcZIntAlloc(self: *Interpreter) *const abi_value.ZIntAlloc {
         self.zint_gc_alloc.ctx = @ptrCast(&self.gc_allocator);

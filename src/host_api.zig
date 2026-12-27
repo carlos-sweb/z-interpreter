@@ -47,20 +47,133 @@ fn stringSlice(val_bits: abi_rt.JsBits, out_view: *abi_rt.SliceView) callconv(.c
     return true;
 }
 
-/// TODO(1C-2): TypedArray/ArrayBuffer view helper.
-fn getBufferView(_: *abi_rt.RtHandle, _: abi_rt.JsBits, _: *abi_rt.BufferView) callconv(.c) bool {
+fn getBufferView(_: *abi_rt.RtHandle, val_bits: abi_rt.JsBits, out_view: *abi_rt.BufferView) callconv(.c) bool {
+    const val: JSValue = .{ .bits = val_bits };
+    if (val.isArrayBuffer()) {
+        const ab = &val.asArrayBuffer().value;
+        if (ab.isDetached()) return false;
+        out_view.* = .{
+            .ptr = if (ab.bytes.len > 0) ab.bytes.ptr else null,
+            .byte_len = ab.bytes.len,
+            .elem_kind = 0,
+            .is_shared = ab.is_shared,
+        };
+        return true;
+    }
+    if (val.isTypedArray()) {
+        const ta = &val.asTypedArray().value;
+        if (!ta.owner.isArrayBuffer()) return false;
+        const ab = &ta.owner.asArrayBuffer().value;
+        if (ab.isDetached()) return false;
+        if (ta.byte_offset > ab.bytes.len) return false;
+        const avail = ab.bytes.len - ta.byte_offset;
+        const elem_size = ta.kind.elemSize();
+        const byte_len = if (ta.is_length_tracking)
+            avail - (avail % elem_size)
+        else blk: {
+            const b = std.math.mul(usize, ta.len, elem_size) catch return false;
+            if (b > avail) return false;
+            break :blk b;
+        };
+        out_view.* = .{
+            .ptr = if (byte_len > 0) ab.bytes.ptr + ta.byte_offset else null,
+            .byte_len = byte_len,
+            .elem_kind = @backingInt(ta.kind),
+            .is_shared = ab.is_shared,
+        };
+        return true;
+    }
+    if (val.isDataView()) {
+        const dv = &val.asDataView().value;
+        if (!dv.owner.isArrayBuffer()) return false;
+        const ab = &dv.owner.asArrayBuffer().value;
+        if (ab.isDetached()) return false;
+        if (dv.view.byte_offset > ab.bytes.len) return false;
+        const avail = ab.bytes.len - dv.view.byte_offset;
+        const byte_len = if (dv.view.is_length_tracking) avail else dv.view.byte_length;
+        if (byte_len > avail) return false;
+        out_view.* = .{
+            .ptr = if (byte_len > 0) ab.bytes.ptr + dv.view.byte_offset else null,
+            .byte_len = byte_len,
+            .elem_kind = 0,
+            .is_shared = ab.is_shared,
+        };
+        return true;
+    }
     return false;
 }
 
-/// TODO(1C-2): external ArrayBuffer backing store.
+const ExternalBufState = struct {
+    parent_alloc: std.mem.Allocator,
+    ptr: [*]u8,
+    len: usize,
+    fin: ?abi_rt.ExternalFinalizer,
+    fin_ctx: ?*anyopaque,
+    freed: bool = false,
+
+    fn allocFn(_: *anyopaque, _: usize, _: std.mem.Alignment, _: usize) ?[*]u8 {
+        return null;
+    }
+    fn resizeFn(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
+        return false;
+    }
+    fn remapFn(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+        return null;
+    }
+    fn freeFn(ctx: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize) void {
+        const self: *ExternalBufState = @ptrCast(@alignCast(ctx));
+        if (self.freed) return;
+        self.freed = true;
+        if (self.fin) |f| f(self.fin_ctx, @ptrCast(self.ptr));
+        const pa = self.parent_alloc;
+        pa.destroy(self);
+    }
+
+    const vtable: std.mem.Allocator.VTable = .{
+        .alloc = allocFn,
+        .resize = resizeFn,
+        .remap = remapFn,
+        .free = freeFn,
+    };
+};
+
 fn newExternalBuffer(
-    _: *abi_rt.RtHandle,
-    _: [*]u8,
-    _: usize,
-    _: ?abi_rt.ExternalFinalizer,
-    _: ?*anyopaque,
+    rt: *abi_rt.RtHandle,
+    ptr: [*]u8,
+    len: usize,
+    fin: ?abi_rt.ExternalFinalizer,
+    fin_ctx: ?*anyopaque,
 ) callconv(.c) abi_rt.CallResult {
-    return .{ .err_code = @backingInt(abi_rt.ErrCode.unsupported) };
+    const it = interpFromRt(rt);
+    const state = it.gc_allocator.create(ExternalBufState) catch |err| return errResult(err);
+    state.* = .{
+        .parent_alloc = it.gc_allocator,
+        .ptr = ptr,
+        .len = len,
+        .fin = fin,
+        .fin_ctx = fin_ctx,
+    };
+    const ext_alloc: std.mem.Allocator = .{
+        .ptr = @ptrCast(state),
+        .vtable = &ExternalBufState.vtable,
+    };
+    const payload: @import("zbuffer").ArrayBuffer = .{
+        .allocator = ext_alloc,
+        .bytes = ptr[0..len],
+        .is_shared = false,
+        .detached = false,
+        .max_byte_length = null,
+    };
+    const box = zvalue.Rc(@import("zbuffer").ArrayBuffer).create(it.gc_allocator, payload) catch |err| {
+        it.gc_allocator.destroy(state);
+        return errResult(err);
+    };
+    const jv = JSValue.fromArrayBuffer(box);
+    it.gcTrack(jv) catch |err| {
+        jv.deinit();
+        return errResult(err);
+    };
+    return okResult(jv);
 }
 
 fn newObject(rt: *abi_rt.RtHandle) callconv(.c) abi_rt.CallResult {
@@ -69,24 +182,78 @@ fn newObject(rt: *abi_rt.RtHandle) callconv(.c) abi_rt.CallResult {
     return okResult(obj);
 }
 
-/// TODO(1C-2): precompiled object shape template.
-fn newObjectTemplate(_: *abi_rt.RtHandle, _: [*]const abi_rt.SliceView, _: usize) callconv(.c) ?*abi_rt.TemplateHandle {
-    return null;
+fn newObjectTemplate(
+    rt: *abi_rt.RtHandle,
+    keys_ptr: [*]const abi_rt.SliceView,
+    key_count: usize,
+) callconv(.c) ?*abi_rt.TemplateHandle {
+    const it = interpFromRt(rt);
+    const tmpl = it.gc_allocator.create(Interpreter.HostObjectTemplate) catch return null;
+    const keys = it.gc_allocator.alloc([]const u8, key_count) catch {
+        it.gc_allocator.destroy(tmpl);
+        return null;
+    };
+    var duped: usize = 0;
+    errdefer {
+        for (keys[0..duped]) |k| it.gc_allocator.free(k);
+        it.gc_allocator.free(keys);
+        it.gc_allocator.destroy(tmpl);
+    }
+    for (keys_ptr[0..key_count], 0..) |sv, i| {
+        const raw = if (sv.ptr) |p| p[0..sv.len] else "";
+        keys[i] = it.gc_allocator.dupe(u8, raw) catch {
+            for (keys[0..duped]) |k| it.gc_allocator.free(k);
+            it.gc_allocator.free(keys);
+            it.gc_allocator.destroy(tmpl);
+            return null;
+        };
+        duped += 1;
+    }
+    tmpl.* = .{ .keys = keys };
+    it.host_templates.append(it.gc_allocator, tmpl) catch {
+        for (keys) |k| it.gc_allocator.free(k);
+        it.gc_allocator.free(keys);
+        it.gc_allocator.destroy(tmpl);
+        return null;
+    };
+    return @ptrCast(tmpl);
 }
 
-/// TODO(1C-2): batch object creation from template.
-/// Always releases `vals[0..count]` to honor the `*_move` ownership contract.
+/// Instantiates a JS object from a template, always taking ownership of `vals[0..count]`.
+/// Strict OOM invariant: every value in `vals[0..count]` is freed exactly once on failure.
 fn newObjectFromTemplateMove(
-    _: *abi_rt.RtHandle,
-    _: *abi_rt.TemplateHandle,
+    rt: *abi_rt.RtHandle,
+    tmpl_h: *abi_rt.TemplateHandle,
     vals: [*]const abi_rt.JsBits,
     count: usize,
 ) callconv(.c) abi_rt.CallResult {
-    for (vals[0..count]) |bits| {
-        const v: JSValue = .{ .bits = bits };
-        v.deinit();
+    const it = interpFromRt(rt);
+    const tmpl: *const Interpreter.HostObjectTemplate = @ptrCast(@alignCast(tmpl_h));
+    if (count != tmpl.keys.len) {
+        for (vals[0..count]) |bits| {
+            (JSValue{ .bits = bits }).deinit();
+        }
+        return .{ .err_code = @backingInt(abi_rt.ErrCode.invalid_argument) };
     }
-    return .{ .err_code = @backingInt(abi_rt.ErrCode.unsupported) };
+    const obj = it.ordinaryObject() catch |err| {
+        for (vals[0..count]) |bits| {
+            (JSValue{ .bits = bits }).deinit();
+        }
+        return errResult(err);
+    };
+    var moved: usize = 0;
+    for (tmpl.keys, 0..) |key, i| {
+        const v: JSValue = .{ .bits = vals[i] };
+        obj.asObject().value.setBorrowedKey(key, v) catch |err| {
+            for (vals[moved..count]) |rem_bits| {
+                (JSValue{ .bits = rem_bits }).deinit();
+            }
+            obj.deinit();
+            return errResult(err);
+        };
+        moved += 1;
+    }
+    return okResult(obj);
 }
 
 /// Creates a JS array taking ownership of `vals[0..count]`.
@@ -207,23 +374,39 @@ fn setProp(
     return @backingInt(abi_rt.ErrCode.ok);
 }
 
-/// TODO(1C-2): requires `ObjectSlots.native_external` in `../z-object`.
 fn newExternal(
-    _: *abi_rt.RtHandle,
-    _: ?*anyopaque,
-    _: u64,
-    _: ?abi_rt.ExternalFinalizer,
-    _: ?*anyopaque,
+    rt: *abi_rt.RtHandle,
+    ptr: ?*anyopaque,
+    type_tag: u64,
+    fin: ?abi_rt.ExternalFinalizer,
+    fin_ctx: ?*anyopaque,
 ) callconv(.c) abi_rt.CallResult {
-    return .{ .err_code = @backingInt(abi_rt.ErrCode.unsupported) };
+    const it = interpFromRt(rt);
+    const obj = it.ordinaryObject() catch |err| return errResult(err);
+    const zobj = &obj.asObject().value;
+    const ext = zobj.allocator.create(@import("zobject").NativeExternal) catch |err| {
+        obj.deinit();
+        return errResult(err);
+    };
+    ext.* = .{
+        .ptr = ptr,
+        .type_tag = type_tag,
+        .fin = fin,
+        .fin_ctx = fin_ctx,
+    };
+    zobj.native_external = ext;
+    return okResult(obj);
 }
 
-/// TODO(1C-2): requires `ObjectSlots.native_external` in `../z-object`.
-fn getExternal(_: abi_rt.JsBits, _: u64) callconv(.c) ?*anyopaque {
-    return null;
+fn getExternal(val_bits: abi_rt.JsBits, expected_tag: u64) callconv(.c) ?*anyopaque {
+    const val: JSValue = .{ .bits = val_bits };
+    if (!val.isObject()) return null;
+    const ext = val.asObject().value.native_external orelse return null;
+    if (ext.type_tag != expected_tag) return null;
+    return ext.ptr;
 }
 
-/// TODO(1C-2): `NativeFastFn` registration (`no_gc` / `no_reenter_js`).
+/// TODO(1C-3): `NativeFastFn` registration (`no_gc` / `no_reenter_js`).
 fn newFastFn(
     _: *abi_rt.RtHandle,
     _: [*]const u8,
@@ -355,14 +538,34 @@ fn promiseReject(rt: *abi_rt.RtHandle, promise_bits: abi_rt.JsBits, reason_bits:
     return @backingInt(abi_rt.ErrCode.ok);
 }
 
-/// TODO(1C-2): microtask enqueue from host API.
-fn enqueueMicrotask(_: *abi_rt.RtHandle, _: abi_rt.JsBits, _: abi_rt.JsBits) callconv(.c) u32 {
-    return @backingInt(abi_rt.ErrCode.unsupported);
+fn enqueueMicrotask(rt: *abi_rt.RtHandle, callback_bits: abi_rt.JsBits, arg_bits: abi_rt.JsBits) callconv(.c) u32 {
+    const it = interpFromRt(rt);
+    const cb: JSValue = .{ .bits = callback_bits };
+    const arg: JSValue = .{ .bits = arg_bits };
+    const h = cb.retain();
+    const a = arg.retain();
+    it.pending_jobs.append(it.gc_allocator, .{
+        .handler = h,
+        .argument = a,
+        .rejected = false,
+        .derived = null,
+    }) catch |err| {
+        h.deinit();
+        a.deinit();
+        return errCode(err);
+    };
+    return @backingInt(abi_rt.ErrCode.ok);
 }
 
-/// TODO(1C-2): cross-thread event loop wakeup task.
-fn postLoopTask(_: *abi_rt.RtHandle, _: abi_rt.LoopTaskFn, _: ?*anyopaque) callconv(.c) u32 {
-    return @backingInt(abi_rt.ErrCode.unsupported);
+fn postLoopTask(rt: *abi_rt.RtHandle, task: abi_rt.LoopTaskFn, user_ctx: ?*anyopaque) callconv(.c) u32 {
+    const it = interpFromRt(rt);
+    it.host_loop_mutex.lock();
+    defer it.host_loop_mutex.unlock();
+    it.host_loop_tasks.append(it.gc_allocator, .{
+        .task = task,
+        .user_ctx = user_ctx,
+    }) catch |err| return errCode(err);
+    return @backingInt(abi_rt.ErrCode.ok);
 }
 
 /// TODO(Fase 3D): synthetic native module registration.

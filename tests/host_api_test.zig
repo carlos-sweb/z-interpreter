@@ -147,3 +147,162 @@ test "host_api define_prop, define_accessor, call, construct, and exceptions" {
     api.clear_exception(rt);
     try std.testing.expect((JSValue{ .bits = api.take_exception(rt) }).isUndefined());
 }
+
+test "host_api new_external, get_external, type_tag mismatch, and finalizer once" {
+    const State = struct {
+        value: u64 = 0xCAFE_BABE,
+        fin_calls: usize = 0,
+        fn finalize(ctx: ?*anyopaque, ptr: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            std.debug.assert(ptr == @as(?*anyopaque, @ptrCast(self)));
+            self.fin_calls += 1;
+        }
+    };
+    var st: State = .{};
+    const tag_a: u64 = 0x1111_2222_3333_4444;
+    const tag_b: u64 = 0x5555_6666_7777_8888;
+    {
+        var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+        defer out.deinit();
+        var interp = try Interpreter.init(std.testing.allocator, &out.writer);
+        defer interp.deinit();
+        const rt: *abi_rt.RtHandle = @ptrCast(&interp);
+        const api = abi_rt.zrt_host_api();
+
+        const ext_res = api.new_external(rt, @ptrCast(&st), tag_a, State.finalize, @ptrCast(&st));
+        try std.testing.expectEqual(@backingInt(abi_rt.ErrCode.ok), ext_res.err_code);
+        defer (JSValue{ .bits = ext_res.val }).deinit();
+
+        try std.testing.expectEqual(@as(?*anyopaque, @ptrCast(&st)), api.get_external(ext_res.val, tag_a));
+        try std.testing.expectEqual(@as(?*anyopaque, null), api.get_external(ext_res.val, tag_b));
+        try std.testing.expectEqual(@as(usize, 0), st.fin_calls);
+    }
+    try std.testing.expectEqual(@as(usize, 1), st.fin_calls);
+}
+
+test "host_api get_buffer_view and new_external_buffer" {
+    const BufState = struct {
+        fin_calls: usize = 0,
+        fn finalize(ctx: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.fin_calls += 1;
+        }
+    };
+    var backing = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    var bst: BufState = .{};
+    {
+        var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+        defer out.deinit();
+        var interp = try Interpreter.init(std.testing.allocator, &out.writer);
+        defer interp.deinit();
+        const rt: *abi_rt.RtHandle = @ptrCast(&interp);
+        const api = abi_rt.zrt_host_api();
+
+        const ab_res = api.new_external_buffer(rt, &backing, backing.len, BufState.finalize, @ptrCast(&bst));
+        try std.testing.expectEqual(@backingInt(abi_rt.ErrCode.ok), ab_res.err_code);
+        defer (JSValue{ .bits = ab_res.val }).deinit();
+
+        var view: abi_rt.BufferView = .{};
+        try std.testing.expect(api.get_buffer_view(rt, ab_res.val, &view));
+        try std.testing.expectEqual(@as(usize, 8), view.byte_len);
+        view.ptr.?[0] = 99;
+        try std.testing.expectEqual(@as(u8, 99), backing[0]);
+
+        const ta = try JSValue.newTypedArray(interp.gc_allocator, (JSValue{ .bits = ab_res.val }).retain(), 2, 4, .u8);
+        defer ta.deinit();
+        var ta_view: abi_rt.BufferView = .{};
+        try std.testing.expect(api.get_buffer_view(rt, ta.bits, &ta_view));
+        try std.testing.expectEqual(@as(usize, 4), ta_view.byte_len);
+        try std.testing.expectEqual(@as(u8, 3), ta_view.ptr.?[0]);
+
+        const dv = try JSValue.newDataView(interp.gc_allocator, (JSValue{ .bits = ab_res.val }).retain(), 4, 3);
+        defer dv.deinit();
+        var dv_view: abi_rt.BufferView = .{};
+        try std.testing.expect(api.get_buffer_view(rt, dv.bits, &dv_view));
+        try std.testing.expectEqual(@as(usize, 3), dv_view.byte_len);
+        try std.testing.expectEqual(@as(u8, 5), dv_view.ptr.?[0]);
+    }
+    try std.testing.expectEqual(@as(usize, 1), bst.fin_calls);
+}
+
+test "host_api object template happy path and OOM ownership safety" {
+    var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+    var interp = try Interpreter.init(std.testing.allocator, &out.writer);
+    defer interp.deinit();
+    const rt: *abi_rt.RtHandle = @ptrCast(&interp);
+    const api = abi_rt.zrt_host_api();
+
+    const keys = [_]abi_rt.SliceView{
+        .{ .ptr = "x", .len = 1 },
+        .{ .ptr = "y", .len = 1 },
+    };
+    const tmpl = api.new_object_template(rt, &keys, keys.len) orelse return error.OutOfMemory;
+
+    const s_val = api.new_string_utf8(rt, "hi", 2);
+    try std.testing.expectEqual(@backingInt(abi_rt.ErrCode.ok), s_val.err_code);
+    const vals = [_]abi_rt.JsBits{ JSValue.fromNumber(7).bits, s_val.val };
+    const o_res = api.new_object_from_template_move(rt, tmpl, &vals, vals.len);
+    try std.testing.expectEqual(@backingInt(abi_rt.ErrCode.ok), o_res.err_code);
+    defer (JSValue{ .bits = o_res.val }).deinit();
+
+    const x_res = api.get_prop(rt, o_res.val, "x", 1);
+    defer (JSValue{ .bits = x_res.val }).deinit();
+    try std.testing.expectEqual(@as(f64, 7), (JSValue{ .bits = x_res.val }).asNumber());
+
+    const y_res = api.get_prop(rt, o_res.val, "y", 1);
+    defer (JSValue{ .bits = y_res.val }).deinit();
+    var ysv: abi_rt.SliceView = .{};
+    try std.testing.expect(api.string_slice(y_res.val, &ysv));
+    try std.testing.expectEqualStrings("hi", ysv.ptr.?[0..ysv.len]);
+
+    // Wrong arity must still release all moved values without leaking
+    const bad_s = api.new_string_utf8(rt, "dropme", 6);
+    try std.testing.expectEqual(@backingInt(abi_rt.ErrCode.ok), bad_s.err_code);
+    const bad_vals = [_]abi_rt.JsBits{bad_s.val};
+    const bad_res = api.new_object_from_template_move(rt, tmpl, &bad_vals, bad_vals.len);
+    try std.testing.expectEqual(@backingInt(abi_rt.ErrCode.invalid_argument), bad_res.err_code);
+
+    // Force OOM mid-insertion with FailingAllocator: 0 leaks, 0 double-free
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
+    const prev_alloc = interp.gc_allocator;
+    interp.gc_allocator = failing.allocator();
+    defer interp.gc_allocator = prev_alloc;
+    const oom_s1 = try JSValue.newString(std.testing.allocator, "a");
+    const oom_s2 = try JSValue.newString(std.testing.allocator, "b");
+    const oom_vals = [_]abi_rt.JsBits{ oom_s1.bits, oom_s2.bits };
+    const oom_res = api.new_object_from_template_move(rt, tmpl, &oom_vals, oom_vals.len);
+    if (oom_res.err_code == @backingInt(abi_rt.ErrCode.ok)) {
+        (JSValue{ .bits = oom_res.val }).deinit();
+    }
+}
+
+test "host_api enqueue_microtask and post_loop_task" {
+    const TaskCtx = struct {
+        ran: usize = 0,
+        fn run(_: *abi_rt.RtHandle, ctx: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.ran += 1;
+        }
+    };
+    var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+    var interp = try Interpreter.init(std.testing.allocator, &out.writer);
+    defer interp.deinit();
+    const rt: *abi_rt.RtHandle = @ptrCast(&interp);
+    const api = abi_rt.zrt_host_api();
+
+    const setup = try interp.run("globalThis.mt = 0; (function(x) { globalThis.mt = x; })");
+    defer setup.deinit();
+    try std.testing.expectEqual(@backingInt(abi_rt.ErrCode.ok), api.enqueue_microtask(rt, setup.bits, JSValue.fromNumber(123).bits));
+
+    var tctx: TaskCtx = .{};
+    try std.testing.expectEqual(@backingInt(abi_rt.ErrCode.ok), api.post_loop_task(rt, TaskCtx.run, @ptrCast(&tctx)));
+
+    try interp.runEventLoop();
+
+    try std.testing.expectEqual(@as(usize, 1), tctx.ran);
+    const mt = try interp.run("globalThis.mt");
+    defer mt.deinit();
+    try std.testing.expectEqual(@as(f64, 123), mt.asNumber());
+}

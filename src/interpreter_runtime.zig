@@ -2970,12 +2970,13 @@ pub fn runEventLoop(self: *Interpreter) anyerror!void {
     const ac = @import("agent_cluster.zig");
     while (true) {
         while (true) {
+            const drained_host = self.drainHostLoopTasks();
             const flushed = try self.flushAsyncWaiters();
             if (self.hasPendingJobs()) {
                 try self.runPendingJob();
                 continue;
             }
-            if (flushed) continue;
+            if (flushed or drained_host) continue;
             break;
         }
 
