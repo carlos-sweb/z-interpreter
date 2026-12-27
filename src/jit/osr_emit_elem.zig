@@ -1,9 +1,9 @@
 //! OsrCompiler methods: element access, arithmetic and bitwise emitters.
 
 const std = @import("jit_common.zig").std;
-const JSValue = @import("jit_common.zig").JSValue;
-const codeblock = @import("jit_common.zig").codeblock;
-const vm = @import("jit_common.zig").vm;
+const jit_common = @import("jit_common.zig");
+const JSValue = jit_common.JSValue;
+const codeblock = jit_common.codeblock;
 const abi = @import("abi.zig");
 const Masm = @import("jit_common.zig").Masm;
 const Gpr = @import("jit_common.zig").Gpr;
@@ -124,7 +124,7 @@ pub noinline fn emitGetElem(
         if (cached_count > 0) {
             try emitFlushCached(m, cached_regs, cached_count);
         }
-        try m.callC(@intFromPtr(&vm.jitGetElemConst), &.{
+        try m.callC(@intFromPtr(jit_common.g_helpers.get_elem_const.?), &.{
             .{ .gpr = abi.REG_REGS },
             .{ .imm32 = op.a },
             .{ .imm32 = op.b },
@@ -286,7 +286,7 @@ pub noinline fn emitGetElem(
         if (promoted.count > 0) try emitFlushPromoted(m, promoted);
         try m.push(.r5);
         try m.push(.r6);
-        try m.callC(@intFromPtr(&vm.jitCheckHoleyArray), &.{
+        try m.callC(@intFromPtr(jit_common.g_helpers.check_holey_array.?), &.{
             .{ .gpr = abi.REG_CTX },
             .{ .gpr = box_reg },
         }, false);
@@ -391,7 +391,7 @@ pub noinline fn emitSetElem(
         if (cached_count > 0) {
             try emitFlushCached(m, cached_regs, cached_count);
         }
-        try m.callC(@intFromPtr(&vm.jitNewArray), &.{
+        try m.callC(@intFromPtr(jit_common.g_helpers.new_array.?), &.{
             .{ .gpr = abi.REG_CTX },
             .{ .gpr = abi.REG_REGS },
             .{ .imm32 = op.a },
@@ -454,7 +454,7 @@ pub noinline fn emitSetElem(
         if (cached_count > 0) {
             try emitFlushCached(m, cached_regs, cached_count);
         }
-        try m.callC(@intFromPtr(&vm.jitSetElemConst), &.{
+        try m.callC(@intFromPtr(jit_common.g_helpers.set_elem_const.?), &.{
             .{ .gpr = abi.REG_REGS },
             .{ .imm32 = op.a },
             .{ .imm32 = op.b },
@@ -566,7 +566,7 @@ pub noinline fn emitSetElem(
             try m.mov64(.r6, .r0);
             if (cached_count > 0) try emitFlushCached(m, cached_regs, cached_count);
             if (promoted.count > 0) try emitFlushPromoted(m, promoted);
-            try m.callC(@intFromPtr(&vm.jitSetElemHoleyOrGrow), &.{
+            try m.callC(@intFromPtr(jit_common.g_helpers.set_elem_holey_or_grow.?), &.{
                 .{ .gpr = abi.REG_CTX },
                 .{ .gpr = .r6 },
                 .{ .gpr = .r5 },
@@ -626,9 +626,8 @@ pub noinline fn emitSetElem(
         try m.cmpImm64(.r1, HEADER_ARRAY);
         try m.branch(.ne, bail_lbl);
         try m.extractHeapPtr(.r0, .r1);
-        if (@hasField(ZArr, "is_frozen")) {
-            const arr_frozen_off: i32 = arr_val_off + @as(i32, @intCast(@offsetOf(ZArr, "is_frozen")));
-            try m.loadZeroExt8(.r1, .r0, arr_frozen_off);
+        if (jit_common.g_layout.arr_frozen_off >= 0) {
+            try m.loadZeroExt8(.r1, .r0, jit_common.g_layout.arr_frozen_off);
             try m.test64(.r1, .r1);
             try m.branch(.ne, bail_lbl);
         }
@@ -721,7 +720,7 @@ pub noinline fn emitSetElem(
     if (promoted.count > 0) {
         try emitFlushPromoted(m, promoted);
     }
-    try m.callC(@intFromPtr(&vm.jitSetElemHoleyOrGrow), &.{
+    try m.callC(@intFromPtr(jit_common.g_helpers.set_elem_holey_or_grow.?), &.{
         .{ .gpr = abi.REG_CTX },
         .{ .gpr = box_reg },
         .{ .gpr = .r5 },
@@ -1055,7 +1054,7 @@ pub noinline fn emitBitwiseOp(
         if (promoted.count > 0) {
             try emitFlushPromoted(m, promoted);
         }
-        try m.callC(@intFromPtr(&vm.jitBitwise), &.{
+        try m.callC(@intFromPtr(jit_common.g_helpers.bitwise.?), &.{
             .{ .gpr = abi.REG_REGS },
             .{ .imm32 = op.a },
             .{ .imm32 = op.b },
@@ -1227,7 +1226,7 @@ pub noinline fn emitBitwiseOp(
         .ushr => 5,
         else => unreachable,
     };
-    try m.callC(@intFromPtr(&vm.jitBitwise), &.{
+    try m.callC(@intFromPtr(jit_common.g_helpers.bitwise.?), &.{
         .{ .gpr = abi.REG_REGS },
         .{ .imm32 = op.a },
         .{ .imm32 = op.b },

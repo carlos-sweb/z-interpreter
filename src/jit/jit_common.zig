@@ -346,7 +346,7 @@ pub noinline fn emitGuardNonHeapInOsr(m: *Masm, reg_idx: u8, _: Label) !void {
     try m.branchIfNonHeap(.r2, clean_lbl);
     try m.push(.r0);
     try m.push(.r1);
-    try m.callC(@intFromPtr(&vm.jitDeinitSlot), &.{
+    try m.callC(@intFromPtr(g_helpers.deinit_slot.?), &.{
         .{ .addr = .{ .base = abi.REG_REGS, .disp = @intCast(@as(usize, reg_idx) * 8) } },
     }, false);
     try m.pop(.r1);
@@ -563,7 +563,7 @@ pub noinline fn emitSharedOp(m: *Masm, block: *const codeblock.CodeBlock, op: co
             try m.jmp(done_lbl);
 
             m.bindLabel(slow_lbl);
-            try m.callC(@intFromPtr(&vm.jitBitwise), &.{
+            try m.callC(@intFromPtr(g_helpers.bitwise.?), &.{
                 .{ .gpr = abi.REG_REGS },
                 .{ .imm32 = op.a },
                 .{ .imm32 = op.b },
@@ -632,7 +632,7 @@ pub noinline fn emitSharedOp(m: *Masm, block: *const codeblock.CodeBlock, op: co
                 .ushr => 5,
                 else => unreachable,
             };
-            try m.callC(@intFromPtr(&vm.jitBitwise), &.{
+            try m.callC(@intFromPtr(g_helpers.bitwise.?), &.{
                 .{ .gpr = abi.REG_REGS },
                 .{ .imm32 = op.a },
                 .{ .imm32 = op.b },
@@ -720,7 +720,7 @@ pub noinline fn emitStringLengthToXmm0(
 
     try m.extractHeapPtr(.r0, .r1);
 
-    try m.callC(@intFromPtr(&vm.jitStringLength), &.{
+    try m.callC(@intFromPtr(g_helpers.string_length.?), &.{
         .{ .gpr = .r0 },
     }, true);
     try m.int64ToF64(.fp0, .r0);
@@ -774,7 +774,7 @@ pub noinline fn emitStringCharCodeAtFromXmm0(
     }
 
     m.bindLabel(slow_lbl);
-    try m.callC(@intFromPtr(&vm.jitStringCharCodeAt), &.{
+    try m.callC(@intFromPtr(g_helpers.string_char_code_at.?), &.{
         .{ .gpr = .r0 },
         .{ .fpr_bits = .fp0 },
     }, true);

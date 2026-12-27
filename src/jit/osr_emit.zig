@@ -2,9 +2,9 @@
 
 const std = @import("jit_common.zig").std;
 const Allocator = @import("jit_common.zig").Allocator;
-const JSValue = @import("jit_common.zig").JSValue;
-const codeblock = @import("jit_common.zig").codeblock;
-const vm = @import("jit_common.zig").vm;
+const jit_common = @import("jit_common.zig");
+const JSValue = jit_common.JSValue;
+const codeblock = jit_common.codeblock;
 const abi = @import("abi.zig");
 const Masm = @import("jit_common.zig").Masm;
 const Gpr = @import("jit_common.zig").Gpr;
@@ -751,7 +751,7 @@ pub const OsrCompiler = struct {
         for (0..self.prepass.math_guard_count) |g_idx| {
             const g = self.prepass.math_guards[g_idx];
             if (std.mem.eql(u8, g.prop_name, "sqrt")) {
-                try m.callC(@intFromPtr(&vm.jitCheckMathSqrt), &.{
+                try m.callC(@intFromPtr(jit_common.g_helpers.check_math_sqrt.?), &.{
                     .{ .gpr = abi.REG_CTX },
                     .{ .imm64 = g.expected_bits },
                 }, false);
@@ -770,7 +770,7 @@ pub const OsrCompiler = struct {
         }
 
         if (self.has_char_code_at_guard) {
-            try m.callC(@intFromPtr(&vm.jitCheckStringCharCodeAt), &.{
+            try m.callC(@intFromPtr(jit_common.g_helpers.check_string_char_code_at.?), &.{
                 .{ .gpr = abi.REG_CTX },
             }, false);
             try m.test64(.r0, .r0);
@@ -848,7 +848,7 @@ pub const OsrCompiler = struct {
                     try m.and64(.r0, .r1);
 
                     try m.lea(.r1, .sp, @intCast(h_idx * 16));
-                    try m.callC(@intFromPtr(&vm.jitPrepareHoistedTypedArray), &.{
+                    try m.callC(@intFromPtr(jit_common.g_helpers.prepare_hoisted_typed_array.?), &.{
                         .{ .gpr = abi.REG_CTX },
                         .{ .gpr = .r0 },
                         .{ .imm64 = h_kind.expectedTypedKind() },
@@ -870,7 +870,7 @@ pub const OsrCompiler = struct {
                     try m.extractHeapPtr(.r0, .r1);
                     try m.mov64(.s1, .r0); // callee-saved s1 holds *ArrayBox across jitPrepareHoistedArray
 
-                    try m.callC(@intFromPtr(&vm.jitPrepareHoistedArray), &.{
+                    try m.callC(@intFromPtr(jit_common.g_helpers.prepare_hoisted_array.?), &.{
                         .{ .gpr = abi.REG_CTX },
                         .{ .gpr = .s1 },
                         .{ .imm64 = prep_flags },
@@ -1357,7 +1357,7 @@ pub const OsrCompiler = struct {
                         m.bindLabel(slow_move_lbl);
                         if (self.analysis.cached_count > 0) try emitFlushCached(m, &self.analysis.cached_regs, self.analysis.cached_count);
                         if (self.analysis.promoted.count > 0) try emitFlushPromoted(m, &self.analysis.promoted);
-                        try m.callC(@intFromPtr(&vm.jitMoveSlot), &.{
+                        try m.callC(@intFromPtr(jit_common.g_helpers.move_slot.?), &.{
                             .{ .gpr = abi.REG_CTX },
                             .{ .gpr = abi.REG_REGS },
                             .{ .imm32 = op.a },
@@ -1596,7 +1596,7 @@ pub const OsrCompiler = struct {
                     try m.push(.r1);
                     try m.push(.r6);
                     if (cached_count > 0) try emitFlushCached(m, cached_regs, cached_count);
-                    try m.callC(@intFromPtr(&vm.jitF64ToInt32), &.{
+                    try m.callC(@intFromPtr(jit_common.g_helpers.f64_to_int32.?), &.{
                         .{ .fpr_bits = val_fp },
                     }, false);
                     if (cached_count > 0) try emitReloadCached(m, cached_regs, cached_count);
@@ -1623,7 +1623,6 @@ pub const OsrCompiler = struct {
             next_live_r8_i32.* = op.b;
         }
     }
-
 
     pub const emitGetElem = @import("osr_emit_elem.zig").emitGetElem;
     pub const emitSetElem = @import("osr_emit_elem.zig").emitSetElem;

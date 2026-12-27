@@ -1,10 +1,9 @@
 //! OsrCompiler methods: comparisons, property ICs, calls, loop and exits.
 
 const std = @import("jit_common.zig").std;
-const zvalue = @import("jit_common.zig").zvalue;
-const JSValue = @import("jit_common.zig").JSValue;
-const codeblock = @import("jit_common.zig").codeblock;
-const vm = @import("jit_common.zig").vm;
+const jit_common = @import("jit_common.zig");
+const JSValue = jit_common.JSValue;
+const codeblock = jit_common.codeblock;
 const abi = @import("abi.zig");
 const masm = @import("jit_common.zig").masm;
 const Masm = @import("jit_common.zig").Masm;
@@ -293,7 +292,7 @@ pub noinline fn emitSetObjectProp(
         if (cached_count > 0) {
             try emitFlushCached(m, cached_regs, cached_count);
         }
-        try m.callC(@intFromPtr(&vm.jitNewObject), &.{
+        try m.callC(@intFromPtr(jit_common.g_helpers.new_object.?), &.{
             .{ .gpr = abi.REG_CTX },
             .{ .gpr = abi.REG_REGS },
             .{ .imm32 = op.a },
@@ -582,7 +581,7 @@ pub noinline fn emitSetObjectProp(
     if (cached_count > 0) {
         try emitFlushCached(m, cached_regs, cached_count);
     }
-    try m.callC(@intFromPtr(&vm.jitSetPropOsr), &.{
+    try m.callC(@intFromPtr(jit_common.g_helpers.set_prop_osr.?), &.{
         .{ .gpr = abi.REG_CTX },
         .{ .gpr = abi.REG_REGS },
         .{ .imm64 = packed_info },
@@ -685,7 +684,7 @@ pub noinline fn emitGetPropOrGlobal(
         m.bindLabel(slow_global_lbl);
         if (cached_count > 0) try emitFlushCached(m, cached_regs, cached_count);
         if (promoted.count > 0) try emitFlushPromoted(m, promoted);
-        try m.callC(@intFromPtr(&vm.jitLoadGlobal), &.{
+        try m.callC(@intFromPtr(jit_common.g_helpers.load_global.?), &.{
             .{ .gpr = abi.REG_CTX },
             .{ .gpr = abi.REG_REGS },
             .{ .imm32 = op.a },
@@ -841,7 +840,7 @@ pub noinline fn emitGetPropOrGlobal(
         m.bindLabel(str_slow_lbl);
         if (cached_count > 0) try emitFlushCached(m, cached_regs, cached_count);
         if (promoted.count > 0) try emitFlushPromoted(m, promoted);
-        try m.callC(@intFromPtr(&vm.jitStringLength), &.{
+        try m.callC(@intFromPtr(jit_common.g_helpers.string_length.?), &.{
             .{ .gpr = .r0 },
         }, false);
         if (cached_count > 0) try emitReloadCached(m, cached_regs, cached_count);
@@ -1016,7 +1015,7 @@ pub noinline fn emitGetPropOrGlobal(
     if (promoted.count > 0) {
         try emitFlushPromoted(m, promoted);
     }
-    try m.callC(@intFromPtr(&vm.jitGetPropOsr), &.{
+    try m.callC(@intFromPtr(jit_common.g_helpers.get_prop_osr.?), &.{
         .{ .gpr = abi.REG_CTX },
         .{ .gpr = abi.REG_REGS },
         .{ .imm64 = packed_info },
@@ -1108,7 +1107,7 @@ pub noinline fn emitOsrStringCharCodeAt(
     m.bindLabel(slow_lbl);
     if (cached_count > 0) try emitFlushCached(m, cached_regs, cached_count);
     if (promoted.count > 0) try emitFlushPromoted(m, promoted);
-    try m.callC(@intFromPtr(&vm.jitStringCharCodeAt), &.{
+    try m.callC(@intFromPtr(jit_common.g_helpers.string_char_code_at.?), &.{
         .{ .gpr = .r0 },
         .{ .fpr_bits = .fp0 },
     }, false);
@@ -1268,7 +1267,7 @@ pub noinline fn emitCallOp(
                         try m.branch(.ne, arg0_ok_lbl);
                         if (cached_count > 0) try emitFlushCached(m, cached_regs, cached_count);
                         if (promoted.count > 0) try emitFlushPromoted(m, promoted);
-                        try m.callC(@intFromPtr(&vm.jitF64ToInt32), &.{
+                        try m.callC(@intFromPtr(jit_common.g_helpers.f64_to_int32.?), &.{
                             .{ .fpr_bits = .fp0 },
                         }, false);
                         if (cached_count > 0) try emitReloadCached(m, cached_regs, cached_count);
@@ -1295,7 +1294,7 @@ pub noinline fn emitCallOp(
                         try m.pushAligned(.r0);
                         if (cached_count > 0) try emitFlushCached(m, cached_regs, cached_count);
                         if (promoted.count > 0) try emitFlushPromoted(m, promoted);
-                        try m.callC(@intFromPtr(&vm.jitF64ToInt32), &.{
+                        try m.callC(@intFromPtr(jit_common.g_helpers.f64_to_int32.?), &.{
                             .{ .fpr_bits = .fp1 },
                         }, false);
                         if (cached_count > 0) try emitReloadCached(m, cached_regs, cached_count);
@@ -1332,10 +1331,10 @@ pub noinline fn emitCallOp(
     const total_regs = caller_regs + tb.register_count;
     const total_bytes: i32 = @intCast(@as(usize, total_regs) * 8);
 
-    const regs_limit_off: i32 = @intCast(@offsetOf(codeblock.OsrContext, "regs_limit"));
+    const regs_limit_off: i32 = @intCast(@offsetOf(jit_common.abi_jit.OsrContext, "regs_limit"));
     const global_ver_ptr_off: i32 = ctx_global_ver_ptr_off;
-    const jit_fn_off: i32 = @intCast(@offsetOf(codeblock.CodeBlock, "jit_fn"));
-    const closure_env_off: i32 = @intCast(@offsetOf(codeblock.CallSiteCache, "closure_env"));
+    const jit_fn_off: i32 = jit_common.g_layout.cb_jit_fn_off;
+    const closure_env_off: i32 = jit_common.g_layout.cs_closure_env_off;
 
     const has_borrowed_arg0 = (idx > 0 and self.prepass.borrowed_str_arg_call[idx - 1]);
     const pre_call_bail_lbl = if (has_borrowed_arg0) try m.createLabel() else bail_lbl;
@@ -1350,7 +1349,7 @@ pub noinline fn emitCallOp(
         try m.load64(.r1, abi.REG_CTX, global_ver_ptr_off);
         try m.load64(.r0, .r1, 0);
         try m.movImm64(.r2, cache_addr);
-        try m.load64(.r2, .r2, @intCast(@offsetOf(codeblock.CallSiteCache, "global_version")));
+        try m.load64(.r2, .r2, jit_common.g_layout.cs_global_version_off);
         try m.cmp64(.r0, .r2);
         try m.branch(.ne, pre_call_bail_lbl);
     }
@@ -1468,7 +1467,7 @@ pub noinline fn emitCallOp(
     try m.movImm64(.r1, JSValue.PTR_MASK);
     try m.and64(.r1, .r0);
 
-    const rc_off: i32 = @intCast(@offsetOf(zvalue.Rc(zvalue.Callable), "_count"));
+    const rc_off: i32 = jit_common.g_layout.callable_rc_off;
     try m.load64(.r2, .r1, rc_off);
     try m.cmpImm64(.r2, 1);
     try m.branch(.u_le, deinit_call_lbl);
@@ -1478,7 +1477,7 @@ pub noinline fn emitCallOp(
     try m.jmp(write_out_lbl);
 
     m.bindLabel(deinit_call_lbl);
-    try m.callC(@intFromPtr(&vm.jitDeinitSlot), &.{
+    try m.callC(@intFromPtr(jit_common.g_helpers.deinit_slot.?), &.{
         .{ .addr = .{ .base = abi.REG_REGS, .disp = @intCast(@as(usize, op.a) * 8) } },
     }, false);
 
@@ -1508,7 +1507,7 @@ pub noinline fn emitInlinedCall(
     const total_regs = caller_regs + tb.register_count;
     const total_bytes: i32 = @intCast(total_regs * 8);
 
-    const regs_limit_off: i32 = @intCast(@offsetOf(codeblock.OsrContext, "regs_limit"));
+    const regs_limit_off: i32 = @intCast(@offsetOf(jit_common.abi_jit.OsrContext, "regs_limit"));
     const global_ver_ptr_off: i32 = ctx_global_ver_ptr_off;
 
     try m.lea(.r0, abi.REG_REGS, total_bytes);
@@ -1527,7 +1526,7 @@ pub noinline fn emitInlinedCall(
         try m.load64(.r1, abi.REG_CTX, global_ver_ptr_off);
         try m.load64(.r0, .r1, 0);
         try m.movImm64(.r2, @intFromPtr(cs));
-        try m.load64(.r2, .r2, @intCast(@offsetOf(codeblock.CallSiteCache, "global_version")));
+        try m.load64(.r2, .r2, jit_common.g_layout.cs_global_version_off);
         try m.cmp64(.r0, .r2);
         try m.branch(.ne, bail_lbl);
     } else if (self.prepass.inlined_method_elision[idx]) |ime| {
