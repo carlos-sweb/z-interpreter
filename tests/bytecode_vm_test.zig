@@ -496,3 +496,87 @@ test "static ExceptionRange: try/catch, try/finally, nested, break/continue/retu
     try testing.expect(exc.isString());
     try testing.expectEqualStrings("boom", exc.asString().value.data);
 }
+
+test "trivial syntax parity: switch, labelled, break/continue label, debugger, +x, logical assign, member ++/--, numeric obj keys, bool cmp" {
+    const script =
+        \\debugger;
+        \\function testSwitch(x) {
+        \\  var r = 0;
+        \\  switch (x) {
+        \\    case 1:
+        \\    case 2:
+        \\      r = 10;
+        \\      break;
+        \\    case 3:
+        \\      r = 20;
+        \\    default:
+        \\      r += 5;
+        \\  }
+        \\  return r;
+        \\}
+        \\function testLabels() {
+        \\  var sum = 0;
+        \\  outer: for (var i = 0; i < 5; i++) {
+        \\    for (var j = 0; j < 5; j++) {
+        \\      if (j === 2 && i === 1) continue outer;
+        \\      if (i === 3 && j === 1) break outer;
+        \\      sum += 1;
+        \\    }
+        \\  }
+        \\  var blk = 0;
+        \\  lbl: {
+        \\    blk = 7;
+        \\    break lbl;
+        \\    blk = 99;
+        \\  }
+        \\  return sum * 10 + blk;
+        \\}
+        \\function testUnaryPlus() {
+        \\  var s = "42";
+        \\  return (+s) + (+true) + (+false) + (+null);
+        \\}
+        \\function testLogicalAssign() {
+        \\  var a = 1;
+        \\  a &&= 5;
+        \\  var b = 0;
+        \\  b &&= 9;
+        \\  var c = 0;
+        \\  c ||= 7;
+        \\  var d = 3;
+        \\  d ||= 8;
+        \\  var e = null;
+        \\  e ??= 4;
+        \\  var f = 0;
+        \\  f ??= 11;
+        \\  var obj = { x: 0, y: 2 };
+        \\  obj.x ||= 6;
+        \\  obj.y &&= 9;
+        \\  obj["z"] ??= 3;
+        \\  return a + b + c + d + e + f + obj.x + obj.y + obj.z;
+        \\}
+        \\function testMemberIncDec() {
+        \\  var o = { a: 5, b: "10" };
+        \\  var r1 = o.a++;
+        \\  var r2 = ++o.a;
+        \\  var r3 = o["b"]--;
+        \\  var r4 = --o["b"];
+        \\  return r1 + r2 + r3 + r4 + o.a + o.b;
+        \\}
+        \\var nk = { 0: 10, 42: 32, a: 1 };
+        \\var boolCmp = (false < true) && (true > false) && (false <= false) && (true >= false) && !(true < false);
+        \\var ok =
+        \\  testSwitch(1) === 10 &&
+        \\  testSwitch(2) === 10 &&
+        \\  testSwitch(3) === 25 &&
+        \\  testSwitch(9) === 5 &&
+        \\  testLabels() === 137 &&
+        \\  testUnaryPlus() === 43 &&
+        \\  testLogicalAssign() === 37 &&
+        \\  testMemberIncDec() === 45 &&
+        \\  (nk[0] + nk[42] + nk.a) === 43 &&
+        \\  boolCmp;
+        \\ok ? 1 : 0;
+    ;
+    try testing.expectEqual(@as(f64, 1), try runNumber(script, false));
+    try testing.expectEqual(@as(f64, 1), try runNumber(script, true));
+}

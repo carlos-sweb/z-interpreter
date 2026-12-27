@@ -235,6 +235,9 @@ pub const BytecodeEmitter = struct {
         continues: std.ArrayListUnmanaged(usize) = .empty,
         try_depth: u16,
         finally_depth: usize,
+        label: ?[]const u8 = null,
+        is_loop: bool = true,
+        prev: ?*LoopCtx = null,
     };
 
     const FinallyCtx = struct {
@@ -269,6 +272,7 @@ pub const BytecodeEmitter = struct {
     scope_depth: u16 = 0,
     try_depth: u16 = 0,
     current_loop: ?*LoopCtx = null,
+    pending_label: ?[]const u8 = null,
 
     pub fn emit(allocator: Allocator, function: *const zfunctions.FunctionNode) !CompiledCodeBlock {
         if (function.is_generator or function.is_async) return error.UnsupportedSyntax;
@@ -587,28 +591,28 @@ pub const BytecodeEmitter = struct {
             .function_declaration => |ptr| try self.emitFunctionDeclaration(ptr),
             .try_stmt => |item| try self.emitTry(item),
             .throw_stmt => |arg| try self.emitThrow(arg),
+            .switch_stmt => |item| try self.emitSwitch(item),
+            .labelled => |item| try self.emitLabelled(item),
+            .debugger => {},
             .empty => {},
             .break_stmt => |label| {
-                if (label != null) return error.UnsupportedSyntax;
-                const lctx = self.current_loop orelse return error.UnsupportedSyntax;
+                const lctx = self.findBreakTarget(label) orelse return error.UnsupportedSyntax;
                 if (self.finally_stack.items.len > lctx.finally_depth) {
+                    if (label != null or lctx != self.current_loop) return error.UnsupportedSyntax;
                     const ctx = &self.finally_stack.items[self.finally_stack.items.len - 1];
                     try self.emitLoadSmallInt(ctx.kind_reg, 3);
                     ctx.has_break = true;
                     const j = try self.emitJump(.jump, 0);
                     try ctx.jumps.append(self.allocator, j);
-                } else if (lctx.try_depth != self.try_depth) {
-                    const j = try self.emitJump(.jump, 0);
-                    try lctx.breaks.append(self.allocator, j);
                 } else {
                     const j = try self.emitJump(.jump, 0);
                     try lctx.breaks.append(self.allocator, j);
                 }
             },
             .continue_stmt => |label| {
-                if (label != null) return error.UnsupportedSyntax;
-                const lctx = self.current_loop orelse return error.UnsupportedSyntax;
+                const lctx = self.findContinueTarget(label) orelse return error.UnsupportedSyntax;
                 if (self.finally_stack.items.len > lctx.finally_depth) {
+                    if (label != null or lctx != self.current_loop) return error.UnsupportedSyntax;
                     const ctx = &self.finally_stack.items[self.finally_stack.items.len - 1];
                     try self.emitLoadSmallInt(ctx.kind_reg, 4);
                     ctx.has_continue = true;
@@ -716,7 +720,13 @@ pub const BytecodeEmitter = struct {
     }
 
     fn emitWhile(self: *BytecodeEmitter, item: anytype) anyerror!void {
-        var lctx = LoopCtx{ .try_depth = self.try_depth, .finally_depth = self.finally_stack.items.len };
+        var lctx = LoopCtx{
+            .try_depth = self.try_depth,
+            .finally_depth = self.finally_stack.items.len,
+            .label = self.consumePendingLabel(),
+            .is_loop = true,
+            .prev = self.current_loop,
+        };
         const prev_loop = self.current_loop;
         self.current_loop = &lctx;
         defer {
@@ -738,7 +748,13 @@ pub const BytecodeEmitter = struct {
     }
 
     fn emitDoWhile(self: *BytecodeEmitter, item: anytype) anyerror!void {
-        var lctx = LoopCtx{ .try_depth = self.try_depth, .finally_depth = self.finally_stack.items.len };
+        var lctx = LoopCtx{
+            .try_depth = self.try_depth,
+            .finally_depth = self.finally_stack.items.len,
+            .label = self.consumePendingLabel(),
+            .is_loop = true,
+            .prev = self.current_loop,
+        };
         const prev_loop = self.current_loop;
         self.current_loop = &lctx;
         defer {
@@ -778,7 +794,13 @@ pub const BytecodeEmitter = struct {
                         self.freeRegister(reg);
                     },
                 };
-                var lctx = LoopCtx{ .try_depth = self.try_depth, .finally_depth = self.finally_stack.items.len };
+                var lctx = LoopCtx{
+                    .try_depth = self.try_depth,
+                    .finally_depth = self.finally_stack.items.len,
+                    .label = self.consumePendingLabel(),
+                    .is_loop = true,
+                    .prev = self.current_loop,
+                };
                 const prev_loop = self.current_loop;
                 self.current_loop = &lctx;
                 defer {
@@ -1119,6 +1141,134 @@ pub const BytecodeEmitter = struct {
         try self.patchJump(normal_exit, self.ops.items.len);
     }
 
+    fn consumePendingLabel(self: *BytecodeEmitter) ?[]const u8 {
+        const lbl = self.pending_label;
+        self.pending_label = null;
+        return lbl;
+    }
+
+    fn findBreakTarget(self: *const BytecodeEmitter, label: ?[]const u8) ?*LoopCtx {
+        var cur = self.current_loop;
+        while (cur) |ctx| : (cur = ctx.prev) {
+            if (label) |l| {
+                if (ctx.label) |cl| {
+                    if (std.mem.eql(u8, cl, l)) return ctx;
+                }
+            } else {
+                return ctx;
+            }
+        }
+        return null;
+    }
+
+    fn findContinueTarget(self: *const BytecodeEmitter, label: ?[]const u8) ?*LoopCtx {
+        var cur = self.current_loop;
+        while (cur) |ctx| : (cur = ctx.prev) {
+            if (!ctx.is_loop) continue;
+            if (label) |l| {
+                if (ctx.label) |cl| {
+                    if (std.mem.eql(u8, cl, l)) return ctx;
+                }
+            } else {
+                return ctx;
+            }
+        }
+        return null;
+    }
+
+    fn emitLabelled(self: *BytecodeEmitter, item: anytype) anyerror!void {
+        const attaches_to_inner = switch (item.body.data) {
+            .while_stmt, .do_while, .for_stmt, .switch_stmt => true,
+            else => false,
+        };
+        if (attaches_to_inner and self.pending_label == null) {
+            self.pending_label = item.label;
+            defer self.pending_label = null;
+            return self.emitStatement(item.body);
+        }
+        var lctx = LoopCtx{
+            .try_depth = self.try_depth,
+            .finally_depth = self.finally_stack.items.len,
+            .label = item.label,
+            .is_loop = false,
+            .prev = self.current_loop,
+        };
+        const prev_loop = self.current_loop;
+        self.current_loop = &lctx;
+        defer {
+            self.current_loop = prev_loop;
+            lctx.breaks.deinit(self.allocator);
+            lctx.continues.deinit(self.allocator);
+        }
+        try self.emitStatement(item.body);
+        const after = self.ops.items.len;
+        for (lctx.breaks.items) |bj| try self.patchJump(bj, after);
+    }
+
+    fn emitSwitch(self: *BytecodeEmitter, item: anytype) anyerror!void {
+        var lctx = LoopCtx{
+            .try_depth = self.try_depth,
+            .finally_depth = self.finally_stack.items.len,
+            .label = self.consumePendingLabel(),
+            .is_loop = false,
+            .prev = self.current_loop,
+        };
+        const prev_loop = self.current_loop;
+        self.current_loop = &lctx;
+        defer {
+            self.current_loop = prev_loop;
+            lctx.breaks.deinit(self.allocator);
+            lctx.continues.deinit(self.allocator);
+        }
+
+        const mark = self.bindings.items.len;
+        self.scope_depth += 1;
+        defer {
+            self.bindings.items.len = mark;
+            self.scope_depth -= 1;
+        }
+        for (item.cases) |c| {
+            try self.prebindBlockLexicals(c.consequent);
+        }
+
+        const disc_reg = try self.emitExpression(item.discriminant);
+        const case_jumps = try self.allocator.alloc(?usize, item.cases.len);
+        defer self.allocator.free(case_jumps);
+        @memset(case_jumps, null);
+        var default_idx: ?usize = null;
+
+        for (item.cases, 0..) |c, i| {
+            if (c.test_expr) |te| {
+                const test_reg = try self.emitReadOperand(te);
+                const cmp_reg = try self.allocRegister();
+                try self.emitOp(.{ .opcode = .eq, .a = cmp_reg, .b = disc_reg, .c = test_reg });
+                self.freeRegister(test_reg);
+                case_jumps[i] = try self.emitJump(.jump_if_true, cmp_reg);
+                self.freeRegister(cmp_reg);
+            } else {
+                default_idx = i;
+            }
+        }
+        self.freeRegister(disc_reg);
+
+        const no_match_jump = try self.emitJump(.jump, 0);
+        for (item.cases, 0..) |c, i| {
+            const pc = self.ops.items.len;
+            if (case_jumps[i]) |cj| try self.patchJump(cj, pc);
+            if (default_idx != null and default_idx.? == i) {
+                try self.patchJump(no_match_jump, pc);
+            }
+            for (c.consequent) |stmt| {
+                try self.emitStatement(stmt);
+            }
+        }
+        const after = self.ops.items.len;
+        if (default_idx == null) {
+            try self.patchJump(no_match_jump, after);
+        }
+        for (lctx.breaks.items) |bj| try self.patchJump(bj, after);
+    }
+
     fn emitThrow(self: *BytecodeEmitter, arg: *const zparser.Node) anyerror!void {
         const val = try self.emitExpression(arg);
         try self.emitOp(.{ .opcode = .throw_value, .a = val });
@@ -1310,6 +1460,87 @@ pub const BytecodeEmitter = struct {
                             return res_reg;
                         }
                     } else return error.UnsupportedSyntax;
+                } else if (switch (assignment.op) {
+                    .logical_and, .logical_or, .nullish => true,
+                    else => false,
+                }) {
+                    const short_op: codeblock.Opcode = switch (assignment.op) {
+                        .logical_and => .jump_if_false,
+                        .logical_or => .jump_if_true,
+                        .nullish => .jump_if_not_nullish,
+                        else => unreachable,
+                    };
+                    if (target_unwrapped.data == .identifier) {
+                        const name = target_unwrapped.data.identifier;
+                        if (self.resolveBinding(name)) |b| {
+                            if (!b.initialized) return error.UnsupportedSyntax;
+                        }
+                        const res_reg = try self.emitExpression(target_unwrapped);
+                        const skip_jump = try self.emitJump(short_op, res_reg);
+                        const rhs_reg = try self.emitReadOperand(assignment.value);
+                        if (self.resolveBinding(name)) |b| {
+                            if (b.kind == .@"const") {
+                                self.freeRegister(rhs_reg);
+                                try self.emitConstAssignTypeError();
+                                try self.patchJump(skip_jump, self.ops.items.len);
+                                return res_reg;
+                            }
+                        }
+                        if (rhs_reg != res_reg) {
+                            try self.emitOp(.{ .opcode = .move, .a = res_reg, .b = rhs_reg });
+                        }
+                        self.freeRegister(rhs_reg);
+                        try self.emitStore(name, res_reg);
+                        try self.patchJump(skip_jump, self.ops.items.len);
+                        return res_reg;
+                    } else if (target_unwrapped.data == .member) {
+                        const m = target_unwrapped.data.member;
+                        if (m.optional or m.object.data == .super_expr) return error.UnsupportedSyntax;
+                        var obj_reg = try self.emitExpression(m.object);
+                        if (obj_reg < self.scope.local_count) {
+                            const tmp = try self.allocRegister();
+                            try self.emitOp(.{ .opcode = .load_local, .a = tmp, .b = obj_reg });
+                            obj_reg = tmp;
+                        }
+                        const res_reg = try self.allocRegister();
+                        if (!m.computed) {
+                            if (m.property.data != .identifier) return error.UnsupportedSyntax;
+                            const prop_name = m.property.data.identifier;
+                            if (prop_name.len > 0 and prop_name[0] == '#') return error.UnsupportedSyntax;
+                            const key_const = try self.addConstant(.{ .property_key = prop_name });
+                            try self.emitOp(.{ .opcode = .get_prop, .a = res_reg, .b = obj_reg, .c = key_const });
+                            const skip_jump = try self.emitJump(short_op, res_reg);
+                            const rhs_reg = try self.emitReadOperand(assignment.value);
+                            if (rhs_reg != res_reg) {
+                                try self.emitOp(.{ .opcode = .move, .a = res_reg, .b = rhs_reg });
+                            }
+                            self.freeRegister(rhs_reg);
+                            try self.emitOp(.{ .opcode = .set_prop, .a = obj_reg, .b = key_const, .c = res_reg });
+                            try self.patchJump(skip_jump, self.ops.items.len);
+                            self.freeRegister(obj_reg);
+                            return res_reg;
+                        } else {
+                            var key_reg = try self.emitExpression(m.property);
+                            if (key_reg < self.scope.local_count) {
+                                const tmp = try self.allocRegister();
+                                try self.emitOp(.{ .opcode = .load_local, .a = tmp, .b = key_reg });
+                                key_reg = tmp;
+                            }
+                            try self.emitOp(.{ .opcode = .to_prop_key, .a = key_reg, .b = obj_reg });
+                            try self.emitOp(.{ .opcode = .get_elem, .a = res_reg, .b = obj_reg, .c = key_reg });
+                            const skip_jump = try self.emitJump(short_op, res_reg);
+                            const rhs_reg = try self.emitReadOperand(assignment.value);
+                            if (rhs_reg != res_reg) {
+                                try self.emitOp(.{ .opcode = .move, .a = res_reg, .b = rhs_reg });
+                            }
+                            self.freeRegister(rhs_reg);
+                            try self.emitOp(.{ .opcode = .set_elem, .a = obj_reg, .b = key_reg, .c = res_reg });
+                            try self.patchJump(skip_jump, self.ops.items.len);
+                            self.freeRegister(key_reg);
+                            self.freeRegister(obj_reg);
+                            return res_reg;
+                        }
+                    } else return error.UnsupportedSyntax;
                 } else return error.UnsupportedSyntax;
             },
             .conditional => |conditional| return self.emitConditional(conditional),
@@ -1379,6 +1610,16 @@ pub const BytecodeEmitter = struct {
 
     fn emitUnary(self: *BytecodeEmitter, unary: anytype) anyerror!u8 {
         switch (unary.op) {
+            .plus => {
+                const operand = try self.emitReadOperand(unary.operand);
+                const zero_reg = try self.allocRegister();
+                try self.emitLoadSmallInt(zero_reg, 0.0);
+                const destination = try self.allocRegister();
+                try self.emitOp(.{ .opcode = .sub_num, .a = destination, .b = operand, .c = zero_reg });
+                self.freeRegister(zero_reg);
+                self.freeRegister(operand);
+                return destination;
+            },
             .minus => {
                 const operand = try self.emitReadOperand(unary.operand);
                 const destination = try self.allocRegister();
@@ -1427,10 +1668,60 @@ pub const BytecodeEmitter = struct {
             },
             .post_inc, .post_dec, .pre_inc, .pre_dec => {
                 const op_unwrap = unwrapParen(unary.operand);
-                if (op_unwrap.data != .identifier) return error.UnsupportedSyntax;
-                const name = op_unwrap.data.identifier;
                 const is_inc = (unary.op == .post_inc or unary.op == .pre_inc);
                 const is_post = (unary.op == .post_inc or unary.op == .post_dec);
+                if (op_unwrap.data == .member) {
+                    const m = op_unwrap.data.member;
+                    if (m.optional or m.object.data == .super_expr) return error.UnsupportedSyntax;
+                    var obj_reg = try self.emitExpression(m.object);
+                    if (obj_reg < self.scope.local_count) {
+                        const tmp = try self.allocRegister();
+                        try self.emitOp(.{ .opcode = .load_local, .a = tmp, .b = obj_reg });
+                        obj_reg = tmp;
+                    }
+                    const old_reg = try self.allocRegister();
+                    var key_const: u8 = 0;
+                    var key_reg: ?u8 = null;
+                    if (!m.computed) {
+                        if (m.property.data != .identifier) return error.UnsupportedSyntax;
+                        const prop_name = m.property.data.identifier;
+                        if (prop_name.len > 0 and prop_name[0] == '#') return error.UnsupportedSyntax;
+                        key_const = try self.addConstant(.{ .property_key = prop_name });
+                        try self.emitOp(.{ .opcode = .get_prop, .a = old_reg, .b = obj_reg, .c = key_const });
+                    } else {
+                        var kr = try self.emitExpression(m.property);
+                        if (kr < self.scope.local_count) {
+                            const tmp = try self.allocRegister();
+                            try self.emitOp(.{ .opcode = .load_local, .a = tmp, .b = kr });
+                            kr = tmp;
+                        }
+                        try self.emitOp(.{ .opcode = .to_prop_key, .a = kr, .b = obj_reg });
+                        try self.emitOp(.{ .opcode = .get_elem, .a = old_reg, .b = obj_reg, .c = kr });
+                        key_reg = kr;
+                    }
+                    const num_reg = try self.allocRegister();
+                    const zero_reg = try self.allocRegister();
+                    try self.emitLoadSmallInt(zero_reg, 0.0);
+                    try self.emitOp(.{ .opcode = .sub_num, .a = num_reg, .b = old_reg, .c = zero_reg });
+                    const one_reg = zero_reg;
+                    try self.emitLoadSmallInt(one_reg, 1.0);
+                    const new_reg = old_reg;
+                    const opcode: codeblock.Opcode = if (is_inc) .add_num else .sub_num;
+                    try self.emitOp(.{ .opcode = opcode, .a = new_reg, .b = num_reg, .c = one_reg });
+                    self.freeRegister(one_reg);
+                    if (key_reg) |kr| {
+                        try self.emitOp(.{ .opcode = .set_elem, .a = obj_reg, .b = kr, .c = new_reg });
+                        self.freeRegister(kr);
+                    } else {
+                        try self.emitOp(.{ .opcode = .set_prop, .a = obj_reg, .b = key_const, .c = new_reg });
+                    }
+                    self.freeRegister(obj_reg);
+                    const ret = if (is_post) num_reg else new_reg;
+                    self.freeRegister(if (ret == num_reg) new_reg else num_reg);
+                    return ret;
+                }
+                if (op_unwrap.data != .identifier) return error.UnsupportedSyntax;
+                const name = op_unwrap.data.identifier;
                 if (self.resolveBinding(name)) |b| {
                     if (!b.initialized) return error.UnsupportedSyntax;
                     if (b.kind == .@"const") {
@@ -1857,16 +2148,30 @@ pub const BytecodeEmitter = struct {
                 .spread => return error.UnsupportedSyntax,
                 .property => |prop| {
                     if (prop.computed or prop.kind != .init) return error.UnsupportedSyntax;
-                    const key_name = switch (prop.key.data) {
-                        .identifier => |name| name,
-                        .string_literal => |s| s,
+                    switch (prop.key.data) {
+                        .identifier => |name| {
+                            if (std.mem.eql(u8, name, "__proto__")) return error.UnsupportedSyntax;
+                            const val_reg = try self.emitReadOperand(prop.value);
+                            const key_const = try self.addConstant(.{ .property_key = name });
+                            try self.emitOp(.{ .opcode = .set_prop, .a = dst, .b = key_const, .c = val_reg });
+                            self.freeRegister(val_reg);
+                        },
+                        .string_literal => |s| {
+                            if (std.mem.eql(u8, s, "__proto__")) return error.UnsupportedSyntax;
+                            const val_reg = try self.emitReadOperand(prop.value);
+                            const key_const = try self.addConstant(.{ .property_key = s });
+                            try self.emitOp(.{ .opcode = .set_prop, .a = dst, .b = key_const, .c = val_reg });
+                            self.freeRegister(val_reg);
+                        },
+                        .number_literal => |num| {
+                            const key_reg = try self.emitConstant(.{ .number = num });
+                            const val_reg = try self.emitReadOperand(prop.value);
+                            try self.emitOp(.{ .opcode = .set_elem, .a = dst, .b = key_reg, .c = val_reg });
+                            self.freeRegister(val_reg);
+                            self.freeRegister(key_reg);
+                        },
                         else => return error.UnsupportedSyntax,
-                    };
-                    if (std.mem.eql(u8, key_name, "__proto__")) return error.UnsupportedSyntax;
-                    const val_reg = try self.emitReadOperand(prop.value);
-                    const key_const = try self.addConstant(.{ .property_key = key_name });
-                    try self.emitOp(.{ .opcode = .set_prop, .a = dst, .b = key_const, .c = val_reg });
-                    self.freeRegister(val_reg);
+                    }
                 },
             }
         }

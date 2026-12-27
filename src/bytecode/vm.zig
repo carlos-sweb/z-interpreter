@@ -4540,6 +4540,17 @@ fn comparison(frame: *CallFrame, registers: []JSValue, op: codeblock.Op, kind: C
             const res = try evalBinaryOpRt(it, comparisonToBinaryOp(kind), left, right);
             try setRegTracked(frame, registers, op.a, res);
         } else return error.UnsupportedOpcode;
+    } else if (left.isBool() and right.isBool()) {
+        const lv = @as(u8, @intFromBool(left.asBool()));
+        const rv = @as(u8, @intFromBool(right.asBool()));
+        const result = switch (kind) {
+            .lt => lv < rv,
+            .gt => lv > rv,
+            .le => lv <= rv,
+            .ge => lv >= rv,
+            .eq, .ne => unreachable,
+        };
+        try setRegister(registers, op.a, JSValue.fromBool(result));
     } else if (frame.interp) |it| {
         const res = try evalBinaryOpRt(it, comparisonToBinaryOp(kind), left, right);
         try setRegTracked(frame, registers, op.a, res);
