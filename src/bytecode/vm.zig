@@ -449,6 +449,7 @@ fn errFromRtCode(code: u32) anyerror {
     return switch (@as(abi_rt.ErrCode, @fromBackingInt(code))) {
         .js_throw => error.JsThrow,
         .out_of_memory => error.OutOfMemory,
+        .stack_overflow => error.StackOverflow,
         else => error.UnsupportedOpcode,
     };
 }
@@ -2571,6 +2572,158 @@ pub fn clearPropIC() void {
 
 pub export fn zvm_clear_prop_ic() callconv(.c) void {
     clearPropIC();
+}
+
+pub export fn zvm_clear_global_cache() callconv(.c) void {
+    clearGlobalCache();
+}
+
+fn allocatorFromZInt(za: *const @import("abi_value").ZIntAlloc) Allocator {
+    const S = struct {
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
+            const z: *const @import("abi_value").ZIntAlloc = @ptrCast(@alignCast(ctx));
+            return z.alloc(z.ctx, len, @intCast(@backingInt(alignment)));
+        }
+        fn resizeFn(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
+            return false;
+        }
+        fn remapFn(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+            return null;
+        }
+        fn freeFn(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, _: usize) void {
+            const z: *const @import("abi_value").ZIntAlloc = @ptrCast(@alignCast(ctx));
+            z.free(z.ctx, buf.ptr, buf.len, @intCast(@backingInt(alignment)));
+        }
+        const vtable: Allocator.VTable = .{
+            .alloc = allocFn,
+            .resize = resizeFn,
+            .remap = remapFn,
+            .free = freeFn,
+        };
+    };
+    return .{
+        .ptr = @ptrCast(@constCast(za)),
+        .vtable = &S.vtable,
+    };
+}
+
+pub export fn zvm_block_from_ir(
+    alloc_za: *const @import("abi_value").ZIntAlloc,
+    ir_block_ptr: *const anyopaque,
+) callconv(.c) ?*abi_rt.VmBlockHandle {
+    const allocator = allocatorFromZInt(alloc_za);
+    const ir_block: *const @import("abi_ir").IrCompiledBlock = @ptrCast(@alignCast(ir_block_ptr));
+    const compiled = codeblock.CompiledCodeBlock.fromIrBlock(allocator, ir_block) catch return null;
+    const cb = allocator.create(codeblock.CompiledCodeBlock) catch {
+        var mut_c = compiled;
+        mut_c.deinit(allocator);
+        return null;
+    };
+    cb.* = compiled;
+    return @ptrCast(cb);
+}
+
+pub export fn zvm_block_deinit(
+    alloc_za: *const @import("abi_value").ZIntAlloc,
+    block_h: *abi_rt.VmBlockHandle,
+) callconv(.c) void {
+    const allocator = allocatorFromZInt(alloc_za);
+    const cb: *codeblock.CompiledCodeBlock = @ptrCast(@alignCast(block_h));
+    cb.deinit(allocator);
+    allocator.destroy(cb);
+}
+
+pub export fn zvm_block_set_strict(block_h: *abi_rt.VmBlockHandle, is_strict: u8) callconv(.c) void {
+    const cb: *codeblock.CompiledCodeBlock = @ptrCast(@alignCast(block_h));
+    cb.block.flags.is_strict = is_strict != 0;
+}
+
+pub export fn zvm_block_set_jit_interp(block_h: *abi_rt.VmBlockHandle, rt: *abi_rt.RtHandle) callconv(.c) void {
+    const cb: *codeblock.CompiledCodeBlock = @ptrCast(@alignCast(block_h));
+    cb.block.jit_interp = rt;
+}
+
+pub export fn zvm_block_disassemble(
+    alloc_za: *const @import("abi_value").ZIntAlloc,
+    block_h: *const abi_rt.VmBlockHandle,
+    out_view: *abi_rt.SliceView,
+) callconv(.c) u32 {
+    const allocator = allocatorFromZInt(alloc_za);
+    const cb: *const codeblock.CompiledCodeBlock = @ptrCast(@alignCast(block_h));
+    const text = codeblock.disassemble(allocator, &cb.block) catch |err| return switch (err) {
+        error.OutOfMemory => @backingInt(abi_rt.ErrCode.out_of_memory),
+    };
+    out_view.* = .{ .ptr = text.ptr, .len = text.len };
+    return @backingInt(abi_rt.ErrCode.ok);
+}
+
+pub export fn zvm_block_jit_info(callee_bits: abi_rt.JsBits, out: *abi_rt.ZvmBlockJitInfo) callconv(.c) u8 {
+    const target = getBytecodeTarget(.{ .bits = callee_bits }) orelse return 0;
+    const cb = target.block;
+    var has_osr: u8 = 0;
+    var has_osr_code: u8 = 0;
+    var has_failed_freed: u8 = 0;
+    for (cb.osr_entries) |oe| {
+        if (oe.fn_ptr != null and !oe.failed) {
+            has_osr = 1;
+            if (oe.code != null) has_osr_code = 1;
+        }
+        if (oe.failed and oe.code == null and oe.fn_ptr == null) {
+            has_failed_freed = 1;
+        }
+    }
+    out.* = .{
+        .jit_fn_non_null = @intFromBool(cb.jit_fn != null),
+        .jit_pure_leaf = @intFromBool(cb.jit_pure_leaf),
+        .has_compiled_osr = has_osr,
+        .has_compiled_osr_with_code = has_osr_code,
+        .has_failed_freed_osr = has_failed_freed,
+        .jit_string_param_mask = cb.jit_string_param_mask,
+    };
+    return 1;
+}
+
+pub export fn zvm_jit_offsets(out: *abi_rt.ZvmJitOffsets) callconv(.c) void {
+    out.* = .{
+        .frame_closure_env_off = @intCast(@offsetOf(CallFrame, "closure_env")),
+        .frame_has_rc_off = @intCast(@offsetOf(CallFrame, "has_rc")),
+        .cb_jit_fn_off = @intCast(@offsetOf(codeblock.CodeBlock, "jit_fn")),
+        .cs_closure_env_off = @intCast(@offsetOf(codeblock.CallSiteCache, "closure_env")),
+        .cs_global_version_off = @intCast(@offsetOf(codeblock.CallSiteCache, "global_version")),
+        .osr_ic_shape_off = @intCast(@offsetOf(codeblock.OsrPropIC, "shape_id")),
+        .osr_ic_slot_off = @intCast(@offsetOf(codeblock.OsrPropIC, "slot_idx")),
+        .osr_ic_slot_byte_off = @intCast(@offsetOf(codeblock.OsrPropIC, "slot_byte_off")),
+        .osr_ic_next_shape_off = @intCast(@offsetOf(codeblock.OsrPropIC, "next_shape")),
+        .osr_ic_cached_shape_off = @intCast(@offsetOf(codeblock.OsrPropIC, "cached_shape_id")),
+    };
+}
+
+pub export fn zvm_call(
+    alloc_za: *const @import("abi_value").ZIntAlloc,
+    block_h: *const abi_rt.VmBlockHandle,
+    closure_env: ?*abi_rt.EnvHandle,
+    this_val_bits: abi_rt.JsBits,
+    args_ptr: ?[*]const abi_rt.JsBits,
+    argc: usize,
+    rt: ?*abi_rt.RtHandle,
+) callconv(.c) abi_rt.CallResult {
+    const allocator = allocatorFromZInt(alloc_za);
+    const cb: *const codeblock.CompiledCodeBlock = @ptrCast(@alignCast(block_h));
+    const args: []const JSValue = if (argc > 0 and args_ptr != null)
+        @as([*]const JSValue, @ptrCast(args_ptr.?))[0..argc]
+    else
+        &.{};
+    const res = vmCall(allocator, &cb.block, closure_env, .{ .bits = this_val_bits }, args, rt) catch |err| {
+        const ec: abi_rt.ErrCode = switch (err) {
+            error.JsThrow => .js_throw,
+            error.OutOfMemory => .out_of_memory,
+            error.NotImplemented => .not_implemented,
+            error.StackOverflow => .stack_overflow,
+            else => .unsupported,
+        };
+        return .{ .err_code = @backingInt(ec) };
+    };
+    return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
 }
 
 pub fn vmCall(allocator: Allocator, block: *const codeblock.CodeBlock, closure_env: ?*abi_rt.EnvHandle, this_value: JSValue, args: []const JSValue, interp: ?*abi_rt.RtHandle) !JSValue {

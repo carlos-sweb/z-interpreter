@@ -1,0 +1,175 @@
+//! Standalone Bytecode VM object (`bytecode.o`).
+//! Imports ONLY `abi_value`, `abi_ir`, `abi_rt`, `abi_jit`, `zvalue`, `zobject`, `zarray`, `zstring`.
+const std = @import("std");
+const builtin = @import("builtin");
+
+pub const codeblock = @import("codeblock.zig");
+pub const vm = @import("vm.zig");
+pub const nan_box = @import("nan_box.zig");
+
+comptime {
+    _ = vm.zvm_block_from_ir;
+    _ = vm.zvm_block_deinit;
+    _ = vm.zvm_block_set_strict;
+    _ = vm.zvm_block_set_jit_interp;
+    _ = vm.zvm_block_disassemble;
+    _ = vm.zvm_block_jit_info;
+    _ = vm.zvm_jit_offsets;
+    _ = vm.zvm_call;
+    _ = vm.zvm_clear_prop_ic;
+    _ = vm.zvm_clear_global_cache;
+    _ = vm.zvm_fill_jit_helpers;
+    _ = vm.jitCompactFilledHoleyArray;
+    _ = vm.jitCalleeFnPtr;
+    _ = vm.jitCheckPromotedObj;
+    _ = vm.jitClassifyTypedArray;
+    _ = vm.jitCheckHoistedArray;
+    _ = vm.jitResolveInlinedMethod;
+    _ = vm.jitCheckMathIntrinsic;
+    _ = vm.jitResolveGlobalSlot;
+    _ = vm.jitGetPropInlinedOsr;
+}
+
+test {
+    _ = codeblock;
+    _ = vm;
+    _ = nan_box;
+}
+
+// Standalone `zig build test-bytecode` stubs for `extern fn zrt_*` / `zobject_next_shape_id`
+// normally provided by `runtime.o`. Compiled ONLY under `builtin.is_test`.
+const _test_stubs = if (builtin.is_test) struct {
+    const abi_rt = @import("abi_rt");
+    export fn zrt_fill_jit_layout(_: *anyopaque) callconv(.c) void {}
+    export fn zrt_fill_builtin_ptrs(out: *abi_rt.ZrtBuiltinPtrs) callconv(.c) void {
+        out.* = .{};
+    }
+    export fn zrt_math_pow(a: f64, b: f64) callconv(.c) f64 {
+        return std.math.pow(f64, a, b);
+    }
+    export fn zrt_eval_binary_op(_: *abi_rt.RtHandle, _: abi_rt.ZrtBinOp, _: abi_rt.JsBits, _: abi_rt.JsBits) callconv(.c) abi_rt.CallResult {
+        return .{};
+    }
+    export fn zrt_to_display_string(_: *abi_rt.RtHandle, _: abi_rt.JsBits) callconv(.c) abi_rt.CallResult {
+        return .{};
+    }
+    var g_env_ver: u64 = 1;
+    export fn zrt_env_struct_version_ptr_global() callconv(.c) *u64 {
+        return &g_env_ver;
+    }
+    export fn zrt_env_resolve_binding(_: *abi_rt.EnvHandle, _: [*]const u8, _: usize, _: *abi_rt.ZrtGlobalSlot) callconv(.c) u8 {
+        return 1;
+    }
+    export fn zrt_env_lookup(_: *abi_rt.EnvHandle, _: [*]const u8, _: usize, out: *abi_rt.ZrtEnvLookupResult) callconv(.c) void {
+        out.* = .{};
+    }
+    export fn zrt_env_store(_: ?*abi_rt.RtHandle, _: *abi_rt.EnvHandle, _: [*]const u8, _: usize, _: abi_rt.JsBits, _: u8, _: *abi_rt.ZrtGlobalSlot) callconv(.c) u32 {
+        return 7;
+    }
+    export fn zrt_alloc_captured_env(_: *abi_rt.RtHandle, _: *abi_rt.EnvHandle, _: u8, _: abi_rt.JsBits, _: ?[*]const abi_rt.SliceView, _: ?[*]const u8, _: usize, _: usize, _: *?*abi_rt.EnvHandle) callconv(.c) u32 {
+        return 7;
+    }
+    export fn zrt_env_resolve_this(_: ?*abi_rt.EnvHandle) callconv(.c) abi_rt.JsBits {
+        return 0;
+    }
+    export fn zrt_inspect_closure(_: abi_rt.JsBits, _: *abi_rt.ZrtClosureInfo) callconv(.c) u8 {
+        return 0;
+    }
+    export fn zrt_make_closure(_: *abi_rt.RtHandle, _: *abi_rt.EnvHandle, _: *anyopaque) callconv(.c) abi_rt.CallResult {
+        return .{ .err_code = 7 };
+    }
+    export fn zrt_get_strict_mode(_: *const abi_rt.RtHandle) callconv(.c) u8 {
+        return 0;
+    }
+    export fn zrt_set_strict_mode(_: *abi_rt.RtHandle, _: u8) callconv(.c) void {}
+    export fn zrt_is_any_global_object(_: *const abi_rt.RtHandle, _: abi_rt.JsBits) callconv(.c) u8 {
+        return 0;
+    }
+    export fn zrt_is_function_prototype(_: *const abi_rt.RtHandle, _: abi_rt.JsBits) callconv(.c) u8 {
+        return 0;
+    }
+    export fn zrt_has_array_props(_: *const abi_rt.RtHandle, _: usize) callconv(.c) u8 {
+        return 0;
+    }
+    export fn zrt_has_proto_refs(_: *const abi_rt.RtHandle, _: usize) callconv(.c) u8 {
+        return 0;
+    }
+    export fn zrt_string_proto_obj(_: *const abi_rt.RtHandle) callconv(.c) abi_rt.JsBits {
+        return 0;
+    }
+    export fn zrt_array_proto_obj(_: *const abi_rt.RtHandle) callconv(.c) abi_rt.JsBits {
+        return 0;
+    }
+    export fn zrt_object_proto_obj(_: *const abi_rt.RtHandle) callconv(.c) abi_rt.JsBits {
+        return 0;
+    }
+    export fn zrt_ordinary_object(_: *abi_rt.RtHandle) callconv(.c) abi_rt.CallResult {
+        return .{ .err_code = 7 };
+    }
+    export fn zrt_gc_new_array(_: *abi_rt.RtHandle) callconv(.c) abi_rt.CallResult {
+        return .{ .err_code = 7 };
+    }
+    export fn zrt_intern_prop_key(_: *abi_rt.RtHandle, _: [*]const u8, _: usize, _: *abi_rt.SliceView) callconv(.c) u32 {
+        return 7;
+    }
+    export fn zrt_global_object_get_own(_: *const abi_rt.RtHandle, _: [*]const u8, _: usize, _: *abi_rt.JsBits) callconv(.c) u8 {
+        return 0;
+    }
+    export fn zrt_global_object_box_ptr(_: *const abi_rt.RtHandle) callconv(.c) usize {
+        return 0;
+    }
+    export fn zrt_gc_track(_: *abi_rt.RtHandle, _: abi_rt.JsBits) callconv(.c) u32 {
+        return 0;
+    }
+    export fn zrt_gc_new_bigint_negate(_: *abi_rt.RtHandle, _: abi_rt.JsBits) callconv(.c) abi_rt.CallResult {
+        return .{ .err_code = 7 };
+    }
+    export fn zrt_to_numeric(_: *abi_rt.RtHandle, _: abi_rt.JsBits) callconv(.c) abi_rt.CallResult {
+        return .{ .err_code = 7 };
+    }
+    export fn zrt_to_int32(_: *abi_rt.RtHandle, _: abi_rt.JsBits, _: *i32) callconv(.c) u32 {
+        return 7;
+    }
+    export fn zrt_to_primitive_string(_: *abi_rt.RtHandle, _: abi_rt.JsBits) callconv(.c) abi_rt.CallResult {
+        return .{ .err_code = 7 };
+    }
+    export fn zrt_loose_eq(_: *abi_rt.RtHandle, _: abi_rt.JsBits, _: abi_rt.JsBits, _: u8) callconv(.c) abi_rt.CallResult {
+        return .{ .err_code = 7 };
+    }
+    export fn zrt_get_prop_key(_: *abi_rt.RtHandle, _: abi_rt.JsBits, _: [*]const u8, _: usize) callconv(.c) abi_rt.CallResult {
+        return .{ .err_code = 7 };
+    }
+    export fn zrt_get_elem_slow(_: *abi_rt.RtHandle, _: abi_rt.JsBits, _: abi_rt.JsBits) callconv(.c) abi_rt.CallResult {
+        return .{ .err_code = 7 };
+    }
+    export fn zrt_set_prop_key(_: *abi_rt.RtHandle, _: abi_rt.JsBits, _: [*]const u8, _: usize, _: abi_rt.JsBits) callconv(.c) u32 {
+        return 7;
+    }
+    export fn zrt_set_elem_slow(_: *abi_rt.RtHandle, _: abi_rt.JsBits, _: abi_rt.JsBits, _: abi_rt.JsBits) callconv(.c) u32 {
+        return 7;
+    }
+    export fn zrt_call_value(_: *abi_rt.RtHandle, _: abi_rt.JsBits, _: abi_rt.JsBits, _: ?[*]const abi_rt.JsBits, _: usize, _: u8) callconv(.c) abi_rt.CallResult {
+        return .{ .err_code = 7 };
+    }
+    export fn zrt_construct_value(_: *abi_rt.RtHandle, _: abi_rt.JsBits, _: ?[*]const abi_rt.JsBits, _: usize) callconv(.c) abi_rt.CallResult {
+        return .{ .err_code = 7 };
+    }
+    export fn zrt_throw_err(_: *abi_rt.RtHandle, _: u8, _: [*]const u8, _: usize) callconv(.c) u32 {
+        return 1;
+    }
+    export fn zrt_set_pending_exception(_: *abi_rt.RtHandle, _: abi_rt.JsBits) callconv(.c) void {}
+    export fn zrt_take_pending_exception(_: *abi_rt.RtHandle, _: *abi_rt.JsBits) callconv(.c) u8 {
+        return 0;
+    }
+    export fn zrt_throw_if_gap(_: *abi_rt.RtHandle, _: u8) callconv(.c) u32 {
+        return 7;
+    }
+    var g_shape_id: std.atomic.Value(u32) = std.atomic.Value(u32).init(2);
+    export fn zobject_next_shape_id() callconv(.c) u32 {
+        return 0x8000_0000 | (g_shape_id.fetchAdd(1, .monotonic) & 0x7FFF_FFFF);
+    }
+} else struct {};
+
+comptime {
+    _ = _test_stubs;
+}

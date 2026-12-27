@@ -4,9 +4,9 @@ const std = @import("std");
 const builtin = @import("builtin");
 const zinterpreter = @import("zinterpreter");
 const abi_jit = @import("abi_jit");
+const abi_rt = @import("abi_rt");
 const Interpreter = zinterpreter.Interpreter;
 const JSValue = @import("zvalue").JSValue;
-const vm = zinterpreter.bytecode_vm;
 
 const masm = struct {
     pub const host_backend = switch (builtin.cpu.arch) {
@@ -1857,21 +1857,19 @@ test "baseline JIT Phase J2.4B: FastIntAscii tier for rut_dv, borrowed string ar
         .value => |v| v,
         else => unreachable,
     };
-    const rut_cb = vm.getBytecodeTarget(rut_val).?.block;
-    try std.testing.expect(rut_cb.jit_fn != null);
-    try std.testing.expect(rut_cb.jit_pure_leaf);
-    try std.testing.expectEqual(@as(u32, 1), rut_cb.jit_string_param_mask);
+    var rut_info: abi_rt.ZvmBlockJitInfo = .{};
+    try std.testing.expect(abi_rt.zvm_block_jit_info(rut_val.bits, &rut_info) != 0);
+    try std.testing.expect(rut_info.jit_fn_non_null != 0);
+    try std.testing.expect(rut_info.jit_pure_leaf != 0);
+    try std.testing.expectEqual(@as(u32, 1), rut_info.jit_string_param_mask);
 
     const bench_val = switch (s_env.lookup("bench_rut_mini")) {
         .value => |v| v,
         else => unreachable,
     };
-    const bench_cb = vm.getBytecodeTarget(bench_val).?.block;
-    var has_compiled_osr = false;
-    for (bench_cb.osr_entries) |oe| {
-        if (oe.fn_ptr != null and !oe.failed) has_compiled_osr = true;
-    }
-    try std.testing.expect(has_compiled_osr);
+    var bench_info: abi_rt.ZvmBlockJitInfo = .{};
+    try std.testing.expect(abi_rt.zvm_block_jit_info(bench_val.bits, &bench_info) != 0);
+    try std.testing.expect(bench_info.has_compiled_osr != 0);
 }
 
 test "baseline JIT string layout offsets, charCodeAt bounds-check NaN, and OSR 8-byte fast-path" {
@@ -2410,12 +2408,9 @@ test "baseline JIT J-Port 0: SSE4.1 fallback, slab cleanup on bailout, and TLS-f
             .value => |v| v,
             else => unreachable,
         };
-        const rb_cb = vm.getBytecodeTarget(rb_val).?.block;
-        var has_compiled_osr = false;
-        for (rb_cb.osr_entries) |oe| {
-            if (oe.fn_ptr != null and !oe.failed and oe.code != null) has_compiled_osr = true;
-        }
-        try std.testing.expect(has_compiled_osr);
+        var rb_info: abi_rt.ZvmBlockJitInfo = .{};
+        try std.testing.expect(abi_rt.zvm_block_jit_info(rb_val.bits, &rb_info) != 0);
+        try std.testing.expect(rb_info.has_compiled_osr_with_code != 0);
     }
 
     // 2. Permanent OSR bailout immediately frees entry.code, and deinit unmaps all slabs
@@ -2454,16 +2449,9 @@ test "baseline JIT J-Port 0: SSE4.1 fallback, slab cleanup on bailout, and TLS-f
                 .value => |v| v,
                 else => unreachable,
             };
-            const cb = vm.getBytecodeTarget(run_bail_val).?.block;
-            var saw_failed_and_freed = false;
-            for (cb.osr_entries) |oe| {
-                if (oe.failed) {
-                    try std.testing.expect(oe.code == null);
-                    try std.testing.expect(oe.fn_ptr == null);
-                    saw_failed_and_freed = true;
-                }
-            }
-            try std.testing.expect(saw_failed_and_freed);
+            var bail_info: abi_rt.ZvmBlockJitInfo = .{};
+            try std.testing.expect(abi_rt.zvm_block_jit_info(run_bail_val.bits, &bail_info) != 0);
+            try std.testing.expect(bail_info.has_failed_freed_osr != 0);
         }
         try std.testing.expectEqual(before_slabs, zjit_active_slab_count());
         try std.testing.expectEqual(before_live, zjit_active_slab_live_allocations());

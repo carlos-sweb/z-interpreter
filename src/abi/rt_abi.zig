@@ -31,6 +31,8 @@ pub const ErrCode = enum(u32) {
     reference_error = 6,
     unsupported = 7,
     invalid_argument = 8,
+    not_implemented = 9,
+    stack_overflow = 10,
 };
 
 pub const CallResult = extern struct {
@@ -251,6 +253,58 @@ pub extern fn zrt_take_pending_exception(rt: *RtHandle, out: *JsBits) callconv(.
 pub extern fn zrt_throw_if_gap(rt: *RtHandle, is_not_implemented: u8) callconv(.c) u32;
 pub extern fn zrt_env_resolve_this(env: ?*EnvHandle) callconv(.c) JsBits;
 pub extern fn zrt_global_object_box_ptr(rt: *const RtHandle) callconv(.c) usize;
+
+// ---------------------------------------------------------------------------
+// Bytecode VM (`bytecode.o`) C-ABI v1 entrypoints (Corte 1A-4c)
+// ---------------------------------------------------------------------------
+
+/// Opaque handle to a `CompiledCodeBlock` owned by `bytecode.o`.
+pub const VmBlockHandle = opaque {};
+
+/// POD JIT layout offsets owned by `bytecode.o`.
+pub const ZvmJitOffsets = extern struct {
+    frame_closure_env_off: i32 = 0,
+    frame_has_rc_off: i32 = 0,
+    cb_jit_fn_off: i32 = 0,
+    cs_closure_env_off: i32 = 0,
+    cs_global_version_off: i32 = 0,
+    osr_ic_shape_off: i32 = 0,
+    osr_ic_slot_off: i32 = 0,
+    osr_ic_slot_byte_off: i32 = 0,
+    osr_ic_next_shape_off: i32 = 0,
+    osr_ic_cached_shape_off: i32 = 0,
+};
+
+/// POD inspection snapshot for JIT/OSR tests.
+pub const ZvmBlockJitInfo = extern struct {
+    jit_fn_non_null: u8 = 0,
+    jit_pure_leaf: u8 = 0,
+    has_compiled_osr: u8 = 0,
+    has_compiled_osr_with_code: u8 = 0,
+    has_failed_freed_osr: u8 = 0,
+    _pad: [3]u8 = .{ 0, 0, 0 },
+    jit_string_param_mask: u32 = 0,
+    _pad2: u32 = 0,
+};
+
+pub extern fn zvm_block_from_ir(alloc: *const value_abi.ZIntAlloc, ir_block: *const anyopaque) callconv(.c) ?*VmBlockHandle;
+pub extern fn zvm_block_deinit(alloc: *const value_abi.ZIntAlloc, block: *VmBlockHandle) callconv(.c) void;
+pub extern fn zvm_block_set_strict(block: *VmBlockHandle, is_strict: u8) callconv(.c) void;
+pub extern fn zvm_block_set_jit_interp(block: *VmBlockHandle, rt: *RtHandle) callconv(.c) void;
+pub extern fn zvm_block_disassemble(alloc: *const value_abi.ZIntAlloc, block: *const VmBlockHandle, out_view: *SliceView) callconv(.c) u32;
+pub extern fn zvm_block_jit_info(callee: JsBits, out: *ZvmBlockJitInfo) callconv(.c) u8;
+pub extern fn zvm_jit_offsets(out: *ZvmJitOffsets) callconv(.c) void;
+pub extern fn zvm_call(
+    alloc: *const value_abi.ZIntAlloc,
+    block: *const VmBlockHandle,
+    closure_env: ?*EnvHandle,
+    this_val: JsBits,
+    args_ptr: ?[*]const JsBits,
+    argc: usize,
+    rt: ?*RtHandle,
+) callconv(.c) CallResult;
+pub extern fn zvm_clear_global_cache() callconv(.c) void;
+pub extern fn zvm_clear_prop_ic() callconv(.c) void;
 
 comptime {
     std.debug.assert(@sizeOf(CallResult) == 16);

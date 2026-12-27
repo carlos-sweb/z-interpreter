@@ -11,10 +11,9 @@ const zvalue = @import("zvalue");
 const JSValue = zvalue.JSValue;
 
 const coercion = @import("coercion.zig");
-const codeblock = @import("bytecode/codeblock.zig");
 const abi_ir = @import("abi_ir");
+const abi_rt = @import("abi_rt");
 const abi_value = @import("abi_value");
-const bytecode_vm = @import("bytecode/vm.zig");
 
 const interpreter_mod = @import("interpreter.zig");
 const Interpreter = interpreter_mod.Interpreter;
@@ -1984,7 +1983,7 @@ pub fn evalClass(self: *Interpreter, env: *Environment, cnode: *zfunctions.Class
     return cur_class;
 }
 
-pub fn getOrCompileBytecode(self: *Interpreter, fnode: *const zfunctions.FunctionNode) ?*codeblock.CompiledCodeBlock {
+pub fn getOrCompileBytecode(self: *Interpreter, fnode: *const zfunctions.FunctionNode) ?*abi_rt.VmBlockHandle {
     if (self.compiled_bytecode.get(fnode)) |cached| {
         return cached;
     }
@@ -2012,19 +2011,16 @@ pub fn getOrCompileBytecode(self: *Interpreter, fnode: *const zfunctions.Functio
         return null;
     }
     defer abi_ir.zint_free_chunk(&za, &ir_chunk);
-    const compiled = codeblock.CompiledCodeBlock.fromIrBlock(self.gc_allocator, &ir_chunk) catch return null;
-    const cb = self.gc_allocator.create(codeblock.CompiledCodeBlock) catch {
-        var mut_c = compiled;
-        mut_c.deinit(self.gc_allocator);
-        return null;
-    };
-    cb.* = compiled;
-    if (self.strict_mode) cb.block.flags.is_strict = true;
+    const cb = abi_rt.zvm_block_from_ir(&za, &ir_chunk) orelse return null;
+    if (self.strict_mode) abi_rt.zvm_block_set_strict(cb, 1);
     if (self.compile_options.disasm) {
-        const text = codeblock.disassemble(self.gc_allocator, &cb.block) catch null;
-        if (text) |t| {
-            defer self.gc_allocator.free(t);
-            _ = self.console_error_writer.writeAll(t) catch {};
+        var sv: abi_rt.SliceView = .{};
+        if (abi_rt.zvm_block_disassemble(&za, cb, &sv) == @backingInt(abi_rt.ErrCode.ok)) {
+            if (sv.ptr) |p| {
+                const t = p[0..sv.len];
+                defer self.gc_allocator.free(t);
+                _ = self.console_error_writer.writeAll(t) catch {};
+            }
         }
     }
     self.compiled_bytecode.put(self.gc_allocator, fnode, cb) catch {};
@@ -2234,11 +2230,40 @@ pub fn invokeFunctionNode(
                     break :blk cur_closure_env.resolveThis();
                 };
                 defer if (resolved_this) actual_this.deinit();
-                const vm_result = bytecode_vm.vmCall(self.gc_allocator, &cb.block, @ptrCast(cur_closure_env), actual_this, cur_args, @ptrCast(self)) catch |err| switch (err) {
-                    error.UnsupportedOpcode => return err,
-                    else => return err,
+                const za_s = struct {
+                    fn allocFn(ctx: ?*anyopaque, len: usize, log2_align: u8) callconv(.c) ?[*]u8 {
+                        const a: *const Allocator = @ptrCast(@alignCast(ctx.?));
+                        return a.rawAlloc(len, @fromBackingInt(@intCast(log2_align)), @returnAddress());
+                    }
+                    fn freeFn(ctx: ?*anyopaque, ptr: [*]u8, len: usize, log2_align: u8) callconv(.c) void {
+                        const a: *const Allocator = @ptrCast(@alignCast(ctx.?));
+                        a.rawFree(ptr[0..len], @fromBackingInt(@intCast(log2_align)), @returnAddress());
+                    }
                 };
-                return vm_result;
+                const za: abi_value.ZIntAlloc = .{
+                    .ctx = @ptrCast(@constCast(&self.gc_allocator)),
+                    .alloc = za_s.allocFn,
+                    .free = za_s.freeFn,
+                };
+                const cr = abi_rt.zvm_call(
+                    &za,
+                    cb,
+                    @ptrCast(cur_closure_env),
+                    actual_this.bits,
+                    if (cur_args.len > 0) @ptrCast(cur_args.ptr) else null,
+                    cur_args.len,
+                    @ptrCast(self),
+                );
+                if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) {
+                    return switch (@as(abi_rt.ErrCode, @fromBackingInt(cr.err_code))) {
+                        .js_throw => error.JsThrow,
+                        .out_of_memory => error.OutOfMemory,
+                        .not_implemented => error.NotImplemented,
+                        .stack_overflow => error.StackOverflow,
+                        else => error.UnsupportedOpcode,
+                    };
+                }
+                return .{ .bits = cr.val };
             }
         }
         const iter_res: anyerror!JSValue = blk_iter: {

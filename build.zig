@@ -188,6 +188,30 @@ pub fn build(b: *std.Build) void {
     const zobject_module = zobject_dep.module("zobject");
     zvalue_module.addImport("zobject", zobject_module);
 
+    // Standalone Bytecode VM object (`bytecode.o`):
+    // imports ONLY abi_value, abi_ir, abi_rt, abi_jit, zvalue, zobject, zarray, zstring.
+    const bytecode_obj_module = b.createModule(.{
+        .root_source_file = b.path("src/bytecode/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "abi_value", .module = abi_value_module },
+            .{ .name = "abi_ir", .module = abi_ir_module },
+            .{ .name = "abi_rt", .module = abi_rt_module },
+            .{ .name = "abi_jit", .module = abi_jit_module },
+            .{ .name = "zvalue", .module = zvalue_module },
+            .{ .name = "zobject", .module = zobject_module },
+            .{ .name = "zarray", .module = zarray_module },
+            .{ .name = "zstring", .module = zstring_module },
+        },
+    });
+    const bytecode_obj = b.addObject(.{
+        .name = "bytecode",
+        .root_module = bytecode_obj_module,
+    });
+    const install_bytecode_obj = b.addInstallFileWithDir(bytecode_obj.getEmittedBin(), .{ .custom = "obj" }, "bytecode.o");
+    objs_step.dependOn(&install_bytecode_obj.step);
+
     const zmap_dep = b.dependency("zmap", .{ .target = target, .optimize = optimize });
     const zmap_module = zmap_dep.module("zmap");
 
@@ -276,6 +300,7 @@ pub fn build(b: *std.Build) void {
     zinterpreter_module.addImport("abi_jit", abi_jit_module);
     zinterpreter_module.addObject(jit_obj);
     zinterpreter_module.addObject(ast_compiler_obj);
+    zinterpreter_module.addObject(bytecode_obj);
     if (ztoml_module) |m| zinterpreter_module.addImport("ztoml", m);
     if (zyaml_module) |m| zinterpreter_module.addImport("zyaml", m);
     if (zargs_module) |m| zinterpreter_module.addImport("zargs", m);
@@ -474,6 +499,7 @@ pub fn build(b: *std.Build) void {
     src_tests.root_module.addImport("abi_jit", abi_jit_module);
     src_tests.root_module.addObject(jit_obj);
     src_tests.root_module.addObject(ast_compiler_obj);
+    src_tests.root_module.addObject(bytecode_obj);
     if (ztoml_module) |m| src_tests.root_module.addImport("ztoml", m);
     if (zyaml_module) |m| src_tests.root_module.addImport("zyaml", m);
     if (zargs_module) |m| src_tests.root_module.addImport("zargs", m);
@@ -550,6 +576,31 @@ pub fn build(b: *std.Build) void {
     test_ast_compiler_step.dependOn(&run_ast_compiler_tests.step);
     test_step.dependOn(&run_ast_compiler_tests.step);
 
+    const test_bytecode_step = b.step("test-bytecode", "Run standalone unit tests for src/bytecode/");
+    const bytecode_tests = b.addTest(.{
+        .name = "test_bytecode",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bytecode/root.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "abi_value", .module = abi_value_module },
+                .{ .name = "abi_ir", .module = abi_ir_module },
+                .{ .name = "abi_rt", .module = abi_rt_module },
+                .{ .name = "abi_jit", .module = abi_jit_module },
+                .{ .name = "zvalue", .module = zvalue_module },
+                .{ .name = "zobject", .module = zobject_module },
+                .{ .name = "zarray", .module = zarray_module },
+                .{ .name = "zstring", .module = zstring_module },
+            },
+        }),
+        .filters = if (test_filter) |f| &.{f} else &.{},
+    });
+    bytecode_tests.root_module.addObject(jit_obj);
+    const run_bytecode_tests = b.addRunArtifact(bytecode_tests);
+    test_bytecode_step.dependOn(&run_bytecode_tests.step);
+    test_step.dependOn(&run_bytecode_tests.step);
+
     const test_abi_step = b.step("test-abi", "Compile and validate the 4 isolated ABI modules (abi_value, abi_rt, abi_ir, abi_jit)");
     const abi_test_specs = [_]struct { name: []const u8, mod: *std.Build.Module }{
         .{ .name = "abi_value", .mod = abi_value_module },
@@ -565,9 +616,10 @@ pub fn build(b: *std.Build) void {
         test_abi_step.dependOn(&b.addRunArtifact(abi_test).step);
     }
 
-    const check_step = b.step("check", "Compile jit.o, ast_compiler.o, and src unit tests without executing");
+    const check_step = b.step("check", "Compile jit.o, ast_compiler.o, bytecode.o, and src unit tests without executing");
     check_step.dependOn(&jit_obj.step);
     check_step.dependOn(&ast_compiler_obj.step);
+    check_step.dependOn(&bytecode_obj.step);
     const install_src_tests = b.addInstallBinFile(src_tests.getEmittedBin(), "src_tests");
     check_step.dependOn(&install_src_tests.step);
 
