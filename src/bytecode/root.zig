@@ -8,6 +8,8 @@ pub const vm = @import("vm.zig");
 pub const nan_box = @import("nan_box.zig");
 
 comptime {
+    _ = vm.zvm_compile_fn_ast;
+    _ = vm.zvm_compile_script_ast;
     _ = vm.zvm_block_from_ir;
     _ = vm.zvm_block_deinit;
     _ = vm.zvm_block_set_strict;
@@ -168,6 +170,15 @@ const _test_stubs = if (builtin.is_test) struct {
     export fn zobject_next_shape_id() callconv(.c) u32 {
         return 0x8000_0000 | (g_shape_id.fetchAdd(1, .monotonic) & 0x7FFF_FFFF);
     }
+    const abi_ir = @import("abi_ir");
+    const abi_value = @import("abi_value");
+    export fn zint_compile_fn_ast(_: *const abi_value.ZIntAlloc, _: *const anyopaque, _: *abi_ir.IrCompiledBlock) callconv(.c) abi_ir.IrCompileStatus {
+        return .unsupported_syntax;
+    }
+    export fn zint_compile_script_ast(_: *const abi_value.ZIntAlloc, _: [*]const u8, _: usize, _: *abi_ir.IrCompiledBlock) callconv(.c) abi_ir.IrCompileStatus {
+        return .unsupported_syntax;
+    }
+    export fn zint_free_chunk(_: *const abi_value.ZIntAlloc, _: *abi_ir.IrCompiledBlock) callconv(.c) void {}
 } else struct {};
 
 comptime {

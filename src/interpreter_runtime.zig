@@ -28,11 +28,7 @@ const zstatements = @import("zstatements");
 const zfunctions = @import("zfunctions");
 const zvalue = @import("zvalue");
 const JSValue = zvalue.JSValue;
-const bytecode_vm = @import("bytecode/vm.zig");
-const abi_ir = @import("abi_ir");
 const abi_rt = @import("abi_rt");
-const abi_value = @import("abi_value");
-const codeblock = @import("bytecode/codeblock.zig");
 const fiber_mod = @import("fiber.zig");
 
 const interpreter_mod = @import("interpreter.zig");
@@ -75,6 +71,7 @@ fn zrtErrCode(err: anyerror) abi_rt.ErrCode {
     return switch (err) {
         error.JsThrow, error.UncaughtException => .js_throw,
         error.OutOfMemory => .out_of_memory,
+        error.StackOverflow => .stack_overflow,
         else => .unsupported,
     };
 }
@@ -260,23 +257,23 @@ pub export fn zrt_env_store(
                 return @backingInt(abi_rt.ErrCode.ok);
             }
             if (it_opt) |it| {
-                _ = it.throwError(.reference_error, "Cannot access '{s}' before initialization", .{name}) catch {};
-                return @backingInt(abi_rt.ErrCode.js_throw);
+                const err = it.throwError(.reference_error, "Cannot access '{s}' before initialization", .{name});
+                return @backingInt(zrtErrCode(err));
             }
             return @backingInt(abi_rt.ErrCode.unsupported);
         }
         if (e.indirect_bindings.count() > 0 and e.indirect_bindings.contains(name)) {
             if (it_opt) |it| {
-                _ = it.throwError(.type_error, "Assignment to constant variable.", .{}) catch {};
-                return @backingInt(abi_rt.ErrCode.js_throw);
+                const err = it.throwError(.type_error, "Assignment to constant variable.", .{});
+                return @backingInt(zrtErrCode(err));
             }
             return @backingInt(abi_rt.ErrCode.unsupported);
         }
         if (e.bindingIndex(name)) |idx| {
             if (e.consts.contains(name)) {
                 if (it_opt) |it| {
-                    _ = it.throwError(.type_error, "Assignment to constant variable.", .{}) catch {};
-                    return @backingInt(abi_rt.ErrCode.js_throw);
+                    const err = it.throwError(.type_error, "Assignment to constant variable.", .{});
+                    return @backingInt(zrtErrCode(err));
                 }
                 return @backingInt(abi_rt.ErrCode.unsupported);
             }
@@ -295,8 +292,8 @@ pub export fn zrt_env_store(
     const is_strict = if (it_opt) |it| it.strict_mode else false;
     if (is_strict) {
         if (it_opt) |it| {
-            _ = it.throwError(.reference_error, "{s} is not defined", .{name}) catch {};
-            return @backingInt(abi_rt.ErrCode.js_throw);
+            const err = it.throwError(.reference_error, "{s} is not defined", .{name});
+            return @backingInt(zrtErrCode(err));
         }
         return @backingInt(abi_rt.ErrCode.unsupported);
     }
@@ -362,9 +359,9 @@ pub export fn zrt_inspect_closure(
     if (!cc.interp.compile_options.use_bytecode_vm) return 0;
     if (cc.interp.realms.items.len > 1) return 0;
     const cb = interpreter_class.getOrCompileBytecode(cc.interp, cc.function_node) orelse return 0;
-    cb.block.jit_interp = cc.interp;
+    abi_rt.zvm_block_set_jit_interp(cb, @ptrCast(cc.interp));
     out.* = .{
-        .block_ptr = @ptrCast(&cb.block),
+        .block_ptr = @ptrCast(cb),
         .closure_env = @ptrCast(cc.closure_env),
         .rt = @ptrCast(cc.interp),
     };
@@ -708,6 +705,8 @@ pub export fn zrt_fill_jit_layout(out: *abi_jit.JitLayoutTable) callconv(.c) voi
         break :blk @intCast(@intFromPtr(&dummy_key.ptr) - 0x1000);
     };
 
+    var vm_off: abi_rt.ZvmJitOffsets = .{};
+    abi_rt.zvm_jit_offsets(&vm_off);
     out.* = .{
         .rc_value_off = str_val_off,
         .rc_count_off = @intCast(@offsetOf(StringBox, "_count")),
@@ -751,16 +750,16 @@ pub export fn zrt_fill_jit_layout(out: *abi_jit.JitLayoutTable) callconv(.c) voi
         .h_log_len_off = @intCast(@offsetOf(HoleyState, "logical_length")),
         .h_log_len_size = @intCast(@sizeOf(@FieldType(HoleyState, "logical_length"))),
         .callable_rc_off = @intCast(@offsetOf(CallableBox, "_count")),
-        .frame_closure_env_off = @intCast(@offsetOf(bytecode_vm.CallFrame, "closure_env")),
-        .frame_has_rc_off = @intCast(@offsetOf(bytecode_vm.CallFrame, "has_rc")),
-        .cb_jit_fn_off = @intCast(@offsetOf(codeblock.CodeBlock, "jit_fn")),
-        .cs_closure_env_off = @intCast(@offsetOf(codeblock.CallSiteCache, "closure_env")),
-        .cs_global_version_off = @intCast(@offsetOf(codeblock.CallSiteCache, "global_version")),
-        .osr_ic_shape_off = @intCast(@offsetOf(codeblock.OsrPropIC, "shape_id")),
-        .osr_ic_slot_off = @intCast(@offsetOf(codeblock.OsrPropIC, "slot_idx")),
-        .osr_ic_slot_byte_off = @intCast(@offsetOf(codeblock.OsrPropIC, "slot_byte_off")),
-        .osr_ic_next_shape_off = @intCast(@offsetOf(codeblock.OsrPropIC, "next_shape")),
-        .osr_ic_cached_shape_off = @intCast(@offsetOf(codeblock.OsrPropIC, "cached_shape_id")),
+        .frame_closure_env_off = vm_off.frame_closure_env_off,
+        .frame_has_rc_off = vm_off.frame_has_rc_off,
+        .cb_jit_fn_off = vm_off.cb_jit_fn_off,
+        .cs_closure_env_off = vm_off.cs_closure_env_off,
+        .cs_global_version_off = vm_off.cs_global_version_off,
+        .osr_ic_shape_off = vm_off.osr_ic_shape_off,
+        .osr_ic_slot_off = vm_off.osr_ic_slot_off,
+        .osr_ic_slot_byte_off = vm_off.osr_ic_slot_byte_off,
+        .osr_ic_next_shape_off = vm_off.osr_ic_next_shape_off,
+        .osr_ic_cached_shape_off = vm_off.osr_ic_cached_shape_off,
         .typed_kind_f64 = @backingInt(zvalue.TypedKind.f64),
         .typed_kind_i32 = @backingInt(zvalue.TypedKind.i32),
         .typed_kind_u8 = @backingInt(zvalue.TypedKind.u8),
@@ -1169,41 +1168,24 @@ pub fn run(self: *Interpreter, source: []const u8) anyerror!JSValue {
         else => return err,
     };
     if (self.compile_options.use_bytecode_vm) {
-        const za_s = struct {
-            fn allocFn(ctx: ?*anyopaque, len: usize, log2_align: u8) callconv(.c) ?[*]u8 {
-                const a: *const Allocator = @ptrCast(@alignCast(ctx.?));
-                return a.rawAlloc(len, @fromBackingInt(@intCast(log2_align)), @returnAddress());
-            }
-            fn freeFn(ctx: ?*anyopaque, ptr: [*]u8, len: usize, log2_align: u8) callconv(.c) void {
-                const a: *const Allocator = @ptrCast(@alignCast(ctx.?));
-                a.rawFree(ptr[0..len], @fromBackingInt(@intCast(log2_align)), @returnAddress());
-            }
-        };
-        const za: abi_value.ZIntAlloc = .{
-            .ctx = @ptrCast(@constCast(&self.gc_allocator)),
-            .alloc = za_s.allocFn,
-            .free = za_s.freeFn,
-        };
-        var ir_chunk: abi_ir.IrCompiledBlock = .{};
-        const status = abi_ir.zint_compile_script_ast(&za, @ptrCast(program.ptr), program.len, &ir_chunk);
-        var compiled: ?codeblock.CompiledCodeBlock = switch (status) {
-            .ok => blk: {
-                defer abi_ir.zint_free_chunk(&za, &ir_chunk);
-                break :blk try codeblock.CompiledCodeBlock.fromIrBlock(self.gc_allocator, &ir_chunk);
-            },
-            .unsupported_syntax, .unknown_local => blk: {
+        const za = self.gcZIntAlloc();
+        var compiled: ?*abi_rt.VmBlockHandle = null;
+        const status = abi_rt.zvm_compile_script_ast(za, @ptrCast(program.ptr), program.len, &compiled);
+        switch (status) {
+            .ok => {},
+            .unsupported_syntax, .unknown_local => {
                 if (self.compile_options.disasm) {
                     _ = self.console_error_writer.writeAll("warning: bytecode compilation fallback to tree-walker (unsupported syntax)\n") catch {};
                 }
-                break :blk null;
+                compiled = null;
             },
             .out_of_memory => return error.OutOfMemory,
             .too_many_registers => return error.TooManyRegisters,
             .other_error => return error.UnsupportedSyntax,
-        };
-        if (compiled) |*block| {
-            if (self.strict_mode) block.block.flags.is_strict = true;
-            defer block.deinit(self.gc_allocator);
+        }
+        if (compiled) |block| {
+            if (self.strict_mode) abi_rt.zvm_block_set_strict(block, 1);
+            defer abi_rt.zvm_block_deinit(za, block);
             globalValidateScriptDecls(self, self.script_env.?, program) catch |err0| {
                 const err = self.throwIfGap(err0);
                 if (err == error.JsThrow) return error.UncaughtException;
@@ -1220,14 +1202,27 @@ pub fn run(self: *Interpreter, source: []const u8) anyerror!JSValue {
                 return err;
             };
             if (self.compile_options.disasm) {
-                const text = codeblock.disassemble(self.gc_allocator, &block.block) catch null;
-                if (text) |t| {
-                    defer self.gc_allocator.free(t);
-                    _ = self.console_error_writer.writeAll(t) catch {};
+                var sv: abi_rt.SliceView = .{};
+                if (abi_rt.zvm_block_disassemble(za, block, &sv) == @backingInt(abi_rt.ErrCode.ok)) {
+                    if (sv.ptr) |p| {
+                        const t = p[0..sv.len];
+                        defer self.gc_allocator.free(t);
+                        _ = self.console_error_writer.writeAll(t) catch {};
+                    }
                 }
             }
             const this_val = if (self.global_object) |go| go else JSValue.UNDEFINED;
-            const vm_result = bytecode_vm.vmCall(self.gc_allocator, &block.block, @ptrCast(self.script_env), this_val, &.{}, @ptrCast(self)) catch |err0| blk: {
+            const cr = abi_rt.zvm_call(za, block, @ptrCast(self.script_env), this_val.bits, null, 0, @ptrCast(self));
+            const vm_result: ?JSValue = if (cr.err_code == @backingInt(abi_rt.ErrCode.ok))
+                .{ .bits = cr.val }
+            else blk: {
+                const err0: anyerror = switch (@as(abi_rt.ErrCode, @fromBackingInt(cr.err_code))) {
+                    .js_throw => error.JsThrow,
+                    .out_of_memory => error.OutOfMemory,
+                    .not_implemented => error.NotImplemented,
+                    .stack_overflow => error.StackOverflow,
+                    else => error.UnsupportedOpcode,
+                };
                 const err = self.throwIfGap(err0);
                 if (err == error.UnsupportedOpcode) break :blk null;
                 if (err == error.JsThrow) return error.UncaughtException;

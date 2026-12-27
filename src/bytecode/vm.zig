@@ -2607,6 +2607,50 @@ fn allocatorFromZInt(za: *const @import("abi_value").ZIntAlloc) Allocator {
     };
 }
 
+fn compileStatusFromIr(s: @import("abi_ir").IrCompileStatus) abi_rt.ZvmCompileStatus {
+    return switch (s) {
+        .ok => .ok,
+        .unsupported_syntax => .unsupported_syntax,
+        .unknown_local => .unknown_local,
+        .out_of_memory => .out_of_memory,
+        .too_many_registers => .too_many_registers,
+        .other_error => .other_error,
+    };
+}
+
+pub export fn zvm_compile_fn_ast(
+    alloc_za: *const @import("abi_value").ZIntAlloc,
+    fn_node_ptr: *const anyopaque,
+    out_block: *?*abi_rt.VmBlockHandle,
+) callconv(.c) abi_rt.ZvmCompileStatus {
+    const abi_ir = @import("abi_ir");
+    out_block.* = null;
+    var ir_chunk: abi_ir.IrCompiledBlock = .{};
+    const status = abi_ir.zint_compile_fn_ast(alloc_za, fn_node_ptr, &ir_chunk);
+    if (status != .ok) return compileStatusFromIr(status);
+    defer abi_ir.zint_free_chunk(alloc_za, &ir_chunk);
+    const cb = zvm_block_from_ir(alloc_za, &ir_chunk) orelse return .out_of_memory;
+    out_block.* = cb;
+    return .ok;
+}
+
+pub export fn zvm_compile_script_ast(
+    alloc_za: *const @import("abi_value").ZIntAlloc,
+    stmts_ptr: [*]const u8,
+    stmts_len: usize,
+    out_block: *?*abi_rt.VmBlockHandle,
+) callconv(.c) abi_rt.ZvmCompileStatus {
+    const abi_ir = @import("abi_ir");
+    out_block.* = null;
+    var ir_chunk: abi_ir.IrCompiledBlock = .{};
+    const status = abi_ir.zint_compile_script_ast(alloc_za, stmts_ptr, stmts_len, &ir_chunk);
+    if (status != .ok) return compileStatusFromIr(status);
+    defer abi_ir.zint_free_chunk(alloc_za, &ir_chunk);
+    const cb = zvm_block_from_ir(alloc_za, &ir_chunk) orelse return .out_of_memory;
+    out_block.* = cb;
+    return .ok;
+}
+
 pub export fn zvm_block_from_ir(
     alloc_za: *const @import("abi_value").ZIntAlloc,
     ir_block_ptr: *const anyopaque,

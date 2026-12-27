@@ -28,6 +28,7 @@ const zdate = @import("zdate");
 const zbigint = @import("zbigint");
 const zbuffer = @import("zbuffer");
 const abi_rt = @import("abi_rt");
+const abi_value = @import("abi_value");
 const realm_mod = @import("realm.zig");
 pub const Realm = realm_mod.Realm;
 pub const IntrinsicProto = realm_mod.IntrinsicProto;
@@ -1209,6 +1210,13 @@ pub const Interpreter = struct {
     function_needs_arguments: std.AutoHashMapUnmanaged(usize, bool) = .empty,
     /// Cached compiled bytecode per FunctionNode to avoid recompilation across calls.
     compiled_bytecode: std.AutoHashMapUnmanaged(*const zfunctions.FunctionNode, ?*abi_rt.VmBlockHandle) = .empty,
+    /// Stable `ZIntAlloc` storage so `bytecode.o` never stores a dangling stack pointer
+    /// inside allocated `ZString`/`ZObject`/`ZArray` values.
+    zint_gc_alloc: abi_value.ZIntAlloc = .{
+        .ctx = null,
+        .alloc = zintGcAllocFn,
+        .free = zintGcFreeFn,
+    },
     /// The boxed primitive inside a `new String()`/`new Number()`/
     /// `new Boolean()` wrapper object -- these constructors return an
     /// ordinary object (no internal-slot concept exists on JSValue's
@@ -1622,6 +1630,21 @@ pub const Interpreter = struct {
     pub const init = interpreter_gc.init;
     pub const deinit = interpreter_gc.deinit;
     pub const gcOnBoxDestroyed = interpreter_gc.gcOnBoxDestroyed;
+    fn zintGcAllocFn(ctx: ?*anyopaque, len: usize, log2_align: u8) callconv(.c) ?[*]u8 {
+        const a: *const Allocator = @ptrCast(@alignCast(ctx.?));
+        return a.rawAlloc(len, @fromBackingInt(@intCast(log2_align)), @returnAddress());
+    }
+
+    fn zintGcFreeFn(ctx: ?*anyopaque, ptr: [*]u8, len: usize, log2_align: u8) callconv(.c) void {
+        const a: *const Allocator = @ptrCast(@alignCast(ctx.?));
+        a.rawFree(ptr[0..len], @fromBackingInt(@intCast(log2_align)), @returnAddress());
+    }
+
+    pub inline fn gcZIntAlloc(self: *Interpreter) *const abi_value.ZIntAlloc {
+        self.zint_gc_alloc.ctx = @ptrCast(&self.gc_allocator);
+        return &self.zint_gc_alloc;
+    }
+
     pub const gcTrack = interpreter_gc.gcTrack;
     pub const gcAdoptTree = interpreter_gc.gcAdoptTree;
     pub const gcTrackNode = interpreter_gc.gcTrackNode;

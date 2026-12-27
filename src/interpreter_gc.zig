@@ -323,26 +323,11 @@ pub fn deinit(self: *Interpreter) void {
     self.syncCurrentRealm();
 
     const abi_rt = @import("abi_rt");
-    const abi_value = @import("abi_value");
-    const za_s = struct {
-        fn allocFn(ctx: ?*anyopaque, len: usize, log2_align: u8) callconv(.c) ?[*]u8 {
-            const a: *const Allocator = @ptrCast(@alignCast(ctx.?));
-            return a.rawAlloc(len, @fromBackingInt(@intCast(log2_align)), @returnAddress());
-        }
-        fn freeFn(ctx: ?*anyopaque, ptr: [*]u8, len: usize, log2_align: u8) callconv(.c) void {
-            const a: *const Allocator = @ptrCast(@alignCast(ctx.?));
-            a.rawFree(ptr[0..len], @fromBackingInt(@intCast(log2_align)), @returnAddress());
-        }
-    };
-    const za: abi_value.ZIntAlloc = .{
-        .ctx = @ptrCast(@constCast(&self.gc_allocator)),
-        .alloc = za_s.allocFn,
-        .free = za_s.freeFn,
-    };
+    const za = self.gcZIntAlloc();
     var bcit = self.compiled_bytecode.valueIterator();
     while (bcit.next()) |maybe_cb| {
         if (maybe_cb.*) |cb| {
-            abi_rt.zvm_block_deinit(&za, cb);
+            abi_rt.zvm_block_deinit(za, cb);
         }
     }
     self.compiled_bytecode.deinit(self.gc_allocator);

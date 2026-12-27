@@ -287,6 +287,26 @@ pub const ZvmBlockJitInfo = extern struct {
     _pad2: u32 = 0,
 };
 
+pub const ZvmCompileStatus = enum(u32) {
+    ok = 0,
+    unsupported_syntax = 1,
+    unknown_local = 2,
+    out_of_memory = 3,
+    too_many_registers = 4,
+    other_error = 5,
+};
+
+pub extern fn zvm_compile_fn_ast(
+    alloc: *const value_abi.ZIntAlloc,
+    fn_node_ptr: *const anyopaque,
+    out_block: *?*VmBlockHandle,
+) callconv(.c) ZvmCompileStatus;
+pub extern fn zvm_compile_script_ast(
+    alloc: *const value_abi.ZIntAlloc,
+    stmts_ptr: [*]const u8,
+    stmts_len: usize,
+    out_block: *?*VmBlockHandle,
+) callconv(.c) ZvmCompileStatus;
 pub extern fn zvm_block_from_ir(alloc: *const value_abi.ZIntAlloc, ir_block: *const anyopaque) callconv(.c) ?*VmBlockHandle;
 pub extern fn zvm_block_deinit(alloc: *const value_abi.ZIntAlloc, block: *VmBlockHandle) callconv(.c) void;
 pub extern fn zvm_block_set_strict(block: *VmBlockHandle, is_strict: u8) callconv(.c) void;

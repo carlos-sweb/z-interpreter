@@ -11,9 +11,7 @@ const zvalue = @import("zvalue");
 const JSValue = zvalue.JSValue;
 
 const coercion = @import("coercion.zig");
-const abi_ir = @import("abi_ir");
 const abi_rt = @import("abi_rt");
-const abi_value = @import("abi_value");
 
 const interpreter_mod = @import("interpreter.zig");
 const Interpreter = interpreter_mod.Interpreter;
@@ -1987,35 +1985,20 @@ pub fn getOrCompileBytecode(self: *Interpreter, fnode: *const zfunctions.Functio
     if (self.compiled_bytecode.get(fnode)) |cached| {
         return cached;
     }
-    const za_s = struct {
-        fn allocFn(ctx: ?*anyopaque, len: usize, log2_align: u8) callconv(.c) ?[*]u8 {
-            const a: *const Allocator = @ptrCast(@alignCast(ctx.?));
-            return a.rawAlloc(len, @fromBackingInt(@intCast(log2_align)), @returnAddress());
-        }
-        fn freeFn(ctx: ?*anyopaque, ptr: [*]u8, len: usize, log2_align: u8) callconv(.c) void {
-            const a: *const Allocator = @ptrCast(@alignCast(ctx.?));
-            a.rawFree(ptr[0..len], @fromBackingInt(@intCast(log2_align)), @returnAddress());
-        }
-    };
-    const za: abi_value.ZIntAlloc = .{
-        .ctx = @ptrCast(@constCast(&self.gc_allocator)),
-        .alloc = za_s.allocFn,
-        .free = za_s.freeFn,
-    };
-    var ir_chunk: abi_ir.IrCompiledBlock = .{};
-    const status = abi_ir.zint_compile_fn_ast(&za, fnode, &ir_chunk);
+    const za = self.gcZIntAlloc();
+    var compiled: ?*abi_rt.VmBlockHandle = null;
+    const status = abi_rt.zvm_compile_fn_ast(za, fnode, &compiled);
     if (status != .ok) {
         if (status == .unsupported_syntax or status == .unknown_local) {
             self.compiled_bytecode.put(self.gc_allocator, fnode, null) catch {};
         }
         return null;
     }
-    defer abi_ir.zint_free_chunk(&za, &ir_chunk);
-    const cb = abi_rt.zvm_block_from_ir(&za, &ir_chunk) orelse return null;
+    const cb = compiled orelse return null;
     if (self.strict_mode) abi_rt.zvm_block_set_strict(cb, 1);
     if (self.compile_options.disasm) {
         var sv: abi_rt.SliceView = .{};
-        if (abi_rt.zvm_block_disassemble(&za, cb, &sv) == @backingInt(abi_rt.ErrCode.ok)) {
+        if (abi_rt.zvm_block_disassemble(za, cb, &sv) == @backingInt(abi_rt.ErrCode.ok)) {
             if (sv.ptr) |p| {
                 const t = p[0..sv.len];
                 defer self.gc_allocator.free(t);
@@ -2230,23 +2213,9 @@ pub fn invokeFunctionNode(
                     break :blk cur_closure_env.resolveThis();
                 };
                 defer if (resolved_this) actual_this.deinit();
-                const za_s = struct {
-                    fn allocFn(ctx: ?*anyopaque, len: usize, log2_align: u8) callconv(.c) ?[*]u8 {
-                        const a: *const Allocator = @ptrCast(@alignCast(ctx.?));
-                        return a.rawAlloc(len, @fromBackingInt(@intCast(log2_align)), @returnAddress());
-                    }
-                    fn freeFn(ctx: ?*anyopaque, ptr: [*]u8, len: usize, log2_align: u8) callconv(.c) void {
-                        const a: *const Allocator = @ptrCast(@alignCast(ctx.?));
-                        a.rawFree(ptr[0..len], @fromBackingInt(@intCast(log2_align)), @returnAddress());
-                    }
-                };
-                const za: abi_value.ZIntAlloc = .{
-                    .ctx = @ptrCast(@constCast(&self.gc_allocator)),
-                    .alloc = za_s.allocFn,
-                    .free = za_s.freeFn,
-                };
+                const za = self.gcZIntAlloc();
                 const cr = abi_rt.zvm_call(
-                    &za,
+                    za,
                     cb,
                     @ptrCast(cur_closure_env),
                     actual_this.bits,
