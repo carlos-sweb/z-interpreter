@@ -95,6 +95,8 @@ pub const Opcode = enum(u8) {
     typeof_global = 141,
     tail_call = 142,
     tail_call_global = 143,
+    wide = 144,
+    jump_wide = 145,
 };
 
 comptime {
@@ -361,7 +363,18 @@ pub const CodeBlock = struct {
 pub fn disassemble(allocator: Allocator, block: *const CodeBlock) ![]u8 {
     var output: std.ArrayListUnmanaged(u8) = .empty;
     errdefer output.deinit(allocator);
-    for (block.ops, 0..) |op, index| {
+    var index: usize = 0;
+    while (index < block.ops.len) : (index += 1) {
+        const op = block.ops[index];
+        if (op.opcode == .wide and index + 1 < block.ops.len) {
+            const next = block.ops[index + 1];
+            const wa = (@as(u16, op.a) << 8) | next.a;
+            const wb = (@as(u16, op.b) << 8) | next.b;
+            const wc = (@as(u16, op.c) << 8) | next.c;
+            try output.print(allocator, "{d:0>4} wide {s} {d}, {d}, {d}\n", .{ index, @tagName(next.opcode), wa, wb, wc });
+            index += 1;
+            continue;
+        }
         try output.print(allocator, "{d:0>4} {s}", .{ index, @tagName(op.opcode) });
         switch (op.opcode) {
             .load_const => try output.print(allocator, " r{d}, #{d}", .{ op.a, op.b }),
@@ -373,6 +386,7 @@ pub fn disassemble(allocator: Allocator, block: *const CodeBlock) ![]u8 {
             .add_local_const, .sub_local_const, .lt_local_const, .gt_local_const, .le_local_const, .ge_local_const, .eq_local_const => try output.print(allocator, " r{d}, @{d}, #{d}", .{ op.a, op.b, op.c }),
             .jeq_local_const_false, .jlt_local_const_false, .jle_local_const_false, .jgt_local_const_false, .jge_local_const_false => try output.print(allocator, " @{d}, #{d}, +{d}", .{ op.a, op.b, op.c }),
             .jump => try output.print(allocator, " {d}", .{jumpTarget(op)}),
+            .jump_wide => try output.print(allocator, " {d}", .{jumpTargetWide(op)}),
             .jump_if_true, .jump_if_false, .jump_if_not_nullish => try output.print(allocator, " r{d}, {d}", .{ op.a, jumpTarget(op) }),
             .call, .call_global, .tail_call, .tail_call_global => try output.print(allocator, " r{d}, r{d}, [cache:{d}]", .{ op.a, op.b, op.c }),
             .move => try output.print(allocator, " r{d}, r{d}", .{ op.a, op.b }),
@@ -402,6 +416,10 @@ pub fn disassemble(allocator: Allocator, block: *const CodeBlock) ![]u8 {
 
 pub fn jumpTarget(op: Op) usize {
     return (@as(usize, op.b) << 8) | op.c;
+}
+
+pub fn jumpTargetWide(op: Op) usize {
+    return (@as(usize, op.a) << 16) | (@as(usize, op.b) << 8) | op.c;
 }
 
 pub const CompiledCodeBlock = struct {

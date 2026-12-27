@@ -3595,6 +3595,48 @@ noinline fn vmExecLoop(
             if (ip >= code.len) return error.MissingReturn;
             continue :dispatch code[ip].opcode;
         },
+        .wide => {
+            if (ip + 1 >= code.len) return error.InvalidConstant;
+            const hi = code[ip];
+            const lo = code[ip + 1];
+            const wa: u16 = (@as(u16, hi.a) << 8) | lo.a;
+            const wb: u16 = (@as(u16, hi.b) << 8) | lo.b;
+            const wc: u16 = (@as(u16, hi.c) << 8) | lo.c;
+            if (try execWideOp(allocator, frame, frame_regs, lo.opcode, wa, wb, wc)) |ret_val| {
+                if (frame.has_rc) deinitFrameRegs(registers[frame.reg_base..reg_top]);
+                if (frame.owns_this) frame.this_value.deinit();
+                reg_top = frame.reg_base;
+                reg_top_out.* = reg_top;
+                if (catch_top > 0) {
+                    while (catch_top > 0 and catch_stack[catch_top - 1].frame_idx >= frame_count - 1) catch_top -= 1;
+                }
+                if (frame.interp) |it| abi_rt.zrt_set_strict_mode(it, @intFromBool(frame.saved_strict));
+                const return_reg = frame.return_reg;
+                frame_count -= 1;
+                if (frame_count == 0) return ret_val;
+                frame = &frames[frame_count - 1];
+                code = frame.block.ops;
+                ip = frame.pc;
+                frame_regs = registers[frame.reg_base .. frame.reg_base + frame.block.register_count];
+                if (!needsDeinit(ret_val)) {
+                    try setRegPrimitive(frame_regs, return_reg, ret_val);
+                } else {
+                    try setRegValue(frame, frame_regs, return_reg, ret_val);
+                }
+                if (ip >= code.len) return error.MissingReturn;
+                continue :dispatch code[ip].opcode;
+            }
+            ip += 2;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
+        .jump_wide => {
+            const op = code[ip];
+            const target_ip: usize = (@as(usize, op.a) << 16) | (@as(usize, op.b) << 8) | op.c;
+            if (target_ip >= code.len) return error.InvalidJump;
+            ip = target_ip;
+            continue :dispatch code[ip].opcode;
+        },
         .jump => {
             const target_ip: usize = @intCast(try jumpTarget(frame.block, code[ip]));
             if (target_ip < ip) {
@@ -4764,6 +4806,82 @@ fn setRegister(registers: []JSValue, index: u8, value: JSValue) !void {
     try setRegPrimitive(registers, index, value);
 }
 
+noinline fn execWideOp(
+    allocator: Allocator,
+    frame: *CallFrame,
+    frame_regs: []JSValue,
+    target_op: codeblock.Opcode,
+    a: u16,
+    b: u16,
+    c: u16,
+) !?JSValue {
+    @branchHint(.cold);
+    _ = c;
+    switch (target_op) {
+        .load_const => {
+            if (a >= frame_regs.len) return error.InvalidRegister;
+            if (b >= frame.block.constants.len) return error.InvalidConstant;
+            const v = switch (frame.block.constants[b]) {
+                .number => |n| JSValue.fromNumber(n),
+                .boolean => |bv| JSValue.fromBool(bv),
+                .string, .property_key, .bigint => |t| blk: {
+                    const s = try JSValue.newString(allocator, t);
+                    errdefer s.deinit();
+                    if (frame.interp) |it| {
+                        const ec = abi_rt.zrt_gc_track(it, s.bits);
+                        if (ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(ec);
+                    }
+                    break :blk s;
+                },
+                .function_node => return error.InvalidConstant,
+            };
+            if (needsDeinit(frame_regs[a])) deinitSlot(&frame_regs[a]);
+            frame_regs[a] = v;
+            if (needsDeinit(v)) frame.has_rc = true;
+            return null;
+        },
+        .move, .load_local, .store_local => {
+            if (a >= frame_regs.len or b >= frame_regs.len) return error.InvalidRegister;
+            const src = frame_regs[b];
+            const val = if (needsDeinit(src)) src.retain() else src;
+            if (needsDeinit(frame_regs[a])) deinitSlot(&frame_regs[a]);
+            frame_regs[a] = val;
+            if (needsDeinit(val)) frame.has_rc = true;
+            return null;
+        },
+        .load_undefined => {
+            if (a >= frame_regs.len) return error.InvalidRegister;
+            if (needsDeinit(frame_regs[a])) deinitSlot(&frame_regs[a]);
+            frame_regs[a] = JSValue.UNDEFINED;
+            return null;
+        },
+        .load_null => {
+            if (a >= frame_regs.len) return error.InvalidRegister;
+            if (needsDeinit(frame_regs[a])) deinitSlot(&frame_regs[a]);
+            frame_regs[a] = JSValue.NULL;
+            return null;
+        },
+        .load_true => {
+            if (a >= frame_regs.len) return error.InvalidRegister;
+            if (needsDeinit(frame_regs[a])) deinitSlot(&frame_regs[a]);
+            frame_regs[a] = JSValue.fromBool(true);
+            return null;
+        },
+        .load_false => {
+            if (a >= frame_regs.len) return error.InvalidRegister;
+            if (needsDeinit(frame_regs[a])) deinitSlot(&frame_regs[a]);
+            frame_regs[a] = JSValue.fromBool(false);
+            return null;
+        },
+        .return_value => {
+            if (a >= frame_regs.len) return error.InvalidRegister;
+            const raw = frame_regs[a];
+            return if (needsDeinit(raw)) raw.retain() else raw;
+        },
+        else => return error.UnsupportedOpcode,
+    }
+}
+
 test "vm executes arithmetic and retains its result" {
     try std.testing.expect(@sizeOf(CallFrame) <= 64);
     var block = codeblock.CodeBlock{
@@ -4781,4 +4899,40 @@ test "vm executes arithmetic and retains its result" {
     defer value.deinit();
     try std.testing.expect(value.isNumber());
     try std.testing.expectEqual(@as(f64, 5), value.asNumber());
+}
+
+test "vm executes wide (>255 registers and constants) and jump_wide" {
+    var consts: [270]codeblock.Constant = undefined;
+    for (&consts, 0..) |*c, i| {
+        c.* = .{ .number = @floatFromInt(i) };
+    }
+    const target_reg: u16 = 300;
+    const target_const: u16 = 269;
+    var block = codeblock.CodeBlock{
+        .ops = &.{
+            // 0..1: wide load_const r300, #269
+            .{ .opcode = .wide, .a = target_reg >> 8, .b = target_const >> 8 },
+            .{ .opcode = .load_const, .a = @truncate(target_reg), .b = @truncate(target_const) },
+            // 2: jump_wide -> 4 (skipping 3)
+            .{ .opcode = .jump_wide, .a = 0, .b = 0, .c = 4 },
+            // 3: skipped
+            .{ .opcode = .return_undefined },
+            // 4..5: wide return_value r300
+            .{ .opcode = .wide, .a = target_reg >> 8 },
+            .{ .opcode = .return_value, .a = @truncate(target_reg) },
+        },
+        .constants = &consts,
+        .local_count = 0,
+        .register_count = 320,
+        .param_count = 0,
+    };
+    const dis = try codeblock.disassemble(std.testing.allocator, &block);
+    defer std.testing.allocator.free(dis);
+    try std.testing.expect(std.mem.indexOf(u8, dis, "wide load_const 300, 269") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dis, "jump_wide 4") != null);
+
+    const value = try vmCall(std.testing.allocator, &block, null, JSValue.UNDEFINED, &.{}, null);
+    defer value.deinit();
+    try std.testing.expect(value.isNumber());
+    try std.testing.expectEqual(@as(f64, 269), value.asNumber());
 }

@@ -1642,6 +1642,42 @@ pub const BytecodeEmitter = struct {
         return index;
     }
 
+    fn emitOpWide(self: *BytecodeEmitter, opcode: codeblock.Opcode, a: u16, b: u16, c: u16) !void {
+        if (a <= 255 and b <= 255 and c <= 255) {
+            try self.emitOp(.{
+                .opcode = opcode,
+                .a = @intCast(a),
+                .b = @intCast(b),
+                .c = @intCast(c),
+            });
+            return;
+        }
+        try self.emitOp(.{
+            .opcode = .wide,
+            .a = @intCast(a >> 8),
+            .b = @intCast(b >> 8),
+            .c = @intCast(c >> 8),
+        });
+        try self.emitOp(.{
+            .opcode = opcode,
+            .a = @truncate(a),
+            .b = @truncate(b),
+            .c = @truncate(c),
+        });
+    }
+
+    fn emitJumpWide(self: *BytecodeEmitter) !usize {
+        try self.emitOp(.{ .opcode = .jump_wide });
+        return self.ops.items.len - 1;
+    }
+
+    fn patchJumpWide(self: *BytecodeEmitter, instruction: usize, target: usize) !void {
+        if (target > 0xFF_FFFF) return error.TooManyInstructions;
+        self.ops.items[instruction].a = @truncate(target >> 16);
+        self.ops.items[instruction].b = @truncate(target >> 8);
+        self.ops.items[instruction].c = @truncate(target);
+    }
+
     fn emitJump(self: *BytecodeEmitter, opcode: codeblock.Opcode, condition: u8) !usize {
         try self.emitOp(.{ .opcode = opcode, .a = condition });
         return self.ops.items.len - 1;
@@ -1927,4 +1963,39 @@ test "emitter emits add function opcodes" {
     try std.testing.expectEqual(abi_ir.Opcode.return_value, compiled.block.ops[1].opcode);
     try std.testing.expectEqual(@as(u8, 2), compiled.block.ops[1].a);
     try std.testing.expectEqual(abi_ir.Opcode.return_undefined, compiled.block.ops[2].opcode);
+}
+
+test "emitter wide and jump_wide helpers encode 16-bit and 24-bit operands" {
+    var emitter = BytecodeEmitter{
+        .allocator = std.testing.allocator,
+        .scope = .{
+            .locals = &.{},
+            .captured_locals = &.{},
+            .free_names = &.{},
+            .local_count = 0,
+            .register_count = 0,
+            .param_count = 0,
+            .flags = .{},
+        },
+        .next_register = 0,
+        .max_register = 0,
+    };
+    defer emitter.ops.deinit(std.testing.allocator);
+    try emitter.emitOpWide(.load_const, 5, 3, 0);
+    try std.testing.expectEqual(@as(usize, 1), emitter.ops.items.len);
+    try emitter.emitOpWide(.load_const, 300, 513, 0);
+    try std.testing.expectEqual(@as(usize, 3), emitter.ops.items.len);
+    try std.testing.expectEqual(abi_ir.Opcode.wide, emitter.ops.items[1].opcode);
+    try std.testing.expectEqual(@as(u8, 1), emitter.ops.items[1].a);
+    try std.testing.expectEqual(@as(u8, 2), emitter.ops.items[1].b);
+    try std.testing.expectEqual(abi_ir.Opcode.load_const, emitter.ops.items[2].opcode);
+    try std.testing.expectEqual(@as(u8, 44), emitter.ops.items[2].a);
+    try std.testing.expectEqual(@as(u8, 1), emitter.ops.items[2].b);
+
+    const j = try emitter.emitJumpWide();
+    try emitter.patchJumpWide(j, 0x01_02_03);
+    try std.testing.expectEqual(abi_ir.Opcode.jump_wide, emitter.ops.items[j].opcode);
+    try std.testing.expectEqual(@as(u8, 0x01), emitter.ops.items[j].a);
+    try std.testing.expectEqual(@as(u8, 0x02), emitter.ops.items[j].b);
+    try std.testing.expectEqual(@as(u8, 0x03), emitter.ops.items[j].c);
 }
