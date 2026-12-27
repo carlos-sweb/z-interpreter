@@ -38,6 +38,7 @@ const codeblock = struct {
     pub const CodeBlock = struct {
         ops: []Op,
         constants: []Constant,
+        exception_ranges: []abi_ir.ExceptionRange = &.{},
         call_target_cache: []CallSiteCache = &.{},
         captured_names: []const []const u8 = &.{},
         captured_is_lexical: []const bool = &.{},
@@ -60,6 +61,7 @@ pub const CompiledCodeBlock = struct {
     pub fn deinit(self: *CompiledCodeBlock, allocator: Allocator) void {
         allocator.free(self.block.ops);
         allocator.free(self.block.constants);
+        allocator.free(self.block.exception_ranges);
         for (self.block.captured_names) |name| {
             allocator.free(name);
         }
@@ -141,6 +143,10 @@ fn fillIrBlock(allocator: Allocator, compiled: *CompiledCodeBlock, out: *abi_ir.
     errdefer allocator.free(cap_lex);
     @memcpy(cap_lex, b.captured_is_lexical);
 
+    const exc_ranges = try allocator.alloc(abi_ir.ExceptionRange, b.exception_ranges.len);
+    errdefer allocator.free(exc_ranges);
+    @memcpy(exc_ranges, b.exception_ranges);
+
     out.* = .{
         .ops_ptr = if (ops.len > 0) ops.ptr else null,
         .ops_len = ops.len,
@@ -152,6 +158,8 @@ fn fillIrBlock(allocator: Allocator, compiled: *CompiledCodeBlock, out: *abi_ir.
         .captured_names_len = cap_names.len,
         .captured_is_lexical_ptr = if (cap_lex.len > 0) cap_lex.ptr else null,
         .captured_is_lexical_len = cap_lex.len,
+        .exception_ranges_ptr = if (exc_ranges.len > 0) exc_ranges.ptr else null,
+        .exception_ranges_len = exc_ranges.len,
         .name_ptr = if (b.name) |n| n.ptr else null,
         .name_len = if (b.name) |n| n.len else 0,
         .local_count = b.local_count,
@@ -211,6 +219,7 @@ pub export fn zint_free_chunk(
         }
         allocator.free(names);
     }
+    if (chunk.exception_ranges_ptr) |p| allocator.free(p[0..chunk.exception_ranges_len]);
     if (chunk.captured_is_lexical_ptr) |p| allocator.free(p[0..chunk.captured_is_lexical_len]);
     if (chunk.call_sites_ptr) |p| allocator.free(p[0..chunk.call_sites_len]);
     if (chunk.constants_ptr) |p| allocator.free(p[0..chunk.constants_len]);
@@ -225,6 +234,16 @@ pub const BytecodeEmitter = struct {
         breaks: std.ArrayListUnmanaged(usize) = .empty,
         continues: std.ArrayListUnmanaged(usize) = .empty,
         try_depth: u16,
+        finally_depth: usize,
+    };
+
+    const FinallyCtx = struct {
+        kind_reg: u8,
+        val_reg: u8,
+        jumps: std.ArrayListUnmanaged(usize) = .empty,
+        has_return: bool = false,
+        has_break: bool = false,
+        has_continue: bool = false,
     };
 
     const EmitterBinding = struct {
@@ -240,6 +259,8 @@ pub const BytecodeEmitter = struct {
     scope: codeblock.ScopeAnalysis,
     ops: std.ArrayListUnmanaged(codeblock.Op) = .empty,
     constants: std.ArrayListUnmanaged(codeblock.Constant) = .empty,
+    exception_ranges: std.ArrayListUnmanaged(abi_ir.ExceptionRange) = .empty,
+    finally_stack: std.ArrayListUnmanaged(FinallyCtx) = .empty,
     free_registers: std.ArrayListUnmanaged(u8) = .empty,
     call_sites: std.ArrayListUnmanaged(codeblock.CallSiteCache) = .empty,
     bindings: std.ArrayListUnmanaged(EmitterBinding) = .empty,
@@ -272,11 +293,16 @@ pub const BytecodeEmitter = struct {
         defer self.free_registers.deinit(allocator);
         defer self.call_sites.deinit(allocator);
         defer self.bindings.deinit(allocator);
+        defer {
+            for (self.finally_stack.items) |*fc| fc.jumps.deinit(allocator);
+            self.finally_stack.deinit(allocator);
+        }
         for (function.params.items) |param| {
             if (self.scope.capturesLocal(param.pattern.identifier.name)) return error.UnsupportedSyntax;
         }
         errdefer self.ops.deinit(allocator);
         errdefer self.constants.deinit(allocator);
+        errdefer self.exception_ranges.deinit(allocator);
 
         try self.initRootBindings();
         if (function.body == .block and function.body.block.data == .block) {
@@ -289,6 +315,8 @@ pub const BytecodeEmitter = struct {
         errdefer allocator.free(ops);
         const constants = try self.constants.toOwnedSlice(allocator);
         errdefer allocator.free(constants);
+        const exception_ranges = try self.exception_ranges.toOwnedSlice(allocator);
+        errdefer allocator.free(exception_ranges);
         const call_target_cache = try self.call_sites.toOwnedSlice(allocator);
         errdefer allocator.free(call_target_cache);
         const captured_names = try allocator.alloc([]const u8, scope.captured_locals.len);
@@ -306,6 +334,7 @@ pub const BytecodeEmitter = struct {
         return .{ .block = .{
             .ops = ops,
             .constants = constants,
+            .exception_ranges = exception_ranges,
             .call_target_cache = call_target_cache,
             .captured_names = captured_names,
             .captured_is_lexical = captured_is_lexical,
@@ -335,18 +364,31 @@ pub const BytecodeEmitter = struct {
         defer self.free_registers.deinit(allocator);
         defer self.call_sites.deinit(allocator);
         defer self.bindings.deinit(allocator);
+        defer {
+            for (self.finally_stack.items) |*fc| fc.jumps.deinit(allocator);
+            self.finally_stack.deinit(allocator);
+        }
         errdefer self.ops.deinit(allocator);
         errdefer self.constants.deinit(allocator);
+        errdefer self.exception_ranges.deinit(allocator);
 
         try self.initRootBindings();
         try self.prebindBlockLexicals(statements);
 
         var last_register: ?u8 = null;
-        for (statements) |statement| {
+        for (statements, 0..) |statement, idx| {
             if (last_register) |prev| self.freeRegister(prev);
             switch (statement.data) {
                 .expr_stmt => |expr| {
                     last_register = try self.emitExpression(expr);
+                },
+                .try_stmt => |item| {
+                    if (idx + 1 == statements.len) {
+                        last_register = try self.emitTryScriptCompletion(item);
+                    } else {
+                        try self.emitStatement(statement);
+                        last_register = null;
+                    }
                 },
                 else => {
                     try self.emitStatement(statement);
@@ -366,11 +408,14 @@ pub const BytecodeEmitter = struct {
         errdefer allocator.free(ops);
         const constants = try self.constants.toOwnedSlice(allocator);
         errdefer allocator.free(constants);
+        const exception_ranges = try self.exception_ranges.toOwnedSlice(allocator);
+        errdefer allocator.free(exception_ranges);
         const call_target_cache = try self.call_sites.toOwnedSlice(allocator);
         errdefer allocator.free(call_target_cache);
         return .{ .block = .{
             .ops = ops,
             .constants = constants,
+            .exception_ranges = exception_ranges,
             .call_target_cache = call_target_cache,
             .captured_names = &.{},
             .local_count = scope.local_count,
@@ -506,7 +551,22 @@ pub const BytecodeEmitter = struct {
                 for (items) |item| try self.emitStatement(item);
             },
             .return_stmt => |value| {
-                if (value) |expression| {
+                if (self.finally_stack.items.len > 0) {
+                    const ctx = &self.finally_stack.items[self.finally_stack.items.len - 1];
+                    if (value) |expression| {
+                        const register = try self.emitReadOperand(expression);
+                        if (register != ctx.val_reg) {
+                            try self.emitOp(.{ .opcode = .move, .a = ctx.val_reg, .b = register });
+                        }
+                        self.freeRegister(register);
+                    } else {
+                        try self.emitOp(.{ .opcode = .load_undefined, .a = ctx.val_reg });
+                    }
+                    try self.emitLoadSmallInt(ctx.kind_reg, 2);
+                    ctx.has_return = true;
+                    const j = try self.emitJump(.jump, 0);
+                    try ctx.jumps.append(self.allocator, j);
+                } else if (value) |expression| {
                     if (self.try_depth == 0) {
                         try self.emitTailReturn(expression);
                     } else {
@@ -531,16 +591,33 @@ pub const BytecodeEmitter = struct {
             .break_stmt => |label| {
                 if (label != null) return error.UnsupportedSyntax;
                 const lctx = self.current_loop orelse return error.UnsupportedSyntax;
-                if (lctx.try_depth != self.try_depth) return error.UnsupportedSyntax;
-                const j = try self.emitJump(.jump, 0);
-                try lctx.breaks.append(self.allocator, j);
+                if (self.finally_stack.items.len > lctx.finally_depth) {
+                    const ctx = &self.finally_stack.items[self.finally_stack.items.len - 1];
+                    try self.emitLoadSmallInt(ctx.kind_reg, 3);
+                    ctx.has_break = true;
+                    const j = try self.emitJump(.jump, 0);
+                    try ctx.jumps.append(self.allocator, j);
+                } else if (lctx.try_depth != self.try_depth) {
+                    const j = try self.emitJump(.jump, 0);
+                    try lctx.breaks.append(self.allocator, j);
+                } else {
+                    const j = try self.emitJump(.jump, 0);
+                    try lctx.breaks.append(self.allocator, j);
+                }
             },
             .continue_stmt => |label| {
                 if (label != null) return error.UnsupportedSyntax;
                 const lctx = self.current_loop orelse return error.UnsupportedSyntax;
-                if (lctx.try_depth != self.try_depth) return error.UnsupportedSyntax;
-                const j = try self.emitJump(.jump, 0);
-                try lctx.continues.append(self.allocator, j);
+                if (self.finally_stack.items.len > lctx.finally_depth) {
+                    const ctx = &self.finally_stack.items[self.finally_stack.items.len - 1];
+                    try self.emitLoadSmallInt(ctx.kind_reg, 4);
+                    ctx.has_continue = true;
+                    const j = try self.emitJump(.jump, 0);
+                    try ctx.jumps.append(self.allocator, j);
+                } else {
+                    const j = try self.emitJump(.jump, 0);
+                    try lctx.continues.append(self.allocator, j);
+                }
             },
             else => return error.UnsupportedSyntax,
         }
@@ -639,7 +716,7 @@ pub const BytecodeEmitter = struct {
     }
 
     fn emitWhile(self: *BytecodeEmitter, item: anytype) anyerror!void {
-        var lctx = LoopCtx{ .try_depth = self.try_depth };
+        var lctx = LoopCtx{ .try_depth = self.try_depth, .finally_depth = self.finally_stack.items.len };
         const prev_loop = self.current_loop;
         self.current_loop = &lctx;
         defer {
@@ -661,7 +738,7 @@ pub const BytecodeEmitter = struct {
     }
 
     fn emitDoWhile(self: *BytecodeEmitter, item: anytype) anyerror!void {
-        var lctx = LoopCtx{ .try_depth = self.try_depth };
+        var lctx = LoopCtx{ .try_depth = self.try_depth, .finally_depth = self.finally_stack.items.len };
         const prev_loop = self.current_loop;
         self.current_loop = &lctx;
         defer {
@@ -701,7 +778,7 @@ pub const BytecodeEmitter = struct {
                         self.freeRegister(reg);
                     },
                 };
-                var lctx = LoopCtx{ .try_depth = self.try_depth };
+                var lctx = LoopCtx{ .try_depth = self.try_depth, .finally_depth = self.finally_stack.items.len };
                 const prev_loop = self.current_loop;
                 self.current_loop = &lctx;
                 defer {
@@ -763,19 +840,51 @@ pub const BytecodeEmitter = struct {
         return fn_reg;
     }
 
-    fn emitTry(self: *BytecodeEmitter, item: anytype) anyerror!void {
-        if (item.finalizer != null) return error.UnsupportedSyntax;
-        const handler = item.handler orelse return error.UnsupportedSyntax;
-        const err_reg = try self.allocRegister();
-        const setup_jump = try self.emitJump(.setup_catch, err_reg);
-        {
-            self.try_depth += 1;
-            defer self.try_depth -= 1;
-            try self.emitStatement(item.block);
+    fn emitLoadSmallInt(self: *BytecodeEmitter, reg: u8, value: f64) !void {
+        for (self.constants.items, 0..) |c, i| {
+            if (c == .number and c.number == value) {
+                return self.emitOp(.{ .opcode = .load_const, .a = reg, .b = @intCast(i) });
+            }
         }
-        try self.emitOp(.{ .opcode = .end_catch });
-        const end_jump = try self.emitJump(.jump, 0);
-        try self.patchJump(setup_jump, self.ops.items.len);
+        const idx = try self.addConstant(.{ .number = value });
+        return self.emitOp(.{ .opcode = .load_const, .a = reg, .b = idx });
+    }
+
+    fn emitCompletionBlock(self: *BytecodeEmitter, stmt: *const zstatements.Statement, result_reg: u8) anyerror!void {
+        try self.emitOp(.{ .opcode = .load_undefined, .a = result_reg });
+        switch (stmt.data) {
+            .block => |items| {
+                const mark = self.bindings.items.len;
+                self.scope_depth += 1;
+                defer {
+                    self.bindings.items.len = mark;
+                    self.scope_depth -= 1;
+                }
+                try self.prebindBlockLexicals(items);
+                for (items, 0..) |item, i| {
+                    if (i + 1 == items.len and item.data == .expr_stmt) {
+                        const r = try self.emitExpression(item.data.expr_stmt);
+                        if (r != result_reg) {
+                            try self.emitOp(.{ .opcode = .move, .a = result_reg, .b = r });
+                        }
+                        self.freeRegister(r);
+                    } else {
+                        try self.emitStatement(item);
+                    }
+                }
+            },
+            .expr_stmt => |expr| {
+                const r = try self.emitExpression(expr);
+                if (r != result_reg) {
+                    try self.emitOp(.{ .opcode = .move, .a = result_reg, .b = r });
+                }
+                self.freeRegister(r);
+            },
+            else => try self.emitStatement(stmt),
+        }
+    }
+
+    fn emitCatchBindingAndBody(self: *BytecodeEmitter, handler: anytype, err_reg: u8, completion_reg: ?u8) anyerror!void {
         const catch_mark = self.bindings.items.len;
         self.scope_depth += 1;
         defer {
@@ -796,14 +905,218 @@ pub const BytecodeEmitter = struct {
             });
             try self.emitStore(p_name, err_reg);
         }
-        self.freeRegister(err_reg);
-        if (handler.body.data == .block) {
+        if (completion_reg) |res_reg| {
+            try self.emitCompletionBlock(handler.body, res_reg);
+        } else if (handler.body.data == .block) {
             try self.prebindBlockLexicals(handler.body.data.block);
             for (handler.body.data.block) |stmt_item| try self.emitStatement(stmt_item);
         } else {
             try self.emitStatement(handler.body);
         }
-        try self.patchJump(end_jump, self.ops.items.len);
+    }
+
+    fn emitTryScriptCompletion(self: *BytecodeEmitter, item: anytype) anyerror!u8 {
+        const result_reg = try self.allocRegister();
+        try self.emitTryInner(item, result_reg);
+        return result_reg;
+    }
+
+    fn emitTry(self: *BytecodeEmitter, item: anytype) anyerror!void {
+        return self.emitTryInner(item, null);
+    }
+
+    fn emitTryInner(self: *BytecodeEmitter, item: anytype, completion_reg: ?u8) anyerror!void {
+        const handler = item.handler;
+        const finalizer = item.finalizer;
+        if (handler == null and finalizer == null) return error.UnsupportedSyntax;
+
+        if (finalizer == null) {
+            const h = handler.?;
+            const err_reg = try self.allocRegister();
+            const try_start: u32 = @intCast(self.ops.items.len);
+            {
+                self.try_depth += 1;
+                defer self.try_depth -= 1;
+                if (completion_reg) |res_reg| {
+                    try self.emitCompletionBlock(item.block, res_reg);
+                } else {
+                    try self.emitStatement(item.block);
+                }
+            }
+            const try_end: u32 = @intCast(self.ops.items.len);
+            const end_jump = try self.emitJump(.jump, 0);
+            const handler_pc: u32 = @intCast(self.ops.items.len);
+            try self.exception_ranges.append(self.allocator, .{
+                .start_pc = try_start,
+                .end_pc = try_end,
+                .handler_pc = handler_pc,
+                .target_reg = err_reg,
+                .kind = .catch_block,
+            });
+            try self.emitCatchBindingAndBody(h, err_reg, completion_reg);
+            self.freeRegister(err_reg);
+            try self.patchJump(end_jump, self.ops.items.len);
+            return;
+        }
+
+        // try [catch] finally
+        const fin_stmt = finalizer.?;
+        const kind_reg = try self.allocRegister();
+        const val_reg = try self.allocRegister();
+        const ctx_idx = self.finally_stack.items.len;
+        try self.finally_stack.append(self.allocator, .{
+            .kind_reg = kind_reg,
+            .val_reg = val_reg,
+        });
+        errdefer {
+            if (self.finally_stack.items.len > ctx_idx) {
+                var fc = self.finally_stack.pop().?;
+                fc.jumps.deinit(self.allocator);
+            }
+        }
+
+        const outer_start: u32 = @intCast(self.ops.items.len);
+        if (handler) |h| {
+            const err_reg = try self.allocRegister();
+            const try_start: u32 = @intCast(self.ops.items.len);
+            {
+                self.try_depth += 1;
+                defer self.try_depth -= 1;
+                if (completion_reg) |res_reg| {
+                    try self.emitCompletionBlock(item.block, res_reg);
+                } else {
+                    try self.emitStatement(item.block);
+                }
+            }
+            const try_end: u32 = @intCast(self.ops.items.len);
+            const catch_skip = try self.emitJump(.jump, 0);
+            const catch_pc: u32 = @intCast(self.ops.items.len);
+            try self.exception_ranges.append(self.allocator, .{
+                .start_pc = try_start,
+                .end_pc = try_end,
+                .handler_pc = catch_pc,
+                .target_reg = err_reg,
+                .kind = .catch_block,
+            });
+            try self.emitCatchBindingAndBody(h, err_reg, completion_reg);
+            self.freeRegister(err_reg);
+            try self.patchJump(catch_skip, self.ops.items.len);
+        } else {
+            self.try_depth += 1;
+            defer self.try_depth -= 1;
+            if (completion_reg) |res_reg| {
+                try self.emitCompletionBlock(item.block, res_reg);
+            } else {
+                try self.emitStatement(item.block);
+            }
+        }
+        const outer_end: u32 = @intCast(self.ops.items.len);
+
+        // Normal completion: kind = 0, jump to finally body.
+        try self.emitLoadSmallInt(kind_reg, 0);
+        const normal_to_fin = try self.emitJump(.jump, 0);
+
+        // Abrupt throw handler: VM places thrown value in val_reg.
+        const throw_handler_pc: u32 = @intCast(self.ops.items.len);
+        try self.exception_ranges.append(self.allocator, .{
+            .start_pc = outer_start,
+            .end_pc = outer_end,
+            .handler_pc = throw_handler_pc,
+            .target_reg = val_reg,
+            .kind = .finally_block,
+        });
+        try self.emitLoadSmallInt(kind_reg, 1);
+
+        // Finally body entry.
+        const finally_pc = self.ops.items.len;
+        try self.patchJump(normal_to_fin, finally_pc);
+        var ctx = self.finally_stack.pop().?;
+        defer ctx.jumps.deinit(self.allocator);
+        for (ctx.jumps.items) |j| {
+            try self.patchJump(j, finally_pc);
+        }
+
+        try self.emitStatement(fin_stmt);
+
+        // Epilogue: dispatch on pending completion in kind_reg.
+        const cmp_reg = try self.allocRegister();
+        const code_reg = try self.allocRegister();
+
+        // kind == 0 -> normal exit
+        try self.emitLoadSmallInt(code_reg, 0);
+        try self.emitOp(.{ .opcode = .eq, .a = cmp_reg, .b = kind_reg, .c = code_reg });
+        const normal_exit = try self.emitJump(.jump_if_true, cmp_reg);
+
+        // kind == 1 -> rethrow val_reg
+        try self.emitLoadSmallInt(code_reg, 1);
+        try self.emitOp(.{ .opcode = .eq, .a = cmp_reg, .b = kind_reg, .c = code_reg });
+        const not_throw = try self.emitJump(.jump_if_false, cmp_reg);
+        try self.emitOp(.{ .opcode = .throw_value, .a = val_reg });
+        try self.patchJump(not_throw, self.ops.items.len);
+
+        // kind == 2 -> return val_reg (propagate to outer finally if any)
+        if (ctx.has_return) {
+            try self.emitLoadSmallInt(code_reg, 2);
+            try self.emitOp(.{ .opcode = .eq, .a = cmp_reg, .b = kind_reg, .c = code_reg });
+            const not_ret = try self.emitJump(.jump_if_false, cmp_reg);
+            if (self.finally_stack.items.len > 0) {
+                const outer = &self.finally_stack.items[self.finally_stack.items.len - 1];
+                if (val_reg != outer.val_reg) {
+                    try self.emitOp(.{ .opcode = .move, .a = outer.val_reg, .b = val_reg });
+                }
+                try self.emitLoadSmallInt(outer.kind_reg, 2);
+                outer.has_return = true;
+                const j = try self.emitJump(.jump, 0);
+                try outer.jumps.append(self.allocator, j);
+            } else {
+                try self.emitOp(.{ .opcode = .return_value, .a = val_reg });
+            }
+            try self.patchJump(not_ret, self.ops.items.len);
+        }
+
+        // kind == 3 -> break (propagate to outer finally if still inside loop)
+        if (ctx.has_break) {
+            const lctx = self.current_loop orelse return error.UnsupportedSyntax;
+            try self.emitLoadSmallInt(code_reg, 3);
+            try self.emitOp(.{ .opcode = .eq, .a = cmp_reg, .b = kind_reg, .c = code_reg });
+            const not_brk = try self.emitJump(.jump_if_false, cmp_reg);
+            if (self.finally_stack.items.len > lctx.finally_depth) {
+                const outer = &self.finally_stack.items[self.finally_stack.items.len - 1];
+                try self.emitLoadSmallInt(outer.kind_reg, 3);
+                outer.has_break = true;
+                const j = try self.emitJump(.jump, 0);
+                try outer.jumps.append(self.allocator, j);
+            } else {
+                const j = try self.emitJump(.jump, 0);
+                try lctx.breaks.append(self.allocator, j);
+            }
+            try self.patchJump(not_brk, self.ops.items.len);
+        }
+
+        // kind == 4 -> continue (propagate to outer finally if still inside loop)
+        if (ctx.has_continue) {
+            const lctx = self.current_loop orelse return error.UnsupportedSyntax;
+            try self.emitLoadSmallInt(code_reg, 4);
+            try self.emitOp(.{ .opcode = .eq, .a = cmp_reg, .b = kind_reg, .c = code_reg });
+            const not_cont = try self.emitJump(.jump_if_false, cmp_reg);
+            if (self.finally_stack.items.len > lctx.finally_depth) {
+                const outer = &self.finally_stack.items[self.finally_stack.items.len - 1];
+                try self.emitLoadSmallInt(outer.kind_reg, 4);
+                outer.has_continue = true;
+                const j = try self.emitJump(.jump, 0);
+                try outer.jumps.append(self.allocator, j);
+            } else {
+                const j = try self.emitJump(.jump, 0);
+                try lctx.continues.append(self.allocator, j);
+            }
+            try self.patchJump(not_cont, self.ops.items.len);
+        }
+
+        self.freeRegister(code_reg);
+        self.freeRegister(cmp_reg);
+        self.freeRegister(val_reg);
+        self.freeRegister(kind_reg);
+        try self.patchJump(normal_exit, self.ops.items.len);
     }
 
     fn emitThrow(self: *BytecodeEmitter, arg: *const zparser.Node) anyerror!void {
@@ -1720,6 +2033,11 @@ pub const BytecodeEmitter = struct {
                 if (t <= len) is_target[t] = true;
             }
         }
+        for (self.exception_ranges.items) |er| {
+            if (er.start_pc <= len) is_target[er.start_pc] = true;
+            if (er.end_pc <= len) is_target[er.end_pc] = true;
+            if (er.handler_pc <= len) is_target[er.handler_pc] = true;
+        }
 
         const pc_map = try self.allocator.alloc(u16, len + 1);
         defer self.allocator.free(pc_map);
@@ -1775,6 +2093,11 @@ pub const BytecodeEmitter = struct {
             r += 1;
         }
         self.ops.items.len = w;
+        for (self.exception_ranges.items) |*er| {
+            er.start_pc = pc_map[er.start_pc];
+            er.end_pc = pc_map[er.end_pc];
+            er.handler_pc = pc_map[er.handler_pc];
+        }
     }
 
     fn allocTopRegister(self: *BytecodeEmitter) !u8 {

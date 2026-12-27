@@ -418,3 +418,81 @@ test "nested chained member calls compile to bytecode without fallback warning" 
     try testing.expectEqualStrings("42\n", out.written());
     try testing.expectEqualStrings("", err_out.written());
 }
+
+test "static ExceptionRange: try/catch, try/finally, nested, break/continue/return" {
+    // 1. try/finally with normal exit, throw, return, and return override in finally
+    const script_fin =
+        \\var log = "";
+        \\function normal() {
+        \\  try { log += "t"; } finally { log += "f"; }
+        \\  return 1;
+        \\}
+        \\function retTry() {
+        \\  try { log += "R"; return 10; } finally { log += "F"; }
+        \\}
+        \\function retOverride() {
+        \\  try { return 10; } finally { return 20; }
+        \\}
+        \\function throwCaught() {
+        \\  try {
+        \\    try { log += "a"; throw 7; } finally { log += "b"; }
+        \\  } catch (e) {
+        \\    log += "c" + e;
+        \\  }
+        \\}
+        \\function nestedCatchThrow() {
+        \\  try {
+        \\    try { throw 1; } catch (e) { log += "C"; throw e + 4; } finally { log += "F"; }
+        \\  } catch (e2) {
+        \\    return e2;
+        \\  }
+        \\}
+        \\function loopBreakCont() {
+        \\  var s = 0;
+        \\  for (var i = 0; i < 5; i++) {
+        \\    try {
+        \\      if (i === 1) continue;
+        \\      if (i === 3) break;
+        \\      s += i;
+        \\    } finally {
+        \\      s += 100;
+        \\    }
+        \\  }
+        \\  return s;
+        \\}
+        \\normal();
+        \\var r1 = retTry();
+        \\var r2 = retOverride();
+        \\throwCaught();
+        \\var r3 = nestedCatchThrow();
+        \\var r4 = loopBreakCont();
+        \\(log === "tfRFabc7CF") && r1 === 10 && r2 === 20 && r3 === 5 && r4 === 402 ? 1 : 0;
+    ;
+    try testing.expectEqual(@as(f64, 1), try runNumber(script_fin, false));
+    try testing.expectEqual(@as(f64, 1), try runNumber(script_fin, true));
+
+    // 2. Top-level try/catch completion value matches tree-walker
+    const top_level_catch =
+        \\try { throw 99; } catch (e) { e + 1; }
+    ;
+    try testing.expectEqual(@as(f64, 100), try runNumber(top_level_catch, false));
+    try testing.expectEqual(@as(f64, 100), try runNumber(top_level_catch, true));
+
+    const top_level_try =
+        \\try { 41 + 1; } catch (e) { 0; }
+    ;
+    try testing.expectEqual(@as(f64, 42), try runNumber(top_level_try, false));
+    try testing.expectEqual(@as(f64, 42), try runNumber(top_level_try, true));
+
+    // 3. Uncaught exception still propagates cleanly
+    var out = std.Io.Writer.Allocating.init(testing.allocator);
+    defer out.deinit();
+    var interp = try zinterpreter.Interpreter.init(testing.allocator, &out.writer);
+    defer interp.deinit();
+    interp.compile_options.use_bytecode_vm = true;
+    const err_res = interp.run("try { throw 'boom'; } finally { var x = 1; }");
+    try testing.expectError(error.UncaughtException, err_res);
+    const exc = interp.pending_exception orelse return error.TestUnexpectedResult;
+    try testing.expect(exc.isString());
+    try testing.expectEqualStrings("boom", exc.asString().value.data);
+}

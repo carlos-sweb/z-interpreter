@@ -300,7 +300,7 @@ fn buildJitView(allocator: Allocator, cb: *const codeblock.CodeBlock, depth: u8)
         .lexical_this = cb.flags.lexical_this,
         .has_super = cb.flags.has_super,
         .has_try = cb.flags.has_try,
-        .has_exception_table = cb.exception_table.len > 0,
+        .has_exception_table = cb.exception_table.len > 0 or cb.exception_ranges.len > 0,
         .jit_failed = cb.jit_failed,
         .jit_pure_leaf = cb.jit_pure_leaf,
         .jit_fn = if (cb.jit_fn) |p| @ptrCast(p) else null,
@@ -1433,6 +1433,32 @@ noinline fn iterNextOp(allocator: Allocator, frame: *CallFrame, frame_regs: []JS
     } else return error.UnsupportedOpcode;
 }
 
+fn findExceptionRange(ranges: []const codeblock.ExceptionRange, pc: u32) ?codeblock.ExceptionRange {
+    var best: ?codeblock.ExceptionRange = null;
+    var best_span: u32 = std.math.maxInt(u32);
+    for (ranges) |r| {
+        if (r.start_pc <= pc and pc < r.end_pc) {
+            const span = r.end_pc - r.start_pc;
+            if (span < best_span) {
+                best_span = span;
+                best = r;
+            }
+        }
+    }
+    return best;
+}
+
+fn hasActiveExceptionHandler(frames: []const CallFrame, catch_top: usize) bool {
+    if (catch_top > 0) return true;
+    var fi = frames.len;
+    while (fi > 0) {
+        fi -= 1;
+        const lookup_pc: u32 = if (fi + 1 < frames.len) frames[fi].pc -| 1 else frames[fi].pc;
+        if (findExceptionRange(frames[fi].block.exception_ranges, lookup_pc) != null) return true;
+    }
+    return false;
+}
+
 noinline fn handleJsThrow(
     frames: []CallFrame,
     frame_count: *usize,
@@ -1442,6 +1468,45 @@ noinline fn handleJsThrow(
     catch_top: *usize,
     thrown: JSValue,
 ) !*CallFrame {
+    const legacy_frame_idx: ?usize = if (catch_top.* > 0) @as(usize, catch_stack[catch_top.* - 1].frame_idx) else null;
+
+    var fi = frame_count.*;
+    while (fi > 0) {
+        fi -= 1;
+        if (legacy_frame_idx) |lf| {
+            if (lf > fi) break;
+        }
+        const f = &frames[fi];
+        const lookup_pc: u32 = if (fi + 1 < frame_count.*) f.pc -| 1 else f.pc;
+        if (findExceptionRange(f.block.exception_ranges, lookup_pc)) |range| {
+            while (frame_count.* > fi + 1) {
+                const cur_frame = &frames[frame_count.* - 1];
+                for (registers[cur_frame.reg_base..reg_top.*]) |*r| deinitSlot(r);
+                if (cur_frame.owns_this) {
+                    cur_frame.this_value.deinit();
+                    cur_frame.owns_this = false;
+                }
+                reg_top.* = cur_frame.reg_base;
+                frame_count.* -= 1;
+            }
+            const cur_frame = &frames[fi];
+            if (cur_frame.interp) |it| abi_rt.zrt_set_strict_mode(it, @intFromBool(cur_frame.saved_strict));
+            const target_reg_top = cur_frame.reg_base + cur_frame.block.register_count;
+            if (reg_top.* > target_reg_top) {
+                for (registers[target_reg_top..reg_top.*]) |*r| deinitSlot(r);
+                reg_top.* = target_reg_top;
+            }
+            cur_frame.pc = range.handler_pc;
+            const hregs = registers[cur_frame.reg_base .. cur_frame.reg_base + cur_frame.block.register_count];
+            if (range.target_reg < cur_frame.block.register_count) {
+                try setRegTracked(cur_frame, hregs, @intCast(range.target_reg), thrown);
+            } else {
+                thrown.deinit();
+            }
+            return cur_frame;
+        }
+    }
+
     if (catch_top.* > 0) {
         catch_top.* -= 1;
         const handler = catch_stack[catch_top.*];
@@ -2899,11 +2964,12 @@ noinline fn vmCallDispatch(
             &catch_top,
             prop_ic,
         ) catch |err0| {
-            const err = if (err0 == error.NotImplemented and catch_top > 0 and interp != null) blk_gap: {
+            const has_handler = hasActiveExceptionHandler(frames[0..frame_count], catch_top);
+            const err = if (err0 == error.NotImplemented and has_handler and interp != null) blk_gap: {
                 const ec = abi_rt.zrt_throw_if_gap(interp.?, 1);
                 break :blk_gap if (ec == @backingInt(abi_rt.ErrCode.js_throw)) error.JsThrow else errFromRtCode(ec);
             } else err0;
-            if (err == error.JsThrow and catch_top > 0 and interp != null) {
+            if (err == error.JsThrow and has_handler and interp != null) {
                 var thrown_bits: abi_rt.JsBits = 0;
                 if (abi_rt.zrt_take_pending_exception(interp.?, &thrown_bits) != 0) {
                     _ = try handleJsThrow(frames, &frame_count, registers, &reg_top, &catch_stack, &catch_top, .{ .bits = thrown_bits });
@@ -4201,6 +4267,7 @@ noinline fn vmExecLoop(
             continue :dispatch code[ip].opcode;
         },
         .throw_value => {
+            frame.pc = @intCast(ip);
             frame = try throwValueOp(frames, &frame_count, registers, &reg_top, catch_stack, &catch_top, frame_regs, code[ip]);
             reg_top_out.* = reg_top;
             code = frame.block.ops;

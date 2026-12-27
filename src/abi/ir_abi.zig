@@ -272,6 +272,8 @@ pub const IrCompiledBlock = extern struct {
     captured_names_len: usize = 0,
     captured_is_lexical_ptr: ?[*]bool = null,
     captured_is_lexical_len: usize = 0,
+    exception_ranges_ptr: ?[*]ExceptionRange = null,
+    exception_ranges_len: usize = 0,
     name_ptr: ?[*]const u8 = null,
     name_len: usize = 0,
     local_count: u16 = 0,
@@ -301,6 +303,7 @@ pub extern fn zint_free_chunk(
 comptime {
     std.debug.assert(@sizeOf(Op) == 4);
     std.debug.assert(@alignOf(Op) == 1);
+    std.debug.assert(@sizeOf(ExceptionRange) == 16);
     std.debug.assert(@sizeOf(FuncFlags) == 2);
     std.debug.assert(@backingInt(Opcode.return_undefined) == 64);
     std.debug.assert(@backingInt(Opcode.call_method) == 128);

@@ -316,11 +316,32 @@ pub const OsrEntry = struct {
     }
 };
 
+pub const ExceptionKind = enum(u8) {
+    catch_block = 0,
+    finally_block = 1,
+    dispose_block = 2,
+};
+
+pub const ExceptionRange = extern struct {
+    start_pc: u32,
+    end_pc: u32,
+    handler_pc: u32,
+    target_reg: u16,
+    kind: ExceptionKind,
+    _pad: u8 = 0,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(ExceptionRange) == 16);
+    std.debug.assert(@sizeOf(ExceptionRange) == @sizeOf(@import("abi_ir").ExceptionRange));
+}
+
 /// Immutable representation emitted by a later compiler pass.
 pub const CodeBlock = struct {
     ops: []const Op = &.{},
     constants: []const Constant = &.{},
     exception_table: []const ExceptionHandler = &.{},
+    exception_ranges: []const ExceptionRange = &.{},
     call_target_cache: []CallSiteCache = &.{},
     captured_names: []const []const u8 = &.{},
     captured_is_lexical: []const bool = &.{},
@@ -411,6 +432,18 @@ pub fn disassemble(allocator: Allocator, block: *const CodeBlock) ![]u8 {
         }
         try output.append(allocator, '\n');
     }
+    if (block.exception_ranges.len > 0) {
+        try output.appendSlice(allocator, "exceptions:\n");
+        for (block.exception_ranges) |r| {
+            try output.print(allocator, "  [{d}..{d}) -> {d} ({s} r{d})\n", .{
+                r.start_pc,
+                r.end_pc,
+                r.handler_pc,
+                @tagName(r.kind),
+                r.target_reg,
+            });
+        }
+    }
     return output.toOwnedSlice(allocator);
 }
 
@@ -430,6 +463,7 @@ pub const CompiledCodeBlock = struct {
         allocator.free(self.block.ops);
         allocator.free(self.block.constants);
         allocator.free(self.block.exception_table);
+        allocator.free(self.block.exception_ranges);
         for (self.block.captured_names) |name| {
             allocator.free(name);
         }
@@ -509,9 +543,26 @@ pub const CompiledCodeBlock = struct {
             @memcpy(captured_is_lexical, ir.captured_is_lexical_ptr.?[0..ir.captured_is_lexical_len]);
         }
 
+        const exception_ranges = try allocator.alloc(ExceptionRange, ir.exception_ranges_len);
+        errdefer allocator.free(exception_ranges);
+        if (ir.exception_ranges_len > 0 and ir.exception_ranges_ptr != null) {
+            const src_er = ir.exception_ranges_ptr.?[0..ir.exception_ranges_len];
+            for (src_er, 0..) |er, i| {
+                exception_ranges[i] = .{
+                    .start_pc = er.start_pc,
+                    .end_pc = er.end_pc,
+                    .handler_pc = er.handler_pc,
+                    .target_reg = er.target_reg,
+                    .kind = @fromBackingInt(@backingInt(er.kind)),
+                    ._pad = er._pad,
+                };
+            }
+        }
+
         return .{ .block = .{
             .ops = ops,
             .constants = constants,
+            .exception_ranges = exception_ranges,
             .call_target_cache = call_target_cache,
             .captured_names = captured_names,
             .captured_is_lexical = captured_is_lexical,
