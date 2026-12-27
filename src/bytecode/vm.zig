@@ -4530,12 +4530,3 @@ test "vm executes arithmetic and retains its result" {
     try std.testing.expect(value.isNumber());
     try std.testing.expectEqual(@as(f64, 5), value.asNumber());
 }
-
-test {
-    _ = @import("../jit/abi.zig");
-    _ = @import("../jit/a64_asm.zig");
-    _ = @import("../jit/rv64_asm.zig");
-    _ = @import("../jit/masm.zig");
-    _ = @import("../jit/x64_asm.zig");
-    _ = @import("../jit/baseline.zig");
-}

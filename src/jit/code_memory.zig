@@ -169,6 +169,14 @@ pub export fn zjit_free_code(handle: @import("abi_jit").JitCodeAllocation) callc
     });
 }
 
+pub export fn zjit_active_slab_count() callconv(.c) usize {
+    return activeSlabCount();
+}
+
+pub export fn zjit_active_slab_live_allocations() callconv(.c) usize {
+    return activeSlabLiveAllocations();
+}
+
 fn mapCodePages(len: usize) ![]align(std.heap.page_size_min) u8 {
     switch (builtin.os.tag) {
         .linux => {

@@ -8,6 +8,10 @@ pub const is_supported_host = (builtin.cpu.arch == .x86_64 and (builtin.os.tag =
 
 /// Test-only hook to exercise the SSE2-only fallback path on SSE4.1 hosts.
 pub var test_disable_sse41: bool = false;
+
+pub export fn zjit_set_test_disable_sse41(val: bool) callconv(.c) void {
+    test_disable_sse41 = val;
+}
 var cached_sse41_state: std.atomic.Value(u8) = .init(0); // 0=unknown, 1=false, 2=true
 
 pub fn hasSse41() bool {
@@ -52,11 +56,11 @@ pub const Reg = enum(u4) {
     r15 = 15,
 
     pub inline fn low3(self: Reg) u3 {
-        return @truncate(@intFromEnum(self));
+        return @truncate(@backingInt(self));
     }
 
     pub inline fn isExt(self: Reg) bool {
-        return (@intFromEnum(self) & 8) != 0;
+        return (@backingInt(self) & 8) != 0;
     }
 };
 
@@ -79,11 +83,11 @@ pub const Xmm = enum(u4) {
     xmm15 = 15,
 
     pub inline fn low3(self: Xmm) u3 {
-        return @truncate(@intFromEnum(self));
+        return @truncate(@backingInt(self));
     }
 
     pub inline fn isExt(self: Xmm) bool {
-        return (@intFromEnum(self) & 8) != 0;
+        return (@backingInt(self) & 8) != 0;
     }
 };
 
@@ -387,7 +391,7 @@ pub const Assembler = struct {
     pub noinline fn cmovccReg32Reg32(self: *Assembler, cond: Cond, dst: Reg, src: Reg) !void {
         try self.emitRex32(dst.isExt(), src.isExt());
         try self.emitByte(0x0F);
-        try self.emitByte(0x40 + @as(u8, @intFromEnum(cond)));
+        try self.emitByte(0x40 + @as(u8, @backingInt(cond)));
         try self.emitByte(modRM(0b11, dst.low3(), src.low3()));
     }
 
@@ -639,11 +643,11 @@ pub const Assembler = struct {
     }
 
     pub noinline fn setcc(self: *Assembler, cond: Cond, dst: Reg) !void {
-        if (dst.isExt() or @intFromEnum(dst) >= 4) {
+        if (dst.isExt() or @backingInt(dst) >= 4) {
             try self.emitByte(0x40 | (if (dst.isExt()) @as(u8, 1) else 0));
         }
         try self.emitByte(0x0F);
-        try self.emitByte(0x90 + @as(u8, @intFromEnum(cond)));
+        try self.emitByte(0x90 + @as(u8, @backingInt(cond)));
         try self.emitByte(modRM(0b11, 0, dst.low3()));
     }
 
@@ -792,7 +796,7 @@ pub const Assembler = struct {
             (if (src.isExt()) @as(u8, 4) else 0) |
             (if (index.isExt()) @as(u8, 2) else 0) |
             (if (base.isExt()) @as(u8, 1) else 0);
-        if (rex_bits != 0 or @intFromEnum(src) >= 4) try self.emitByte(0x40 | rex_bits);
+        if (rex_bits != 0 or @backingInt(src) >= 4) try self.emitByte(0x40 | rex_bits);
         try self.emitByte(0x88);
         try self.emitSibOperand(src.low3(), base, index, 0b00, disp);
     }
@@ -998,7 +1002,7 @@ pub const Assembler = struct {
 
     pub noinline fn jcc(self: *Assembler, cond: Cond, target: Label) !void {
         try self.emitByte(0x0F);
-        try self.emitByte(0x80 + @as(u8, @intFromEnum(cond)));
+        try self.emitByte(0x80 + @as(u8, @backingInt(cond)));
         const patch_offset = self.code.items.len;
         try self.emitU32(0);
         try self.fixups.append(self.allocator, .{ .patch_offset = patch_offset, .target_label = target });

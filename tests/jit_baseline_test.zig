@@ -1,13 +1,32 @@
 //! Unit tests for the baseline JIT (moved from src/jit/baseline_test.zig).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const zinterpreter = @import("zinterpreter");
+const abi_jit = @import("abi_jit");
 const Interpreter = zinterpreter.Interpreter;
-const jit_common = zinterpreter.jit_common;
 const JSValue = @import("zvalue").JSValue;
 const vm = zinterpreter.bytecode_vm;
-const masm = zinterpreter.jit_masm;
-const x64_asm = zinterpreter.jit_x64_asm;
+
+const masm = struct {
+    pub const host_backend = switch (builtin.cpu.arch) {
+        .aarch64 => .aarch64,
+        .riscv64 => .riscv64,
+        else => .x86_64,
+    };
+    pub const is_supported_host = switch (builtin.cpu.arch) {
+        .x86_64, .aarch64, .riscv64 => switch (builtin.os.tag) {
+            .linux, .macos, .windows => true,
+            else => false,
+        },
+        else => false,
+    };
+};
+
+extern fn zrt_fill_jit_layout(out: *abi_jit.JitLayoutTable) callconv(.c) void;
+extern fn zjit_active_slab_count() callconv(.c) usize;
+extern fn zjit_active_slab_live_allocations() callconv(.c) usize;
+extern fn zjit_set_test_disable_sse41(val: bool) callconv(.c) void;
 
 test "baseline JIT compiles and executes fib(20), NaN arithmetic, string bailout, global reassignment, and stack overflow" {
     if (!comptime masm.is_supported_host) return;
@@ -1857,23 +1876,20 @@ test "baseline JIT Phase J2.4B: FastIntAscii tier for rut_dv, borrowed string ar
 
 test "baseline JIT string layout offsets, charCodeAt bounds-check NaN, and OSR 8-byte fast-path" {
     if (!comptime masm.is_supported_host) return;
-    vm.ensureJitInitialized();
-    const base_str_ptr = jit_common.str_data_ptr_off;
-    _ = base_str_ptr;
-    const Interpreter_unused = Interpreter;
-    _ = Interpreter_unused;
+    var layout: abi_jit.JitLayoutTable = .{};
+    zrt_fill_jit_layout(&layout);
 
     // 1. Runtime validation of str_data_ptr_off and str_data_len_off against a real StringBox
-    try std.testing.expect(jit_common.str_data_len_off != jit_common.str_data_ptr_off);
-    try std.testing.expectEqual(jit_common.str_data_ptr_off + @as(i32, @intCast(@sizeOf(usize))), jit_common.str_data_len_off);
+    try std.testing.expect(layout.str_data_len_off != layout.str_data_ptr_off);
+    try std.testing.expectEqual(layout.str_data_ptr_off + @as(i32, @intCast(@sizeOf(usize))), layout.str_data_len_off);
     {
         const sample = "12345678";
         var sval = try JSValue.newString(std.testing.allocator, sample);
         defer sval.deinit();
         const box = sval.asString();
         const base_addr = @intFromPtr(box);
-        const ptr_field: *const [*]const u8 = @ptrFromInt(base_addr + @as(usize, @intCast(jit_common.str_data_ptr_off)));
-        const len_field: *const usize = @ptrFromInt(base_addr + @as(usize, @intCast(jit_common.str_data_len_off)));
+        const ptr_field: *const [*]const u8 = @ptrFromInt(base_addr + @as(usize, @intCast(layout.str_data_ptr_off)));
+        const len_field: *const usize = @ptrFromInt(base_addr + @as(usize, @intCast(layout.str_data_len_off)));
         try std.testing.expectEqual(box.value.data.ptr, ptr_field.*);
         try std.testing.expectEqual(@as(usize, 8), len_field.*);
         try std.testing.expectEqual(box.value.data.len, len_field.*);
@@ -2352,13 +2368,11 @@ test "baseline JIT J-Port 0: SSE4.1 fallback, slab cleanup on bailout, and TLS-f
     if (!comptime masm.is_supported_host) return;
     const Interpreter_unused = Interpreter;
     _ = Interpreter_unused;
-    const code_memory = masm.code_memory;
-
     // 1. SSE2-only fallback for Math.floor/ceil/trunc (no roundsd emitted)
     {
-        if (comptime masm.host_backend == .x86_64) x64_asm.test_disable_sse41 = true;
+        if (comptime masm.host_backend == .x86_64) zjit_set_test_disable_sse41(true);
         defer if (comptime masm.host_backend == .x86_64) {
-            x64_asm.test_disable_sse41 = false;
+            zjit_set_test_disable_sse41(false);
         };
 
         var allocating = std.Io.Writer.Allocating.init(std.testing.allocator);
@@ -2406,8 +2420,8 @@ test "baseline JIT J-Port 0: SSE4.1 fallback, slab cleanup on bailout, and TLS-f
 
     // 2. Permanent OSR bailout immediately frees entry.code, and deinit unmaps all slabs
     {
-        const before_slabs = code_memory.activeSlabCount();
-        const before_live = code_memory.activeSlabLiveAllocations();
+        const before_slabs = zjit_active_slab_count();
+        const before_live = zjit_active_slab_live_allocations();
         {
             var allocating = std.Io.Writer.Allocating.init(std.testing.allocator);
             defer allocating.deinit();
@@ -2451,7 +2465,7 @@ test "baseline JIT J-Port 0: SSE4.1 fallback, slab cleanup on bailout, and TLS-f
             }
             try std.testing.expect(saw_failed_and_freed);
         }
-        try std.testing.expectEqual(before_slabs, code_memory.activeSlabCount());
-        try std.testing.expectEqual(before_live, code_memory.activeSlabLiveAllocations());
+        try std.testing.expectEqual(before_slabs, zjit_active_slab_count());
+        try std.testing.expectEqual(before_live, zjit_active_slab_live_allocations());
     }
 }

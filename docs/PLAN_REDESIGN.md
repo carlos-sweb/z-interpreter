@@ -1,0 +1,195 @@
+# Plan de Rediseño de `z-interpreter` (Base: v0.4.51)
+
+Objetivos obligatorios:
+1. **Bytecode VM como único motor de ejecución** (100% ECMA-262, eliminación total del AST Tree-Walker).
+2. **Compilación modular en objetos `.o` independientes (Zig 0.17)** sin recompilación en cascada ni fugas de caché.
+3. **Ecosistema de plugins nativos "al metal"** (`.a` estáticos y `.so` dinámicos sin duplicar el motor ni sacrificar memoria/GC).
+
+---
+
+## 1. Arquitectura de unidades `.o` y 4 módulos ABI separados
+
+Ningún `.o` importa archivos ni structs internos de otro `.o`. La frontera se define mediante **4 módulos ABI independientes** (sin `src/abi/root.zig` compartido para evitar invalidaciones cruzadas de caché):
+
+- **`abi_value` (`src/abi/value_abi.zig`)**: `JsBits = u64`, constantes NaN-box (`CANONICAL_NAN`, `BASE_TAG`, `TAG_UNDEFINED`, `TAG_NULL`, `TAG_TRUE`, `TAG_FALSE`, `PTR_MASK`), decodificación inline de primitivos/tags y `extern struct ZIntAlloc` (`ctx`, `alloc(ctx, len, log2_align)`, `free(ctx, ptr, len, log2_align)` `callconv(.c)`, espejando `std.mem.Allocator.VTable` para preservar tamaño y alineación exactos con `std.testing.allocator` o `smp_allocator` entre `.o`). No importa `zvalue`. *(El espejo C `include/zint_abi.h` es opcional en Fase 1C, solo para plugins C/C++/Rust de `z-run`.)*
+- **`abi_rt` (`src/abi/rt_abi.zig`)**: handles opacos (`RtHandle`, `EnvHandle`, `RealmHandle`, `ChunkHandle`, `FuncHandle`, `ClosureHandle`, `RootHandle`, `TemplateHandle`), `extern struct CallResult { val: JsBits, err_code: u32 }`, `NativeFastFlags`, `BufferView`, vtable versionada `extern struct ZIntHostApi` (`abi_version`, `struct_size`) y declaraciones `extern fn zrt_*`.
+- **`abi_ir` (`src/abi/ir_abi.zig`)**: `Opcode = enum(u8)` completo (`0..127` banda JIT — `0..64` activos, `65..127` reservados — y `128..255` alto nivel), `extern struct Op`, `CompiledChunk`, `BytecodeFunc`, `ConstantDesc`, `ExceptionRange`, `UpvalueDesc`, `ClassBlueprint`, `ModuleMeta`. Sin punteros `*zparser.Node` ni `*zfunctions.FunctionNode`.
+- **`abi_jit` (`src/abi/jit_abi.zig`)**: `extern struct JitOp { opcode: u8, a: u8, b: u8, c: u8 }`, constantes `OP_*: u8` **solo para `0..127` (`0..64` activos)**, `JitLayoutTable`, `JitHelperTable`, `JitRuntimeContext`, `OsrContext`, `PropIC` y declaraciones `extern fn zjit_*`.
+
+### Matriz estricta de unidades `.o` e imports ABI
+
+| Unidad (`.o`) | Responsabilidades | Módulos ABI | Crates hoja permitidos | Superficie ABI exportada (`callconv(.c)`) | ¿Recompila al añadir opcodes `128..255`? |
+|---|---|---|---|---|---|
+| **`ast_compiler.o`** | `zparser`, `zstatements`, `zfunctions`, ASI/strict (`interpreter_class.zig::parseProgramWithAsi`/`parseProgramWithOptions`), `ScopeAnalyzer`, `BytecodeEmitter` | `abi_value`, `abi_ir` | `zparser`, `zstatements`, `zfunctions` | `zint_compile_script`, `zint_compile_module`, `zint_compile_eval`, `zint_free_chunk`, `zint_disassemble` (reciben `*const ZIntAlloc` desde `runtime.o` para auditoría 0-leaks en `std.testing.allocator`) → `*ChunkHandle` | Sí |
+| **`bytecode.o`** | `bytecode/vm.zig` (`vmCall`, `vmExecLoop`, `VmGeneratorFrame`, `PropIC`, `global_cache`, `obj_pool`/`arr_pool`, upvalues, fast-call `NativeFastFn`, helpers `jit*`) | `abi_value`, `abi_ir`, `abi_rt`, `abi_jit` | `zvalue`, `zobject`, `zarray`, `zstring` *(hot-paths)* | `zvm_exec_chunk`, `zvm_call_closure`, `zvm_resume_generator`, `zvm_mark_active_roots`, `zvm_clear_caches`, `zvm_fill_jit_helpers` | Sí |
+| **`runtime.o`** *(+ builtins en Fase 1A; fallback AST temporal en Fases 1–3)* | `Interpreter` opaco, `Environment`, `Realm`, `AgentCluster`, `ModuleRecord`/`ModuleNamespace`, GC (`interpreter_gc.zig`, `persistent_roots`, `ObjectSlots.native_external`), propiedades (`interpreter_props.zig`, `property_desc.zig`), `coercion.zig`, `inspect.zig`, `runEventLoop`, `ZIntHostApi`, entradas unificadas | `abi_value`, `abi_rt`, `abi_jit` **(NO importa `abi_ir`)** | `zvalue`, `zobject`, `zarray`, `zstring`, `zmap`, `zset`, `zbigint`, `zbuffer`, `zerror`, `zsymbol`, `zdate`, `znumber`, `zmath`, `zurlcode`, `zregex` *(+ AST solo hasta Fase 4)* | `zrt_*`, `zrt_host_api()`, `zrt_fill_jit_layout`, `zobject_next_shape_id` | **No (`cached`)** |
+| **`jit.o`** | `jit/{baseline,whole_fn,fast_int_ascii,osr_analysis,osr_emit*,jit_common,masm,abi,*_asm,code_memory}.zig` | `abi_value`, `abi_jit` **(NO importa `abi_ir` ni `abi_rt`)** | Ninguno | `zjit_init`, `zjit_compile_fn`, `zjit_compile_osr`, `zjit_free_code` | **No (`cached`)** |
+| **`bridges.o`** *(y opcional `builtins.o` en Fase 1B)* | `temporal_*`, `json_*`, `yaml_*`, `toml_*`, `args_builtins`, `crypto_builtins`, `voca_builtins` *(y `*_builtins.zig` si Fase 1B)* | `abi_value`, `abi_rt` | `ztemporal`, `zjson`, `zyaml`, `ztoml`, `zargs`, `zvoca`, `zcrypto` | `zbr_install_*`, `zbr_temporal_format_inspect` *(y `zbi_install_globals` si Fase 1B)* | **No (`cached`)** |
+| **Plugin externo (`.a` / `.so`)** | Compilado fuera del repo (Zig/C/C++/Rust, ej. plugins de `z-run`) | `abi_value`, `abi_rt` (`ZIntHostApi`) | Ningún crate del motor | `pluginInit(rt: *RtHandle, api: *const ZIntHostApi)` | **No (nunca)** |
+
+### DAG de compilación
+
+```mermaid
+flowchart TD
+    V["abi_value"] --> AST["ast_compiler.o"]
+    IR["abi_ir"] --> AST
+    V --> VM["bytecode.o"]
+    IR --> VM
+    RTABI["abi_rt"] --> VM
+    JABI["abi_jit"] --> VM
+    V --> RT["runtime.o"]
+    RTABI --> RT
+    JABI --> RT
+    V --> JIT["jit.o"]
+    JABI --> JIT
+    V --> BR["bridges.o (+ opcional builtins.o)"]
+    RTABI --> BR
+    V --> PLG["Plugin externo (.a / .so)"]
+    RTABI --> PLG
+    AST & VM & RT & JIT & BR --> OUT["libzinterpreter.a / tests / libzrun-core.a"]
+```
+
+*(A nivel de compilación es un DAG estricto. Las llamadas `runtime.o` ↔ `bytecode.o` / `jit.o` / `bridges.o` se resuelven en enlace vía `extern fn`; los plugins externos invocan `runtime.o` vía `ZIntHostApi`.)*
+
+---
+
+## 2. Invariante de dueño único de estado global entre `.o`
+
+En Zig, todo `var` / `threadlocal var` sin `export` se instancia por separado en cada unidad `.o`. Estado global auditado sobre las versiones exactas de `build.zig.zon`:
+
+| Crate / Módulo | Globals / `threadlocal` encontrados | Regla de dueño único y blindaje |
+|---|---|---|
+| `z-object` (`v0.2.3`) | `zobject.zig::global_shape_counter` (`std.atomic.Value(u32)`) | Agregar opción `-Dexternal-shape-counter=true` en `z-object` (default `false` para preservar builds/tests standalone). Con `true`, `ZObject::nextShapeId` llama a `extern fn zobject_next_shape_id() callconv(.c) u32`. El único `export fn zobject_next_shape_id` vive en `runtime.o`. *(Descartado puntero inyectado porque el puntero global también se duplicaría por `.o`.)* |
+| `z-interpreter` (`environment.zig`) | `environment.zig::env_struct_version` (`threadlocal var`) | Exclusivo de `runtime.o`; expuesto a `bytecode.o` y `jit.o` únicamente como `*const u64` en `abi_rt` / `JitRuntimeContext`. |
+| `z-interpreter` (`jit/code_memory.zig`) | `code_memory.zig::tl_slabs` (`threadlocal var`) | Exclusivo de `jit.o`; `bytecode.o` libera bloques nativos vía `zjit_free_code` sin importar `code_memory.zig`. |
+| `z-interpreter` (`bytecode/vm.zig`) | `obj_pool`, `arr_pool`, `tl_prop_ic`, `global_cache`, `global_version`, `tl_registers`, `tl_frames` | Exclusivos de `bytecode.o`; `global_version` se expone a `jit.o` vía `*const u64` en `JitRuntimeContext`. |
+| `zvalue` (`v0.1.16`, inc. `rc.zig`) | **0** *(el `gc_hook` es campo por caja en `Rc(T)`)* | Seguro compartir entre `runtime.o` y `bytecode.o`. |
+| `zarray` (`v0.2.2`), `zstring` (`v0.4.8`), `zsymbol` (`v0.1.0`) | **0** | Seguros compartir entre `runtime.o` y `bytecode.o`. |
+
+---
+
+## 3. Estrategia de `build.zig` y hot-paths
+
+- **Objetos individuales con `b.addObject`:** cada unidad se compila una vez con sus módulos ABI específicos y se enlaza al producto final (`libzinterpreter.a` / ejecutable / tests) con `target_mod.addObject(obj)`.
+- **Verificación incremental `zig build objs`:** instala los `.o` en `zig-out/obj/<unidad>.o`:
+  ```bash
+  zig build objs --summary all
+  stat -c '%Y %n' zig-out/obj/*.o > /tmp/objs_before.txt
+  # editar un archivo de bytecode.o o añadir un opcode >= 128 en abi_ir.zig
+  zig build objs --summary all
+  stat -c '%Y %n' zig-out/obj/*.o > /tmp/objs_after.txt
+  diff -u /tmp/objs_before.txt /tmp/objs_after.txt
+  ```
+- **Test runner unificado:** reemplazar los 59 `b.addTest` en `build.zig` por **1 único binario** `tests/all_tests.zig` (con `-Dfilter=...`) enlazando los `.o` cacheados.
+- **LTO en producción:** activar `want_lto = true` en `ReleaseFast` / `z-run` `lib-core` (habilita inlining cross-`.o` tanto para `builtins.o` si se ejecuta Fase 1B como para plugins estáticos `.a` contra `runtime.o`).
+- **Frontera de rendimiento (hot vs cold):**
+  - *Inlined dentro de `bytecode.o` (0 cruces `.o`):* `vmExecLoop`, aritmética/comparaciones numéricas, saltos, `load_local`/`store_local`, `load_upvalue`/`store_upvalue`, push/pop de `CallFrame` VM→VM, fast-call `NativeFastFn`, `obj_pool`/`arr_pool` (`deinitSlot`), `PropIC` hit directo sobre `ZObject`, `get_elem`/`set_elem` denso de `ZArray` y `global_cache` hit.
+  - *Detrás de frontera `.o` (cold/out-of-line):* compilación AST→IR (`ast_compiler.o`), compilación JIT (`jit.o`; el código nativo corre por puntero directo `JitFn`/`OsrFn`), slow-paths de propiedades/coerciones/GC/excepciones (`runtime.o`), puentes (`bridges.o`) y builtins/plugins (invocados vía puntero).
+
+---
+
+## 4. Diseño de la Bytecode VM 100% ECMA-262 y desacople de `jit.o`
+
+### Reutilización, eliminación y reemplazo
+- **Se reutiliza:** `zparser`, `zstatements`, `zfunctions`, `zvalue`, `zobject` *(con `-Dexternal-shape-counter`)*, `zarray`, `zstring`, `zmap`, `zset`, `zbigint`, `zbuffer`, `zregex`, `ztemporal`, `zdate`, `zmath`, `znumber`, `zurlcode`; `interpreter_gc.zig`, `interpreter_props.zig`, `property_desc.zig`, `coercion.zig`, `module_namespace.zig`, `realm.zig`, `agent_cluster.zig`, `inspect.zig`; los `*_builtins.zig`; `jit/{masm,abi,*_asm,code_memory}.zig`.
+- **Se elimina (Fase 4):** `interpreter_stmt.zig::evalBody`/`evalStatement`/`evalStatementList`, `interpreter_expr.zig::evalExpression`/`evalCall`/`evalTailExpression`, `interpreter_binding.zig::bindPattern`/`destructuringAssign` sobre AST, `interpreter_class.zig::evalPreparedFunctionBody`, `fiber.zig` para ejecución JS y el flag `CompileOptions::use_bytecode_vm`.
+- **Se reemplaza:** `bytecode/codeblock.zig` → `abi_ir.zig` + `bytecode/emitter.zig` (0 `UnsupportedSyntax`) + `bytecode/vm.zig` (0 `UnsupportedOpcode`, 0 fallback al Tree-Walker).
+
+### Decisiones para los 7 bloqueos estructurales
+1. **Techo de 255 registros (`Opcode.wide`):** formato compacto de 32 bits (`u8 opcode, u8 a, u8 b, u8 c`) + prefijo `Opcode.wide` con operandos `u16` (hasta 65,535 registros, constantes y call sites) y `jump_wide` (`i32`). Elimina `TooManyRegisters` y límites `> 255` en `array_literal` y `call_sites`.
+2. **Scopes léxicos por bloque y `for (let)` capturados (`UpvalueCell`):** `ScopeAnalyzer` asigna registro directo o `Rc(UpvalueCell)` (`{ val: JsBits, is_const: bool, is_tdz: bool }`). Bloques y `for (let ...)` / `for (const ... of ...)` capturados emiten `new_upvalue` (y `clone_upvalue` antes de `update` en `for` C-style, ECMA-262 14.7.4.3). Acceso O(1) con `load_upvalue`/`store_upvalue`. **GC obligatorio:** registrar cada celda en `interpreter_gc.zig::gc_registry` como `GcNode.upvalue_cell` vía `gcNewUpvalueCell`, trazar `Closure.upvalues[]` → `cell.val` en `markRoots`/`traceValueChildren`, y romper ciclos con `cell.val = JSValue.UNDEFINED` en `freeGarbageNode` (`collectGarbage`) y `freeAllGcNodes`.
+3. **Clases, `super`, `home_object`, `#private` y static blocks:** el compilador emite `ClassBlueprint` donde constructor, métodos, accessors, field initializers y `static {}` blocks son `BytecodeFunc` normales. `Closure` guarda `home_object`, `private_brand` y `ctor_kind`; `CallFrame` guarda `new_target`. Opcodes: `define_class`, `super_call`, `super_get_prop`/`super_set_prop` (resolución dinámica de `[[HomeObject]].[[GetPrototypeOf]]()`), `get_private`/`set_private`/`in_private`/`install_private_brand`, `load_new_target`.
+4. **`async/await` y generadores (`yield`/`yield*`):** frames suspendibles en heap `VmGeneratorFrame` (trazados por GC: `func`, `pc`, `regs[]`, `upvalues[]`, `pending_completion`, `disposables[]`, `state`). `yield`/`await` guardan estado y salen de `vmExecLoop` sin cambiar pila nativa (`fiber.zig` se retira de JS); `.next()`/`.throw()`/`.return()` y microtasks de `Promise` reanudan vía `zvm_resume_generator`. `yield*` se compila a bucle de opcodes con forwarding de `.throw()`/`.return()`.
+5. **`try/finally` y `using` / `await using`:** reemplazar `setup_catch`/`end_catch` y `MAX_CATCH_HANDLERS = 64` por tabla estática `ExceptionRange` en `BytecodeFunc` (`start_pc`, `end_pc`, `handler_pc`, `kind: catch | finally | dispose`, `target_reg`), 0 costo en camino feliz. `try/finally` usa registro de completion pendiente + `finish_finally`. `using`/`await using` usan stack de disposables por frame con `add_disposable` y `dispose_scope(mark)` (sync/async con `SuppressedError` en `runtime.o`).
+6. **`with` y `eval` directo:** flag `has_dynamic_scope` en `ScopeAnalyzer`. Si `false`: 0 overhead. Si `true`: materializa `EnvHandle` del frame; `push_with_env`/`pop_env`, `load_dynamic`/`store_dynamic`, y `direct_eval` compilando con `ast_compiler.o::zint_compile_eval` → `bytecode.o::zvm_exec_chunk`.
+7. **Entrada unificada (scripts, ESM y multi-realm):** `run`, `runScriptFile`, `runPreload`, `evalLegacyScriptModule`, `evaluateModule`, `evalSource` y `evalShadowRealmSource` compilan vía `ast_compiler.o` y ejecutan en `bytecode.o`. Scripts/`--preload` mantienen `var`/`function` en `global_var_env`/`globalThis` y `let`/`const` en `script_env`; ESM enlaza `import`/`export` compartiendo `*UpvalueCell` (**live bindings** reales + TDZ) y compila TLA como `BytecodeFunc` async en `VmGeneratorFrame`; multi-realm guarda `realm: *RealmHandle` en `Closure`/`CallFrame` con swap en cruce de realm (eliminando `realms.items.len > 1` de `vm.zig::getBytecodeTarget`).
+
+### Desacople de `jit.o`
+- **`JitLayoutTable` + `JitHelperTable`:** `runtime.o` y `bytecode.o` calculan `@offsetOf` en `comptime` y entregan offsets + punteros `callconv(.c)` una sola vez vía `zjit_init`.
+- **Partición `0..127` / `128..255` + lista blanca cerrada:** `jit.o` usa `abi_jit::JitOp` (`opcode: u8`) y constantes `OP_*` `0..127` (`0..64` activos, validadas por `comptime` asserts en `bytecode.o` contra `abi_ir::Opcode`). Todo `switch` en `jit/osr_analysis.zig` y `jit/whole_fn.zig` usa lista blanca explícita con `else => return false` / bailout.
+- **Tests fuera de `jit.o`:** mover `src/jit/baseline_test.zig` a `tests/jit_baseline_test.zig` rompiendo el ciclo `jit/baseline.zig → baseline_test.zig → interpreter.zig`.
+
+---
+
+## 5. Plugins nativos "al metal" y motor de memoria compacta
+
+### Bloque A — Frontera Plugin ↔ VM / JIT (`abi_value` + `abi_rt` + `runtime.o`)
+1. **VTable versionada `ZIntHostApi`:** entregada a `pluginInit(rt, api)` con `abi_version` y `struct_size` para crecimiento aditivo seguro en `.a`, `.so` link-time y `dlopen` (Linux GNU, macOS, Windows), sin depender de `-rdynamic`.
+2. **Fast-Call directo (`NativeFastFn`) con dos niveles de contrato GC:**
+   - En `bytecode.o`: invoca directo pasando `&frame_regs[start]` (0 copias de args, 0 `retain`/`deinit`, 0 `nativeBridge`, 0 `clearGlobalCache` si `!mutates_env`).
+   - En `jit.o`: `CallSiteCache` emite `call` nativo directo desde código OSR/JIT **sin bailout a la VM**, respetando dos flags separados en `abi_rt.zig::NativeFastFlags`:
+     - **`no_gc`** (cómputo puro / primitivos / lectura de buffers; 0 alocaciones JS, 0 re-entrada a JS): `call` directo **sin spill** de registros CPU. Guard obligatorio en Debug: contador `rt.no_gc_depth: u32` + `std.debug.assert(rt.no_gc_depth == 0)` en toda fábrica `gcNew*` y en `zrt_call`/`zrt_construct`.
+     - **`no_reenter_js`** (puede alocar valores JS, no ejecuta JS): el JIT vuelca registros vivos al `CallFrame` (`emitFlushCached`) antes del `call` y recarga después para que `collectGarbage()` vea todas las raíces sin UAF.
+3. **Externals multi-plugin en `runtime.o`:** nueva variante `interpreter.zig::ObjectSlots.native_external` (`{ ptr, type_tag: u64, gen: u32, finalizer, finalizer_ctx }`) limpiada automáticamente en `interpreter_gc.zig::gcOnBoxDestroyed` y `deinit`. Múltiples plugins coexisten sin pisarse un único `host_box_destroy_fn` y sin propiedades ocultas `"\x00zrun_ext_*"`.
+4. **GC Roots persistentes y Handle Scope:** `zrt_root_create`/`get`/`destroy` (`persistent_roots` freelist) y `zrt_scope_enter`/`leave` trazados en `interpreter_gc.zig::markRoots`.
+5. **Batch `*_move` con contrato de error estricto:** `new_object_template`, `new_object_from_template_move` y `new_array_with_elems_move`. **Invariante ABI:** `runtime.o` **siempre asume ownership** de todos los `vals[0..count]` recibidos; si ocurre OOM o error a mitad del batch, `runtime.o` ejecuta `deinit` sobre los `vals[i]` no transferidos antes de retornar error (0 fugas en plugins).
+6. **Zero-copy y superficie completa:** `get_buffer_view` (`ArrayBuffer`/`SharedArrayBuffer`/`DataView`/todos los `TypedArray`), `new_external_buffer` con finalizer, `define_prop`/`define_accessor`, `take_exception`/`clear_exception`, `construct`/`new.target`/`is_construct`, `new_promise`/`promise_resolve`/`promise_reject`/`enqueue_microtask` y `post_loop_task` (cola thread-safe hacia el hilo único del event loop). `Synthetic Native Modules` entra en **Fase 3D** (sobre `UpvalueCell` y el nuevo linker ESM) y `ExternalString` entra en **Fase 5** (junto con SSO en `z-string`).
+7. **Límites duros documentados:** no existe `dlopen` de `.so` en binarios `musl` puramente estáticos (`-static`); no hay inlining cross-DSO en `.so` (solo en `.a` con `want_lto = true`); no se comparten structs Zig no-`extern` entre compilaciones independientes; `ZString` es solo lectura zero-copy (inmutable); prohibido llamar `abi_rt` desde hilos secundarios (solo `post_loop_task`) o re-entrar a JS desde finalizers de GC.
+
+### Bloque B — Motor de memoria compacta (Fase 5)
+Para cargas con 100k–1M objetos/strings JS (SQLite, DOM/HTML, JSON/Pug):
+1. **Sacar hojas sin ciclos de `gc_registry`:** `ZString`, `ZSymbol`, `ZBigInt`, `ZDate`, `Regex` y `TemporalValue` dejan de llamar `gcTrack(v)` (compatible con `interpreter_gc.zig::freeAllGcNodes`, que ya libera hojas no registradas desde campos raíz vía `sweeper.value`). Elimina el 100% del tracking GC en strings sin añadir enlaces intrusivos a `ZString`.
+2. **GC intrusivo solo para contenedores con ciclos:** reemplazar `AutoHashMap` de `gc_registry` por lista doblemente enlazada embebida en `Rc` únicamente para contenedores (`ZObject`, `ZArray`, `ZMap`, `ZSet`, `Callable`, `ZPromise`, `Proxy`, `ZError`, `UpvalueCell`, `VmGeneratorFrame`, `Environment`).
+3. **`ZObject` inline-slot por Shape (8 B/slot):** descriptor de Shape compartida + array plano contiguo de `JsBits` (~56–64 B en 1 asignación frente a ~512 B con `Property` de 48 B + `ArrayHashMap`).
+4. **`ZString` SSO + `ExternalString` (un único cambio en `z-string`):** strings cortos (≤ 15–23 B) inline dentro de `Rc(ZString)` (1 asignación en vez de 2) + variante externa inmutable con finalizer.
+5. **Impacto real en `jit.o` vs plugins:** Fase 5 **sí actualiza el codegen de `jit.o` + `JitLayoutTable`** (stride de slots inline de 8 B en `PropIC` y branch SSO inline/heap al leer bytes de `ZString`); todos los **plugins externos permanecen 100% intactos sin tocar ni recompilar**.
+
+---
+
+## 6. Plan ejecutable por fases
+
+### Fase 0 — Corte del build monolítico, 4 módulos ABI, `jit.o`, `bridges.o` y test runner unificado
+- [x] Crear `src/abi/value_abi.zig` (incluyendo `ZIntAlloc`), `src/abi/rt_abi.zig` (incluyendo diseño base de `ZIntHostApi`, `ObjectSlots.native_external`, `persistent_roots`, handle-scope y `NativeFastFlags`), `src/abi/ir_abi.zig` y `src/abi/jit_abi.zig` como 4 módulos independientes en `build.zig`.
+- [x] Añadir opción `-Dexternal-shape-counter=true` (default `false`) en `~/z-object` con `extern fn zobject_next_shape_id() callconv(.c) u32`.
+- [x] Desacoplar `jit.o` con `JitLayoutTable`, `JitHelperTable`, `JitOp` (`0..127` / `0..64` activos) y lista blanca cerrada; mover `src/jit/baseline_test.zig` a `tests/jit_baseline_test.zig`.
+- [ ] *(Diferido al inicio de Fase 1A)* Desacoplar `bridges.o` eliminando `@import("interpreter.zig")` de `temporal_builtin_abi.zig`.
+- [x] Unificar los 59 `test_files` en `tests/all_tests.zig` enlazando los `.o` + añadir step `zig build objs`.
+- [x] **Criterio de cierre:** `zig build test` (Debug + ReleaseFast, 0 leaks) 100% verde; `zig build objs --summary all` confirma `jit.o` en `cached` al editar `bytecode/vm.zig`; `test-abi` y `test-jit` (incl. los 4 unit tests de `code_memory.zig`) en verde.
+
+### Fase 1A — Partición en `ast_compiler.o`, `bytecode.o` y `runtime.o`
+- [ ] Encerrar `zparser`/`zstatements`/`zfunctions` + `ScopeAnalyzer` + `BytecodeEmitter` en `ast_compiler.o` emitiendo `*ChunkHandle` POD (`abi_ir`), recibiendo `*const ZIntAlloc` desde `runtime.o` en `zint_compile_*`/`zint_free_chunk` para preservar detección de 0 leaks con `std.testing.allocator`.
+- [ ] Separar `bytecode.o` (`vm.zig`) y `runtime.o` (conservando builtins + fallback Tree-Walker y AST temporal hasta Fase 4; **sin importar `abi_ir`**).
+- [ ] Proveer el único `export fn zobject_next_shape_id` en `runtime.o` y pasar `env_struct_version` por `*const u64`.
+- [ ] **Criterio de cierre:** `zig build objs --summary all` + `stat` demuestran que editar `bytecode.o` o añadir un opcode `>= 128` en `abi_ir.zig` deja `runtime.o` (con los 22K LOC de builtins), `jit.o` y `bridges.o` en `cached`; 100% unit tests + Test262 sin regresiones.
+
+### Fase 1B *(condicional según métricas de Fase 1A)* — Extracción de `builtins.o`
+- [ ] Evaluar tiempo incremental al editar `runtime.o`; ejecutar solo si los ~22K LOC de builtins siguen siendo el cuello de compilación.
+- [ ] Migrar `*_builtins.zig` a `abi_value` + `abi_rt` como `builtins.o` independiente.
+- [ ] Activar `want_lto = true` en `ReleaseFast` y en `z-run` `lib-core`.
+- [ ] **Criterio de cierre:** `builtins.o` en `cached` al editar `runtime.o`; benchmarks `ReleaseFast` sin regresión y Test262 100% verde.
+
+### Fase 1C — Plugin Host ABI "al metal"
+- [ ] Implementar `ZIntHostApi` completa en `runtime.o`: `ObjectSlots.native_external`, `zrt_root_*`, `zrt_scope_enter`/`leave`, `define_prop`/`define_accessor`, `take_exception`/`clear_exception`, `construct`/`new.target`, `get_buffer_view` + `new_external_buffer`, `new_promise`/`promise_resolve`/`promise_reject`/`enqueue_microtask` + `post_loop_task` thread-safe.
+- [ ] Implementar batch `new_object_template` / `new_object_from_template_move` / `new_array_with_elems_move` con contrato de liberación OOM total en `runtime.o`.
+- [ ] Implementar `NativeFastFn` (`no_gc` sin spill + guard Debug `no_gc_depth == 0`, y `no_reenter_js` con `emitFlushCached`) en `bytecode.o` y `jit.o`.
+- [ ] Migrar `~/z-run/src/c_api.zig` como fachada delgada sobre `ZIntHostApi` y adaptar `~/z-run/build.zig` para enlazar `libzinterpreter.a` (los `.o`) con `-Dexternal-shape-counter=true` (sin duplicar mutadores de `zobject`) + activar `want_lto = true` en `ReleaseFast` para `.a`. *(Espejo C `include/zint_abi.h` / `~/z-run/include/zrun.h` solo si se exponen plugins C/C++/Rust.)*
+- [ ] **Criterio de cierre:** tests C-ABI (incluyendo OOM en `*_move`, GC forzado durante `no_reenter_js`, panic Debug al violar `no_gc`, múltiples plugins en `ObjectSlots.native_external`, Promises async desde hilo nativo y 0 leaks en `std.testing.allocator`) 100% verdes.
+
+### Fase 2 — Cobertura VM Trivial + Media + `Opcode.wide` + tabla `ExceptionRange`
+- [ ] Implementar `Opcode.wide` y `jump_wide` eliminando límites `u8` de registros, constantes, `array_literal` y `call_sites`.
+- [ ] Reemplazar `setup_catch`/`end_catch` por tabla estática `ExceptionRange` e implementar `try/finally`.
+- [ ] Implementar sintaxis Trivial: `switch_stmt`, `labelled`, `break`/`continue` con label, `debugger`, `+x`, `&&=`/`||=`/`??=`, `++`/`--` en `.member`, claves numéricas en object literal, comparación bool `<`/`>`.
+- [ ] Implementar sintaxis Media: `template_literal`, `tagged_template`, `bigint_literal`, `regex_literal`, `delete`, `instanceof`, `in`, optional chaining (`?.`), `spread` (array/object/call/new), elisiones, destructuring completo (declaración/params/defaults/rest/assignment), `for..of` (`Symbol.iterator` + `IteratorClose`), `for..in`, object literals (computed/`method`/`get`/`set`/`__proto__`), `arguments`, `new.target`, `import.meta`/`import()`.
+- [ ] **Criterio de cierre:** `UnsupportedSyntax` solo persiste en los 7 ejes de Fase 3; `jit.o` y `runtime.o` permanecen `cached` al añadir opcodes `128..255`; unit tests + Test262 verde.
+
+### Fase 3 — Los 7 ejes estructurales en Bytecode VM
+- [ ] **3A (Scopes dinámicos y capturas):** `UpvalueCell` (bloques y `for (let)` capturados) con `GcNode.upvalue_cell` en `gc_registry` y ruptura de ciclos `cell.val = JSValue.UNDEFINED` en `collectGarbage`/`freeAllGcNodes`; `has_dynamic_scope` (`with` y `direct_eval` vía `ast_compiler.o` → `bytecode.o`).
+- [ ] **3B (Clases):** `ClassBlueprint`, `define_class`, `super_call`/`super_get_prop`/`super_set_prop`, `#private` + brands, `home_object`, static blocks y decorators en VM.
+- [ ] **3C (Suspensión y recursos):** `VmGeneratorFrame` para `async`/`await`, `function*`/`yield`/`yield*`, `async function*`; `using`/`await using` con `add_disposable` y `dispose_scope`.
+- [ ] **3D (Entrada unificada, ESM nativo y multi-realm):** migrar `runScriptFile`, `runPreload`, `evalLegacyScriptModule`, `evaluateModule` (live bindings sobre `UpvalueCell` + TLA en `VmGeneratorFrame`), `evalSource*` y multi-realm (`realm` en `CallFrame`) a `ast_compiler.o` → `bytecode.o`; añadir **Synthetic Native Modules** (`register_native_module`) en `ZIntHostApi` / `interpreter_module.zig`.
+- [ ] **Criterio de cierre:** contador instrumentado de entradas al Tree-Walker = **0** en toda la suite de unit tests (Debug + ReleaseFast, 0 leaks, incluyendo ciclos de closures recursivos y módulos nativos sintéticos) y Test262 completo.
+
+### Fase 4 — Eliminación del Tree-Walker y re-validación final
+- [ ] Eliminar `evalBody`, `evalStatement`, `evalStatementList`, `evalExpression`, `evalCall`, `evalTailExpression`, `evalPreparedFunctionBody`, ruta JS de `fiber.zig` y flag `use_bytecode_vm`.
+- [ ] Quitar los imports temporales `zparser`, `zstatements` y `zfunctions` de `runtime.o`.
+- [ ] Limpiar de `~/z-run/build.zig` cualquier referencia residual a `zinterpreter_module.import_table.get("zfunctions")`.
+- [ ] Re-validar whole-fn + OSR JIT (`tests/jit_baseline_test.zig`) sobre el formato `BytecodeFunc` final.
+- [ ] **Criterio de cierre:** `grep -rn "evalBody\|evalStatement\|evalExpression\|UnsupportedSyntax\|UnsupportedOpcode" src/` = **0 coincidencias**; 100% unit tests + Test262 + `~/z-run` en verde; `zig build objs --summary all` confirma aislamiento completo de caché entre los `.o`.
+
+### Fase 5 — Motor de memoria compacta (rendimiento "al metal" en objetos y strings)
+- [ ] Sacar de `gc_registry` todas las hojas sin ciclos (`ZString`, `ZSymbol`, `ZBigInt`, `ZDate`, `Regex`, `TemporalValue`) y validar `gc_variant_coverage_test.zig` + 0 leaks en `deinit`/`collectGarbage`.
+- [ ] Migrar `gc_registry` de `AutoHashMap` a lista intrusiva embebida en `Rc` únicamente para contenedores capaces de formar ciclos.
+- [ ] Implementar `ZObject` inline-slot de 8 B por Shape compartida en `z-object` / `runtime.o` / `bytecode.o`.
+- [ ] Implementar SSO + `ExternalString` inmutable con finalizer en un único release de `z-string` (y exponer `new_external_string_utf8` en `ZIntHostApi`).
+- [ ] Actualizar `JitLayoutTable` y el codegen de `jit.o` (`PropIC` inline-slot de 8 B + branch SSO de `ZString`).
+- [ ] **Criterio de cierre:** plugins externos precompilados sobre `ZIntHostApi` corren sin tocar ni recompilar 1 línea; 100% unit tests + Test262 (0 leaks); benchmark de materialización 100k filas/objetos validado en rango competitivo frente a Bun/V8.
