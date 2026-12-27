@@ -130,6 +130,17 @@ pub const Opcode = enum(u8) {
     instanceof_op = 173,
     in_op = 174,
     get_template_obj = 175,
+    array_push = 176,
+    array_push_hole = 177,
+    array_push_spread = 178,
+    call_spread = 179,
+    new_spread = 180,
+    copy_data_props = 181,
+    define_getter = 182,
+    define_setter = 183,
+    set_proto = 184,
+    array_slice = 185,
+    define_data_prop = 186,
 };
 
 pub const Op = extern struct {

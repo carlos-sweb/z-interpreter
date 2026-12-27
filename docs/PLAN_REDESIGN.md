@@ -170,7 +170,8 @@ Para cargas con 100k–1M objetos/strings JS (SQLite, DOM/HTML, JSON/Pug):
 - [x] Reemplazar `setup_catch`/`end_catch` por tabla estática `ExceptionRange` e implementar `try/finally` *(nota: completion value de `try/catch` top-level resuelto en `emitter.zig`)*.
 - [x] Implementar sintaxis Trivial: `switch_stmt`, `labelled`, `break`/`continue` con label, `debugger`, `+x`, `&&=`/`||=`/`??=`, `++`/`--` en `.member`, claves numéricas en object literal, comparación bool `<`/`>`.
 - [x] **2-4a (Sintaxis Media — Parte 1):** `template_literal`, `tagged_template`, `bigint_literal`, `regex_literal`, `delete`, `instanceof`, `in`, optional chaining (`?.`).
-- [ ] **2-4b / 2-4c (Sintaxis Media — resto):** `spread` (array/object/call/new), elisiones, destructuring completo (declaración/params/defaults/rest/assignment), `for..of` (`Symbol.iterator` + `IteratorClose`), `for..in`, object literals (computed/`method`/`get`/`set`/`__proto__`), `arguments`, `new.target`, `import.meta`/`import()`.
+- [x] **2-4b (Sintaxis Media — Parte 2):** elisiones/holes en arrays, `spread` (array/call/new/object), object literals avanzados (computed/`method`/`get`/`set`/`__proto__` vs `["__proto__"]`), destructuring en declaraciones y asignaciones (anidado/elisiones/defaults perezosos/rest/closures).
+- [ ] **2-4c (Sintaxis Media — Parte 3):** destructuring/defaults/rest en parámetros de función, `for..of` (`Symbol.iterator` + `IteratorClose`), `for..in`, `arguments`, `new.target`, `import.meta`/`import()`.
 - [ ] **Criterio de cierre:** `UnsupportedSyntax` solo persiste en los 7 ejes de Fase 3; `jit.o` y `runtime.o` permanecen `cached` al añadir opcodes `128..255`; unit tests + Test262 verde.
 
 ### Fase 3 — Los 7 ejes estructurales en Bytecode VM

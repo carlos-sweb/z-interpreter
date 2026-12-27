@@ -259,6 +259,14 @@ pub extern fn zrt_delete_elem(rt: *RtHandle, obj: JsBits, key: JsBits) callconv(
 pub extern fn zrt_instanceof(rt: *RtHandle, lhs: JsBits, rhs: JsBits) callconv(.c) CallResult;
 pub extern fn zrt_in_op(rt: *RtHandle, lhs: JsBits, rhs: JsBits) callconv(.c) CallResult;
 pub extern fn zrt_get_template_object(rt: *RtHandle, site_key: usize, packed_ptr: [*]const u8, packed_len: usize) callconv(.c) CallResult;
+// Corte 2-4b: array holes/spread, CopyDataProperties, accessors, __proto__, array slice
+pub extern fn zrt_array_push_hole(rt: *RtHandle, arr: JsBits) callconv(.c) u32;
+pub extern fn zrt_array_push_spread(rt: *RtHandle, arr: JsBits, iterable: JsBits) callconv(.c) u32;
+pub extern fn zrt_copy_data_props(rt: *RtHandle, target: JsBits, source: JsBits, excluded: JsBits) callconv(.c) u32;
+pub extern fn zrt_define_accessor(rt: *RtHandle, obj: JsBits, key: JsBits, fn_val: JsBits, is_setter: u8) callconv(.c) u32;
+pub extern fn zrt_set_proto(rt: *RtHandle, obj: JsBits, proto: JsBits) callconv(.c) u32;
+pub extern fn zrt_array_slice_from(rt: *RtHandle, arr: JsBits, start_idx: usize) callconv(.c) CallResult;
+pub extern fn zrt_define_data_prop(rt: *RtHandle, obj: JsBits, key: JsBits, val: JsBits) callconv(.c) u32;
 pub const ZrtFastFnInfo = extern struct {
     func: NativeFastFn,
     user_ctx: ?*anyopaque = null,

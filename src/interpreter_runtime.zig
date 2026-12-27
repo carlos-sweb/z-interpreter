@@ -772,6 +772,130 @@ pub export fn zrt_get_template_object(rt: *abi_rt.RtHandle, site_key: usize, pac
     return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
 }
 
+pub export fn zrt_array_push_hole(rt: *abi_rt.RtHandle, arr_bits: abi_rt.JsBits) callconv(.c) u32 {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const arr: JSValue = .{ .bits = arr_bits };
+    if (!arr.isArray()) return @backingInt(abi_rt.ErrCode.invalid_argument);
+    arr.asArray().value.appendHole() catch |err| return @backingInt(zrtErrCode(err));
+    _ = it;
+    return @backingInt(abi_rt.ErrCode.ok);
+}
+
+fn arrayPushSpreadInner(it: *Interpreter, arr: JSValue, iterable: JSValue) !void {
+    if (!arr.isArray()) return error.InvalidArgument;
+    const items = try it.iterableItems(iterable);
+    defer it.gc_allocator.free(items);
+    for (items) |item| {
+        _ = try arr.asArray().value.push(item.retain());
+    }
+}
+
+pub export fn zrt_array_push_spread(rt: *abi_rt.RtHandle, arr_bits: abi_rt.JsBits, iterable_bits: abi_rt.JsBits) callconv(.c) u32 {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    arrayPushSpreadInner(it, .{ .bits = arr_bits }, .{ .bits = iterable_bits }) catch |err| {
+        return @backingInt(zrtErrCode(err));
+    };
+    return @backingInt(abi_rt.ErrCode.ok);
+}
+
+fn copyDataPropsInner(it: *Interpreter, target: JSValue, source: JSValue, excluded_val: JSValue) !void {
+    const binding = @import("interpreter_binding.zig");
+    if (excluded_val.isArray()) {
+        const exc_slice = excluded_val.asArray().value.toSlice();
+        var excluded: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer excluded.deinit(it.gc_allocator);
+        for (exc_slice) |ev| {
+            if (ev.isString()) {
+                try excluded.append(it.gc_allocator, ev.asString().value.data);
+            }
+        }
+        try binding.copyDataProperties(it, it.gc_allocator, target, source, excluded.items);
+    } else {
+        try binding.copyDataProperties(it, it.gc_allocator, target, source, &.{});
+    }
+}
+
+pub export fn zrt_copy_data_props(rt: *abi_rt.RtHandle, target_bits: abi_rt.JsBits, source_bits: abi_rt.JsBits, excluded_bits: abi_rt.JsBits) callconv(.c) u32 {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    copyDataPropsInner(it, .{ .bits = target_bits }, .{ .bits = source_bits }, .{ .bits = excluded_bits }) catch |err| {
+        return @backingInt(zrtErrCode(err));
+    };
+    return @backingInt(abi_rt.ErrCode.ok);
+}
+
+fn defineAccessorInner(it: *Interpreter, obj: JSValue, key_val: JSValue, fn_val: JSValue, is_setter: bool) !void {
+    if (!obj.isObject()) return error.InvalidArgument;
+    const pk = try it.encodeKey(key_val);
+    defer it.gc_allocator.free(pk);
+    const f_retained = fn_val.retain();
+    errdefer f_retained.deinit();
+    try @import("interpreter_class.zig").setFunctionName(it, f_retained, pk, if (is_setter) "set" else "get");
+    try obj.asObject().value.defineAccessor(
+        pk,
+        if (!is_setter) f_retained else null,
+        if (is_setter) f_retained else null,
+        JSValue.UNDEFINED,
+    );
+}
+
+pub export fn zrt_define_accessor(rt: *abi_rt.RtHandle, obj_bits: abi_rt.JsBits, key_bits: abi_rt.JsBits, fn_bits: abi_rt.JsBits, is_setter: u8) callconv(.c) u32 {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    defineAccessorInner(it, .{ .bits = obj_bits }, .{ .bits = key_bits }, .{ .bits = fn_bits }, is_setter != 0) catch |err| {
+        return @backingInt(zrtErrCode(err));
+    };
+    return @backingInt(abi_rt.ErrCode.ok);
+}
+
+pub export fn zrt_set_proto(rt: *abi_rt.RtHandle, obj_bits: abi_rt.JsBits, proto_bits: abi_rt.JsBits) callconv(.c) u32 {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const obj: JSValue = .{ .bits = obj_bits };
+    const proto: JSValue = .{ .bits = proto_bits };
+    if (!obj.isObject()) return @backingInt(abi_rt.ErrCode.ok);
+    if (proto.isObject()) {
+        it.setOwnedPrototype(obj, proto) catch |err| return @backingInt(zrtErrCode(err));
+    } else if (proto.isNull()) {
+        obj.asObject().value.setPrototype(null) catch |err| return @backingInt(zrtErrCode(err));
+        if (it.proto_refs.fetchRemove(@intFromPtr(obj.asObject()))) |kv| kv.value.deinit();
+    }
+    return @backingInt(abi_rt.ErrCode.ok);
+}
+
+fn arraySliceFromInner(it: *Interpreter, arr: JSValue, start_idx: usize) !JSValue {
+    if (!arr.isArray()) return error.InvalidArgument;
+    const out = try it.gcNewArray();
+    errdefer out.deinit();
+    const slice = arr.asArray().value.toSlice();
+    if (start_idx < slice.len) {
+        for (slice[start_idx..]) |item| {
+            _ = try out.asArray().value.push(item.retain());
+        }
+    }
+    return out;
+}
+
+pub export fn zrt_array_slice_from(rt: *abi_rt.RtHandle, arr_bits: abi_rt.JsBits, start_idx: usize) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const res = arraySliceFromInner(it, .{ .bits = arr_bits }, start_idx) catch |err| {
+        return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
+fn defineDataPropInner(it: *Interpreter, obj: JSValue, key_val: JSValue, val: JSValue) !void {
+    if (!obj.isObject()) return error.InvalidArgument;
+    const pk = try it.encodeKey(key_val);
+    defer it.gc_allocator.free(pk);
+    try obj.objectDefine(pk, val.retain(), .{ .writable = true, .enumerable = true, .configurable = true });
+}
+
+pub export fn zrt_define_data_prop(rt: *abi_rt.RtHandle, obj_bits: abi_rt.JsBits, key_bits: abi_rt.JsBits, val_bits: abi_rt.JsBits) callconv(.c) u32 {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    defineDataPropInner(it, .{ .bits = obj_bits }, .{ .bits = key_bits }, .{ .bits = val_bits }) catch |err| {
+        return @backingInt(zrtErrCode(err));
+    };
+    return @backingInt(abi_rt.ErrCode.ok);
+}
+
 pub export fn zrt_env_resolve_this(env_h: ?*abi_rt.EnvHandle) callconv(.c) abi_rt.JsBits {
     var cur: ?*Environment = if (env_h) |h| @ptrCast(@alignCast(h)) else null;
     while (cur) |e| : (cur = e.parent) {

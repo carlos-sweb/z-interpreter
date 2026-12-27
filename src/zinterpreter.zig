@@ -68,6 +68,13 @@ comptime {
     _ = rt.zrt_instanceof;
     _ = rt.zrt_in_op;
     _ = rt.zrt_get_template_object;
+    _ = rt.zrt_array_push_hole;
+    _ = rt.zrt_array_push_spread;
+    _ = rt.zrt_copy_data_props;
+    _ = rt.zrt_define_accessor;
+    _ = rt.zrt_set_proto;
+    _ = rt.zrt_array_slice_from;
+    _ = rt.zrt_define_data_prop;
     _ = rt.zrt_env_resolve_this;
     _ = rt.zrt_global_object_box_ptr;
     _ = rt.zrt_fill_jit_layout;

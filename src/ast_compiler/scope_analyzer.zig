@@ -358,6 +358,7 @@ pub const ScopeAnalyzer = struct {
                         .depth = self.current_depth,
                         .in_loop = self.loop_depth > 0,
                     });
+                    try self.decl_slots.put(self.allocator, @ptrCast(&pattern.object.rest.?), slot);
                 }
             },
         }
@@ -447,7 +448,10 @@ pub const ScopeAnalyzer = struct {
             },
             .object => |object| {
                 for (object.properties) |property| try self.precollectVarPattern(property.value);
-                if (object.rest) |rest| _ = try self.addRootVarName(rest.name);
+                if (object.rest) |rest| {
+                    const slot = try self.addRootVarName(rest.name);
+                    try self.decl_slots.put(self.allocator, @ptrCast(&pattern.object.rest.?), slot);
+                }
             },
         }
     }

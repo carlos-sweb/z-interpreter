@@ -4321,6 +4321,140 @@ noinline fn vmExecLoop(
             if (ip >= code.len) return error.MissingReturn;
             continue :dispatch code[ip].opcode;
         },
+        .array_push => {
+            const op = code[ip];
+            const arr = try getRegister(frame_regs, op.a);
+            const val = try getRegister(frame_regs, op.b);
+            if (!arr.isArray()) return error.UnsupportedOpcode;
+            _ = try arr.asArray().value.push(if (needsDeinit(val)) val.retain() else val);
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
+        .array_push_hole => {
+            const op = code[ip];
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            const arr = try getRegister(frame_regs, op.a);
+            const ec = abi_rt.zrt_array_push_hole(it, arr.bits);
+            if (ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(ec);
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
+        .array_push_spread => {
+            const op = code[ip];
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            const arr = try getRegister(frame_regs, op.a);
+            const iterable = try getRegister(frame_regs, op.b);
+            const ec = abi_rt.zrt_array_push_spread(it, arr.bits, iterable.bits);
+            if (ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(ec);
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
+        .call_spread => {
+            const op = code[ip];
+            const callee = try getRegister(frame_regs, op.b);
+            const args_arr = try getRegister(frame_regs, op.b + 1);
+            if (!args_arr.isArray()) return error.UnsupportedOpcode;
+            const cache_slice = frame.block.call_target_cache;
+            if (op.c >= cache_slice.len) return error.InvalidRegister;
+            const cache = &cache_slice[op.c];
+            const this_value = if (cache.this_reg) |r| frame_regs[r] else JSValue.UNDEFINED;
+            try callNativeFallback(allocator, frame, frame_regs, op.a, callee, this_value, args_arr.asArray().value.toSlice());
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
+        .new_spread => {
+            const op = code[ip];
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            const callee = try getRegister(frame_regs, op.b);
+            const args_arr = try getRegister(frame_regs, op.c);
+            if (!args_arr.isArray()) return error.UnsupportedOpcode;
+            const slice = args_arr.asArray().value.toSlice();
+            const args_ptr: ?[*]const abi_rt.JsBits = if (slice.len > 0) @ptrCast(slice.ptr) else null;
+            const cr = abi_rt.zrt_construct_value(it, callee.bits, args_ptr, slice.len);
+            if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+            try setRegTracked(frame, frame_regs, op.a, .{ .bits = cr.val });
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
+        .copy_data_props => {
+            const op = code[ip];
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            const target = try getRegister(frame_regs, op.a);
+            const source = try getRegister(frame_regs, op.b);
+            const excluded = try getRegister(frame_regs, op.c);
+            const ec = abi_rt.zrt_copy_data_props(it, target.bits, source.bits, excluded.bits);
+            if (ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(ec);
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
+        .define_getter => {
+            const op = code[ip];
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            const obj = try getRegister(frame_regs, op.a);
+            const key = try getRegister(frame_regs, op.b);
+            const fn_val = try getRegister(frame_regs, op.c);
+            const ec = abi_rt.zrt_define_accessor(it, obj.bits, key.bits, fn_val.bits, 0);
+            if (ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(ec);
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
+        .define_setter => {
+            const op = code[ip];
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            const obj = try getRegister(frame_regs, op.a);
+            const key = try getRegister(frame_regs, op.b);
+            const fn_val = try getRegister(frame_regs, op.c);
+            const ec = abi_rt.zrt_define_accessor(it, obj.bits, key.bits, fn_val.bits, 1);
+            if (ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(ec);
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
+        .set_proto => {
+            const op = code[ip];
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            const obj = try getRegister(frame_regs, op.a);
+            const proto = try getRegister(frame_regs, op.b);
+            const ec = abi_rt.zrt_set_proto(it, obj.bits, proto.bits);
+            if (ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(ec);
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
+        .array_slice => {
+            const op = code[ip];
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            const arr = try getRegister(frame_regs, op.b);
+            if (op.c >= frame.block.constants.len) return error.InvalidConstant;
+            const c = frame.block.constants[op.c];
+            if (c != .number) return error.InvalidConstant;
+            const start_idx: usize = @intFromFloat(c.number);
+            const cr = abi_rt.zrt_array_slice_from(it, arr.bits, start_idx);
+            if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+            try setRegTracked(frame, frame_regs, op.a, .{ .bits = cr.val });
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
+        .define_data_prop => {
+            const op = code[ip];
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            const obj = try getRegister(frame_regs, op.a);
+            const key = try getRegister(frame_regs, op.b);
+            const val = try getRegister(frame_regs, op.c);
+            const ec = abi_rt.zrt_define_data_prop(it, obj.bits, key.bits, val.bits);
+            if (ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(ec);
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
         .make_closure => {
             try makeClosureOp(frame, frame_regs, code[ip]);
             ip += 1;

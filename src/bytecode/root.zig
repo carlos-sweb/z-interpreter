@@ -187,6 +187,27 @@ const _test_stubs = if (builtin.is_test) struct {
     export fn zrt_get_template_object(_: *abi_rt.RtHandle, _: usize, _: [*]const u8, _: usize) callconv(.c) abi_rt.CallResult {
         return .{};
     }
+    export fn zrt_array_push_hole(_: *abi_rt.RtHandle, _: abi_rt.JsBits) callconv(.c) u32 {
+        return 0;
+    }
+    export fn zrt_array_push_spread(_: *abi_rt.RtHandle, _: abi_rt.JsBits, _: abi_rt.JsBits) callconv(.c) u32 {
+        return 0;
+    }
+    export fn zrt_copy_data_props(_: *abi_rt.RtHandle, _: abi_rt.JsBits, _: abi_rt.JsBits, _: abi_rt.JsBits) callconv(.c) u32 {
+        return 0;
+    }
+    export fn zrt_define_accessor(_: *abi_rt.RtHandle, _: abi_rt.JsBits, _: abi_rt.JsBits, _: abi_rt.JsBits, _: u8) callconv(.c) u32 {
+        return 0;
+    }
+    export fn zrt_set_proto(_: *abi_rt.RtHandle, _: abi_rt.JsBits, _: abi_rt.JsBits) callconv(.c) u32 {
+        return 0;
+    }
+    export fn zrt_array_slice_from(_: *abi_rt.RtHandle, _: abi_rt.JsBits, _: usize) callconv(.c) abi_rt.CallResult {
+        return .{};
+    }
+    export fn zrt_define_data_prop(_: *abi_rt.RtHandle, _: abi_rt.JsBits, _: abi_rt.JsBits, _: abi_rt.JsBits) callconv(.c) u32 {
+        return 0;
+    }
     export fn zrt_inspect_fast_fn(_: abi_rt.JsBits, _: *abi_rt.ZrtFastFnInfo) callconv(.c) u8 {
         return 0;
     }

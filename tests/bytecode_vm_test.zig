@@ -648,10 +648,68 @@ test "medium syntax part 1 parity: templates, tagged templates, bigint, regex, d
         \\var holder = { v: 41, get: function(x) { return this.v + x; } };
         \\var oc4 = holder?.get(1);
         \\var oc5 = holder?.missing?.(bump());
-        \\var ok_oc = (oc1 === undefined) && (oc2 === undefined) && (oc3 === undefined) &&
-        \\            (oc4 === 42) && (oc5 === undefined) && (calls === 0);
+        \\var oc_code = (oc1 !== undefined) ? 1091 : (oc2 !== undefined) ? 1092 : (oc3 !== undefined) ? 1093 : (oc4 !== 42) ? 1094 : (oc5 !== undefined) ? 1095 : (calls !== 0) ? 1096 : 0;
         \\
-        \\(ok_tmpl && ok_tag && ok_tag_cache && ok_bi && ok_re && ok_del && ok_inst && ok_in && ok_oc) ? 1 : 0;
+        \\!ok_tmpl ? 101 : !ok_tag ? 102 : !ok_tag_cache ? 103 : !ok_bi ? 104 : !ok_re ? 105 : !ok_del ? 106 : !ok_inst ? 107 : !ok_in ? 108 : oc_code !== 0 ? oc_code : 1;
+    ;
+    try testing.expectEqual(@as(f64, 1), try runNumber(script, false));
+    try testing.expectEqual(@as(f64, 1), try runNumber(script, true));
+}
+
+test "medium syntax part 2 parity: elisions, spread (array/call/new/object), advanced object literals, destructuring" {
+    const script =
+        \\// 1. Array elisions (real holes) and spread
+        \\var holey = [1, , 3];
+        \\var ok_hole = holey.length === 3 && holey[0] === 1 && !(1 in holey) && holey[2] === 3;
+        \\var s_arr = [0, ...[1, 2], 3, ..."ab"];
+        \\var ok_sarr = s_arr.length === 6 && s_arr[1] === 1 && s_arr[4] === "a" && s_arr[5] === "b";
+        \\
+        \\// 2. Call & new spread (preserving `this`)
+        \\function sum4(a, b, c, d) { return a + b + c + d; }
+        \\var mid = [2, 3];
+        \\var holder = { base: 100, add: function(x, y) { return this.base + x + y; } };
+        \\function Pair(x, y) { this.total = x * 10 + y; }
+        \\var p = new Pair(...[4, 2]);
+        \\var ok_call_new = sum4(1, ...mid, 4) === 10 && holder.add(...[5, 6]) === 111 && p.total === 42;
+        \\
+        \\// 3. Advanced object literals (computed order, method, get/set, spread, __proto__)
+        \\var order = "";
+        \\function k(name) { order += "K"; return name; }
+        \\function v(val) { order += "V"; return val; }
+        \\var backing = 0;
+        \\var protoBase = { inherited: 77 };
+        \\var adv = {
+        \\  __proto__: protoBase,
+        \\  [k("dyn")]: v(5),
+        \\  inc(n) { return this.dyn + n; },
+        \\  get x() { return backing; },
+        \\  set x(nv) { backing = nv * 2; },
+        \\  ...null,
+        \\  ...undefined,
+        \\  ...{ extra: 9 },
+        \\  ["__proto__"]: 123
+        \\};
+        \\adv.x = 6;
+        \\var obj_code = order !== "KV" ? 2041 : adv.dyn !== 5 ? 2042 : adv.inc(3) !== 8 ? 2043 : adv.x !== 12 ? 2044 : adv.inherited !== 77 ? 2045 : adv.extra !== 9 ? 2046 : !Object.prototype.hasOwnProperty.call(adv, "__proto__") ? 2047 : adv["__proto__"] !== 123 ? 2048 : 0;
+        \\
+        \\// 4. Destructuring (declarations + assignment + nested + elisions + lazy defaults + rest + closures)
+        \\var defCalls = 0;
+        \\function def() { defCalls++; return 99; }
+        \\const [da, , dc = def(), ...drest] = [10, 20, undefined, 40, 50];
+        \\const [noDef = def()] = [1];
+        \\let { a: oa, b: ob = 20, ...orest } = { a: 1, c: 3, d: 4 };
+        \\var ea, eb, ex, ey;
+        \\([ea, [eb = 5]] = [7, [undefined]]);
+        \\({ x: ex, y: ey = 8 } = { x: 6 });
+        \\let [cap] = [42];
+        \\function readCap() { return cap; }
+        \\var ok_destr = da === 10 && dc === 99 && defCalls === 1 &&
+        \\               drest.length === 2 && drest[0] === 40 && drest[1] === 50 &&
+        \\               noDef === 1 && oa === 1 && ob === 20 &&
+        \\               !("a" in orest) && orest.c === 3 && orest.d === 4 &&
+        \\               ea === 7 && eb === 5 && ex === 6 && ey === 8 && readCap() === 42;
+        \\
+        \\!ok_hole ? 201 : !ok_sarr ? 202 : !ok_call_new ? 203 : obj_code !== 0 ? obj_code : !ok_destr ? 205 : 1;
     ;
     try testing.expectEqual(@as(f64, 1), try runNumber(script, false));
     try testing.expectEqual(@as(f64, 1), try runNumber(script, true));
