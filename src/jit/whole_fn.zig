@@ -133,8 +133,11 @@ pub noinline fn findCharCodeAtGetProp(
     if (cs.arg_count != 1) return null;
     const this_r = cs.this_reg orelse return null;
     if (cs.callee) |cal| {
-        const expected = @import("jit_common.zig").g_helpers.str_char_code_at orelse return null;
-        if (!cal.isFunction() or @as(*const anyopaque, @ptrCast(cal.asFunction().value.call)) != expected) return null;
+        const jit_common = @import("jit_common.zig");
+        const expected = jit_common.g_helpers.str_char_code_at orelse return null;
+        const callee_fn_ptr_h = jit_common.g_helpers.callee_fn_ptr orelse return null;
+        const get_fn: *const fn (u64) callconv(.c) ?*const anyopaque = @ptrCast(@alignCast(callee_fn_ptr_h));
+        if (get_fn(cal.bits) != expected) return null;
     }
 
     var found_gp: ?usize = null;

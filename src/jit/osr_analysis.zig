@@ -214,9 +214,10 @@ pub const MathIntrinsicKind = enum {
 
 pub fn classifyMathIntrinsicCall(cs: *const codeblock.CallSiteCache) ?MathIntrinsicKind {
     const callee = cs.callee orelse return null;
-    if (!callee.isFunction()) return null;
-    const fn_ptr: *const anyopaque = @ptrCast(callee.asFunction().value.call);
     const h = &jit_common.g_helpers;
+    const callee_fn_ptr_h = h.callee_fn_ptr orelse return null;
+    const get_fn: *const fn (u64) callconv(.c) ?*const anyopaque = @ptrCast(@alignCast(callee_fn_ptr_h));
+    const fn_ptr = get_fn(callee.bits) orelse return null;
     if (cs.arg_count == 1) {
         if (h.math_sqrt != null and fn_ptr == h.math_sqrt.?) return .sqrt;
         if (h.math_abs != null and fn_ptr == h.math_abs.?) return .abs;
@@ -337,14 +338,10 @@ pub noinline fn analyzePromotedProps(
     if (res.count == 0) return .{};
 
     if (frame_regs_opt) |fregs| {
-        if (res.obj_reg >= fregs.len or !fregs[res.obj_reg].isObject()) return .{};
-        const box = fregs[res.obj_reg].asObject();
-        const vals = box.value.properties.entries.items(.value);
-        if (res.max_slot >= vals.len) return .{};
-        for (0..res.count) |p| {
-            const s = res.slots[p];
-            if (s >= vals.len or vals[s].isAccessor() or !vals[s].value.isNumber()) return .{};
-        }
+        if (res.obj_reg >= fregs.len) return .{};
+        const check_h = jit_common.g_helpers.check_promoted_obj orelse return .{};
+        const check_fn: *const fn (u64, u32, [*]const u32, u32) callconv(.c) u8 = @ptrCast(@alignCast(check_h));
+        if (check_fn(fregs[res.obj_reg].bits, res.max_slot, &res.slots, @intCast(res.count)) == 0) return .{};
     }
 
     for (0..loop_len) |l_idx| {
@@ -407,16 +404,12 @@ pub const HoistedElemKind = enum(u8) {
 };
 
 pub fn classifyTypedArrayForHoist(v: JSValue) ?HoistedElemKind {
-    if (!v.isTypedArray()) return null;
-    const ta = &v.asTypedArray().value;
-    if (!ta.owner.isArrayBuffer()) return null;
-    const ab = &ta.owner.asArrayBuffer().value;
-    if (ab.isDetached() or !ab.isFixedLength() or ta.is_length_tracking) return null;
-    if (ta.len > 0x7FFF_F000) return null;
-    return switch (ta.kind) {
-        .f64 => .ta_f64,
-        .i32 => .ta_i32,
-        .u8 => .ta_u8,
+    const cls_h = jit_common.g_helpers.classify_typed_array orelse return null;
+    const cls_fn: *const fn (u64) callconv(.c) u8 = @ptrCast(@alignCast(cls_h));
+    return switch (cls_fn(v.bits)) {
+        1 => .ta_f64,
+        2 => .ta_i32,
+        3 => .ta_u8,
         else => null,
     };
 }
@@ -1538,49 +1531,37 @@ pub const OsrPrePass = struct {
             }
             if (!jumps_ok) continue;
 
-            const recv_val_opt: ?JSValue = if (eff_this_reg < fregs.len and fregs[eff_this_reg].isObject())
-                fregs[eff_this_reg]
-            else if (this_r < fregs.len and fregs[this_r].isObject())
-                fregs[this_r]
-            else if (gp_idx > 0 and (block.ops[start_ip + gp_idx - 1].opcode == .load_local or block.ops[start_ip + gp_idx - 1].opcode == .move) and block.ops[start_ip + gp_idx - 1].a == this_r and block.ops[start_ip + gp_idx - 1].b < fregs.len and fregs[block.ops[start_ip + gp_idx - 1].b].isObject())
-                fregs[block.ops[start_ip + gp_idx - 1].b]
-            else
-                null;
-            const recv_val = recv_val_opt orelse continue;
-            const box = recv_val.asObject();
-            if (box.value.cached_len != 0 or box.value.shape_id == 0 or (box.value.shape_id & 0x8000_0000) != 0) continue;
-
             const expected_bits = cs.callee.?.bits;
             var elision: ?InlinedMethodElision = null;
-            if (box.value.properties.getIndex(prop_name)) |slot_idx| {
-                const rec = &box.value.properties.entries.items(.value)[slot_idx];
-                if (!rec.isAccessor() and rec.value.bits == expected_bits) {
-                    elision = .{
+            const res_h = jit_common.g_helpers.resolve_inlined_method orelse continue;
+            const res_fn: *const fn (u64, [*]const u8, usize, u64, *jit_common.abi_jit.JitInlinedMethodInfo) callconv(.c) u8 = @ptrCast(@alignCast(res_h));
+            const cand_regs: [3]?JSValue = .{
+                if (eff_this_reg < fregs.len) fregs[eff_this_reg] else null,
+                if (this_r < fregs.len) fregs[this_r] else null,
+                if (gp_idx > 0 and (block.ops[start_ip + gp_idx - 1].opcode == .load_local or block.ops[start_ip + gp_idx - 1].opcode == .move) and block.ops[start_ip + gp_idx - 1].a == this_r and block.ops[start_ip + gp_idx - 1].b < fregs.len) fregs[block.ops[start_ip + gp_idx - 1].b] else null,
+            };
+            for (cand_regs) |cv_opt| {
+                const cv = cv_opt orelse continue;
+                var info: jit_common.abi_jit.JitInlinedMethodInfo = .{};
+                if (res_fn(cv.bits, prop_name.ptr, prop_name.len, expected_bits, &info) != 0) {
+                    elision = if (info.is_proto != 0) .{
                         .eff_this_reg = eff_this_reg,
-                        .receiver_shape_id = box.value.shape_id,
+                        .receiver_shape_id = info.receiver_shape_id,
+                        .is_proto = true,
+                        .proto_ptr = info.proto_ptr,
+                        .proto_shape_id = info.proto_shape_id,
+                        .proto_bytes_ptr = info.proto_bytes_ptr,
+                        .proto_rec_addr = info.proto_rec_addr,
+                        .expected_callee_bits = expected_bits,
+                    } else .{
+                        .eff_this_reg = eff_this_reg,
+                        .receiver_shape_id = info.receiver_shape_id,
                         .is_proto = false,
-                        .own_slot_idx = @intCast(slot_idx),
-                        .own_slot_byte_off = @as(u64, @intCast(slot_idx)) * @as(u64, @intCast(jit_common.g_layout.prop_entry_stride)),
+                        .own_slot_idx = info.own_slot_idx,
+                        .own_slot_byte_off = info.own_slot_byte_off,
                         .expected_callee_bits = expected_bits,
                     };
-                }
-            } else if (box.value.getPrototype()) |proto| {
-                if (proto.cached_len == 0 and proto.shape_id != 0 and (proto.shape_id & 0x8000_0000) == 0) {
-                    if (proto.properties.getIndex(prop_name)) |slot_idx| {
-                        const rec = &proto.properties.entries.items(.value)[slot_idx];
-                        if (!rec.isAccessor() and rec.value.bits == expected_bits) {
-                            elision = .{
-                                .eff_this_reg = eff_this_reg,
-                                .receiver_shape_id = box.value.shape_id,
-                                .is_proto = true,
-                                .proto_ptr = @intFromPtr(proto),
-                                .proto_shape_id = proto.shape_id,
-                                .proto_bytes_ptr = @intFromPtr(proto.properties.entries.bytes),
-                                .proto_rec_addr = @intFromPtr(rec),
-                                .expected_callee_bits = expected_bits,
-                            };
-                        }
-                    }
+                    break;
                 }
             }
 
@@ -1854,7 +1835,7 @@ pub noinline fn analyzeHoistedArrays(
                         const eff_b = if (op.b < 64) (cur_copy_src[op.b] orelse op.b) else op.b;
                         if (op.a != eff_b) {
                             const can_add = if (frame_regs_opt) |fregs|
-                                (eff_b < fregs.len and (fregs[eff_b].isArray() or classifyTypedArrayForHoist(fregs[eff_b]) != null))
+                                (eff_b < fregs.len and ((fregs[eff_b].bits & jit_common.abi_value.HEADER_MASK) == jit_common.abi_value.HEADER_ARRAY or classifyTypedArrayForHoist(fregs[eff_b]) != null))
                             else
                                 false;
                             if (can_add) {
@@ -1976,23 +1957,14 @@ pub noinline fn analyzeHoistedArrays(
         var elem_kind: HoistedElemKind = .zarray_holey;
         if (frame_regs_opt) |fregs| {
             if (r >= fregs.len) continue;
-            if (fregs[r].isArray()) {
-                const box = fregs[r].asArray();
-                const arr = &box.value;
-                if (cand_written[k] and @hasField(@TypeOf(arr.*), "is_frozen") and arr.is_frozen) continue;
-                if (arr.items.items.len > 0x7FFF_F000) continue;
-                if (arr.holey != null) {
-                    if (jit_common.g_helpers.compact_filled_holey_array) |fp| {
-                        const compact_fn: *const fn (*anyopaque) callconv(.c) void = @ptrCast(@alignCast(fp));
-                        compact_fn(@ptrCast(arr));
-                    }
-                }
-                if (arr.holey) |h| {
-                    if (h.sparse != null or h.has_element_descriptors or !h.length_writable) continue;
-                    elem_kind = .zarray_holey;
-                } else {
-                    elem_kind = .zarray_dense;
-                }
+            if ((fregs[r].bits & jit_common.abi_value.HEADER_MASK) == jit_common.abi_value.HEADER_ARRAY) {
+                const chk_h = jit_common.g_helpers.check_hoisted_array orelse continue;
+                const chk_fn: *const fn (u64, u8) callconv(.c) u8 = @ptrCast(@alignCast(chk_h));
+                elem_kind = switch (chk_fn(fregs[r].bits, @intFromBool(cand_written[k]))) {
+                    1 => .zarray_dense,
+                    2 => .zarray_holey,
+                    else => continue,
+                };
             } else if (classifyTypedArrayForHoist(fregs[r])) |tk| {
                 elem_kind = tk;
             } else {

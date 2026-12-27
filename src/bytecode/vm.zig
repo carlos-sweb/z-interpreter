@@ -22,6 +22,100 @@ pub export fn jitCompactFilledHoleyArray(arr_ptr: *anyopaque) callconv(.c) void 
     maybeCompactFilledHoleyArray(arr);
 }
 
+pub export fn jitCalleeFnPtr(bits: u64) callconv(.c) ?*const anyopaque {
+    const v: JSValue = .{ .bits = bits };
+    if (!v.isFunction()) return null;
+    return @ptrCast(v.asFunction().value.call);
+}
+
+pub export fn jitCheckPromotedObj(obj_bits: u64, max_slot: u32, slots_ptr: [*]const u32, slot_count: u32) callconv(.c) u8 {
+    const v: JSValue = .{ .bits = obj_bits };
+    if (!v.isObject()) return 0;
+    const vals = v.asObject().value.properties.entries.items(.value);
+    if (max_slot >= vals.len) return 0;
+    for (0..slot_count) |p| {
+        const s = slots_ptr[p];
+        if (s >= vals.len or vals[s].isAccessor() or !vals[s].value.isNumber()) return 0;
+    }
+    return 1;
+}
+
+pub export fn jitClassifyTypedArray(bits: u64) callconv(.c) u8 {
+    const v: JSValue = .{ .bits = bits };
+    if (!v.isTypedArray()) return 0;
+    const ta = &v.asTypedArray().value;
+    if (!ta.owner.isArrayBuffer()) return 0;
+    const ab = &ta.owner.asArrayBuffer().value;
+    if (ab.isDetached() or !ab.isFixedLength() or ta.is_length_tracking) return 0;
+    if (ta.len > 0x7FFF_F000) return 0;
+    return switch (ta.kind) {
+        .f64 => 1,
+        .i32 => 2,
+        .u8 => 3,
+        else => 0,
+    };
+}
+
+pub export fn jitCheckHoistedArray(bits: u64, is_written: u8) callconv(.c) u8 {
+    const v: JSValue = .{ .bits = bits };
+    if (!v.isArray()) return 0;
+    const box = v.asArray();
+    const arr = &box.value;
+    if (is_written != 0 and @hasField(@TypeOf(arr.*), "is_frozen") and arr.is_frozen) return 0;
+    if (arr.items.items.len > 0x7FFF_F000) return 0;
+    if (arr.holey != null) maybeCompactFilledHoleyArray(arr);
+    if (arr.holey) |h| {
+        if (h.sparse != null or h.has_element_descriptors or !h.length_writable) return 0;
+        return 2; // holey
+    }
+    return 1; // dense
+}
+
+pub export fn jitResolveInlinedMethod(
+    obj_bits: u64,
+    prop_ptr: [*]const u8,
+    prop_len: usize,
+    expected_callee_bits: u64,
+    out: *abi_jit.JitInlinedMethodInfo,
+) callconv(.c) u8 {
+    const v: JSValue = .{ .bits = obj_bits };
+    if (!v.isObject()) return 0;
+    const box = v.asObject();
+    if (box.value.cached_len != 0 or box.value.shape_id == 0 or (box.value.shape_id & 0x8000_0000) != 0) return 0;
+    const prop_name = prop_ptr[0..prop_len];
+    const Prop = @TypeOf(@as(zvalue.ZObject(JSValue), undefined).properties.entries.items(.value)[0]);
+    if (box.value.properties.getIndex(prop_name)) |slot_idx| {
+        const rec = &box.value.properties.entries.items(.value)[slot_idx];
+        if (!rec.isAccessor() and rec.value.bits == expected_callee_bits) {
+            out.* = .{
+                .receiver_shape_id = box.value.shape_id,
+                .is_proto = 0,
+                .own_slot_idx = @intCast(slot_idx),
+                .own_slot_byte_off = @as(u64, @intCast(slot_idx)) * @sizeOf(Prop),
+            };
+            return 1;
+        }
+    } else if (box.value.getPrototype()) |proto| {
+        if (proto.cached_len == 0 and proto.shape_id != 0 and (proto.shape_id & 0x8000_0000) == 0) {
+            if (proto.properties.getIndex(prop_name)) |slot_idx| {
+                const rec = &proto.properties.entries.items(.value)[slot_idx];
+                if (!rec.isAccessor() and rec.value.bits == expected_callee_bits) {
+                    out.* = .{
+                        .receiver_shape_id = box.value.shape_id,
+                        .is_proto = 1,
+                        .proto_ptr = @intFromPtr(proto),
+                        .proto_shape_id = proto.shape_id,
+                        .proto_bytes_ptr = @intFromPtr(proto.properties.entries.bytes),
+                        .proto_rec_addr = @intFromPtr(rec),
+                    };
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 pub export fn jitCheckMathIntrinsic(
     ctx: *codeblock.OsrContext,
     prop_ptr: [*]const u8,
@@ -172,6 +266,11 @@ pub export fn zvm_fill_jit_helpers(out: *abi_jit.JitHelperTable) callconv(.c) vo
         .check_math_intrinsic = @ptrCast(&jitCheckMathIntrinsic),
         .resolve_global_slot = @ptrCast(&jitResolveGlobalSlot),
         .get_prop_inlined_osr = @ptrCast(&jitGetPropInlinedOsr),
+        .callee_fn_ptr = @ptrCast(&jitCalleeFnPtr),
+        .check_promoted_obj = @ptrCast(&jitCheckPromotedObj),
+        .classify_typed_array = @ptrCast(&jitClassifyTypedArray),
+        .check_hoisted_array = @ptrCast(&jitCheckHoistedArray),
+        .resolve_inlined_method = @ptrCast(&jitResolveInlinedMethod),
         .math_sqrt = @ptrCast(math_builtins.mathSqrt),
         .math_abs = @ptrCast(math_builtins.mathAbs),
         .math_floor = @ptrCast(math_builtins.mathFloor),
