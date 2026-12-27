@@ -227,6 +227,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/zinterpreter.zig"),
     });
     zinterpreter_module.addImport("build_options", build_options_module);
+    zinterpreter_module.addImport("abi_value", abi_value_module);
     zinterpreter_module.addImport("abi_ir", abi_ir_module);
     zinterpreter_module.addImport("abi_jit", abi_jit_module);
     if (ztoml_module) |m| zinterpreter_module.addImport("ztoml", m);
@@ -263,6 +264,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/temporal_builtin_abi.zig"),
     });
     temporal_builtin_mod.addImport("build_options", build_options_module);
+    temporal_builtin_mod.addImport("abi_value", abi_value_module);
     temporal_builtin_mod.addImport("abi_ir", abi_ir_module);
     temporal_builtin_mod.addImport("abi_jit", abi_jit_module);
     if (ztoml_module) |m| temporal_builtin_mod.addImport("ztoml", m);
@@ -417,6 +419,7 @@ pub fn build(b: *std.Build) void {
         .filters = if (test_filter) |f| &.{f} else &.{},
     });
     src_tests.root_module.addImport("build_options", build_options_module);
+    src_tests.root_module.addImport("abi_value", abi_value_module);
     src_tests.root_module.addImport("abi_ir", abi_ir_module);
     src_tests.root_module.addImport("abi_jit", abi_jit_module);
     if (ztoml_module) |m| src_tests.root_module.addImport("ztoml", m);

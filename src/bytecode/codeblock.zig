@@ -246,7 +246,8 @@ pub const CallSiteCache = struct {
     global_version: u64 = 0,
 };
 
-pub const CodeAllocation = @import("../jit/code_memory.zig").CodeAllocation;
+pub const CodeAllocation = @import("abi_jit").JitCodeAllocation;
+extern fn zjit_free_code(code: CodeAllocation) callconv(.c) void;
 
 pub const JitRuntimeContext = extern struct {
     global_version_ptr: *u64,
@@ -300,7 +301,7 @@ pub const OsrEntry = struct {
 
     pub fn freeCode(self: *OsrEntry, allocator: Allocator) void {
         if (self.code) |oc| {
-            @import("../jit/code_memory.zig").freeExecutable(oc);
+            zjit_free_code(oc);
             self.code = null;
         }
         self.fn_ptr = null;
@@ -341,7 +342,7 @@ pub const CodeBlock = struct {
 
     pub fn freeJitFnCode(self: *CodeBlock, allocator: Allocator) void {
         if (self.jit_code) |jc| {
-            @import("../jit/code_memory.zig").freeExecutable(jc);
+            zjit_free_code(jc);
             self.jit_code = null;
         }
         self.jit_fn = null;

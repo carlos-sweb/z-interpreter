@@ -38,9 +38,7 @@ const ctx_jit_rt_off = @import("jit_common.zig").ctx_jit_rt_off;
 const ctx_global_ver_ptr_off = @import("jit_common.zig").ctx_global_ver_ptr_off;
 const ctx_env_struct_ver_ptr_off = @import("jit_common.zig").ctx_env_struct_ver_ptr_off;
 const ctx_global_obj_offset = @import("jit_common.zig").ctx_global_obj_offset;
-const frame_closure_env_offset = @import("jit_common.zig").frame_closure_env_offset;
 const jitMathRound = @import("jit_common.zig").jitMathRound;
-const jitResolveGlobalSlot = @import("jit_common.zig").jitResolveGlobalSlot;
 const osr_ic_shape_off = @import("jit_common.zig").osr_ic_shape_off;
 const osr_ic_slot_off = @import("jit_common.zig").osr_ic_slot_off;
 const osr_ic_slot_byte_off = @import("jit_common.zig").osr_ic_slot_byte_off;
@@ -55,7 +53,6 @@ const arr_items_ptr_off = @import("jit_common.zig").arr_items_ptr_off;
 const arr_items_len_off = @import("jit_common.zig").arr_items_len_off;
 const h_log_len_off = @import("jit_common.zig").h_log_len_off;
 const constantName = @import("jit_common.zig").constantName;
-const jitGetPropInlinedOsr = @import("jit_common.zig").jitGetPropInlinedOsr;
 const emitCmpToBool = @import("jit_common.zig").emitCmpToBool;
 const emitCondJump = @import("jit_common.zig").emitCondJump;
 const emitSharedOp = @import("jit_common.zig").emitSharedOp;
@@ -627,7 +624,7 @@ pub noinline fn emitGetPropOrGlobal(
         const done_global_lbl = try m.createLabel();
 
         try m.load64(.r0, abi.REG_CTX, ctx_frame_ptr_offset);
-        try m.load64(.r2, .r0, frame_closure_env_offset);
+        try m.load64(.r2, .r0, jit_common.g_layout.frame_closure_env_off);
         try m.movImm64(.r3, slot_addr);
         try m.cmpMem64(.r2, .r3, 0);
         try m.branch(.ne, resolve_lbl);
@@ -640,8 +637,8 @@ pub noinline fn emitGetPropOrGlobal(
         if (cached_count > 0) try emitFlushCached(m, cached_regs, cached_count);
         if (promoted.count > 0) try emitFlushPromoted(m, promoted);
         try m.load64(.r0, abi.REG_CTX, ctx_frame_ptr_offset);
-        try m.load64(.r0, .r0, frame_closure_env_offset);
-        try m.callC(@intFromPtr(&jitResolveGlobalSlot), &.{
+        try m.load64(.r0, .r0, jit_common.g_layout.frame_closure_env_off);
+        try m.callC(@intFromPtr(jit_common.g_helpers.resolve_global_slot.?), &.{
             .{ .gpr = .r0 },
             .{ .imm64 = @intFromPtr(name.ptr) },
             .{ .imm64 = name.len },
@@ -1866,7 +1863,7 @@ pub noinline fn emitInlinedCall(
                 if (cached_count > 0) try emitFlushCached(m, cached_regs, cached_count);
                 if (promoted.count > 0) try emitFlushPromoted(m, promoted);
                 try m.load64(.r3, abi.REG_REGS, obj_byte_off);
-                try m.callC(@intFromPtr(&jitGetPropInlinedOsr), &.{
+                try m.callC(@intFromPtr(jit_common.g_helpers.get_prop_inlined_osr.?), &.{
                     .{ .gpr = abi.REG_CTX },
                     .{ .gpr = .r3 },
                     .{ .imm64 = @intFromPtr(key.ptr) },

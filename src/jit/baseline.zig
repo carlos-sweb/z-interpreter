@@ -18,7 +18,14 @@ pub const OSR_THRESHOLD = @import("jit_common.zig").OSR_THRESHOLD;
 const PropIC = @import("jit_common.zig").PropIC;
 const prop_size = @import("jit_common.zig").prop_size;
 const constantName = @import("jit_common.zig").constantName;
-pub const jitResolveGlobalSlot = @import("jit_common.zig").jitResolveGlobalSlot;
+inline fn toJitCodeAlloc(exec: CodeAllocation) @import("jit_common.zig").abi_jit.JitCodeAllocation {
+    return .{
+        .ptr = @intFromPtr(exec.ptr),
+        .len = exec.len,
+        .mapped_len = exec.mapped_len,
+        .slab_idx = exec.slab_idx,
+    };
+}
 pub const canUseFastSelfRec = @import("whole_fn.zig").canUseFastSelfRec;
 const findCharCodeAtGetProp = @import("whole_fn.zig").findCharCodeAtGetProp;
 const analyzeWholeFnStrings = @import("whole_fn.zig").analyzeWholeFnStrings;
@@ -44,7 +51,7 @@ pub noinline fn compile(allocator: Allocator, block: *codeblock.CodeBlock) bool 
             block.jit_failed = true;
             return false;
         };
-        block.jit_code = exec;
+        block.jit_code = toJitCodeAlloc(exec);
         block.jit_fn = @ptrCast(exec.ptr);
         return true;
     }
@@ -84,7 +91,7 @@ pub noinline fn compile(allocator: Allocator, block: *codeblock.CodeBlock) bool 
     block.jit_pure_leaf = (slots == null and canCompileFastIntAscii(allocator, block, &str_analysis));
     block.jit_string_param_mask = str_analysis.param_mask;
     block.jit_global_slots = slots;
-    block.jit_code = exec;
+    block.jit_code = toJitCodeAlloc(exec);
     block.jit_fn = @ptrCast(exec.ptr);
     return true;
 }
@@ -263,7 +270,7 @@ pub noinline fn compileOsr(allocator: Allocator, block: *codeblock.CodeBlock, en
     };
     entry.header_ip = @intCast(start_ip);
     entry.end_ip = @intCast(end_ip);
-    entry.code = exec;
+    entry.code = toJitCodeAlloc(exec);
     entry.fn_ptr = @ptrCast(exec.ptr);
     entry.prop_ics = osr_prop_ics;
     entry.global_slots = osr_global_slots;

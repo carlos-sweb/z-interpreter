@@ -12,8 +12,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
-const zvalue = @import("zvalue");
-const JSValue = zvalue.JSValue;
+const JSValue = @import("abi_value");
 pub const abi = @import("abi.zig");
 pub const code_memory = @import("code_memory.zig");
 pub const x64_asm = @import("x64_asm.zig");
@@ -1761,7 +1760,7 @@ pub fn MasmFor(comptime backend: Backend) type {
 
         pub fn roundF64(self: *Self, dst: Fpr, src: Fpr, mode: RoundMode) !void {
             switch (backend) {
-                .x86_64 => try self.asmPtr().roundsd(abi.toX64Xmm(dst), abi.toX64Xmm(src), @intFromEnum(mode)),
+                .x86_64 => try self.asmPtr().roundsd(abi.toX64Xmm(dst), abi.toX64Xmm(src), @backingInt(mode)),
                 .aarch64 => {
                     const d = abi.toA64VReg(dst);
                     const s = abi.toA64VReg(src);
@@ -2027,7 +2026,7 @@ pub fn MasmFor(comptime backend: Backend) type {
                     if (save_fp) {
                         try self.subImm64(.sp, 160);
                         inline for (6..16) |xi| {
-                            const xmm: x64_asm.Xmm = @enumFromInt(xi);
+                            const xmm: x64_asm.Xmm = @fromBackingInt(@intCast(xi));
                             try a.movupsMemXmm(.rsp, @intCast((xi - 6) * 16), xmm);
                         }
                         saved_bytes += 160;
@@ -2080,7 +2079,7 @@ pub fn MasmFor(comptime backend: Backend) type {
                     const a = self.asmPtr();
                     if (save_fp) {
                         inline for (6..16) |xi| {
-                            const xmm: x64_asm.Xmm = @enumFromInt(xi);
+                            const xmm: x64_asm.Xmm = @fromBackingInt(@intCast(xi));
                             try a.movupsXmmMem(xmm, .rsp, @intCast((xi - 6) * 16));
                         }
                         try self.addImm64(.sp, 160);
@@ -2199,7 +2198,7 @@ pub fn MasmFor(comptime backend: Backend) type {
                     has_reg_conflict = true;
                     target_conflicts = true;
                 }
-                for (i + 1 .. args.len) |j| {
+                for (i + 1..args.len) |j| {
                     switch (args[j]) {
                         .gpr => |g| if (abi.toRV64Reg(g) == dst_i) {
                             has_reg_conflict = true;
@@ -2297,7 +2296,7 @@ pub fn MasmFor(comptime backend: Backend) type {
                     has_reg_conflict = true;
                     target_conflicts = true;
                 }
-                for (i + 1 .. args.len) |j| {
+                for (i + 1..args.len) |j| {
                     switch (args[j]) {
                         .gpr => |g| if (abi.toA64Reg(g) == dst_i) {
                             has_reg_conflict = true;
@@ -2467,7 +2466,7 @@ pub fn MasmFor(comptime backend: Backend) type {
                     has_reg_conflict = true;
                     target_conflicts = true;
                 }
-                for (i + 1 .. reg_arg_count) |j| {
+                for (i + 1..reg_arg_count) |j| {
                     switch (args[j]) {
                         .gpr => |g| if (abi.toX64Reg(g) == dst_i) {
                             has_reg_conflict = true;

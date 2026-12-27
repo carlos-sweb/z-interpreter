@@ -159,6 +159,16 @@ pub noinline fn freeExecutable(alloc: CodeAllocation) void {
     }
 }
 
+pub export fn zjit_free_code(handle: @import("abi_jit").JitCodeAllocation) callconv(.c) void {
+    if (handle.ptr == 0) return;
+    freeExecutable(.{
+        .ptr = @ptrFromInt(handle.ptr),
+        .len = handle.len,
+        .mapped_len = handle.mapped_len,
+        .slab_idx = handle.slab_idx,
+    });
+}
+
 fn mapCodePages(len: usize) ![]align(std.heap.page_size_min) u8 {
     switch (builtin.os.tag) {
         .linux => {

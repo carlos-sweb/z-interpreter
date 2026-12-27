@@ -32,7 +32,6 @@ const ArrayBox = @import("jit_common.zig").ArrayBox;
 const arr_items_ptr_off = @import("jit_common.zig").arr_items_ptr_off;
 const arr_items_len_off = @import("jit_common.zig").arr_items_len_off;
 const constantName = @import("jit_common.zig").constantName;
-const jitCheckMathIntrinsic = @import("jit_common.zig").jitCheckMathIntrinsic;
 const isMathSqrtCall = @import("osr_analysis.zig").isMathSqrtCall;
 const isMathImulCall = @import("osr_analysis.zig").isMathImulCall;
 const isMathIntrinsicCall = @import("osr_analysis.zig").isMathIntrinsicCall;
@@ -758,7 +757,7 @@ pub const OsrCompiler = struct {
                 try m.test64(.r0, .r0);
                 try m.branch(.ne, preheader_bailout);
             } else {
-                try m.callC(@intFromPtr(&jitCheckMathIntrinsic), &.{
+                try m.callC(@intFromPtr(jit_common.g_helpers.check_math_intrinsic.?), &.{
                     .{ .gpr = abi.REG_CTX },
                     .{ .imm64 = @intFromPtr(g.prop_name.ptr) },
                     .{ .imm64 = g.prop_name.len },

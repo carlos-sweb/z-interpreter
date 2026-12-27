@@ -87,6 +87,14 @@ pub const JitCodeHandle = extern struct {
     len: usize = 0,
 };
 
+pub const JitCodeAllocation = extern struct {
+    ptr: usize = 0,
+    len: usize = 0,
+    mapped_len: usize = 0,
+    slab_idx: u16 = std.math.maxInt(u16),
+    _pad: [6]u8 = .{ 0, 0, 0, 0, 0, 0 },
+};
+
 pub const JitRuntimeContext = extern struct {
     global_version_ptr: *u64,
     env_struct_version_ptr: *const u64,
@@ -292,6 +300,9 @@ pub const JitHelperTable = extern struct {
     set_prop: ?*const anyopaque = null,
     get_prop: ?*const anyopaque = null,
     compact_filled_holey_array: ?*const anyopaque = null,
+    check_math_intrinsic: ?*const anyopaque = null,
+    resolve_global_slot: ?*const anyopaque = null,
+    get_prop_inlined_osr: ?*const anyopaque = null,
     // Intrinsic identity pointers (pointer equality checks only)
     math_sqrt: ?*const anyopaque = null,
     math_abs: ?*const anyopaque = null,
@@ -315,7 +326,7 @@ pub const JitFn = *const fn (
 pub const OsrFn = *const fn (regs: [*]JsBits, ctx: *OsrContext) callconv(.c) u32;
 
 pub extern fn zjit_init(layout: *const JitLayoutTable, helpers: *const JitHelperTable) callconv(.c) void;
-pub extern fn zjit_free_code(code: JitCodeHandle) callconv(.c) void;
+pub extern fn zjit_free_code(code: JitCodeAllocation) callconv(.c) void;
 
 comptime {
     std.debug.assert(@sizeOf(JitOp) == 4);

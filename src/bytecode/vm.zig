@@ -22,6 +22,107 @@ pub export fn jitCompactFilledHoleyArray(arr_ptr: *anyopaque) callconv(.c) void 
     maybeCompactFilledHoleyArray(arr);
 }
 
+pub export fn jitCheckMathIntrinsic(
+    ctx: *codeblock.OsrContext,
+    prop_ptr: [*]const u8,
+    prop_len: usize,
+    expected_bits: u64,
+) callconv(.c) u64 {
+    const frame: *CallFrame = @ptrCast(@alignCast(ctx.frame_ptr));
+    const env = frame.closure_env orelse return 1;
+    const prop_name = prop_ptr[0..prop_len];
+    var cur: ?*Environment = env;
+    while (cur) |e| : (cur = e.parent) {
+        if (e.tdz.contains("Math")) return 1;
+        if (e.bindingIndex("Math")) |idx| {
+            const math_val = e.bindings.items[idx].value;
+            if (!math_val.isObject()) return 1;
+            const rec = math_val.asObject().value.getOwnRecord(prop_name) orelse return 1;
+            if (rec.isAccessor()) return 1;
+            return if (rec.value.bits == expected_bits) 0 else 1;
+        }
+    }
+    return 1;
+}
+
+pub export fn jitResolveGlobalSlot(
+    env_ptr: ?*anyopaque,
+    name_ptr: [*]const u8,
+    name_len: usize,
+    slot: *codeblock.JitGlobalSlot,
+) callconv(.c) u8 {
+    const env: *Environment = @ptrCast(@alignCast(env_ptr orelse return 1));
+    const name = name_ptr[0..name_len];
+    var cur: ?*Environment = env;
+    while (cur) |e| : (cur = e.parent) {
+        if (e.tdz.contains(name)) return 1;
+        if (e.bindingIndex(name)) |idx| {
+            slot.* = .{
+                .env = env_ptr,
+                .value_ptr = &e.bindings.items[idx].value,
+                .struct_version = environment_mod.env_struct_version,
+                .is_mutable = @intFromBool(!e.consts.contains(name)),
+            };
+            return 0;
+        }
+    }
+    return 1;
+}
+
+pub export fn jitGetPropInlinedOsr(
+    ctx: *codeblock.OsrContext,
+    obj_bits: u64,
+    key_ptr: [*]const u8,
+    key_len: usize,
+    ic: *codeblock.OsrPropIC,
+    out_val: *u64,
+) callconv(.c) u8 {
+    const Prop = @TypeOf(@as(zvalue.ZObject(JSValue), undefined).properties.entries.items(.value)[0]);
+    const key = key_ptr[0..key_len];
+    const obj: JSValue = .{ .bits = obj_bits };
+    if (obj.isObject()) {
+        const box = obj.asObject();
+        if (@intFromPtr(box) != ctx.global_obj_box_ptr) {
+            if (box.value.cached_len > 0) box.value.syncPartialRecycle();
+            if (box.value.properties.getIndex(key)) |slot_idx| {
+                const rec = &box.value.properties.entries.items(.value)[slot_idx];
+                if (rec.isAccessor()) return 1;
+                if (!rec.value.isNumber()) return 1;
+                ic.* = .{
+                    .shape_id = box.value.shape_id,
+                    .slot_idx = @intCast(slot_idx),
+                    .slot_byte_off = @as(u64, @intCast(slot_idx)) * @sizeOf(Prop),
+                };
+                out_val.* = rec.value.bits;
+                return 0;
+            }
+            var cur = box.value.getPrototype();
+            while (cur) |p| : (cur = p.getPrototype()) {
+                if (p.getOwnRecord(key)) |rec| {
+                    if (rec.isAccessor()) return 1;
+                    if (!rec.value.isNumber()) return 1;
+                    out_val.* = rec.value.bits;
+                    return 0;
+                }
+            }
+        }
+    } else if (obj.isArray()) {
+        if (std.mem.eql(u8, key, "length")) {
+            const box = obj.asArray();
+            if (box.value.holey != null) return 1;
+            out_val.* = JSValue.fromNumber(@floatFromInt(box.value.items.items.len)).bits;
+            return 0;
+        }
+    } else if (obj.isString()) {
+        if (std.mem.eql(u8, key, "length")) {
+            const box = obj.asString();
+            out_val.* = JSValue.fromNumber(@floatFromInt(box.value.length())).bits;
+            return 0;
+        }
+    }
+    return 1;
+}
+
 extern fn zrt_fill_jit_layout(out: *abi_jit.JitLayoutTable) callconv(.c) void;
 extern fn zjit_init(layout: *const abi_jit.JitLayoutTable, helpers: *const abi_jit.JitHelperTable) callconv(.c) void;
 
@@ -68,6 +169,9 @@ pub export fn zvm_fill_jit_helpers(out: *abi_jit.JitHelperTable) callconv(.c) vo
         .set_prop = @ptrCast(&jitSetProp),
         .get_prop = @ptrCast(&jitGetProp),
         .compact_filled_holey_array = @ptrCast(&jitCompactFilledHoleyArray),
+        .check_math_intrinsic = @ptrCast(&jitCheckMathIntrinsic),
+        .resolve_global_slot = @ptrCast(&jitResolveGlobalSlot),
+        .get_prop_inlined_osr = @ptrCast(&jitGetPropInlinedOsr),
         .math_sqrt = @ptrCast(math_builtins.mathSqrt),
         .math_abs = @ptrCast(math_builtins.mathAbs),
         .math_floor = @ptrCast(math_builtins.mathFloor),
@@ -4166,7 +4270,6 @@ test {
     _ = @import("../jit/abi.zig");
     _ = @import("../jit/a64_asm.zig");
     _ = @import("../jit/rv64_asm.zig");
-    _ = @import("../jit/code_memory.zig");
     _ = @import("../jit/masm.zig");
     _ = @import("../jit/x64_asm.zig");
     _ = @import("../jit/baseline.zig");
