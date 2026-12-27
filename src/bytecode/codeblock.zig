@@ -2,9 +2,6 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const zfunctions = @import("zfunctions");
-const zparser = @import("zparser");
-const zstatements = @import("zstatements");
 const zvalue = @import("zvalue");
 const JSValue = zvalue.JSValue;
 
@@ -211,7 +208,8 @@ pub const Constant = union(enum) {
     boolean: bool,
     bigint: []const u8,
     property_key: []const u8,
-    function_node: *zfunctions.FunctionNode,
+    /// TODO(Fase 4): opaque `*zfunctions.FunctionNode` handle until AST Tree-Walker is removed.
+    function_node: ?*anyopaque,
 };
 
 pub const Flags = packed struct(u16) {
@@ -456,7 +454,7 @@ pub const CompiledCodeBlock = struct {
                     .string => .{ .string = if (sc.ptr) |p| p[0..sc.len] else "" },
                     .bigint => .{ .bigint = if (sc.ptr) |p| p[0..sc.len] else "" },
                     .property_key => .{ .property_key = if (sc.ptr) |p| p[0..sc.len] else "" },
-                    .func_index => .{ .function_node = @ptrCast(@alignCast(sc.func_node_handle.?)) },
+                    .func_index => .{ .function_node = sc.func_node_handle },
                     else => .{ .boolean = false },
                 };
             }

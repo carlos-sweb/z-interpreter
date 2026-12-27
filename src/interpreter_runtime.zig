@@ -30,6 +30,7 @@ const zvalue = @import("zvalue");
 const JSValue = zvalue.JSValue;
 const bytecode_vm = @import("bytecode/vm.zig");
 const abi_ir = @import("abi_ir");
+const abi_rt = @import("abi_rt");
 const abi_value = @import("abi_value");
 const codeblock = @import("bytecode/codeblock.zig");
 const fiber_mod = @import("fiber.zig");
@@ -68,6 +69,91 @@ var g_shape_id_counter = std.atomic.Value(u32).init(2);
 pub export fn zobject_next_shape_id() callconv(.c) u32 {
     const id = g_shape_id_counter.fetchAdd(1, .monotonic);
     return 0x8000_0000 | (id & 0x7FFF_FFFF);
+}
+
+fn zrtErrCode(err: anyerror) abi_rt.ErrCode {
+    return switch (err) {
+        error.UncaughtException => .js_throw,
+        error.OutOfMemory => .out_of_memory,
+        else => .unsupported,
+    };
+}
+
+/// Populates builtin function pointers for `bytecode.o` without coupling it to `*_builtins.zig`.
+/// Preserves exact pointer identity (no `&` on `pub const` `NativeFn`, `&` on `pub fn`).
+pub export fn zrt_fill_builtin_ptrs(out: *abi_rt.ZrtBuiltinPtrs) callconv(.c) void {
+    const math_builtins = @import("math_builtins.zig");
+    const string_builtins = @import("string_builtins.zig");
+    const globals_builtins = @import("globals_builtins.zig");
+    out.* = .{
+        .math_sqrt = @ptrCast(math_builtins.mathSqrt),
+        .math_abs = @ptrCast(math_builtins.mathAbs),
+        .math_floor = @ptrCast(math_builtins.mathFloor),
+        .math_ceil = @ptrCast(math_builtins.mathCeil),
+        .math_trunc = @ptrCast(math_builtins.mathTrunc),
+        .math_imul = @ptrCast(math_builtins.mathImul),
+        .math_min = @ptrCast(&math_builtins.mathMin),
+        .math_max = @ptrCast(&math_builtins.mathMax),
+        .str_char_code_at = @ptrCast(&string_builtins.stringCharCodeAt),
+        .str_code_point_at = @ptrCast(&string_builtins.stringCodePointAt),
+        .str_from_char_code = @ptrCast(&string_builtins.stringFromCharCode),
+        .global_decode_uri = @ptrCast(&globals_builtins.globalDecodeURI),
+        .global_decode_uri_component = @ptrCast(&globals_builtins.globalDecodeURIComponent),
+        .global_encode_uri = @ptrCast(&globals_builtins.globalEncodeURI),
+        .global_encode_uri_component = @ptrCast(&globals_builtins.globalEncodeURIComponent),
+    };
+}
+
+pub export fn zrt_math_pow(a: f64, b: f64) callconv(.c) f64 {
+    return @import("zmath").pow(a, b);
+}
+
+pub export fn zrt_eval_binary_op(
+    rt: *abi_rt.RtHandle,
+    op: abi_rt.ZrtBinOp,
+    lhs_bits: abi_rt.JsBits,
+    rhs_bits: abi_rt.JsBits,
+) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const bop: zparser.BinaryOp = switch (op) {
+        .add => .add,
+        .sub => .sub,
+        .mul => .mul,
+        .div => .div,
+        .mod => .mod,
+        .pow => .pow,
+        .lt => .lt,
+        .gt => .gt,
+        .le => .le,
+        .ge => .ge,
+        .eq => .eqeqeq,
+        .ne => .noteqeq,
+        .bit_and => .bitand,
+        .bit_or => .bitor,
+        .bit_xor => .bitxor,
+        .shl => .shl,
+        .shr => .shr,
+        .ushr => .ushr,
+    };
+    const res = it.applyBinaryOp(bop, .{ .bits = lhs_bits }, .{ .bits = rhs_bits }) catch |err| {
+        return .{ .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
+pub export fn zrt_to_display_string(
+    rt: *abi_rt.RtHandle,
+    val_bits: abi_rt.JsBits,
+) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const s = @import("coercion.zig").toDisplayString(it.gc_allocator, .{ .bits = val_bits }) catch |err| {
+        return .{ .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    defer it.gc_allocator.free(s);
+    const sv = it.gcNewString(s) catch |err| {
+        return .{ .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    return .{ .val = sv.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
 }
 
 /// Populates `JitLayoutTable` once at startup using `comptime @offsetOf`

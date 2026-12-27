@@ -3,7 +3,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const zvalue = @import("zvalue");
-const zmath = @import("zmath");
 const zstring = @import("zstring");
 const JSValue = zvalue.JSValue;
 const environment_mod = @import("../environment.zig");
@@ -11,9 +10,7 @@ const Environment = environment_mod.Environment;
 const codeblock = @import("codeblock.zig");
 const interpreter_class = @import("../interpreter_class.zig");
 const interpreter_mod = @import("../interpreter.zig");
-const string_builtins = @import("../string_builtins.zig");
-const math_builtins = @import("../math_builtins.zig");
-const globals_builtins = @import("../globals_builtins.zig");
+const abi_rt = @import("abi_rt");
 const abi_jit = @import("abi_jit");
 
 pub export fn jitCompactFilledHoleyArray(arr_ptr: *anyopaque) callconv(.c) void {
@@ -402,6 +399,8 @@ fn compileOsrViaAbi(
 /// pointers and builtin identity pointers so `jit.o` never imports `vm.zig`
 /// or `*_builtins.zig`.
 pub export fn zvm_fill_jit_helpers(out: *abi_jit.JitHelperTable) callconv(.c) void {
+    var bp: abi_rt.ZrtBuiltinPtrs = .{};
+    abi_rt.zrt_fill_builtin_ptrs(&bp);
     out.* = .{
         .new_array = @ptrCast(&jitNewArray),
         .new_object = @ptrCast(&jitNewObject),
@@ -437,18 +436,49 @@ pub export fn zvm_fill_jit_helpers(out: *abi_jit.JitHelperTable) callconv(.c) vo
         .classify_typed_array = @ptrCast(&jitClassifyTypedArray),
         .check_hoisted_array = @ptrCast(&jitCheckHoistedArray),
         .resolve_inlined_method = @ptrCast(&jitResolveInlinedMethod),
-        .math_sqrt = @ptrCast(math_builtins.mathSqrt),
-        .math_abs = @ptrCast(math_builtins.mathAbs),
-        .math_floor = @ptrCast(math_builtins.mathFloor),
-        .math_ceil = @ptrCast(math_builtins.mathCeil),
-        .math_trunc = @ptrCast(math_builtins.mathTrunc),
-        .math_imul = @ptrCast(math_builtins.mathImul),
-        .math_min = @ptrCast(&math_builtins.mathMin),
-        .math_max = @ptrCast(&math_builtins.mathMax),
-        .str_char_code_at = @ptrCast(&string_builtins.stringCharCodeAt),
+        .math_sqrt = bp.math_sqrt,
+        .math_abs = bp.math_abs,
+        .math_floor = bp.math_floor,
+        .math_ceil = bp.math_ceil,
+        .math_trunc = bp.math_trunc,
+        .math_imul = bp.math_imul,
+        .math_min = bp.math_min,
+        .math_max = bp.math_max,
+        .str_char_code_at = bp.str_char_code_at,
     };
 }
-const zparser = @import("zparser");
+
+threadlocal var tl_builtin_ptrs: abi_rt.ZrtBuiltinPtrs = .{};
+threadlocal var tl_builtin_ptrs_init: bool = false;
+
+fn getBuiltinPtrs() *const abi_rt.ZrtBuiltinPtrs {
+    if (!tl_builtin_ptrs_init) {
+        abi_rt.zrt_fill_builtin_ptrs(&tl_builtin_ptrs);
+        tl_builtin_ptrs_init = true;
+    }
+    return &tl_builtin_ptrs;
+}
+
+fn evalBinaryOpRt(it: *interpreter_mod.Interpreter, op: abi_rt.ZrtBinOp, lhs: JSValue, rhs: JSValue) !JSValue {
+    const res = abi_rt.zrt_eval_binary_op(@ptrCast(it), op, lhs.bits, rhs.bits);
+    return switch (@as(abi_rt.ErrCode, @fromBackingInt(res.err_code))) {
+        .ok => .{ .bits = res.val },
+        .js_throw => error.UncaughtException,
+        .out_of_memory => error.OutOfMemory,
+        else => error.UnsupportedOpcode,
+    };
+}
+
+fn toDisplayStringRt(it: *interpreter_mod.Interpreter, val: JSValue) !JSValue {
+    const res = abi_rt.zrt_to_display_string(@ptrCast(it), val.bits);
+    return switch (@as(abi_rt.ErrCode, @fromBackingInt(res.err_code))) {
+        .ok => .{ .bits = res.val },
+        .js_throw => error.UncaughtException,
+        .out_of_memory => error.OutOfMemory,
+        else => error.UnsupportedOpcode,
+    };
+}
+
 const ClosureCtx = interpreter_mod.ClosureCtx;
 
 pub const MAX_FRAMES = 1024;
@@ -1294,14 +1324,16 @@ noinline fn callNativeFallback(allocator: Allocator, frame: *CallFrame, frame_re
     if (callee.isFunction() and isPurePrimitiveVal(this_value)) {
         const fn_val = &callee.asFunction().value;
         const call_ptr = fn_val.call;
-        if (call_ptr == string_builtins.stringCharCodeAt or
-            call_ptr == string_builtins.stringCodePointAt or
-            call_ptr == string_builtins.stringFromCharCode or
-            call_ptr == globals_builtins.globalDecodeURI or
-            call_ptr == globals_builtins.globalDecodeURIComponent or
-            call_ptr == globals_builtins.globalEncodeURI or
-            call_ptr == globals_builtins.globalEncodeURIComponent or
-            call_ptr == math_builtins.mathSqrt)
+        const call_any: ?*const anyopaque = @ptrCast(call_ptr);
+        const bp = getBuiltinPtrs();
+        if (call_any == bp.str_char_code_at or
+            call_any == bp.str_code_point_at or
+            call_any == bp.str_from_char_code or
+            call_any == bp.global_decode_uri or
+            call_any == bp.global_decode_uri_component or
+            call_any == bp.global_encode_uri or
+            call_any == bp.global_encode_uri_component or
+            call_any == bp.math_sqrt)
         {
             var all_prim = true;
             for (args_slice) |a| {
@@ -1328,10 +1360,10 @@ noinline fn makeClosureOp(frame: *CallFrame, frame_regs: []JSValue, op: codebloc
     const env = frame.closure_env orelse return error.UnsupportedOpcode;
     if (op.b >= frame.block.constants.len) return error.InvalidConstant;
     const fnode = switch (frame.block.constants[op.b]) {
-        .function_node => |fn_node| fn_node,
+        .function_node => |fn_node| fn_node orelse return error.InvalidConstant,
         else => return error.InvalidConstant,
     };
-    const closure = try interpreter_class.makeClosure(vm_interp, env, fnode);
+    const closure = try interpreter_class.makeClosure(vm_interp, env, @ptrCast(@alignCast(fnode)));
     try setRegTracked(frame, frame_regs, op.a, closure);
 }
 
@@ -1473,7 +1505,7 @@ noinline fn jcmpLocalConstSlow(frame: *CallFrame, frame_regs: []const JSValue, c
                 if (frame.interp) |it| {
                     var rval = try constantValue(it.gc_allocator, frame.block, op.b);
                     defer rval.deinit();
-                    const res = try it.applyBinaryOp(comparisonToBinaryOp(kind), left, rval);
+                    const res = try evalBinaryOpRt(it, comparisonToBinaryOp(kind), left, rval);
                     return res.isTruthy();
                 }
                 return error.UnsupportedOpcode;
@@ -1498,14 +1530,14 @@ noinline fn jcmpLocalConstSlow(frame: *CallFrame, frame_regs: []const JSValue, c
         } else if (frame.interp) |it| {
             var rval = try constantValue(it.gc_allocator, frame.block, op.b);
             defer rval.deinit();
-            const res = try it.applyBinaryOp(comparisonToBinaryOp(kind), left, rval);
+            const res = try evalBinaryOpRt(it, comparisonToBinaryOp(kind), left, rval);
             return res.isTruthy();
         }
         return error.UnsupportedOpcode;
     } else if (frame.interp) |it| {
         var rval = try constantValue(it.gc_allocator, frame.block, op.b);
         defer rval.deinit();
-        const res = try it.applyBinaryOp(comparisonToBinaryOp(kind), left, rval);
+        const res = try evalBinaryOpRt(it, comparisonToBinaryOp(kind), left, rval);
         return res.isTruthy();
     }
     return error.UnsupportedOpcode;
@@ -1880,15 +1912,16 @@ pub noinline fn jitCheckStringCharCodeAtInterp(interp_ptr: ?*anyopaque) callconv
     if (!it.protos.string.isObject()) return 1;
     const box = it.protos.string.asObject();
     const sproto = &box.value;
+    const cca_ptr = getBuiltinPtrs().str_char_code_at;
     if (tl_sproto_box == box and sproto.shape_id == tl_sproto_shape_id and tl_sproto_charcodeat_slot < sproto.properties.entries.len) {
         const rec = &sproto.properties.entries.items(.value)[tl_sproto_charcodeat_slot];
-        if (!rec.isAccessor() and rec.value.isFunction() and rec.value.asFunction().value.call == string_builtins.stringCharCodeAt) {
+        if (!rec.isAccessor() and rec.value.isFunction() and @as(?*const anyopaque, @ptrCast(rec.value.asFunction().value.call)) == cca_ptr) {
             return 0;
         }
     }
     if (sproto.properties.getIndex("charCodeAt")) |slot_idx| {
         const rec = &sproto.properties.entries.items(.value)[slot_idx];
-        if (!rec.isAccessor() and rec.value.isFunction() and rec.value.asFunction().value.call == string_builtins.stringCharCodeAt) {
+        if (!rec.isAccessor() and rec.value.isFunction() and @as(?*const anyopaque, @ptrCast(rec.value.asFunction().value.call)) == cca_ptr) {
             tl_sproto_box = box;
             tl_sproto_shape_id = sproto.shape_id;
             tl_sproto_charcodeat_slot = @intCast(slot_idx);
@@ -1911,6 +1944,7 @@ pub noinline fn jitGetStringCharCodeAtGuard(
     block_ptr: *const codeblock.CodeBlock,
     out_guard: *StringCharCodeAtGuard,
 ) callconv(.c) u8 {
+    const cca_ptr = getBuiltinPtrs().str_char_code_at;
     var interp_ptr: ?*anyopaque = block_ptr.jit_interp;
     if (interp_ptr == null) {
         for (block_ptr.call_target_cache) |*cs| {
@@ -1919,7 +1953,7 @@ pub noinline fn jitGetStringCharCodeAtGuard(
                 break;
             }
             if (cs.callee) |cal| {
-                if (cal.isFunction() and cal.asFunction().value.call == string_builtins.stringCharCodeAt) {
+                if (cal.isFunction() and @as(?*const anyopaque, @ptrCast(cal.asFunction().value.call)) == cca_ptr) {
                     interp_ptr = cal.asFunction().value.ctx;
                     break;
                 }
@@ -1933,7 +1967,7 @@ pub noinline fn jitGetStringCharCodeAtGuard(
     if (sproto.cached_len != 0) return 1;
     const slot_idx = sproto.properties.getIndex("charCodeAt") orelse return 1;
     const rec = &sproto.properties.entries.items(.value)[slot_idx];
-    if (rec.isAccessor() or !rec.value.isFunction() or rec.value.asFunction().value.call != string_builtins.stringCharCodeAt) {
+    if (rec.isAccessor() or !rec.value.isFunction() or @as(?*const anyopaque, @ptrCast(rec.value.asFunction().value.call)) != cca_ptr) {
         return 1;
     }
     out_guard.* = .{
@@ -1955,7 +1989,7 @@ pub noinline fn jitCheckStringCharCodeAtBlock(block_ptr: *const codeblock.CodeBl
             return jitCheckStringCharCodeAtInterp(it_ptr);
         }
         if (cs.callee) |cal| {
-            if (cal.isFunction() and cal.asFunction().value.call == string_builtins.stringCharCodeAt) {
+            if (cal.isFunction() and @as(?*const anyopaque, @ptrCast(cal.asFunction().value.call)) == getBuiltinPtrs().str_char_code_at) {
                 return jitCheckStringCharCodeAtInterp(cal.asFunction().value.ctx);
             }
         }
@@ -3927,9 +3961,7 @@ noinline fn toPropKeySlow(frame: *CallFrame, frame_regs: []JSValue, op: codebloc
     }
     if (kv.isNumber() or kv.isString() or kv.isSymbol()) return;
     if (@import("../interpreter.zig").Interpreter.isPrimitiveTag(kv)) {
-        const s = try @import("../coercion.zig").toDisplayString(it.gc_allocator, kv);
-        defer it.gc_allocator.free(s);
-        const sv = try it.gcNewString(s);
+        const sv = try toDisplayStringRt(it, kv);
         try setRegValue(frame, frame_regs, op.a, sv);
         return;
     }
@@ -3939,9 +3971,7 @@ noinline fn toPropKeySlow(frame: *CallFrame, frame_regs: []JSValue, op: codebloc
         return;
     }
     defer prim.deinit();
-    const s = try @import("../coercion.zig").toDisplayString(it.gc_allocator, prim);
-    defer it.gc_allocator.free(s);
-    const sv = try it.gcNewString(s);
+    const sv = try toDisplayStringRt(it, prim);
     try setRegValue(frame, frame_regs, op.a, sv);
 }
 
@@ -4042,15 +4072,15 @@ noinline fn bitwise(frame: *CallFrame, registers: []JSValue, op: codeblock.Op, k
         return;
     }
     if (frame.interp) |it| {
-        const bop: zparser.BinaryOp = switch (kind) {
-            .bit_and => .bitand,
-            .bit_or => .bitor,
-            .bit_xor => .bitxor,
+        const bop: abi_rt.ZrtBinOp = switch (kind) {
+            .bit_and => .bit_and,
+            .bit_or => .bit_or,
+            .bit_xor => .bit_xor,
             .shl => .shl,
             .shr => .shr,
             .ushr => .ushr,
         };
-        const res = try it.applyBinaryOp(bop, left, right);
+        const res = try evalBinaryOpRt(it, bop, left, right);
         try setRegTracked(frame, registers, op.a, res);
         return;
     }
@@ -4069,11 +4099,11 @@ fn arithmetic(frame: *CallFrame, registers: []JSValue, op: codeblock.Op, kind: A
             .mul => lnum * rnum,
             .div => lnum / rnum,
             .mod => @rem(lnum, rnum),
-            .pow => zmath.pow(lnum, rnum),
+            .pow => abi_rt.zrt_math_pow(lnum, rnum),
         };
         try setRegister(registers, op.a, JSValue.fromNumberFast(result));
     } else if (frame.interp) |it| {
-        const bop: zparser.BinaryOp = switch (kind) {
+        const bop: abi_rt.ZrtBinOp = switch (kind) {
             .add => .add,
             .sub => .sub,
             .mul => .mul,
@@ -4081,19 +4111,19 @@ fn arithmetic(frame: *CallFrame, registers: []JSValue, op: codeblock.Op, kind: A
             .mod => .mod,
             .pow => .pow,
         };
-        const res = try it.applyBinaryOp(bop, left, right);
+        const res = try evalBinaryOpRt(it, bop, left, right);
         try setRegTracked(frame, registers, op.a, res);
     } else return error.UnsupportedOpcode;
 }
 
-fn comparisonToBinaryOp(kind: Comparison) zparser.BinaryOp {
+fn comparisonToBinaryOp(kind: Comparison) abi_rt.ZrtBinOp {
     return switch (kind) {
         .lt => .lt,
         .gt => .gt,
         .le => .le,
         .ge => .ge,
-        .eq => .eqeqeq,
-        .ne => .noteqeq,
+        .eq => .eq,
+        .ne => .ne,
     };
 }
 
@@ -4119,7 +4149,7 @@ fn comparison(frame: *CallFrame, registers: []JSValue, op: codeblock.Op, kind: C
             .ne => !eq,
             else => {
                 if (frame.interp) |it| {
-                    const res = try it.applyBinaryOp(comparisonToBinaryOp(kind), left, right);
+                    const res = try evalBinaryOpRt(it, comparisonToBinaryOp(kind), left, right);
                     try setRegTracked(frame, registers, op.a, res);
                     return;
                 }
@@ -4138,11 +4168,11 @@ fn comparison(frame: *CallFrame, registers: []JSValue, op: codeblock.Op, kind: C
         } else if (isDifferentType(left, right)) {
             try setRegister(registers, op.a, JSValue.fromBool(kind == .ne));
         } else if (frame.interp) |it| {
-            const res = try it.applyBinaryOp(comparisonToBinaryOp(kind), left, right);
+            const res = try evalBinaryOpRt(it, comparisonToBinaryOp(kind), left, right);
             try setRegTracked(frame, registers, op.a, res);
         } else return error.UnsupportedOpcode;
     } else if (frame.interp) |it| {
-        const res = try it.applyBinaryOp(comparisonToBinaryOp(kind), left, right);
+        const res = try evalBinaryOpRt(it, comparisonToBinaryOp(kind), left, right);
         try setRegTracked(frame, registers, op.a, res);
     } else return error.UnsupportedOpcode;
 }
@@ -4198,13 +4228,13 @@ fn arithmeticLocalConst(frame: *CallFrame, registers: []JSValue, block: *const c
             .mul => lnum * c.number,
             .div => lnum / c.number,
             .mod => @rem(lnum, c.number),
-            .pow => zmath.pow(lnum, c.number),
+            .pow => abi_rt.zrt_math_pow(lnum, c.number),
         };
         try setRegister(registers, op.a, JSValue.fromNumberFast(result));
     } else if (frame.interp) |it| {
         var rval = try constantValue(it.gc_allocator, block, op.c);
         defer rval.deinit();
-        const bop: zparser.BinaryOp = switch (kind) {
+        const bop: abi_rt.ZrtBinOp = switch (kind) {
             .add => .add,
             .sub => .sub,
             .mul => .mul,
@@ -4212,7 +4242,7 @@ fn arithmeticLocalConst(frame: *CallFrame, registers: []JSValue, block: *const c
             .mod => .mod,
             .pow => .pow,
         };
-        const res = try it.applyBinaryOp(bop, left, rval);
+        const res = try evalBinaryOpRt(it, bop, left, rval);
         try setRegTracked(frame, registers, op.a, res);
     } else return error.UnsupportedOpcode;
 }
@@ -4241,7 +4271,7 @@ fn comparisonLocalConst(frame: *CallFrame, registers: []JSValue, block: *const c
                 if (frame.interp) |it| {
                     var rval = try constantValue(it.gc_allocator, block, op.c);
                     defer rval.deinit();
-                    const res = try it.applyBinaryOp(comparisonToBinaryOp(kind), left, rval);
+                    const res = try evalBinaryOpRt(it, comparisonToBinaryOp(kind), left, rval);
                     try setRegTracked(frame, registers, op.a, res);
                     return;
                 }
@@ -4269,13 +4299,13 @@ fn comparisonLocalConst(frame: *CallFrame, registers: []JSValue, block: *const c
         } else if (frame.interp) |it| {
             var rval = try constantValue(it.gc_allocator, block, op.c);
             defer rval.deinit();
-            const res = try it.applyBinaryOp(comparisonToBinaryOp(kind), left, rval);
+            const res = try evalBinaryOpRt(it, comparisonToBinaryOp(kind), left, rval);
             try setRegTracked(frame, registers, op.a, res);
         } else return error.UnsupportedOpcode;
     } else if (frame.interp) |it| {
         var rval = try constantValue(it.gc_allocator, block, op.c);
         defer rval.deinit();
-        const res = try it.applyBinaryOp(comparisonToBinaryOp(kind), left, rval);
+        const res = try evalBinaryOpRt(it, comparisonToBinaryOp(kind), left, rval);
         try setRegTracked(frame, registers, op.a, res);
     } else return error.UnsupportedOpcode;
 }

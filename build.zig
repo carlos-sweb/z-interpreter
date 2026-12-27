@@ -271,6 +271,7 @@ pub fn build(b: *std.Build) void {
     });
     zinterpreter_module.addImport("build_options", build_options_module);
     zinterpreter_module.addImport("abi_value", abi_value_module);
+    zinterpreter_module.addImport("abi_rt", abi_rt_module);
     zinterpreter_module.addImport("abi_ir", abi_ir_module);
     zinterpreter_module.addImport("abi_jit", abi_jit_module);
     zinterpreter_module.addObject(jit_obj);
@@ -310,6 +311,7 @@ pub fn build(b: *std.Build) void {
     });
     temporal_builtin_mod.addImport("build_options", build_options_module);
     temporal_builtin_mod.addImport("abi_value", abi_value_module);
+    temporal_builtin_mod.addImport("abi_rt", abi_rt_module);
     temporal_builtin_mod.addImport("abi_ir", abi_ir_module);
     temporal_builtin_mod.addImport("abi_jit", abi_jit_module);
     if (ztoml_module) |m| temporal_builtin_mod.addImport("ztoml", m);
@@ -428,6 +430,7 @@ pub fn build(b: *std.Build) void {
         .filters = if (test_filter) |f| &.{f} else &.{},
     });
     all_tests.root_module.addImport("zinterpreter", zinterpreter_module);
+    all_tests.root_module.addImport("abi_rt", abi_rt_module);
     all_tests.root_module.addImport("abi_jit", abi_jit_module);
     all_tests.root_module.addImport("build_options", build_options_module);
     if (ztoml_module) |m| all_tests.root_module.addImport("ztoml", m);
@@ -466,6 +469,7 @@ pub fn build(b: *std.Build) void {
     });
     src_tests.root_module.addImport("build_options", build_options_module);
     src_tests.root_module.addImport("abi_value", abi_value_module);
+    src_tests.root_module.addImport("abi_rt", abi_rt_module);
     src_tests.root_module.addImport("abi_ir", abi_ir_module);
     src_tests.root_module.addImport("abi_jit", abi_jit_module);
     src_tests.root_module.addObject(jit_obj);

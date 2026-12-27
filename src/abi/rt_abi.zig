@@ -128,6 +128,45 @@ pub const ZIntHostApi = extern struct {
     register_native_module: *const fn (rt: *RtHandle, specifier: [*]const u8, specifier_len: usize, ns_obj: JsBits) callconv(.c) u32,
 };
 
+pub const ZrtBuiltinPtrs = extern struct {
+    math_sqrt: ?*const anyopaque = null,
+    math_abs: ?*const anyopaque = null,
+    math_floor: ?*const anyopaque = null,
+    math_ceil: ?*const anyopaque = null,
+    math_trunc: ?*const anyopaque = null,
+    math_imul: ?*const anyopaque = null,
+    math_min: ?*const anyopaque = null,
+    math_max: ?*const anyopaque = null,
+    str_char_code_at: ?*const anyopaque = null,
+    str_code_point_at: ?*const anyopaque = null,
+    str_from_char_code: ?*const anyopaque = null,
+    global_decode_uri: ?*const anyopaque = null,
+    global_decode_uri_component: ?*const anyopaque = null,
+    global_encode_uri: ?*const anyopaque = null,
+    global_encode_uri_component: ?*const anyopaque = null,
+};
+
+pub const ZrtBinOp = enum(u8) {
+    add = 0,
+    sub = 1,
+    mul = 2,
+    div = 3,
+    mod = 4,
+    pow = 5,
+    lt = 6,
+    gt = 7,
+    le = 8,
+    ge = 9,
+    eq = 10,
+    ne = 11,
+    bit_and = 12,
+    bit_or = 13,
+    bit_xor = 14,
+    shl = 15,
+    shr = 16,
+    ushr = 17,
+};
+
 // Link-time runtime symbols exported by `runtime.o` for `bytecode.o` / `bridges.o`.
 pub extern fn zrt_host_api() callconv(.c) *const ZIntHostApi;
 pub extern fn zobject_next_shape_id() callconv(.c) u32;
@@ -138,6 +177,10 @@ pub extern fn zrt_get_prop_slow(rt: *RtHandle, obj: JsBits, key: JsBits) callcon
 pub extern fn zrt_set_prop_slow(rt: *RtHandle, obj: JsBits, key: JsBits, val: JsBits) callconv(.c) u32;
 pub extern fn zrt_call_slow(rt: *RtHandle, callee: JsBits, this_val: JsBits, args: ?[*]const JsBits, argc: usize) callconv(.c) CallResult;
 pub extern fn zrt_throw_type_error(rt: *RtHandle, msg: [*]const u8, len: usize) callconv(.c) u32;
+pub extern fn zrt_fill_builtin_ptrs(out: *ZrtBuiltinPtrs) callconv(.c) void;
+pub extern fn zrt_math_pow(a: f64, b: f64) callconv(.c) f64;
+pub extern fn zrt_eval_binary_op(rt: *RtHandle, op: ZrtBinOp, lhs: JsBits, rhs: JsBits) callconv(.c) CallResult;
+pub extern fn zrt_to_display_string(rt: *RtHandle, val: JsBits) callconv(.c) CallResult;
 
 comptime {
     std.debug.assert(@sizeOf(CallResult) == 16);
