@@ -3015,6 +3015,7 @@ noinline fn vmExecLoop(
     catch_top_ptr: *usize,
     prop_ic: *[256]PropIC,
 ) !JSValue {
+    @setEvalBranchQuota(10_000);
     var frame_count: usize = frame_count_ptr.*;
     var reg_top: usize = reg_top_ptr.*;
     var catch_top: usize = catch_top_ptr.*;
@@ -4581,6 +4582,47 @@ noinline fn vmExecLoop(
             const slice = args_arr.asArray().value.toSlice();
             const ap: ?[*]const abi_rt.JsBits = if (slice.len > 0) @ptrCast(slice.ptr) else null;
             const cr = abi_rt.zrt_direct_eval(it, frame.closure_env, callee.bits, ap, slice.len);
+            if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+            try setRegTracked(frame, frame_regs, op.a, .{ .bits = cr.val });
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
+        .new_upvalue => {
+            const op = code[ip];
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            const init_val = try getRegister(frame_regs, op.b);
+            const cr = abi_rt.zrt_new_upvalue(it, init_val.bits);
+            if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+            try setRegTracked(frame, frame_regs, op.a, .{ .bits = cr.val });
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
+        .load_upvalue => {
+            const op = code[ip];
+            const cell_obj = try getRegister(frame_regs, op.b);
+            const val_bits = abi_rt.zrt_load_upvalue(cell_obj.bits);
+            try setRegTracked(frame, frame_regs, op.a, .{ .bits = val_bits });
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
+        .store_upvalue => {
+            const op = code[ip];
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            const cell_obj = try getRegister(frame_regs, op.a);
+            const new_val = try getRegister(frame_regs, op.b);
+            abi_rt.zrt_store_upvalue(it, cell_obj.bits, new_val.bits);
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
+        .clone_upvalue => {
+            const op = code[ip];
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            const cell_obj = try getRegister(frame_regs, op.b);
+            const cr = abi_rt.zrt_clone_upvalue(it, cell_obj.bits);
             if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
             try setRegTracked(frame, frame_regs, op.a, .{ .bits = cr.val });
             ip += 1;

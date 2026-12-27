@@ -52,6 +52,12 @@ const ClassCtx = interpreter_mod.ClassCtx;
 const builtins = @import("builtins.zig");
 const fiber_mod = @import("fiber.zig");
 
+pub const UPVALUE_TYPE_TAG: u64 = 0x5550_5641_4C55_4531;
+
+pub const UpvalueCell = struct {
+    val: JSValue = JSValue.UNDEFINED,
+};
+
 const GcNode = union(enum) {
     array: *zvalue.Rc(zarray.ZArray(JSValue)),
     object: *zvalue.Rc(zobject.ZObject(JSValue)),
@@ -118,6 +124,7 @@ const GcNode = union(enum) {
     race_ctx: *builtins.RaceCtx,
     /// A Proxy.revocable revoke function's proxy (null once revoked).
     revoke_ctx: *builtins.RevokeCtx,
+    upvalue_cell: *UpvalueCell,
     array_iter_ctx: *builtins.ArrayIterCtx,
     wrapped_fn_ctx: *interpreter_mod.WrappedFnCtx,
 
@@ -187,6 +194,11 @@ const Marker = struct {
         self.interp.traceValueChildren(v, self);
         if (v.isObject()) {
             if (self.interp.generator_fibers.get(@intFromPtr(v.asObject()))) |fs| self.context(fs);
+            if (v.asObject().value.native_external) |ext| {
+                if (ext.type_tag == UPVALUE_TYPE_TAG) {
+                    if (ext.ptr) |p| self.context(p);
+                }
+            }
         }
     }
 
@@ -243,6 +255,7 @@ const Marker = struct {
                 self.value(c.reject_fn);
             },
             .revoke_ctx => |c| self.value(c.proxy),
+            .upvalue_cell => |c| self.value(c.val),
             .array_iter_ctx => |c| {
                 self.value(c.source);
                 for (c.items) |item| self.value(item);
@@ -634,6 +647,16 @@ pub fn gcTrackRaceCtx(self: *Interpreter, c: *builtins.RaceCtx) !void {
 }
 pub fn gcTrackRevokeCtx(self: *Interpreter, c: *builtins.RevokeCtx) !void {
     try self.gcTrackNode(.{ .revoke_ctx = c });
+}
+pub fn gcNewUpvalueCell(self: *Interpreter, init_val: JSValue) !*UpvalueCell {
+    const cell = try self.gc_allocator.create(UpvalueCell);
+    cell.* = .{ .val = init_val.retain() };
+    errdefer {
+        cell.val.deinit();
+        self.gc_allocator.destroy(cell);
+    }
+    try self.gcTrackNode(.{ .upvalue_cell = cell });
+    return cell;
 }
 pub fn gcTrackArrayIterCtx(self: *Interpreter, c: *builtins.ArrayIterCtx) !void {
     try self.gcTrackNode(.{ .array_iter_ctx = c });
@@ -1322,6 +1345,12 @@ pub fn freeGarbageNode(self: *Interpreter, node: GcNode, sweeper: *Sweeper) void
         },
         .revoke_ctx => |c| {
             sweeper.value(c.proxy);
+            self.gc_allocator.destroy(c);
+        },
+        .upvalue_cell => |c| {
+            const old = c.val;
+            c.val = JSValue.UNDEFINED;
+            sweeper.value(old);
             self.gc_allocator.destroy(c);
         },
         .array_iter_ctx => |c| {

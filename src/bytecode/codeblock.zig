@@ -122,6 +122,10 @@ pub const Opcode = enum(u8) {
     load_rest_args = 190,
     push_with_env = 162,
     direct_eval = 166,
+    load_upvalue = 146,
+    store_upvalue = 147,
+    new_upvalue = 148,
+    clone_upvalue = 149,
 };
 
 comptime {
@@ -457,6 +461,7 @@ pub fn disassemble(allocator: Allocator, block: *const CodeBlock) ![]u8 {
             .load_rest_args => try output.print(allocator, " r{d}, {d}", .{ op.a, op.b }),
             .push_with_env => try output.print(allocator, " r{d}, {d}", .{ op.a, op.b }),
             .direct_eval => try output.print(allocator, " r{d}, r{d}, r{d}", .{ op.a, op.b, op.c }),
+            .load_upvalue, .store_upvalue, .new_upvalue, .clone_upvalue => try output.print(allocator, " r{d}, r{d}", .{ op.a, op.b }),
             .setup_catch => try output.print(allocator, " r{d}, {d}", .{ op.a, jumpTarget(op) }),
             .end_catch => {},
             .load_this => try output.print(allocator, " r{d}", .{op.a}),

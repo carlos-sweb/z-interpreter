@@ -277,6 +277,11 @@ pub extern fn zrt_get_construct_new_target(rt: *const RtHandle) callconv(.c) JsB
 // Corte 3A-1: dynamic scopes (with, direct_eval)
 pub extern fn zrt_with_check(rt: *RtHandle, obj: JsBits, is_empty: u8) callconv(.c) u32;
 pub extern fn zrt_direct_eval(rt: *RtHandle, env: ?*EnvHandle, callee: JsBits, args_ptr: ?[*]const JsBits, args_len: usize) callconv(.c) CallResult;
+// Corte 3A-2: GC-managed UpvalueCell (opcodes 146..149)
+pub extern fn zrt_new_upvalue(rt: *RtHandle, init_val: JsBits) callconv(.c) CallResult;
+pub extern fn zrt_load_upvalue(cell_obj: JsBits) callconv(.c) JsBits;
+pub extern fn zrt_store_upvalue(rt: *RtHandle, cell_obj: JsBits, new_val: JsBits) callconv(.c) void;
+pub extern fn zrt_clone_upvalue(rt: *RtHandle, cell_obj: JsBits) callconv(.c) CallResult;
 pub const ZrtFastFnInfo = extern struct {
     func: NativeFastFn,
     user_ctx: ?*anyopaque = null,

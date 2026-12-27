@@ -1099,6 +1099,63 @@ pub export fn zrt_direct_eval(rt: *abi_rt.RtHandle, env_h: ?*abi_rt.EnvHandle, c
     return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
 }
 
+fn newUpvalueInner(it: *Interpreter, init_val: JSValue) !JSValue {
+    const cell = try @import("interpreter_gc.zig").gcNewUpvalueCell(it, init_val);
+    const obj = try it.ordinaryObject();
+    errdefer obj.deinit();
+    const zobj = &obj.asObject().value;
+    const ext = try zobj.allocator.create(@import("zobject").NativeExternal);
+    ext.* = .{
+        .ptr = @ptrCast(cell),
+        .type_tag = @import("interpreter_gc.zig").UPVALUE_TYPE_TAG,
+        .fin = null,
+        .fin_ctx = null,
+    };
+    zobj.native_external = ext;
+    return obj;
+}
+
+pub export fn zrt_new_upvalue(rt: *abi_rt.RtHandle, init_val_bits: abi_rt.JsBits) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const res = newUpvalueInner(it, .{ .bits = init_val_bits }) catch |err| {
+        return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
+fn unwrapUpvalueCell(cell_obj_bits: abi_rt.JsBits) ?*@import("interpreter_gc.zig").UpvalueCell {
+    const obj: JSValue = .{ .bits = cell_obj_bits };
+    if (!obj.isObject()) return null;
+    const ext = obj.asObject().value.native_external orelse return null;
+    if (ext.type_tag != @import("interpreter_gc.zig").UPVALUE_TYPE_TAG) return null;
+    const p = ext.ptr orelse return null;
+    return @ptrCast(@alignCast(p));
+}
+
+pub export fn zrt_load_upvalue(cell_obj_bits: abi_rt.JsBits) callconv(.c) abi_rt.JsBits {
+    const cell = unwrapUpvalueCell(cell_obj_bits) orelse return JSValue.UNDEFINED.bits;
+    return cell.val.retain().bits;
+}
+
+pub export fn zrt_store_upvalue(rt: *abi_rt.RtHandle, cell_obj_bits: abi_rt.JsBits, new_val_bits: abi_rt.JsBits) callconv(.c) void {
+    _ = rt;
+    const cell = unwrapUpvalueCell(cell_obj_bits) orelse return;
+    const old = cell.val;
+    cell.val = (JSValue{ .bits = new_val_bits }).retain();
+    old.deinit();
+}
+
+pub export fn zrt_clone_upvalue(rt: *abi_rt.RtHandle, cell_obj_bits: abi_rt.JsBits) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const old_cell = unwrapUpvalueCell(cell_obj_bits) orelse {
+        return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(abi_rt.ErrCode.invalid_argument) };
+    };
+    const res = newUpvalueInner(it, old_cell.val) catch |err| {
+        return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
 pub export fn zrt_env_resolve_this(env_h: ?*abi_rt.EnvHandle) callconv(.c) abi_rt.JsBits {
     var cur: ?*Environment = if (env_h) |h| @ptrCast(@alignCast(h)) else null;
     while (cur) |e| : (cur = e.parent) {

@@ -829,3 +829,43 @@ test "phase 3A-1 parity: catch destructuring, with strict SyntaxError, direct ev
     try testing.expectEqual(@as(f64, 11), try runNumber(local_eval_script, false));
     try testing.expectEqual(@as(f64, 11), try runNumber(local_eval_script, true));
 }
+
+test "phase 3A-2: GC-managed UpvalueCell ABI (new/load/store/clone/cycle break)" {
+    var out = std.Io.Writer.Allocating.init(testing.allocator);
+    defer out.deinit();
+    var interp = try zinterpreter.Interpreter.init(testing.allocator, &out.writer);
+    defer interp.deinit();
+    const abi_rt = @import("abi_rt");
+    const JSValue = @import("zvalue").JSValue;
+
+    const rt: *abi_rt.RtHandle = @ptrCast(&interp);
+    const v1 = JSValue.fromNumber(10);
+    const c1_cr = abi_rt.zrt_new_upvalue(rt, v1.bits);
+    try testing.expectEqual(@backingInt(abi_rt.ErrCode.ok), c1_cr.err_code);
+    const c1: JSValue = .{ .bits = c1_cr.val };
+
+    // Clone produces an independent cell
+    const c2_cr = abi_rt.zrt_clone_upvalue(rt, c1.bits);
+    try testing.expectEqual(@backingInt(abi_rt.ErrCode.ok), c2_cr.err_code);
+    const c2: JSValue = .{ .bits = c2_cr.val };
+
+    const v2 = JSValue.fromNumber(42);
+    abi_rt.zrt_store_upvalue(rt, c2.bits, v2.bits);
+
+    const r1: JSValue = .{ .bits = abi_rt.zrt_load_upvalue(c1.bits) };
+    const r2: JSValue = .{ .bits = abi_rt.zrt_load_upvalue(c2.bits) };
+    try testing.expectEqual(@as(f64, 10), r1.asNumber());
+    try testing.expectEqual(@as(f64, 42), r2.asNumber());
+    r1.deinit();
+    r2.deinit();
+    c1.deinit();
+    c2.deinit();
+
+    // Self-cycle through UpvalueCell must be collected cleanly with 0 leaks
+    const cyc_cr = abi_rt.zrt_new_upvalue(rt, v1.bits);
+    try testing.expectEqual(@backingInt(abi_rt.ErrCode.ok), cyc_cr.err_code);
+    const cyc: JSValue = .{ .bits = cyc_cr.val };
+    abi_rt.zrt_store_upvalue(rt, cyc.bits, cyc.bits);
+    cyc.deinit();
+    interp.collectGarbage();
+}
