@@ -167,12 +167,39 @@ pub const ZrtBinOp = enum(u8) {
     ushr = 17,
 };
 
+pub const ZrtGlobalSlot = extern struct {
+    value_ptr: ?*JsBits = null,
+    struct_version: u64 = 0,
+    is_mutable: u8 = 0,
+    _pad: [7]u8 = .{ 0, 0, 0, 0, 0, 0, 0 },
+};
+
+pub const ZrtClosureInfo = extern struct {
+    block_ptr: ?*const anyopaque = null,
+    closure_env: ?*EnvHandle = null,
+    rt: ?*RtHandle = null,
+};
+
+pub const ZrtEnvLookupKind = enum(u8) {
+    not_found = 0,
+    found = 1,
+    tdz = 2,
+};
+
+pub const ZrtEnvLookupResult = extern struct {
+    val: JsBits = value_abi.UNDEFINED,
+    kind: u8 = @backingInt(ZrtEnvLookupKind.not_found),
+    is_indirect: u8 = 0,
+    _pad: [6]u8 = .{ 0, 0, 0, 0, 0, 0 },
+};
+
 // Link-time runtime symbols exported by `runtime.o` for `bytecode.o` / `bridges.o`.
 pub extern fn zrt_host_api() callconv(.c) *const ZIntHostApi;
 pub extern fn zobject_next_shape_id() callconv(.c) u32;
 pub extern fn zrt_retain(val: JsBits) callconv(.c) void;
 pub extern fn zrt_release(rt: *RtHandle, val: JsBits) callconv(.c) void;
 pub extern fn zrt_env_struct_version_ptr(rt: *const RtHandle) callconv(.c) *const u64;
+pub extern fn zrt_env_struct_version_ptr_global() callconv(.c) *u64;
 pub extern fn zrt_get_prop_slow(rt: *RtHandle, obj: JsBits, key: JsBits) callconv(.c) CallResult;
 pub extern fn zrt_set_prop_slow(rt: *RtHandle, obj: JsBits, key: JsBits, val: JsBits) callconv(.c) u32;
 pub extern fn zrt_call_slow(rt: *RtHandle, callee: JsBits, this_val: JsBits, args: ?[*]const JsBits, argc: usize) callconv(.c) CallResult;
@@ -181,6 +208,49 @@ pub extern fn zrt_fill_builtin_ptrs(out: *ZrtBuiltinPtrs) callconv(.c) void;
 pub extern fn zrt_math_pow(a: f64, b: f64) callconv(.c) f64;
 pub extern fn zrt_eval_binary_op(rt: *RtHandle, op: ZrtBinOp, lhs: JsBits, rhs: JsBits) callconv(.c) CallResult;
 pub extern fn zrt_to_display_string(rt: *RtHandle, val: JsBits) callconv(.c) CallResult;
+
+// Environment helpers (Corte 1A-4b)
+pub extern fn zrt_env_resolve_binding(env: *EnvHandle, name_ptr: [*]const u8, name_len: usize, out: *ZrtGlobalSlot) callconv(.c) u8;
+pub extern fn zrt_env_lookup(env: *EnvHandle, name_ptr: [*]const u8, name_len: usize, out: *ZrtEnvLookupResult) callconv(.c) void;
+pub extern fn zrt_env_store(rt: ?*RtHandle, env: *EnvHandle, name_ptr: [*]const u8, name_len: usize, val: JsBits, init_mode: u8, out_slot: *ZrtGlobalSlot) callconv(.c) u32;
+pub extern fn zrt_alloc_captured_env(rt: *RtHandle, parent: *EnvHandle, has_this: u8, this_val: JsBits, names_ptr: ?[*]const SliceView, is_lex_ptr: ?[*]const u8, is_lex_len: usize, count: usize, out_env: *?*EnvHandle) callconv(.c) u32;
+
+// Closure helpers (Corte 1A-4b)
+pub extern fn zrt_inspect_closure(callee: JsBits, out: *ZrtClosureInfo) callconv(.c) u8;
+pub extern fn zrt_make_closure(rt: *RtHandle, env: *EnvHandle, fn_node: *anyopaque) callconv(.c) CallResult;
+
+// Interpreter / runtime queries & slow-paths (Corte 1A-4b)
+pub extern fn zrt_get_strict_mode(rt: *const RtHandle) callconv(.c) u8;
+pub extern fn zrt_set_strict_mode(rt: *RtHandle, strict: u8) callconv(.c) void;
+pub extern fn zrt_is_any_global_object(rt: *const RtHandle, obj: JsBits) callconv(.c) u8;
+pub extern fn zrt_is_function_prototype(rt: *const RtHandle, val: JsBits) callconv(.c) u8;
+pub extern fn zrt_has_array_props(rt: *const RtHandle, box_addr: usize) callconv(.c) u8;
+pub extern fn zrt_has_proto_refs(rt: *const RtHandle, box_addr: usize) callconv(.c) u8;
+pub extern fn zrt_string_proto_obj(rt: *const RtHandle) callconv(.c) JsBits;
+pub extern fn zrt_array_proto_obj(rt: *const RtHandle) callconv(.c) JsBits;
+pub extern fn zrt_object_proto_obj(rt: *const RtHandle) callconv(.c) JsBits;
+pub extern fn zrt_ordinary_object(rt: *RtHandle) callconv(.c) CallResult;
+pub extern fn zrt_gc_new_array(rt: *RtHandle) callconv(.c) CallResult;
+pub extern fn zrt_intern_prop_key(rt: *RtHandle, key_ptr: [*]const u8, key_len: usize, out_view: *SliceView) callconv(.c) u32;
+pub extern fn zrt_global_object_get_own(rt: *const RtHandle, name_ptr: [*]const u8, name_len: usize, out: *JsBits) callconv(.c) u8;
+pub extern fn zrt_gc_track(rt: *RtHandle, val: JsBits) callconv(.c) u32;
+pub extern fn zrt_gc_new_bigint_negate(rt: *RtHandle, val: JsBits) callconv(.c) CallResult;
+pub extern fn zrt_to_numeric(rt: *RtHandle, val: JsBits) callconv(.c) CallResult;
+pub extern fn zrt_to_int32(rt: *RtHandle, val: JsBits, out: *i32) callconv(.c) u32;
+pub extern fn zrt_to_primitive_string(rt: *RtHandle, val: JsBits) callconv(.c) CallResult;
+pub extern fn zrt_loose_eq(rt: *RtHandle, lhs: JsBits, rhs: JsBits, is_ne: u8) callconv(.c) CallResult;
+pub extern fn zrt_get_prop_key(rt: *RtHandle, obj: JsBits, key_ptr: [*]const u8, key_len: usize) callconv(.c) CallResult;
+pub extern fn zrt_get_elem_slow(rt: *RtHandle, obj: JsBits, key: JsBits) callconv(.c) CallResult;
+pub extern fn zrt_set_prop_key(rt: *RtHandle, obj: JsBits, key_ptr: [*]const u8, key_len: usize, val: JsBits) callconv(.c) u32;
+pub extern fn zrt_set_elem_slow(rt: *RtHandle, obj: JsBits, key: JsBits, val: JsBits) callconv(.c) u32;
+pub extern fn zrt_call_value(rt: *RtHandle, callee: JsBits, this_val: JsBits, args: ?[*]const JsBits, argc: usize, ctx_kind: u8) callconv(.c) CallResult;
+pub extern fn zrt_construct_value(rt: *RtHandle, callee: JsBits, args: ?[*]const JsBits, argc: usize) callconv(.c) CallResult;
+pub extern fn zrt_throw_err(rt: *RtHandle, err_kind: u8, msg_ptr: [*]const u8, msg_len: usize) callconv(.c) u32;
+pub extern fn zrt_set_pending_exception(rt: *RtHandle, thrown: JsBits) callconv(.c) void;
+pub extern fn zrt_take_pending_exception(rt: *RtHandle, out: *JsBits) callconv(.c) u8;
+pub extern fn zrt_throw_if_gap(rt: *RtHandle, is_not_implemented: u8) callconv(.c) u32;
+pub extern fn zrt_env_resolve_this(env: ?*EnvHandle) callconv(.c) JsBits;
+pub extern fn zrt_global_object_box_ptr(rt: *const RtHandle) callconv(.c) usize;
 
 comptime {
     std.debug.assert(@sizeOf(CallResult) == 16);

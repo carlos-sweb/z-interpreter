@@ -73,7 +73,7 @@ pub export fn zobject_next_shape_id() callconv(.c) u32 {
 
 fn zrtErrCode(err: anyerror) abi_rt.ErrCode {
     return switch (err) {
-        error.UncaughtException => .js_throw,
+        error.JsThrow, error.UncaughtException => .js_throw,
         error.OutOfMemory => .out_of_memory,
         else => .unsupported,
     };
@@ -154,6 +154,508 @@ pub export fn zrt_to_display_string(
         return .{ .err_code = @backingInt(zrtErrCode(err)) };
     };
     return .{ .val = sv.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
+pub export fn zrt_env_struct_version_ptr_global() callconv(.c) *u64 {
+    return &@import("environment.zig").env_struct_version;
+}
+
+pub export fn zrt_env_resolve_binding(
+    env_h: *abi_rt.EnvHandle,
+    name_ptr: [*]const u8,
+    name_len: usize,
+    out: *abi_rt.ZrtGlobalSlot,
+) callconv(.c) u8 {
+    const environment_mod = @import("environment.zig");
+    const env: *Environment = @ptrCast(@alignCast(env_h));
+    const name = name_ptr[0..name_len];
+    var cur: ?*Environment = env;
+    while (cur) |e| : (cur = e.parent) {
+        if (e.tdz.contains(name)) return 1;
+        if (e.bindingIndex(name)) |idx| {
+            out.* = .{
+                .value_ptr = @ptrCast(&e.bindings.items[idx].value.bits),
+                .struct_version = environment_mod.env_struct_version,
+                .is_mutable = @intFromBool(!e.consts.contains(name)),
+            };
+            return 0;
+        }
+    }
+    return 1;
+}
+
+pub export fn zrt_env_lookup(
+    env_h: *abi_rt.EnvHandle,
+    name_ptr: [*]const u8,
+    name_len: usize,
+    out: *abi_rt.ZrtEnvLookupResult,
+) callconv(.c) void {
+    const env: *Environment = @ptrCast(@alignCast(env_h));
+    const name = name_ptr[0..name_len];
+    var cur: ?*Environment = env;
+    while (cur) |e| : (cur = e.parent) {
+        if (e.tdz.contains(name)) {
+            out.* = .{ .kind = @backingInt(abi_rt.ZrtEnvLookupKind.tdz) };
+            return;
+        }
+        if (e.indirect_bindings.count() > 0) {
+            if (e.indirect_bindings.get(name)) |ib| {
+                switch (ib.target_env.lookupLocal(ib.target_name)) {
+                    .tdz => {
+                        out.* = .{ .kind = @backingInt(abi_rt.ZrtEnvLookupKind.tdz) };
+                        return;
+                    },
+                    .value => |v| {
+                        out.* = .{
+                            .val = v.bits,
+                            .kind = @backingInt(abi_rt.ZrtEnvLookupKind.found),
+                            .is_indirect = 1,
+                        };
+                        return;
+                    },
+                    .not_found => {},
+                }
+            }
+        }
+        if (e.bindingIndex(name)) |idx| {
+            out.* = .{
+                .val = e.bindings.items[idx].value.bits,
+                .kind = @backingInt(abi_rt.ZrtEnvLookupKind.found),
+                .is_indirect = 0,
+            };
+            return;
+        }
+    }
+    out.* = .{ .kind = @backingInt(abi_rt.ZrtEnvLookupKind.not_found) };
+}
+
+pub export fn zrt_env_store(
+    rt_opt: ?*abi_rt.RtHandle,
+    env_h: *abi_rt.EnvHandle,
+    name_ptr: [*]const u8,
+    name_len: usize,
+    val_bits: abi_rt.JsBits,
+    init_mode: u8,
+    out_slot: *abi_rt.ZrtGlobalSlot,
+) callconv(.c) u32 {
+    const environment_mod = @import("environment.zig");
+    const env: *Environment = @ptrCast(@alignCast(env_h));
+    const it_opt: ?*Interpreter = if (rt_opt) |r| @ptrCast(@alignCast(r)) else null;
+    const alloc: Allocator = if (it_opt) |it| it.gc_allocator else return @backingInt(abi_rt.ErrCode.unsupported);
+    const name = name_ptr[0..name_len];
+    const val: JSValue = .{ .bits = val_bits };
+    var cur: ?*Environment = env;
+    while (cur) |e| : (cur = e.parent) {
+        if (e.tdz.contains(name)) {
+            if (init_mode != 0 and e.bindingIndex(name) == null) {
+                e.define(alloc, name, val.retain()) catch |err| return @backingInt(zrtErrCode(err));
+                if (init_mode == 2) e.markConst(alloc, name) catch |err| return @backingInt(zrtErrCode(err));
+                const idx = e.bindingIndex(name).?;
+                environment_mod.env_struct_version +%= 1;
+                out_slot.* = .{
+                    .value_ptr = @ptrCast(&e.bindings.items[idx].value.bits),
+                    .struct_version = environment_mod.env_struct_version,
+                    .is_mutable = @intFromBool(!e.consts.contains(name)),
+                };
+                return @backingInt(abi_rt.ErrCode.ok);
+            }
+            if (it_opt) |it| {
+                _ = it.throwError(.reference_error, "Cannot access '{s}' before initialization", .{name}) catch {};
+                return @backingInt(abi_rt.ErrCode.js_throw);
+            }
+            return @backingInt(abi_rt.ErrCode.unsupported);
+        }
+        if (e.indirect_bindings.count() > 0 and e.indirect_bindings.contains(name)) {
+            if (it_opt) |it| {
+                _ = it.throwError(.type_error, "Assignment to constant variable.", .{}) catch {};
+                return @backingInt(abi_rt.ErrCode.js_throw);
+            }
+            return @backingInt(abi_rt.ErrCode.unsupported);
+        }
+        if (e.bindingIndex(name)) |idx| {
+            if (e.consts.contains(name)) {
+                if (it_opt) |it| {
+                    _ = it.throwError(.type_error, "Assignment to constant variable.", .{}) catch {};
+                    return @backingInt(abi_rt.ErrCode.js_throw);
+                }
+                return @backingInt(abi_rt.ErrCode.unsupported);
+            }
+            const slot = &e.bindings.items[idx].value;
+            const old = slot.*;
+            slot.* = val.retain();
+            old.deinit();
+            out_slot.* = .{
+                .value_ptr = @ptrCast(&slot.bits),
+                .struct_version = environment_mod.env_struct_version,
+                .is_mutable = 1,
+            };
+            return @backingInt(abi_rt.ErrCode.ok);
+        }
+    }
+    const is_strict = if (it_opt) |it| it.strict_mode else false;
+    if (is_strict) {
+        if (it_opt) |it| {
+            _ = it.throwError(.reference_error, "{s} is not defined", .{name}) catch {};
+            return @backingInt(abi_rt.ErrCode.js_throw);
+        }
+        return @backingInt(abi_rt.ErrCode.unsupported);
+    }
+    env.define(alloc, name, val.retain()) catch |err| return @backingInt(zrtErrCode(err));
+    environment_mod.env_struct_version +%= 1;
+    if (env.bindingIndex(name)) |idx| {
+        out_slot.* = .{
+            .value_ptr = @ptrCast(&env.bindings.items[idx].value.bits),
+            .struct_version = environment_mod.env_struct_version,
+            .is_mutable = @intFromBool(!env.consts.contains(name)),
+        };
+    }
+    return @backingInt(abi_rt.ErrCode.ok);
+}
+
+pub export fn zrt_alloc_captured_env(
+    rt: *abi_rt.RtHandle,
+    parent_h: *abi_rt.EnvHandle,
+    has_this: u8,
+    this_val_bits: abi_rt.JsBits,
+    names_ptr: ?[*]const abi_rt.SliceView,
+    is_lex_ptr: ?[*]const u8,
+    is_lex_len: usize,
+    count: usize,
+    out_env: *?*abi_rt.EnvHandle,
+) callconv(.c) u32 {
+    const itp: *Interpreter = @ptrCast(@alignCast(rt));
+    const parent: *Environment = @ptrCast(@alignCast(parent_h));
+    const child_env = itp.gcChildEnv(parent) catch |err| return @backingInt(zrtErrCode(err));
+    if (has_this != 0) {
+        const tv: JSValue = .{ .bits = this_val_bits };
+        child_env.this_value = tv.retain();
+    }
+    if (count > 0 and names_ptr != null) {
+        const names = names_ptr.?[0..count];
+        for (names, 0..) |sv, i| {
+            const name = if (sv.ptr) |p| p[0..sv.len] else "";
+            const is_lex = if (i < is_lex_len and is_lex_ptr != null) is_lex_ptr.?[i] != 0 else false;
+            if (is_lex) {
+                if (!child_env.containsBinding(name)) {
+                    child_env.markTDZ(itp.gc_allocator, name) catch |err| return @backingInt(zrtErrCode(err));
+                }
+            } else if (!child_env.containsBinding(name)) {
+                child_env.define(itp.gc_allocator, name, JSValue.UNDEFINED) catch |err| return @backingInt(zrtErrCode(err));
+            }
+        }
+    }
+    out_env.* = @ptrCast(child_env);
+    return @backingInt(abi_rt.ErrCode.ok);
+}
+
+pub export fn zrt_inspect_closure(
+    callee_bits: abi_rt.JsBits,
+    out: *abi_rt.ZrtClosureInfo,
+) callconv(.c) u8 {
+    const interpreter_class = @import("interpreter_class.zig");
+    const callee: JSValue = .{ .bits = callee_bits };
+    if (!callee.isFunction()) return 0;
+    if (callee.asFunction().value.call != interpreter_class.closureCall) return 0;
+    const cc: *interpreter_mod.ClosureCtx = @ptrCast(@alignCast(callee.asFunction().value.ctx));
+    if (cc.function_node.is_generator or cc.function_node.is_async) return 0;
+    if (cc.private_ctx != null or cc.super_proto != null or cc.home_object != null or cc.closure_env.resolvePrivateCtx() != null) return 0;
+    if (!cc.interp.compile_options.use_bytecode_vm) return 0;
+    if (cc.interp.realms.items.len > 1) return 0;
+    const cb = interpreter_class.getOrCompileBytecode(cc.interp, cc.function_node) orelse return 0;
+    cb.block.jit_interp = cc.interp;
+    out.* = .{
+        .block_ptr = @ptrCast(&cb.block),
+        .closure_env = @ptrCast(cc.closure_env),
+        .rt = @ptrCast(cc.interp),
+    };
+    return 1;
+}
+
+pub export fn zrt_make_closure(
+    rt: *abi_rt.RtHandle,
+    env_h: *abi_rt.EnvHandle,
+    fn_node: *anyopaque,
+) callconv(.c) abi_rt.CallResult {
+    const interpreter_class = @import("interpreter_class.zig");
+    const vm_interp: *Interpreter = @ptrCast(@alignCast(rt));
+    const env: *Environment = @ptrCast(@alignCast(env_h));
+    const closure = interpreter_class.makeClosure(vm_interp, env, @ptrCast(@alignCast(fn_node))) catch |err| {
+        return .{ .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    return .{ .val = closure.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
+pub export fn zrt_get_strict_mode(rt: *const abi_rt.RtHandle) callconv(.c) u8 {
+    const it: *const Interpreter = @ptrCast(@alignCast(rt));
+    return @intFromBool(it.strict_mode);
+}
+
+pub export fn zrt_set_strict_mode(rt: *abi_rt.RtHandle, strict: u8) callconv(.c) void {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    it.strict_mode = strict != 0;
+}
+
+pub export fn zrt_is_any_global_object(rt: *const abi_rt.RtHandle, obj_bits: abi_rt.JsBits) callconv(.c) u8 {
+    const it: *const Interpreter = @ptrCast(@alignCast(rt));
+    return @intFromBool(@constCast(it).isAnyGlobalObject(.{ .bits = obj_bits }));
+}
+
+pub export fn zrt_is_function_prototype(rt: *const abi_rt.RtHandle, val_bits: abi_rt.JsBits) callconv(.c) u8 {
+    const it: *const Interpreter = @ptrCast(@alignCast(rt));
+    return @intFromBool(@constCast(it).isFunctionPrototype(.{ .bits = val_bits }));
+}
+
+pub export fn zrt_has_array_props(rt: *const abi_rt.RtHandle, box_addr: usize) callconv(.c) u8 {
+    const it: *const Interpreter = @ptrCast(@alignCast(rt));
+    return @intFromBool(it.array_props.get(box_addr) != null);
+}
+
+pub export fn zrt_has_proto_refs(rt: *const abi_rt.RtHandle, box_addr: usize) callconv(.c) u8 {
+    const it: *const Interpreter = @ptrCast(@alignCast(rt));
+    return @intFromBool(it.proto_refs.get(box_addr) != null);
+}
+
+pub export fn zrt_string_proto_obj(rt: *const abi_rt.RtHandle) callconv(.c) abi_rt.JsBits {
+    const it: *const Interpreter = @ptrCast(@alignCast(rt));
+    return it.protos.string.bits;
+}
+
+pub export fn zrt_array_proto_obj(rt: *const abi_rt.RtHandle) callconv(.c) abi_rt.JsBits {
+    const it: *const Interpreter = @ptrCast(@alignCast(rt));
+    return it.protos.array.bits;
+}
+
+pub export fn zrt_object_proto_obj(rt: *const abi_rt.RtHandle) callconv(.c) abi_rt.JsBits {
+    const it: *const Interpreter = @ptrCast(@alignCast(rt));
+    return it.protos.object.bits;
+}
+
+pub export fn zrt_ordinary_object(rt: *abi_rt.RtHandle) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const obj = it.ordinaryObject() catch |err| return .{ .err_code = @backingInt(zrtErrCode(err)) };
+    return .{ .val = obj.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
+pub export fn zrt_gc_new_array(rt: *abi_rt.RtHandle) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const arr = it.gcNewArray() catch |err| return .{ .err_code = @backingInt(zrtErrCode(err)) };
+    return .{ .val = arr.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
+pub export fn zrt_intern_prop_key(
+    rt: *abi_rt.RtHandle,
+    key_ptr: [*]const u8,
+    key_len: usize,
+    out_view: *abi_rt.SliceView,
+) callconv(.c) u32 {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const interned = it.internPropKey(key_ptr[0..key_len]) catch |err| return @backingInt(zrtErrCode(err));
+    out_view.* = .{ .ptr = interned.ptr, .len = interned.len };
+    return @backingInt(abi_rt.ErrCode.ok);
+}
+
+pub export fn zrt_global_object_get_own(
+    rt: *const abi_rt.RtHandle,
+    name_ptr: [*]const u8,
+    name_len: usize,
+    out: *abi_rt.JsBits,
+) callconv(.c) u8 {
+    const it: *const Interpreter = @ptrCast(@alignCast(rt));
+    if (it.global_object) |go| {
+        if (go.isObject()) {
+            if (go.asObject().value.getOwn(name_ptr[0..name_len])) |v| {
+                out.* = v.bits;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+pub export fn zrt_gc_track(rt: *abi_rt.RtHandle, val_bits: abi_rt.JsBits) callconv(.c) u32 {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    it.gcTrack(.{ .bits = val_bits }) catch |err| return @backingInt(zrtErrCode(err));
+    return @backingInt(abi_rt.ErrCode.ok);
+}
+
+pub export fn zrt_gc_new_bigint_negate(rt: *abi_rt.RtHandle, val_bits: abi_rt.JsBits) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const n: JSValue = .{ .bits = val_bits };
+    const neg = n.asBigInt().value.negate() catch |err| return .{ .err_code = @backingInt(zrtErrCode(err)) };
+    const res = it.gcNewBigIntValue(neg) catch |err| return .{ .err_code = @backingInt(zrtErrCode(err)) };
+    return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
+pub export fn zrt_to_numeric(rt: *abi_rt.RtHandle, val_bits: abi_rt.JsBits) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const res = it.toNumericJS(.{ .bits = val_bits }) catch |err| return .{ .err_code = @backingInt(zrtErrCode(err)) };
+    return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
+pub export fn zrt_to_int32(rt: *abi_rt.RtHandle, val_bits: abi_rt.JsBits, out: *i32) callconv(.c) u32 {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    out.* = it.toInt32JS(.{ .bits = val_bits }) catch |err| return @backingInt(zrtErrCode(err));
+    return @backingInt(abi_rt.ErrCode.ok);
+}
+
+pub export fn zrt_to_primitive_string(rt: *abi_rt.RtHandle, val_bits: abi_rt.JsBits) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const res = it.toPrimitive(.{ .bits = val_bits }, .string) catch |err| return .{ .err_code = @backingInt(zrtErrCode(err)) };
+    return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
+pub export fn zrt_loose_eq(rt: *abi_rt.RtHandle, lhs_bits: abi_rt.JsBits, rhs_bits: abi_rt.JsBits, is_ne: u8) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const bop: zparser.BinaryOp = if (is_ne != 0) .ne else .eq;
+    const res = it.applyBinaryOp(bop, .{ .bits = lhs_bits }, .{ .bits = rhs_bits }) catch |err| {
+        return .{ .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
+pub export fn zrt_get_prop_key(
+    rt: *abi_rt.RtHandle,
+    obj_bits: abi_rt.JsBits,
+    key_ptr: [*]const u8,
+    key_len: usize,
+) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const res = it.getProperty(.{ .bits = obj_bits }, key_ptr[0..key_len]) catch |err| {
+        return .{ .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
+pub export fn zrt_get_elem_slow(
+    rt: *abi_rt.RtHandle,
+    obj_bits: abi_rt.JsBits,
+    key_bits: abi_rt.JsBits,
+) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const key = it.encodeKey(.{ .bits = key_bits }) catch |err| return .{ .err_code = @backingInt(zrtErrCode(err)) };
+    defer it.gc_allocator.free(key);
+    const res = it.getProperty(.{ .bits = obj_bits }, key) catch |err| {
+        return .{ .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
+pub export fn zrt_set_prop_key(
+    rt: *abi_rt.RtHandle,
+    obj_bits: abi_rt.JsBits,
+    key_ptr: [*]const u8,
+    key_len: usize,
+    val_bits: abi_rt.JsBits,
+) callconv(.c) u32 {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    it.setPropertyOnValue(.{ .bits = obj_bits }, key_ptr[0..key_len], .{ .bits = val_bits }) catch |err| {
+        return @backingInt(zrtErrCode(err));
+    };
+    return @backingInt(abi_rt.ErrCode.ok);
+}
+
+pub export fn zrt_set_elem_slow(
+    rt: *abi_rt.RtHandle,
+    obj_bits: abi_rt.JsBits,
+    key_bits: abi_rt.JsBits,
+    val_bits: abi_rt.JsBits,
+) callconv(.c) u32 {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const key = it.encodeKey(.{ .bits = key_bits }) catch |err| return @backingInt(zrtErrCode(err));
+    defer it.gc_allocator.free(key);
+    it.setPropertyOnValue(.{ .bits = obj_bits }, key, .{ .bits = val_bits }) catch |err| {
+        return @backingInt(zrtErrCode(err));
+    };
+    return @backingInt(abi_rt.ErrCode.ok);
+}
+
+pub export fn zrt_call_value(
+    rt: *abi_rt.RtHandle,
+    callee_bits: abi_rt.JsBits,
+    this_val_bits: abi_rt.JsBits,
+    args_ptr: ?[*]const abi_rt.JsBits,
+    argc: usize,
+    ctx_kind: u8,
+) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const args: []const JSValue = if (argc > 0 and args_ptr != null)
+        @as([*]const JSValue, @ptrCast(args_ptr.?))[0..argc]
+    else
+        &.{};
+    const res = (if (ctx_kind == 1)
+        it.callValue(.{ .bits = callee_bits }, .{ .bits = this_val_bits }, args, "proxy")
+    else
+        it.invokeFunctionAlloc(.{ .bits = callee_bits }, it.gc_allocator, .{ .bits = this_val_bits }, args)) catch |err| {
+        return .{ .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
+pub export fn zrt_construct_value(
+    rt: *abi_rt.RtHandle,
+    callee_bits: abi_rt.JsBits,
+    args_ptr: ?[*]const abi_rt.JsBits,
+    argc: usize,
+) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const args: []const JSValue = if (argc > 0 and args_ptr != null)
+        @as([*]const JSValue, @ptrCast(args_ptr.?))[0..argc]
+    else
+        &.{};
+    const res = it.constructValue(.{ .bits = callee_bits }, args, "expression") catch |err| {
+        return .{ .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
+pub export fn zrt_throw_err(
+    rt: *abi_rt.RtHandle,
+    err_kind: u8,
+    msg_ptr: [*]const u8,
+    msg_len: usize,
+) callconv(.c) u32 {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const msg = msg_ptr[0..msg_len];
+    const kind: zvalue.ErrorKind = if (err_kind == 1) .reference_error else .type_error;
+    const err = it.throwError(kind, "{s}", .{msg});
+    return @backingInt(zrtErrCode(err));
+}
+
+pub export fn zrt_set_pending_exception(rt: *abi_rt.RtHandle, thrown_bits: abi_rt.JsBits) callconv(.c) void {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    if (it.pending_exception) |old| old.deinit();
+    it.pending_exception = .{ .bits = thrown_bits };
+}
+
+pub export fn zrt_take_pending_exception(rt: *abi_rt.RtHandle, out: *abi_rt.JsBits) callconv(.c) u8 {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    if (it.pending_exception) |thrown| {
+        it.pending_exception = null;
+        out.* = thrown.bits;
+        return 1;
+    }
+    return 0;
+}
+
+pub export fn zrt_throw_if_gap(rt: *abi_rt.RtHandle, is_not_implemented: u8) callconv(.c) u32 {
+    if (is_not_implemented == 0) return @backingInt(abi_rt.ErrCode.unsupported);
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const err = it.throwIfGap(error.NotImplemented);
+    return @backingInt(zrtErrCode(err));
+}
+
+pub export fn zrt_env_resolve_this(env_h: ?*abi_rt.EnvHandle) callconv(.c) abi_rt.JsBits {
+    var cur: ?*Environment = if (env_h) |h| @ptrCast(@alignCast(h)) else null;
+    while (cur) |e| : (cur = e.parent) {
+        if (e.this_value) |v| return v.bits;
+    }
+    return JSValue.UNDEFINED.bits;
+}
+
+pub export fn zrt_global_object_box_ptr(rt: *const abi_rt.RtHandle) callconv(.c) usize {
+    const it: *const Interpreter = @ptrCast(@alignCast(rt));
+    const go = it.global_object orelse return 0;
+    return if (go.isObject()) @intFromPtr(go.asObject()) else 0;
 }
 
 /// Populates `JitLayoutTable` once at startup using `comptime @offsetOf`
@@ -725,7 +1227,7 @@ pub fn run(self: *Interpreter, source: []const u8) anyerror!JSValue {
                 }
             }
             const this_val = if (self.global_object) |go| go else JSValue.UNDEFINED;
-            const vm_result = bytecode_vm.vmCall(self.gc_allocator, &block.block, self.script_env, this_val, &.{}, self) catch |err0| blk: {
+            const vm_result = bytecode_vm.vmCall(self.gc_allocator, &block.block, @ptrCast(self.script_env), this_val, &.{}, @ptrCast(self)) catch |err0| blk: {
                 const err = self.throwIfGap(err0);
                 if (err == error.UnsupportedOpcode) break :blk null;
                 if (err == error.JsThrow) return error.UncaughtException;

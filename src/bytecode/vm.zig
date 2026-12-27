@@ -5,11 +5,7 @@ const Allocator = std.mem.Allocator;
 const zvalue = @import("zvalue");
 const zstring = @import("zstring");
 const JSValue = zvalue.JSValue;
-const environment_mod = @import("../environment.zig");
-const Environment = environment_mod.Environment;
 const codeblock = @import("codeblock.zig");
-const interpreter_class = @import("../interpreter_class.zig");
-const interpreter_mod = @import("../interpreter.zig");
 const abi_rt = @import("abi_rt");
 const abi_jit = @import("abi_jit");
 
@@ -121,18 +117,14 @@ pub export fn jitCheckMathIntrinsic(
     const frame: *CallFrame = @ptrCast(@alignCast(ctx.frame_ptr));
     const env = frame.closure_env orelse return 1;
     const prop_name = prop_ptr[0..prop_len];
-    var cur: ?*Environment = env;
-    while (cur) |e| : (cur = e.parent) {
-        if (e.tdz.contains("Math")) return 1;
-        if (e.bindingIndex("Math")) |idx| {
-            const math_val = e.bindings.items[idx].value;
-            if (!math_val.isObject()) return 1;
-            const rec = math_val.asObject().value.getOwnRecord(prop_name) orelse return 1;
-            if (rec.isAccessor()) return 1;
-            return if (rec.value.bits == expected_bits) 0 else 1;
-        }
-    }
-    return 1;
+    var lr: abi_rt.ZrtEnvLookupResult = .{};
+    abi_rt.zrt_env_lookup(env, "Math", 4, &lr);
+    if (lr.kind != @backingInt(abi_rt.ZrtEnvLookupKind.found)) return 1;
+    const math_val: JSValue = .{ .bits = lr.val };
+    if (!math_val.isObject()) return 1;
+    const rec = math_val.asObject().value.getOwnRecord(prop_name) orelse return 1;
+    if (rec.isAccessor()) return 1;
+    return if (rec.value.bits == expected_bits) 0 else 1;
 }
 
 pub export fn jitResolveGlobalSlot(
@@ -141,22 +133,16 @@ pub export fn jitResolveGlobalSlot(
     name_len: usize,
     slot: *codeblock.JitGlobalSlot,
 ) callconv(.c) u8 {
-    const env: *Environment = @ptrCast(@alignCast(env_ptr orelse return 1));
-    const name = name_ptr[0..name_len];
-    var cur: ?*Environment = env;
-    while (cur) |e| : (cur = e.parent) {
-        if (e.tdz.contains(name)) return 1;
-        if (e.bindingIndex(name)) |idx| {
-            slot.* = .{
-                .env = env_ptr,
-                .value_ptr = &e.bindings.items[idx].value,
-                .struct_version = environment_mod.env_struct_version,
-                .is_mutable = @intFromBool(!e.consts.contains(name)),
-            };
-            return 0;
-        }
-    }
-    return 1;
+    const env: *abi_rt.EnvHandle = @ptrCast(@alignCast(env_ptr orelse return 1));
+    var gs: abi_rt.ZrtGlobalSlot = .{};
+    if (abi_rt.zrt_env_resolve_binding(env, name_ptr, name_len, &gs) != 0) return 1;
+    slot.* = .{
+        .env = env_ptr,
+        .value_ptr = @ptrCast(gs.value_ptr),
+        .struct_version = gs.struct_version,
+        .is_mutable = gs.is_mutable,
+    };
+    return 0;
 }
 
 pub export fn jitGetPropInlinedOsr(
@@ -459,27 +445,37 @@ fn getBuiltinPtrs() *const abi_rt.ZrtBuiltinPtrs {
     return &tl_builtin_ptrs;
 }
 
-fn evalBinaryOpRt(it: *interpreter_mod.Interpreter, op: abi_rt.ZrtBinOp, lhs: JSValue, rhs: JSValue) !JSValue {
-    const res = abi_rt.zrt_eval_binary_op(@ptrCast(it), op, lhs.bits, rhs.bits);
-    return switch (@as(abi_rt.ErrCode, @fromBackingInt(res.err_code))) {
-        .ok => .{ .bits = res.val },
-        .js_throw => error.UncaughtException,
+fn errFromRtCode(code: u32) anyerror {
+    return switch (@as(abi_rt.ErrCode, @fromBackingInt(code))) {
+        .js_throw => error.JsThrow,
         .out_of_memory => error.OutOfMemory,
         else => error.UnsupportedOpcode,
     };
 }
 
-fn toDisplayStringRt(it: *interpreter_mod.Interpreter, val: JSValue) !JSValue {
-    const res = abi_rt.zrt_to_display_string(@ptrCast(it), val.bits);
-    return switch (@as(abi_rt.ErrCode, @fromBackingInt(res.err_code))) {
-        .ok => .{ .bits = res.val },
-        .js_throw => error.UncaughtException,
-        .out_of_memory => error.OutOfMemory,
-        else => error.UnsupportedOpcode,
-    };
+fn evalBinaryOpRt(it: *abi_rt.RtHandle, op: abi_rt.ZrtBinOp, lhs: JSValue, rhs: JSValue) !JSValue {
+    const res = abi_rt.zrt_eval_binary_op(it, op, lhs.bits, rhs.bits);
+    if (res.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(res.err_code);
+    return .{ .bits = res.val };
 }
 
-const ClosureCtx = interpreter_mod.ClosureCtx;
+fn toDisplayStringRt(it: *abi_rt.RtHandle, val: JSValue) !JSValue {
+    const res = abi_rt.zrt_to_display_string(it, val.bits);
+    if (res.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(res.err_code);
+    return .{ .bits = res.val };
+}
+
+fn throwRtErr(it: *abi_rt.RtHandle, is_ref: bool, msg: []const u8) anyerror {
+    const code = abi_rt.zrt_throw_err(it, @intFromBool(is_ref), msg.ptr, msg.len);
+    return errFromRtCode(code);
+}
+
+fn isPrimitiveTag(v: JSValue) bool {
+    return switch (v.tag()) {
+        .undefined, .null, .boolean, .number, .string, .bigint, .symbol => true,
+        else => false,
+    };
+}
 
 pub const MAX_FRAMES = 1024;
 pub const MAX_REGISTERS = 8192;
@@ -503,8 +499,8 @@ threadlocal var arr_pool_len: usize = 0;
 
 pub const CallFrame = struct {
     block: *const codeblock.CodeBlock,
-    closure_env: ?*Environment,
-    interp: ?*interpreter_mod.Interpreter = null,
+    closure_env: ?*abi_rt.EnvHandle,
+    interp: ?*abi_rt.RtHandle = null,
     this_value: JSValue,
     pc: u32,
     reg_base: u32,
@@ -514,12 +510,8 @@ pub const CallFrame = struct {
     owns_this: bool = false,
 };
 
-fn resolveLexicalThis(env: ?*Environment) JSValue {
-    var cur = env;
-    while (cur) |e| : (cur = e.parent) {
-        if (e.this_value) |v| return v;
-    }
-    return JSValue.UNDEFINED;
+fn resolveLexicalThis(env: ?*abi_rt.EnvHandle) JSValue {
+    return .{ .bits = abi_rt.zrt_env_resolve_this(env) };
 }
 
 const PropIC = struct {
@@ -559,24 +551,17 @@ const setRegTracked = setRegValue;
 
 pub const BytecodeTarget = struct {
     block: *const codeblock.CodeBlock,
-    closure_env: ?*Environment,
-    interp: ?*interpreter_mod.Interpreter = null,
+    closure_env: ?*abi_rt.EnvHandle,
+    interp: ?*abi_rt.RtHandle = null,
 };
 
 pub fn getBytecodeTarget(callee: JSValue) ?BytecodeTarget {
-    if (!callee.isFunction()) return null;
-    if (callee.asFunction().value.call != interpreter_class.closureCall) return null;
-    const cc: *ClosureCtx = @ptrCast(@alignCast(callee.asFunction().value.ctx));
-    if (cc.function_node.is_generator or cc.function_node.is_async) return null;
-    if (cc.private_ctx != null or cc.super_proto != null or cc.home_object != null or cc.closure_env.resolvePrivateCtx() != null) return null;
-    if (!cc.interp.compile_options.use_bytecode_vm) return null;
-    if (cc.interp.realms.items.len > 1) return null;
-    const cb = interpreter_class.getOrCompileBytecode(cc.interp, cc.function_node) orelse return null;
-    cb.block.jit_interp = cc.interp;
+    var info: abi_rt.ZrtClosureInfo = .{};
+    if (abi_rt.zrt_inspect_closure(callee.bits, &info) == 0) return null;
     return .{
-        .block = &cb.block,
-        .closure_env = cc.closure_env,
-        .interp = cc.interp,
+        .block = @ptrCast(@alignCast(info.block_ptr.?)),
+        .closure_env = info.closure_env,
+        .interp = info.rt,
     };
 }
 
@@ -677,10 +662,14 @@ fn callFallback(frame: *CallFrame, allocator: Allocator, callee: JSValue, this_v
                     if (is_heap) allocator.free(call_args);
                 }
                 for (call_args, args_slice) |*dest, src| dest.* = src.retain();
-                return try it.callValue(callee, this_value, call_args, "proxy");
+                const cr = abi_rt.zrt_call_value(it, callee.bits, this_value.bits, @ptrCast(call_args.ptr), call_args.len, 1);
+                if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+                return .{ .bits = cr.val };
             }
-            if (it.isFunctionPrototype(callee)) return JSValue.UNDEFINED;
-            return it.throwError(.type_error, "{s} is not a function", .{callee.typeOf()});
+            if (abi_rt.zrt_is_function_prototype(it, callee.bits) != 0) return JSValue.UNDEFINED;
+            var mbuf: [96]u8 = undefined;
+            const msg = std.fmt.bufPrint(&mbuf, "{s} is not a function", .{callee.typeOf()}) catch "Value is not a function";
+            return throwRtErr(it, false, msg);
         }
         return error.UnsupportedOpcode;
     }
@@ -695,7 +684,11 @@ fn callFallback(frame: *CallFrame, allocator: Allocator, callee: JSValue, this_v
         if (is_heap) allocator.free(call_args);
     }
     for (call_args, args_slice) |*dest, src| dest.* = src.retain();
-    if (frame.interp) |it| return try it.invokeFunctionAlloc(callee, allocator, this_value, call_args);
+    if (frame.interp) |it| {
+        const cr = abi_rt.zrt_call_value(it, callee.bits, this_value.bits, @ptrCast(call_args.ptr), call_args.len, 0);
+        if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+        return .{ .bits = cr.val };
+    }
     return try callee.asFunction().value.call(callee.asFunction().value.ctx, allocator, this_value, call_args);
 }
 
@@ -733,17 +726,28 @@ fn isCanonicalArrayIndexKey(key: []const u8) bool {
     return true;
 }
 
+fn getPropRt(it: *abi_rt.RtHandle, obj: JSValue, key: []const u8) !JSValue {
+    const cr = abi_rt.zrt_get_prop_key(it, obj.bits, key.ptr, key.len);
+    if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+    return .{ .bits = cr.val };
+}
+
+fn setPropRt(it: *abi_rt.RtHandle, obj: JSValue, key: []const u8, val: JSValue) !void {
+    const ec = abi_rt.zrt_set_prop_key(it, obj.bits, key.ptr, key.len, val.bits);
+    if (ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(ec);
+}
+
 fn getProp(frame: *CallFrame, allocator: Allocator, obj: JSValue, key: []const u8) !JSValue {
     if (frame.interp) |it| {
-        if (it.isAnyGlobalObject(obj)) {
-            return it.getProperty(obj, key);
+        if (abi_rt.zrt_is_any_global_object(it, obj.bits) != 0) {
+            return getPropRt(it, obj, key);
         }
     }
     if (obj.isObject()) {
         const box = obj.asObject();
         if (box.value.getOwnRecord(key)) |rec| {
             if (rec.isAccessor()) {
-                if (frame.interp) |it| return it.getProperty(obj, key);
+                if (frame.interp) |it| return getPropRt(it, obj, key);
                 return error.UnsupportedOpcode;
             }
             return rec.value.retain();
@@ -752,28 +756,28 @@ fn getProp(frame: *CallFrame, allocator: Allocator, obj: JSValue, key: []const u
         while (current) |p| : (current = p.getPrototype()) {
             if (p.getOwnRecord(key)) |rec| {
                 if (rec.isAccessor()) {
-                    if (frame.interp) |it| return it.getProperty(obj, key);
+                    if (frame.interp) |it| return getPropRt(it, obj, key);
                     return error.UnsupportedOpcode;
                 }
                 return rec.value.retain();
             }
         }
-        if (frame.interp) |it| return it.getProperty(obj, key);
+        if (frame.interp) |it| return getPropRt(it, obj, key);
         return JSValue.UNDEFINED;
     } else if (obj.isArray()) {
         const box = obj.asArray();
-        const has_props = if (frame.interp) |it| it.array_props.get(@intFromPtr(box)) != null else false;
+        const has_props = if (frame.interp) |it| abi_rt.zrt_has_array_props(it, @intFromPtr(box)) != 0 else false;
         if (std.mem.eql(u8, key, "length")) {
             if (has_props) {
-                if (frame.interp) |it| return it.getProperty(obj, key);
+                if (frame.interp) |it| return getPropRt(it, obj, key);
             }
             return JSValue.fromNumber(@floatFromInt(box.value.length()));
         }
         if (box.value.holey == null and !has_props and isCanonicalArrayIndexKey(key)) {
-            const idx = std.fmt.parseInt(usize, key, 10) catch return if (frame.interp) |it| it.getProperty(obj, key) else JSValue.UNDEFINED;
+            const idx = std.fmt.parseInt(usize, key, 10) catch return if (frame.interp) |it| getPropRt(it, obj, key) else JSValue.UNDEFINED;
             if (idx < box.value.items.items.len) return box.value.items.items[idx].retain();
         }
-        if (frame.interp) |it| return it.getProperty(obj, key);
+        if (frame.interp) |it| return getPropRt(it, obj, key);
         const idx = std.fmt.parseInt(usize, key, 10) catch return JSValue.UNDEFINED;
         if (idx >= box.value.length()) return JSValue.UNDEFINED;
         return box.value.get(idx).retain();
@@ -783,19 +787,20 @@ fn getProp(frame: *CallFrame, allocator: Allocator, obj: JSValue, key: []const u
             return JSValue.fromNumber(@floatFromInt(box.value.length()));
         }
         if (frame.interp) |it| {
-            if (it.protos.string.isObject()) {
-                const sproto = &it.protos.string.asObject().value;
+            const sproto_val: JSValue = .{ .bits = abi_rt.zrt_string_proto_obj(it) };
+            if (sproto_val.isObject()) {
+                const sproto = &sproto_val.asObject().value;
                 if (sproto.getOwnRecord(key)) |rec| {
                     if (!rec.isAccessor()) return rec.value.retain();
                 }
             }
-            return it.getProperty(obj, key);
+            return getPropRt(it, obj, key);
         }
         const idx = std.fmt.parseInt(usize, key, 10) catch return JSValue.UNDEFINED;
         if (idx >= box.value.data.len) return JSValue.UNDEFINED;
         return try JSValue.newString(allocator, box.value.data[idx .. idx + 1]);
     } else if (frame.interp) |it| {
-        return it.getProperty(obj, key);
+        return getPropRt(it, obj, key);
     }
     return error.UnsupportedOpcode;
 }
@@ -804,18 +809,18 @@ fn setProp(frame: *CallFrame, allocator: Allocator, obj: JSValue, key: []const u
     _ = allocator;
     if (frame.interp) |it| {
         if (std.mem.eql(u8, key, "__proto__")) {
-            return it.setPropertyOnValue(obj, key, val);
+            return setPropRt(it, obj, key, val);
         }
-        if (it.isAnyGlobalObject(obj)) {
-            return it.setPropertyOnValue(obj, key, val);
+        if (abi_rt.zrt_is_any_global_object(it, obj.bits) != 0) {
+            return setPropRt(it, obj, key, val);
         }
     }
     if (obj.isObject()) {
         const box = obj.asObject();
-        const is_strict = if (frame.interp) |it| it.strict_mode else false;
+        const is_strict = if (frame.interp) |it| abi_rt.zrt_get_strict_mode(it) != 0 else false;
         if (box.value.getOwnRecord(key)) |rec| {
             if (rec.isAccessor() or (is_strict and !rec.descriptor.writable)) {
-                if (frame.interp) |it| return it.setPropertyOnValue(obj, key, val);
+                if (frame.interp) |it| return setPropRt(it, obj, key, val);
                 return error.UnsupportedOpcode;
             }
         } else {
@@ -823,14 +828,14 @@ fn setProp(frame: *CallFrame, allocator: Allocator, obj: JSValue, key: []const u
             while (current) |p| : (current = p.getPrototype()) {
                 if (p.getOwnRecord(key)) |rec| {
                     if (rec.isAccessor() or !rec.descriptor.writable) {
-                        if (frame.interp) |it| return it.setPropertyOnValue(obj, key, val);
+                        if (frame.interp) |it| return setPropRt(it, obj, key, val);
                         return error.UnsupportedOpcode;
                     }
                     break;
                 }
             }
             if (!box.value.is_extensible or box.value.is_frozen) {
-                if (frame.interp) |it| return it.setPropertyOnValue(obj, key, val);
+                if (frame.interp) |it| return setPropRt(it, obj, key, val);
                 return error.UnsupportedOpcode;
             }
         }
@@ -840,7 +845,7 @@ fn setProp(frame: *CallFrame, allocator: Allocator, obj: JSValue, key: []const u
             retained.deinit();
             switch (err) {
                 error.ObjectIsFrozen, error.ObjectNotExtensible, error.PropertyNotWritable => {
-                    if (frame.interp) |it| return it.setPropertyOnValue(obj, key, val);
+                    if (frame.interp) |it| return setPropRt(it, obj, key, val);
                     return err;
                 },
                 else => return err,
@@ -849,11 +854,11 @@ fn setProp(frame: *CallFrame, allocator: Allocator, obj: JSValue, key: []const u
         if (old) |o| o.deinit();
     } else if (obj.isArray()) {
         if (frame.interp) |it| {
-            return it.setPropertyOnValue(obj, key, val);
+            return setPropRt(it, obj, key, val);
         }
         return error.UnsupportedOpcode;
     } else if (frame.interp) |it| {
-        return it.setPropertyOnValue(obj, key, val);
+        return setPropRt(it, obj, key, val);
     } else return error.UnsupportedOpcode;
 }
 
@@ -884,13 +889,13 @@ pub fn maybeCompactFilledHoleyArray(arr: *zvalue.ZArray(JSValue)) void {
 noinline fn getElem(frame: *CallFrame, allocator: Allocator, obj: JSValue, key_val: JSValue) !JSValue {
     if (obj.isNull() or obj.isUndefined()) {
         if (frame.interp) |it| {
-            return it.throwError(.type_error, "Cannot read properties of {s}", .{if (obj.isNull()) "null" else "undefined"});
+            return throwRtErr(it, false, if (obj.isNull()) "Cannot read properties of null" else "Cannot read properties of undefined");
         }
         return error.UnsupportedOpcode;
     }
     if (obj.isArray() and key_val.isNumber()) {
         const box = obj.asArray();
-        const has_props = if (frame.interp) |it| it.array_props.get(@intFromPtr(box)) != null else false;
+        const has_props = if (frame.interp) |it| abi_rt.zrt_has_array_props(it, @intFromPtr(box)) != 0 else false;
         if (!has_props) {
             const arr = &box.value;
             const n = key_val.asNumber();
@@ -899,7 +904,10 @@ noinline fn getElem(frame: *CallFrame, allocator: Allocator, obj: JSValue, key_v
                 if (@as(f64, @floatFromInt(idx)) == n) {
                     if (arr.holey == null) {
                         if (idx < arr.items.items.len) return arr.items.items[idx].retain();
-                        const has_proto_props = if (frame.interp) |it| it.protos.array.isObject() and it.protos.array.asObject().value.properties.count() > 0 else false;
+                        const has_proto_props = if (frame.interp) |it| blk: {
+                            const aproto: JSValue = .{ .bits = abi_rt.zrt_array_proto_obj(it) };
+                            break :blk aproto.isObject() and aproto.asObject().value.properties.count() > 0;
+                        } else false;
                         if (!has_proto_props) return JSValue.UNDEFINED;
                     } else if (arr.holey) |h| {
                         if (h.sparse == null and !h.has_element_descriptors and idx < arr.items.items.len and !arr.isHole(idx)) {
@@ -918,7 +926,10 @@ noinline fn getElem(frame: *CallFrame, allocator: Allocator, obj: JSValue, key_v
                 const clen = box.value.length();
                 if (idx < clen and clen == box.value.data.len and box.value.data[idx] < 0x80) {
                     const s = try JSValue.newString(allocator, box.value.data[idx .. idx + 1]);
-                    if (frame.interp) |it| try it.gcTrack(s);
+                    if (frame.interp) |it| {
+                        const ec = abi_rt.zrt_gc_track(it, s.bits);
+                        if (ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(ec);
+                    }
                     return s;
                 }
             }
@@ -928,15 +939,15 @@ noinline fn getElem(frame: *CallFrame, allocator: Allocator, obj: JSValue, key_v
     if (keyToString(allocator, key_val, &buf)) |key| {
         return getProp(frame, allocator, obj, key) catch |err| {
             if (frame.interp) |it| {
-                return it.getProperty(obj, key);
+                return getPropRt(it, obj, key);
             }
             return err;
         };
     } else |_| {
         if (frame.interp) |it| {
-            const key = try it.encodeKey(key_val);
-            defer it.gc_allocator.free(key);
-            return try it.getProperty(obj, key);
+            const cr = abi_rt.zrt_get_elem_slow(it, obj.bits, key_val.bits);
+            if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+            return .{ .bits = cr.val };
         }
         return error.UnsupportedOpcode;
     }
@@ -945,20 +956,20 @@ noinline fn getElem(frame: *CallFrame, allocator: Allocator, obj: JSValue, key_v
 noinline fn setElem(frame: *CallFrame, allocator: Allocator, obj: JSValue, key_val: JSValue, val: JSValue) !void {
     if (obj.isNull() or obj.isUndefined()) {
         if (frame.interp) |it| {
-            return it.throwError(.type_error, "Cannot set properties of {s}", .{if (obj.isNull()) "null" else "undefined"});
+            return throwRtErr(it, false, if (obj.isNull()) "Cannot set properties of null" else "Cannot set properties of undefined");
         }
         return error.UnsupportedOpcode;
     }
     if (obj.isArray() and key_val.isNumber()) {
         const arr = &obj.asArray().value;
         const frozen = if (@hasField(@TypeOf(arr.*), "is_frozen")) arr.is_frozen else false;
-        const is_strict = if (frame.interp) |it| it.strict_mode else false;
-        const has_props = if (frame.interp) |it| it.array_props.get(@intFromPtr(obj.asArray())) != null else false;
+        const is_strict = if (frame.interp) |it| abi_rt.zrt_get_strict_mode(it) != 0 else false;
+        const has_props = if (frame.interp) |it| abi_rt.zrt_has_array_props(it, @intFromPtr(obj.asArray())) != 0 else false;
         if (is_strict and frozen) {
             if (frame.interp) |it| {
                 var buf: [32]u8 = undefined;
                 const key = try std.fmt.bufPrint(&buf, "{d}", .{key_val.asNumber()});
-                return it.setPropertyOnValue(obj, key, val);
+                return setPropRt(it, obj, key, val);
             }
         }
         if (!frozen and !has_props) {
@@ -1002,15 +1013,15 @@ noinline fn setElem(frame: *CallFrame, allocator: Allocator, obj: JSValue, key_v
     var buf: [32]u8 = undefined;
     if (keyToString(allocator, key_val, &buf)) |key| {
         if (frame.interp) |it| {
-            return it.setPropertyOnValue(obj, key, val);
+            return setPropRt(it, obj, key, val);
         }
         try setProp(frame, allocator, obj, key, val);
         return;
     } else |_| {
         if (frame.interp) |it| {
-            const key = try it.encodeKey(key_val);
-            defer it.gc_allocator.free(key);
-            return it.setPropertyOnValue(obj, key, val);
+            const ec = abi_rt.zrt_set_elem_slow(it, obj.bits, key_val.bits, val.bits);
+            if (ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(ec);
+            return;
         }
         return error.UnsupportedOpcode;
     }
@@ -1030,19 +1041,30 @@ noinline fn loadConstSlow(allocator: Allocator, frame: *CallFrame, frame_regs: [
     @branchHint(.cold);
     const v = try constantValue(allocator, frame.block, op.b);
     errdefer v.deinit();
-    if (frame.interp) |itp| try itp.gcTrack(v);
+    if (frame.interp) |itp| {
+        const ec = abi_rt.zrt_gc_track(itp, v.bits);
+        if (ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(ec);
+    }
     try setRegValue(frame, frame_regs, op.a, v);
 }
 
 noinline fn newObjectSlow(allocator: Allocator, frame: *CallFrame, frame_regs: []JSValue, op: codeblock.Op) !void {
     @branchHint(.cold);
-    const obj = if (frame.interp) |itp| try itp.ordinaryObject() else try JSValue.newObject(allocator);
+    const obj: JSValue = if (frame.interp) |itp| blk: {
+        const cr = abi_rt.zrt_ordinary_object(itp);
+        if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+        break :blk .{ .bits = cr.val };
+    } else try JSValue.newObject(allocator);
     try setRegValue(frame, frame_regs, op.a, obj);
 }
 
 noinline fn newArraySlow(allocator: Allocator, frame: *CallFrame, frame_regs: []JSValue, op: codeblock.Op) !void {
     @branchHint(.cold);
-    const arr = if (frame.interp) |itp| try itp.gcNewArray() else try JSValue.newArray(allocator);
+    const arr: JSValue = if (frame.interp) |itp| blk: {
+        const cr = abi_rt.zrt_gc_new_array(itp);
+        if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+        break :blk .{ .bits = cr.val };
+    } else try JSValue.newArray(allocator);
     const cap = @max(@as(usize, op.b), 4);
     try arr.asArray().value.reserve(cap);
     try setRegValue(frame, frame_regs, op.a, arr);
@@ -1050,7 +1072,7 @@ noinline fn newArraySlow(allocator: Allocator, frame: *CallFrame, frame_regs: []
 
 noinline fn getPropSlow(allocator: Allocator, frame: *CallFrame, frame_regs: []JSValue, op: codeblock.Op, op_pc: u32, obj: JSValue, key: []const u8, ic: *PropIC) !void {
     @branchHint(.cold);
-    const is_global = if (frame.interp) |it| it.isAnyGlobalObject(obj) else false;
+    const is_global = if (frame.interp) |it| abi_rt.zrt_is_any_global_object(it, obj.bits) != 0 else false;
     if (obj.isObject() and !is_global) {
         const box = obj.asObject();
         if (box.value.properties.getIndex(key)) |slot_idx| {
@@ -1083,9 +1105,9 @@ noinline fn getPropSlow(allocator: Allocator, frame: *CallFrame, frame_regs: []J
 noinline fn setPropSlow(allocator: Allocator, frame: *CallFrame, op: codeblock.Op, op_pc: u32, obj: JSValue, key: []const u8, val: JSValue, ic: *PropIC) !void {
     @branchHint(.cold);
     if (std.mem.eql(u8, key, "__proto__")) {
-        if (frame.interp) |it| return it.setPropertyOnValue(obj, key, val);
+        if (frame.interp) |it| return setPropRt(it, obj, key, val);
     }
-    const is_global = if (frame.interp) |it| it.isAnyGlobalObject(obj) else false;
+    const is_global = if (frame.interp) |it| abi_rt.zrt_is_any_global_object(it, obj.bits) != 0 else false;
     if (obj.isObject() and !is_global) {
         const box = obj.asObject();
         if (ic.block == frame.block and ic.pc == op_pc and ic.shape_id == box.value.shape_id and ic.key_ptr == key.ptr) {
@@ -1114,7 +1136,8 @@ noinline fn setPropSlow(allocator: Allocator, frame: *CallFrame, op: codeblock.O
         }
         if (box.value.cached_len > 0) box.value.syncPartialRecycle();
         if (frame.interp) |itp| {
-            const proto_is_obj_proto = if (box.value.prototype) |p| (itp.protos.object.isObject() and p == &itp.protos.object.asObject().value) else true;
+            const oproto_val: JSValue = .{ .bits = abi_rt.zrt_object_proto_obj(itp) };
+            const proto_is_obj_proto = if (box.value.prototype) |p| (oproto_val.isObject() and p == &oproto_val.asObject().value) else true;
             if (box.value.properties.getIndex(key) == null) {
                 var has_proto_setter_or_non_writable = false;
                 if (!proto_is_obj_proto) {
@@ -1129,20 +1152,24 @@ noinline fn setPropSlow(allocator: Allocator, frame: *CallFrame, op: codeblock.O
                     }
                 }
                 if (has_proto_setter_or_non_writable or !box.value.is_extensible or box.value.is_frozen) {
-                    return itp.setPropertyOnValue(obj, key, val);
+                    return setPropRt(itp, obj, key, val);
                 }
                 if (proto_is_obj_proto) {
                     const prev_shape = box.value.shape_id;
                     const prev_count = box.value.properties.count();
                     const interned = if (ic.block == frame.block and ic.pc == op_pc and ic.key_ptr == key.ptr and ic.interned_key_ptr != null)
                         ic.interned_key_ptr.?[0..key.len]
-                    else
-                        try itp.internPropKey(key);
+                    else blk_ik: {
+                        var sv: abi_rt.SliceView = .{};
+                        const ec = abi_rt.zrt_intern_prop_key(itp, key.ptr, key.len, &sv);
+                        if (ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(ec);
+                        break :blk_ik sv.ptr.?[0..sv.len];
+                    };
                     const val_to_store = if (needsDeinit(val)) val.retain() else val;
                     box.value.setBorrowedKey(interned, val_to_store) catch |err| switch (err) {
                         error.ObjectIsFrozen, error.ObjectNotExtensible, error.PropertyNotWritable => {
                             if (needsDeinit(val)) val_to_store.deinit();
-                            return itp.setPropertyOnValue(obj, key, val);
+                            return setPropRt(itp, obj, key, val);
                         },
                         else => {
                             if (needsDeinit(val)) val_to_store.deinit();
@@ -1203,17 +1230,17 @@ noinline fn setElemConstSlow(frame: *CallFrame, allocator: Allocator, obj: JSVal
     if (frame.interp) |it| {
         var buf: [32]u8 = undefined;
         const key = try std.fmt.bufPrint(&buf, "{d}", .{idx});
-        return it.setPropertyOnValue(obj, key, val);
+        return setPropRt(it, obj, key, val);
     }
     if (obj.isArray()) {
         const arr = &obj.asArray().value;
         const frozen = if (@hasField(@TypeOf(arr.*), "is_frozen")) arr.is_frozen else false;
-        const is_strict = if (frame.interp) |it| it.strict_mode else false;
+        const is_strict = if (frame.interp) |it| abi_rt.zrt_get_strict_mode(it) != 0 else false;
         if (is_strict and frozen) {
             if (frame.interp) |it| {
                 var buf: [32]u8 = undefined;
                 const key = try std.fmt.bufPrint(&buf, "{d}", .{idx});
-                return it.setPropertyOnValue(obj, key, val);
+                return setPropRt(it, obj, key, val);
             }
         }
         const val_to_store = if (needsDeinit(val)) val.retain() else val;
@@ -1253,52 +1280,27 @@ noinline fn resolveCallCache(cache: *codeblock.CallSiteCache, callee: JSValue) v
     }
 }
 
-noinline fn resolveCallGlobalCache(frame: *CallFrame, cache: *codeblock.CallSiteCache, env: *Environment, gname: []const u8) !void {
+noinline fn resolveCallGlobalCache(frame: *CallFrame, cache: *codeblock.CallSiteCache, env: *abi_rt.EnvHandle, gname: []const u8) !void {
     @branchHint(.cold);
-    var cur: ?*Environment = env;
-    while (cur) |e| : (cur = e.parent) {
-        if (e.tdz.contains(gname)) {
-            if (frame.interp) |it| return it.throwError(.reference_error, "Cannot access '{s}' before initialization", .{gname});
-            return error.UnsupportedOpcode;
-        }
-        if (e.indirect_bindings.count() > 0) {
-            if (e.indirect_bindings.get(gname)) |ib| {
-                switch (ib.target_env.lookupLocal(ib.target_name)) {
-                    .tdz => {
-                        if (frame.interp) |it| return it.throwError(.reference_error, "Cannot access '{s}' before initialization", .{gname});
-                        return error.UnsupportedOpcode;
-                    },
-                    .value => |callee| {
-                        if (cache.callee) |old| {
-                            var v = old;
-                            v.deinit();
-                        }
-                        cache.callee = callee.retain();
-                        // Leave global_version = 0 so live exported binding updates are always observed.
-                        cache.global_version = 0;
-                        if (getBytecodeTarget(callee)) |target| {
-                            cache.target_block = target.block;
-                            cache.closure_env = target.closure_env;
-                            cache.interp = target.interp;
-                        } else {
-                            cache.target_block = null;
-                            cache.closure_env = null;
-                            cache.interp = null;
-                        }
-                        return;
-                    },
-                    .not_found => {},
-                }
+    var lr: abi_rt.ZrtEnvLookupResult = .{};
+    abi_rt.zrt_env_lookup(env, gname.ptr, gname.len, &lr);
+    switch (@as(abi_rt.ZrtEnvLookupKind, @fromBackingInt(lr.kind))) {
+        .tdz => {
+            if (frame.interp) |it| {
+                var mbuf: [128]u8 = undefined;
+                const msg = std.fmt.bufPrint(&mbuf, "Cannot access '{s}' before initialization", .{gname}) catch "Cannot access variable before initialization";
+                return throwRtErr(it, true, msg);
             }
-        }
-        if (e.bindingIndex(gname)) |idx| {
-            const callee = e.bindings.items[idx].value;
+            return error.UnsupportedOpcode;
+        },
+        .found => {
+            const callee: JSValue = .{ .bits = lr.val };
             if (cache.callee) |old| {
                 var v = old;
                 v.deinit();
             }
             cache.callee = callee.retain();
-            cache.global_version = global_version;
+            cache.global_version = if (lr.is_indirect != 0) 0 else global_version;
             if (getBytecodeTarget(callee)) |target| {
                 cache.target_block = target.block;
                 cache.closure_env = target.closure_env;
@@ -1308,11 +1310,16 @@ noinline fn resolveCallGlobalCache(frame: *CallFrame, cache: *codeblock.CallSite
                 cache.closure_env = null;
                 cache.interp = null;
             }
-            return;
-        }
+        },
+        .not_found => {
+            if (frame.interp) |it| {
+                var mbuf: [128]u8 = undefined;
+                const msg = std.fmt.bufPrint(&mbuf, "{s} is not defined", .{gname}) catch "Variable is not defined";
+                return throwRtErr(it, true, msg);
+            }
+            return error.UnsupportedOpcode;
+        },
     }
-    if (frame.interp) |it| return it.throwError(.reference_error, "{s} is not defined", .{gname});
-    return error.UnsupportedOpcode;
 }
 
 inline fn isPurePrimitiveVal(v: JSValue) bool {
@@ -1363,8 +1370,9 @@ noinline fn makeClosureOp(frame: *CallFrame, frame_regs: []JSValue, op: codebloc
         .function_node => |fn_node| fn_node orelse return error.InvalidConstant,
         else => return error.InvalidConstant,
     };
-    const closure = try interpreter_class.makeClosure(vm_interp, env, @ptrCast(@alignCast(fnode)));
-    try setRegTracked(frame, frame_regs, op.a, closure);
+    const cr = abi_rt.zrt_make_closure(vm_interp, env, fnode);
+    if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+    try setRegTracked(frame, frame_regs, op.a, .{ .bits = cr.val });
 }
 
 noinline fn iterInitOp(allocator: Allocator, frame: *CallFrame, frame_regs: []JSValue, op: codeblock.Op) !void {
@@ -1432,7 +1440,7 @@ noinline fn handleJsThrow(
             frame_count.* -= 1;
         }
         const cur_frame = &frames[target_frame_idx];
-        if (cur_frame.interp) |it| it.strict_mode = cur_frame.saved_strict;
+        if (cur_frame.interp) |it| abi_rt.zrt_set_strict_mode(it, @intFromBool(cur_frame.saved_strict));
         for (registers[handler.reg_top..reg_top.*]) |*r| deinitSlot(r);
         reg_top.* = handler.reg_top;
         cur_frame.pc = handler.target_pc;
@@ -1445,8 +1453,7 @@ noinline fn handleJsThrow(
     reg_top.* = 0;
     frame_count.* = 0;
     if (interp_opt) |it| {
-        if (it.pending_exception) |old| old.deinit();
-        it.pending_exception = thrown;
+        abi_rt.zrt_set_pending_exception(it, thrown.bits);
     } else {
         thrown.deinit();
     }
@@ -1467,10 +1474,11 @@ noinline fn throwValueOp(
     if (op.b == 1) {
         if (frame_count.* > 0) {
             if (frames[frame_count.* - 1].interp) |it| {
-                _ = it.throwError(.type_error, "Assignment to constant variable.", .{}) catch {};
-                if (it.pending_exception) |thrown| {
-                    it.pending_exception = null;
-                    return handleJsThrow(frames, frame_count, registers, reg_top, catch_stack, catch_top, thrown);
+                const msg = "Assignment to constant variable.";
+                _ = abi_rt.zrt_throw_err(it, 0, msg.ptr, msg.len);
+                var thrown_bits: abi_rt.JsBits = 0;
+                if (abi_rt.zrt_take_pending_exception(it, &thrown_bits) != 0) {
+                    return handleJsThrow(frames, frame_count, registers, reg_top, catch_stack, catch_top, .{ .bits = thrown_bits });
                 }
             }
         }
@@ -1480,7 +1488,7 @@ noinline fn throwValueOp(
     return handleJsThrow(frames, frame_count, registers, reg_top, catch_stack, catch_top, thrown);
 }
 
-noinline fn jcmpLocalConstSlow(frame: *CallFrame, frame_regs: []const JSValue, constants: []const codeblock.Constant, op: codeblock.Op, kind: Comparison) !bool {
+noinline fn jcmpLocalConstSlow(allocator: Allocator, frame: *CallFrame, frame_regs: []const JSValue, constants: []const codeblock.Constant, op: codeblock.Op, kind: Comparison) !bool {
     @branchHint(.cold);
     if (op.a >= frame_regs.len) return error.InvalidRegister;
     if (op.b >= constants.len) return error.InvalidConstant;
@@ -1503,7 +1511,7 @@ noinline fn jcmpLocalConstSlow(frame: *CallFrame, frame_regs: []const JSValue, c
             .ne => !eq,
             else => {
                 if (frame.interp) |it| {
-                    var rval = try constantValue(it.gc_allocator, frame.block, op.b);
+                    var rval = try constantValue(allocator, frame.block, op.b);
                     defer rval.deinit();
                     const res = try evalBinaryOpRt(it, comparisonToBinaryOp(kind), left, rval);
                     return res.isTruthy();
@@ -1528,14 +1536,14 @@ noinline fn jcmpLocalConstSlow(frame: *CallFrame, frame_regs: []const JSValue, c
         } else if (left.isNull() or left.isUndefined()) {
             return kind == .ne;
         } else if (frame.interp) |it| {
-            var rval = try constantValue(it.gc_allocator, frame.block, op.b);
+            var rval = try constantValue(allocator, frame.block, op.b);
             defer rval.deinit();
             const res = try evalBinaryOpRt(it, comparisonToBinaryOp(kind), left, rval);
             return res.isTruthy();
         }
         return error.UnsupportedOpcode;
     } else if (frame.interp) |it| {
-        var rval = try constantValue(it.gc_allocator, frame.block, op.b);
+        var rval = try constantValue(allocator, frame.block, op.b);
         defer rval.deinit();
         const res = try evalBinaryOpRt(it, comparisonToBinaryOp(kind), left, rval);
         return res.isTruthy();
@@ -1578,33 +1586,46 @@ noinline fn vmCallCleanup(registers: []JSValue, reg_top: usize, prev_obj_pool_le
     }
 }
 
-noinline fn allocCapturedEnv(interp_opt: ?*interpreter_mod.Interpreter, parent_opt: ?*Environment, this_val_opt: ?JSValue, block: *const codeblock.CodeBlock) !?*Environment {
+noinline fn allocCapturedEnv(allocator: Allocator, interp_opt: ?*abi_rt.RtHandle, parent_opt: ?*abi_rt.EnvHandle, this_val_opt: ?JSValue, block: *const codeblock.CodeBlock) !?*abi_rt.EnvHandle {
     @branchHint(.cold);
     const itp = interp_opt orelse return parent_opt;
     const parent = parent_opt orelse return parent_opt;
-    const child_env = try itp.gcChildEnv(parent);
-    if (this_val_opt) |tv| {
-        child_env.this_value = tv.retain();
-    }
+    var views_buf: [16]abi_rt.SliceView = undefined;
+    const is_heap = block.captured_names.len > views_buf.len;
+    const views = if (is_heap) try allocator.alloc(abi_rt.SliceView, block.captured_names.len) else views_buf[0..block.captured_names.len];
+    defer if (is_heap) allocator.free(views);
     for (block.captured_names, 0..) |name, i| {
-        const is_lex = if (i < block.captured_is_lexical.len) block.captured_is_lexical[i] else false;
-        if (is_lex) {
-            if (!child_env.containsBinding(name)) {
-                try child_env.markTDZ(itp.gc_allocator, name);
-            }
-        } else if (!child_env.containsBinding(name)) {
-            try child_env.define(itp.gc_allocator, name, JSValue.UNDEFINED);
-        }
+        views[i] = .{ .ptr = name.ptr, .len = name.len };
     }
-    return child_env;
+    var lex_buf: [16]u8 = undefined;
+    const lex_heap = block.captured_is_lexical.len > lex_buf.len;
+    const lex = if (lex_heap) try allocator.alloc(u8, block.captured_is_lexical.len) else lex_buf[0..block.captured_is_lexical.len];
+    defer if (lex_heap) allocator.free(lex);
+    for (block.captured_is_lexical, 0..) |b, i| lex[i] = @intFromBool(b);
+    var out_env: ?*abi_rt.EnvHandle = null;
+    const ec = abi_rt.zrt_alloc_captured_env(
+        itp,
+        parent,
+        @intFromBool(this_val_opt != null),
+        if (this_val_opt) |tv| tv.bits else JSValue.UNDEFINED.bits,
+        if (views.len > 0) views.ptr else null,
+        if (lex.len > 0) lex.ptr else null,
+        lex.len,
+        views.len,
+        &out_env,
+    );
+    if (ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(ec);
+    return out_env;
 }
 
-fn checkSelfRecursionGuard(callee_block: *const codeblock.CodeBlock, env_opt: ?*Environment) bool {
+fn checkSelfRecursionGuard(callee_block: *const codeblock.CodeBlock, env_opt: ?*abi_rt.EnvHandle) bool {
     for (callee_block.call_target_cache) |*cs| {
         if (cs.global_name) |gname| {
             const env = env_opt orelse return false;
-            const val = env.get(gname) orelse return false;
-            const target = getBytecodeTarget(val) orelse return false;
+            var lr: abi_rt.ZrtEnvLookupResult = .{};
+            abi_rt.zrt_env_lookup(env, gname.ptr, gname.len, &lr);
+            if (lr.kind != @backingInt(abi_rt.ZrtEnvLookupKind.found)) return false;
+            const target = getBytecodeTarget(.{ .bits = lr.val }) orelse return false;
             if (target.block != callee_block) return false;
         }
     }
@@ -1614,7 +1635,7 @@ fn checkSelfRecursionGuard(callee_block: *const codeblock.CodeBlock, env_opt: ?*
 noinline fn tryInvokeJitTopLevel(
     allocator: Allocator,
     mut_cb: *codeblock.CodeBlock,
-    cenv: ?*Environment,
+    cenv: ?*abi_rt.EnvHandle,
     args: []const JSValue,
     registers: []JSValue,
 ) ?JSValue {
@@ -1639,7 +1660,7 @@ noinline fn tryInvokeJitTopLevel(
     var jit_out: JSValue = JSValue.UNDEFINED;
     const jit_rt = codeblock.JitRuntimeContext{
         .global_version_ptr = &global_version,
-        .env_struct_version_ptr = &environment_mod.env_struct_version,
+        .env_struct_version_ptr = abi_rt.zrt_env_struct_version_ptr_global(),
     };
     const status = jfn(registers.ptr, &jit_out, registers.ptr + limit_idx, cenv, &jit_rt);
     if (str_mask != 0) {
@@ -1654,7 +1675,7 @@ noinline fn tryInvokeJitTopLevel(
 noinline fn tryInvokeJit(
     allocator: Allocator,
     mut_cb: *codeblock.CodeBlock,
-    cenv: ?*Environment,
+    cenv: ?*abi_rt.EnvHandle,
     registers: []JSValue,
     callee_reg_base: usize,
     frame_count: usize,
@@ -1689,7 +1710,7 @@ noinline fn tryInvokeJit(
     var jit_out: JSValue = JSValue.UNDEFINED;
     const jit_rt = codeblock.JitRuntimeContext{
         .global_version_ptr = &global_version,
-        .env_struct_version_ptr = &environment_mod.env_struct_version,
+        .env_struct_version_ptr = abi_rt.zrt_env_struct_version_ptr_global(),
     };
     if (jfn(registers.ptr + callee_reg_base, &jit_out, registers.ptr + limit_idx, cenv, &jit_rt) == 0) {
         if (callee_has_rc) {
@@ -1749,7 +1770,11 @@ pub fn jitNewArray(ctx: *codeblock.OsrContext, regs: [*]JSValue, dst: u32, len_h
         frame.has_rc = true;
         return 0;
     }
-    const arr = (if (frame.interp) |itp| itp.gcNewArray() else JSValue.newArray(allocator.*)) catch return 1;
+    const arr: JSValue = (if (frame.interp) |itp| blk: {
+        const cr = abi_rt.zrt_gc_new_array(itp);
+        if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return 1;
+        break :blk .{ .bits = cr.val };
+    } else JSValue.newArray(allocator.*) catch return 1);
     arr.asArray().value.reserve(cap) catch {
         arr.deinit();
         return 1;
@@ -1807,7 +1832,7 @@ pub fn jitCheckHoleyArray(ctx: *codeblock.OsrContext, box_addr: usize) callconv(
     const arr = &box.value;
     if (@hasField(@TypeOf(arr.*), "is_frozen") and arr.is_frozen) return 1;
     if (frame.interp) |it| {
-        if (it.array_props.get(box_addr) != null) return 1;
+        if (abi_rt.zrt_has_array_props(it, box_addr) != 0) return 1;
     }
     if (arr.holey) |h| {
         if (h.sparse != null or h.has_element_descriptors or !h.length_writable) return 1;
@@ -1823,7 +1848,7 @@ pub fn jitPrepareHoistedArray(ctx: *codeblock.OsrContext, box_addr: usize, flags
     const arr = &box.value;
     if (is_written and @hasField(@TypeOf(arr.*), "is_frozen") and arr.is_frozen) return 1;
     if (frame.interp) |it| {
-        if (it.array_props.get(box_addr) != null) return 1;
+        if (abi_rt.zrt_has_array_props(it, box_addr) != 0) return 1;
     }
     if (arr.holey != null) {
         maybeCompactFilledHoleyArray(arr);
@@ -1849,8 +1874,8 @@ pub noinline fn jitPrepareHoistedTypedArray(ctx: *codeblock.OsrContext, box_addr
     const byte_end = std.math.add(usize, ta.byte_offset, elem_bytes) catch return 1;
     if (byte_end > ab.bytes.len) return 1;
     if (frame.interp) |it| {
-        if (it.array_props.get(box_addr) != null) return 1;
-        if (it.proto_refs.get(box_addr) != null) return 1;
+        if (abi_rt.zrt_has_array_props(it, box_addr) != 0) return 1;
+        if (abi_rt.zrt_has_proto_refs(it, box_addr) != 0) return 1;
     }
     out_slot[0] = @intFromPtr(ab.bytes.ptr) + ta.byte_offset;
     out_slot[1] = ta.len;
@@ -1864,43 +1889,33 @@ pub noinline fn jitF64ToInt32(bits: u64) callconv(.c) i32 {
 pub fn jitLoadGlobal(ctx: *codeblock.OsrContext, regs: [*]JSValue, dst: u32, name_ptr: [*]const u8, name_len: usize) callconv(.c) u64 {
     const frame: *CallFrame = @ptrCast(@alignCast(ctx.frame_ptr));
     const env = frame.closure_env orelse return 1;
-    const name = name_ptr[0..name_len];
-    var cur: ?*Environment = env;
-    while (cur) |e| : (cur = e.parent) {
-        if (e.tdz.contains(name)) return 1;
-        if (e.bindingIndex(name)) |idx| {
-            const v = e.bindings.items[idx].value;
-            const slot = &regs[dst];
-            if (!needsDeinit(v)) {
-                if (needsDeinit(slot.*)) deinitSlot(slot);
-                slot.* = v;
-            } else {
-                const retained = v.retain();
-                if (needsDeinit(slot.*)) deinitSlot(slot);
-                slot.* = retained;
-                frame.has_rc = true;
-            }
-            return 0;
-        }
+    var gs: abi_rt.ZrtGlobalSlot = .{};
+    if (abi_rt.zrt_env_resolve_binding(env, name_ptr, name_len, &gs) != 0) return 1;
+    const v: JSValue = .{ .bits = gs.value_ptr.?.* };
+    const slot = &regs[dst];
+    if (!needsDeinit(v)) {
+        if (needsDeinit(slot.*)) deinitSlot(slot);
+        slot.* = v;
+    } else {
+        const retained = v.retain();
+        if (needsDeinit(slot.*)) deinitSlot(slot);
+        slot.* = retained;
+        frame.has_rc = true;
     }
-    return 1;
+    return 0;
 }
 
 pub fn jitCheckMathSqrt(ctx: *codeblock.OsrContext, expected_bits: u64) callconv(.c) u64 {
     const frame: *CallFrame = @ptrCast(@alignCast(ctx.frame_ptr));
     const env = frame.closure_env orelse return 1;
-    var cur: ?*Environment = env;
-    while (cur) |e| : (cur = e.parent) {
-        if (e.tdz.contains("Math")) return 1;
-        if (e.bindingIndex("Math")) |idx| {
-            const math_val = e.bindings.items[idx].value;
-            if (!math_val.isObject()) return 1;
-            const rec = math_val.asObject().value.getOwnRecord("sqrt") orelse return 1;
-            if (rec.isAccessor()) return 1;
-            return if (rec.value.bits == expected_bits) 0 else 1;
-        }
-    }
-    return 1;
+    var lr: abi_rt.ZrtEnvLookupResult = .{};
+    abi_rt.zrt_env_lookup(env, "Math", 4, &lr);
+    if (lr.kind != @backingInt(abi_rt.ZrtEnvLookupKind.found)) return 1;
+    const math_val: JSValue = .{ .bits = lr.val };
+    if (!math_val.isObject()) return 1;
+    const rec = math_val.asObject().value.getOwnRecord("sqrt") orelse return 1;
+    if (rec.isAccessor()) return 1;
+    return if (rec.value.bits == expected_bits) 0 else 1;
 }
 
 threadlocal var tl_sproto_box: ?*ObjectBox = null;
@@ -1908,9 +1923,10 @@ threadlocal var tl_sproto_shape_id: u32 = 0;
 threadlocal var tl_sproto_charcodeat_slot: u32 = 0;
 
 pub noinline fn jitCheckStringCharCodeAtInterp(interp_ptr: ?*anyopaque) callconv(.c) u64 {
-    const it: *interpreter_mod.Interpreter = @ptrCast(@alignCast(interp_ptr orelse return 1));
-    if (!it.protos.string.isObject()) return 1;
-    const box = it.protos.string.asObject();
+    const it: *const abi_rt.RtHandle = @ptrCast(@alignCast(interp_ptr orelse return 1));
+    const sproto_val: JSValue = .{ .bits = abi_rt.zrt_string_proto_obj(it) };
+    if (!sproto_val.isObject()) return 1;
+    const box = sproto_val.asObject();
     const sproto = &box.value;
     const cca_ptr = getBuiltinPtrs().str_char_code_at;
     if (tl_sproto_box == box and sproto.shape_id == tl_sproto_shape_id and tl_sproto_charcodeat_slot < sproto.properties.entries.len) {
@@ -1960,9 +1976,10 @@ pub noinline fn jitGetStringCharCodeAtGuard(
             }
         }
     }
-    const it: *interpreter_mod.Interpreter = @ptrCast(@alignCast(interp_ptr orelse return 1));
-    if (!it.protos.string.isObject()) return 1;
-    const box = it.protos.string.asObject();
+    const it: *const abi_rt.RtHandle = @ptrCast(@alignCast(interp_ptr orelse return 1));
+    const sproto_val: JSValue = .{ .bits = abi_rt.zrt_string_proto_obj(it) };
+    if (!sproto_val.isObject()) return 1;
+    const box = sproto_val.asObject();
     const sproto = &box.value;
     if (sproto.cached_len != 0) return 1;
     const slot_idx = sproto.properties.getIndex("charCodeAt") orelse return 1;
@@ -2142,8 +2159,9 @@ pub fn jitNewObject(ctx: *codeblock.OsrContext, regs: [*]JSValue, dst: u32) call
                     box.value.clearRetainingCapacity();
                 }
                 if (frame.interp) |itp| {
-                    if (itp.protos.object.isObject()) {
-                        box.value.prototype = &itp.protos.object.asObject().value;
+                    const oproto_val: JSValue = .{ .bits = abi_rt.zrt_object_proto_obj(itp) };
+                    if (oproto_val.isObject()) {
+                        box.value.prototype = &oproto_val.asObject().value;
                     } else {
                         box.value.prototype = null;
                     }
@@ -2161,8 +2179,9 @@ pub fn jitNewObject(ctx: *codeblock.OsrContext, regs: [*]JSValue, dst: u32) call
         const box = obj_pool[obj_pool_len];
         box._count = 1;
         if (frame.interp) |itp| {
-            if (itp.protos.object.isObject()) {
-                box.value.prototype = &itp.protos.object.asObject().value;
+            const oproto_val: JSValue = .{ .bits = abi_rt.zrt_object_proto_obj(itp) };
+            if (oproto_val.isObject()) {
+                box.value.prototype = &oproto_val.asObject().value;
             } else {
                 box.value.prototype = null;
             }
@@ -2173,7 +2192,11 @@ pub fn jitNewObject(ctx: *codeblock.OsrContext, regs: [*]JSValue, dst: u32) call
         frame.has_rc = true;
         return 0;
     }
-    const obj = (if (frame.interp) |itp| itp.ordinaryObject() else JSValue.newObject(allocator.*)) catch return 1;
+    const obj: JSValue = (if (frame.interp) |itp| blk: {
+        const cr = abi_rt.zrt_ordinary_object(itp);
+        if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return 1;
+        break :blk .{ .bits = cr.val };
+    } else JSValue.newObject(allocator.*) catch return 1);
     slot.* = obj;
     frame.has_rc = true;
     return 0;
@@ -2257,12 +2280,15 @@ pub noinline fn jitSetPropOsr(ctx: *codeblock.OsrContext, regs: [*]JSValue, pack
     }
     if (frame.interp) |itp| {
         const last_box: *const ObjectBox = @fieldParentPtr("value", last_obj);
-        if (itp.proto_refs.get(@intFromPtr(last_box)) != null) return 1;
-        const proto_is_obj_proto = if (box.value.prototype) |p| (itp.protos.object.isObject() and p == &itp.protos.object.asObject().value) else true;
+        if (abi_rt.zrt_has_proto_refs(itp, @intFromPtr(last_box)) != 0) return 1;
+        const oproto_val: JSValue = .{ .bits = abi_rt.zrt_object_proto_obj(itp) };
+        const proto_is_obj_proto = if (box.value.prototype) |p| (oproto_val.isObject() and p == &oproto_val.asObject().value) else true;
         if (proto_is_obj_proto) {
             const prev_shape = box.value.shape_id;
             const prev_count = box.value.properties.count();
-            const interned = itp.internPropKey(key) catch return 1;
+            var sv: abi_rt.SliceView = .{};
+            if (abi_rt.zrt_intern_prop_key(itp, key.ptr, key.len, &sv) != @backingInt(abi_rt.ErrCode.ok)) return 1;
+            const interned = sv.ptr.?[0..sv.len];
             const val_to_store = if (needsDeinit(val)) val.retain() else val;
             box.value.setBorrowedKey(interned, val_to_store) catch {
                 if (needsDeinit(val)) val_to_store.deinit();
@@ -2364,7 +2390,7 @@ pub noinline fn jitGetPropOsr(ctx: *codeblock.OsrContext, regs: [*]JSValue, pack
             }
             const has_ext_proto = if (frame.interp) |it| blk: {
                 const last_box: *const ObjectBox = @fieldParentPtr("value", last_obj);
-                break :blk (it.proto_refs.get(@intFromPtr(last_box)) != null);
+                break :blk (abi_rt.zrt_has_proto_refs(it, @intFromPtr(last_box)) != 0);
             } else false;
             if (!has_ext_proto) {
                 if (!allow_non_num) return 1;
@@ -2389,7 +2415,7 @@ pub fn jitSetProp(ctx: *codeblock.OsrContext, regs: [*]JSValue, packed_info: u64
     if (!obj.isObject()) return 1;
     const box = obj.asObject();
     if (frame.interp) |it| {
-        if (it.isAnyGlobalObject(obj)) return 1;
+        if (abi_rt.zrt_is_any_global_object(it, obj.bits) != 0) return 1;
     }
     const val = regs[val_reg];
     const ic = &prop_ic[ic_idx];
@@ -2447,7 +2473,7 @@ pub fn jitGetProp(ctx: *codeblock.OsrContext, regs: [*]JSValue, packed_info: u64
     if (!obj.isObject()) return 1;
     const box = obj.asObject();
     if (frame.interp) |it| {
-        if (it.isAnyGlobalObject(obj)) return 1;
+        if (abi_rt.zrt_is_any_global_object(it, obj.bits) != 0) return 1;
     }
     const ic = &prop_ic[ic_idx];
     if (ic.block == frame.block and ic.pc == op_pc and ic.shape_id == box.value.shape_id and ic.key_ptr == key_ptr and ic.slot_idx < box.value.properties.count()) {
@@ -2514,10 +2540,7 @@ noinline fn tryEnterOsr(
     }
     const ofn = entry.fn_ptr orelse return start_ip;
     frame.has_rc = true;
-    const global_obj_box_ptr: usize = if (frame.interp) |it|
-        (if (it.global_object) |go| (if (go.isObject()) @intFromPtr(go.asObject()) else 0) else 0)
-    else
-        0;
+    const global_obj_box_ptr: usize = if (frame.interp) |it| abi_rt.zrt_global_object_box_ptr(it) else 0;
     var ctx = codeblock.OsrContext{
         .allocator_ptr = allocator,
         .frame_ptr = frame,
@@ -2525,7 +2548,7 @@ noinline fn tryEnterOsr(
         .regs_limit = regs_limit,
         .jit_rt = .{
             .global_version_ptr = &global_version,
-            .env_struct_version_ptr = &environment_mod.env_struct_version,
+            .env_struct_version_ptr = abi_rt.zrt_env_struct_version_ptr_global(),
         },
         .global_obj_box_ptr = global_obj_box_ptr,
     };
@@ -2550,7 +2573,7 @@ pub export fn zvm_clear_prop_ic() callconv(.c) void {
     clearPropIC();
 }
 
-pub fn vmCall(allocator: Allocator, block: *const codeblock.CodeBlock, closure_env: ?*Environment, this_value: JSValue, args: []const JSValue, interp: ?*interpreter_mod.Interpreter) !JSValue {
+pub fn vmCall(allocator: Allocator, block: *const codeblock.CodeBlock, closure_env: ?*abi_rt.EnvHandle, this_value: JSValue, args: []const JSValue, interp: ?*abi_rt.RtHandle) !JSValue {
     const use_tl = !vm_buf_in_use;
     if (use_tl) vm_buf_in_use = true;
     defer if (use_tl) {
@@ -2587,10 +2610,10 @@ pub fn vmCall(allocator: Allocator, block: *const codeblock.CodeBlock, closure_e
 noinline fn vmCallDispatch(
     allocator: Allocator,
     block: *const codeblock.CodeBlock,
-    closure_env: ?*Environment,
+    closure_env: ?*abi_rt.EnvHandle,
     initial_this: JSValue,
     args: []const JSValue,
-    interp: ?*interpreter_mod.Interpreter,
+    interp: ?*abi_rt.RtHandle,
     frames: []CallFrame,
     registers: []JSValue,
     reg_top_out: *usize,
@@ -2626,16 +2649,16 @@ noinline fn vmCallDispatch(
     }
     @memset(registers[parameter_count..reg_top], JSValue.UNDEFINED);
 
-    const prev_strict = if (interp) |it| it.strict_mode else false;
+    const prev_strict = if (interp) |it| abi_rt.zrt_get_strict_mode(it) != 0 else false;
     if (block.flags.is_strict) {
-        if (interp) |it| it.strict_mode = true;
+        if (interp) |it| abi_rt.zrt_set_strict_mode(it, 1);
     }
     defer {
-        if (interp) |it| it.strict_mode = prev_strict;
+        if (interp) |it| abi_rt.zrt_set_strict_mode(it, @intFromBool(prev_strict));
     }
 
     const needs_env = block.capture_count > 0 or (!block.flags.is_arrow and block.flags.has_nested_fn);
-    const initial_cenv = if (needs_env) try allocCapturedEnv(interp, closure_env, initial_this, block) else closure_env;
+    const initial_cenv = if (needs_env) try allocCapturedEnv(allocator, interp, closure_env, initial_this, block) else closure_env;
 
     frames[0] = CallFrame{
         .block = block,
@@ -2663,16 +2686,17 @@ noinline fn vmCallDispatch(
             &catch_top,
             prop_ic,
         ) catch |err0| {
-            const err = if (err0 == error.NotImplemented and catch_top > 0 and interp != null)
-                interp.?.throwIfGap(err0)
-            else
-                err0;
-            if (err == error.JsThrow and catch_top > 0 and interp != null and interp.?.pending_exception != null) {
-                const thrown = interp.?.pending_exception.?;
-                interp.?.pending_exception = null;
-                _ = try handleJsThrow(frames, &frame_count, registers, &reg_top, &catch_stack, &catch_top, thrown);
-                reg_top_out.* = reg_top;
-                continue;
+            const err = if (err0 == error.NotImplemented and catch_top > 0 and interp != null) blk_gap: {
+                const ec = abi_rt.zrt_throw_if_gap(interp.?, 1);
+                break :blk_gap if (ec == @backingInt(abi_rt.ErrCode.js_throw)) error.JsThrow else errFromRtCode(ec);
+            } else err0;
+            if (err == error.JsThrow and catch_top > 0 and interp != null) {
+                var thrown_bits: abi_rt.JsBits = 0;
+                if (abi_rt.zrt_take_pending_exception(interp.?, &thrown_bits) != 0) {
+                    _ = try handleJsThrow(frames, &frame_count, registers, &reg_top, &catch_stack, &catch_top, .{ .bits = thrown_bits });
+                    reg_top_out.* = reg_top;
+                    continue;
+                }
             }
             return err;
         };
@@ -2747,8 +2771,9 @@ noinline fn vmExecLoop(
                 const box = obj_pool[obj_pool_len];
                 box._count = 1;
                 if (frame.interp) |itp| {
-                    if (itp.protos.object.isObject()) {
-                        box.value.prototype = &itp.protos.object.asObject().value;
+                    const oproto_val: JSValue = .{ .bits = abi_rt.zrt_object_proto_obj(itp) };
+                    if (oproto_val.isObject()) {
+                        box.value.prototype = &oproto_val.asObject().value;
                     } else {
                         box.value.prototype = null;
                     }
@@ -2793,7 +2818,7 @@ noinline fn vmExecLoop(
             const ic = &prop_ic[ic_idx];
             if (obj.isObject()) {
                 const box = obj.asObject();
-                const is_global = if (frame.interp) |it| it.isAnyGlobalObject(obj) else false;
+                const is_global = if (frame.interp) |it| abi_rt.zrt_is_any_global_object(it, obj.bits) != 0 else false;
                 if (!is_global and ic.block == frame.block and ic.pc == op_pc and ic.shape_id == box.value.shape_id and ic.key_ptr == key.ptr and ic.slot_idx < box.value.properties.count()) {
                     const rec = &box.value.properties.entries.items(.value)[ic.slot_idx];
                     if (!rec.isAccessor()) {
@@ -2823,7 +2848,7 @@ noinline fn vmExecLoop(
             const ic = &prop_ic[ic_idx];
             if (obj.isObject()) {
                 const box = obj.asObject();
-                const is_global = if (frame.interp) |it| it.isAnyGlobalObject(obj) else false;
+                const is_global = if (frame.interp) |it| abi_rt.zrt_is_any_global_object(it, obj.bits) != 0 else false;
                 if (!is_global and ic.block == frame.block and ic.pc == op_pc and ic.shape_id == box.value.shape_id and ic.key_ptr == key.ptr and ic.next_shape == 0 and ic.slot_idx < box.value.properties.count()) {
                     const rec = &box.value.properties.entries.items(.value)[ic.slot_idx];
                     if (!rec.isAccessor() and rec.descriptor.writable and !box.value.is_frozen) {
@@ -2854,7 +2879,7 @@ noinline fn vmExecLoop(
             const ic = &prop_ic[ic_idx];
             if (obj.isObject()) {
                 const box = obj.asObject();
-                const is_global = if (frame.interp) |it| it.isAnyGlobalObject(obj) else false;
+                const is_global = if (frame.interp) |it| abi_rt.zrt_is_any_global_object(it, obj.bits) != 0 else false;
                 const slot = ic.slot_idx;
                 if (!is_global and
                     ic.block == frame.block and
@@ -2996,8 +3021,8 @@ noinline fn vmExecLoop(
             const name = try constantKey(frame.block, op.b);
             const slot_idx = ((@intFromPtr(env) >> 4) +% (@intFromPtr(name.ptr) >> 3)) & 31;
             const entry = &global_cache[slot_idx];
-            if (entry.env == env and entry.name_ptr == name.ptr and entry.binding_idx < entry.target_env.bindings.items.len) {
-                const v = entry.target_env.bindings.items[entry.binding_idx].value;
+            if (entry.env == env and entry.name_ptr == name.ptr and entry.struct_version == abi_rt.zrt_env_struct_version_ptr_global().*) {
+                const v: JSValue = .{ .bits = entry.value_ptr.* };
                 if (!needsDeinit(v)) {
                     try setRegPrimitive(frame_regs, op.a, v);
                 } else {
@@ -3017,9 +3042,9 @@ noinline fn vmExecLoop(
             const val = try getRegister(frame_regs, op.b);
             const slot_idx = ((@intFromPtr(env) >> 4) +% (@intFromPtr(name.ptr) >> 3)) & 31;
             const entry = &global_cache[slot_idx];
-            if (op.c == 0 and entry.env == env and entry.name_ptr == name.ptr and entry.is_mutable and entry.binding_idx < entry.target_env.bindings.items.len) {
+            if (op.c == 0 and entry.env == env and entry.name_ptr == name.ptr and entry.is_mutable and entry.struct_version == abi_rt.zrt_env_struct_version_ptr_global().*) {
                 global_version +%= 1;
-                const slot = &entry.target_env.bindings.items[entry.binding_idx].value;
+                const slot: *JSValue = @ptrCast(entry.value_ptr);
                 if (!needsDeinit(slot.*) and !needsDeinit(val)) {
                     slot.* = val;
                 } else {
@@ -3028,7 +3053,7 @@ noinline fn vmExecLoop(
                     old.deinit();
                 }
             } else {
-                try storeGlobalSlow(frame, allocator, env, name, val, entry, op.c);
+                try storeGlobalSlow(frame, env, name, val, entry, op.c);
             }
             ip += 1;
             if (ip >= code.len) return error.MissingReturn;
@@ -3175,7 +3200,7 @@ noinline fn vmExecLoop(
                 if (left.isNumber() and c == .number) {
                     try setRegPrimitive(frame_regs, op.a, JSValue.fromNumberFast(left.asNumber() - c.number));
                 } else {
-                    try arithmeticLocalConst(frame, frame_regs, frame.block, op, .sub);
+                    try arithmeticLocalConst(allocator, frame, frame_regs, frame.block, op, .sub);
                 }
             } else return error.InvalidConstant;
             ip += 1;
@@ -3205,7 +3230,7 @@ noinline fn vmExecLoop(
                 if (left.isNumber() and c == .number) {
                     try setRegPrimitive(frame_regs, op.a, JSValue.fromBool(left.asNumber() < c.number));
                 } else {
-                    try comparisonLocalConst(frame, frame_regs, frame.block, op, .lt);
+                    try comparisonLocalConst(allocator, frame, frame_regs, frame.block, op, .lt);
                 }
             } else return error.InvalidConstant;
             ip += 1;
@@ -3213,19 +3238,19 @@ noinline fn vmExecLoop(
             continue :dispatch code[ip].opcode;
         },
         .gt_local_const => {
-            try comparisonLocalConst(frame, frame_regs, frame.block, code[ip], .gt);
+            try comparisonLocalConst(allocator, frame, frame_regs, frame.block, code[ip], .gt);
             ip += 1;
             if (ip >= code.len) return error.MissingReturn;
             continue :dispatch code[ip].opcode;
         },
         .le_local_const => {
-            try comparisonLocalConst(frame, frame_regs, frame.block, code[ip], .le);
+            try comparisonLocalConst(allocator, frame, frame_regs, frame.block, code[ip], .le);
             ip += 1;
             if (ip >= code.len) return error.MissingReturn;
             continue :dispatch code[ip].opcode;
         },
         .ge_local_const => {
-            try comparisonLocalConst(frame, frame_regs, frame.block, code[ip], .ge);
+            try comparisonLocalConst(allocator, frame, frame_regs, frame.block, code[ip], .ge);
             ip += 1;
             if (ip >= code.len) return error.MissingReturn;
             continue :dispatch code[ip].opcode;
@@ -3238,7 +3263,7 @@ noinline fn vmExecLoop(
                 if (left.isNumber() and c == .number) {
                     try setRegPrimitive(frame_regs, op.a, JSValue.fromBool(left.asNumber() == c.number));
                 } else {
-                    try comparisonLocalConst(frame, frame_regs, frame.block, op, .eq);
+                    try comparisonLocalConst(allocator, frame, frame_regs, frame.block, op, .eq);
                 }
             } else return error.InvalidConstant;
             ip += 1;
@@ -3251,7 +3276,7 @@ noinline fn vmExecLoop(
             const cond = if (op.a < frame_regs.len and op.b < consts.len and frame_regs[op.a].isNumber() and consts[op.b] == .number)
                 frame_regs[op.a].asNumber() == consts[op.b].number
             else
-                try jcmpLocalConstSlow(frame, frame_regs, consts, op, .eq);
+                try jcmpLocalConstSlow(allocator, frame, frame_regs, consts, op, .eq);
             ip += if (cond) 1 else op.c;
             if (ip >= code.len) return error.MissingReturn;
             continue :dispatch code[ip].opcode;
@@ -3262,7 +3287,7 @@ noinline fn vmExecLoop(
             const cond = if (op.a < frame_regs.len and op.b < consts.len and frame_regs[op.a].isNumber() and consts[op.b] == .number)
                 frame_regs[op.a].asNumber() < consts[op.b].number
             else
-                try jcmpLocalConstSlow(frame, frame_regs, consts, op, .lt);
+                try jcmpLocalConstSlow(allocator, frame, frame_regs, consts, op, .lt);
             ip += if (cond) 1 else op.c;
             if (ip >= code.len) return error.MissingReturn;
             continue :dispatch code[ip].opcode;
@@ -3273,7 +3298,7 @@ noinline fn vmExecLoop(
             const cond = if (op.a < frame_regs.len and op.b < consts.len and frame_regs[op.a].isNumber() and consts[op.b] == .number)
                 frame_regs[op.a].asNumber() <= consts[op.b].number
             else
-                try jcmpLocalConstSlow(frame, frame_regs, consts, op, .le);
+                try jcmpLocalConstSlow(allocator, frame, frame_regs, consts, op, .le);
             ip += if (cond) 1 else op.c;
             if (ip >= code.len) return error.MissingReturn;
             continue :dispatch code[ip].opcode;
@@ -3284,7 +3309,7 @@ noinline fn vmExecLoop(
             const cond = if (op.a < frame_regs.len and op.b < consts.len and frame_regs[op.a].isNumber() and consts[op.b] == .number)
                 frame_regs[op.a].asNumber() > consts[op.b].number
             else
-                try jcmpLocalConstSlow(frame, frame_regs, consts, op, .gt);
+                try jcmpLocalConstSlow(allocator, frame, frame_regs, consts, op, .gt);
             ip += if (cond) 1 else op.c;
             if (ip >= code.len) return error.MissingReturn;
             continue :dispatch code[ip].opcode;
@@ -3295,7 +3320,7 @@ noinline fn vmExecLoop(
             const cond = if (op.a < frame_regs.len and op.b < consts.len and frame_regs[op.a].isNumber() and consts[op.b] == .number)
                 frame_regs[op.a].asNumber() >= consts[op.b].number
             else
-                try jcmpLocalConstSlow(frame, frame_regs, consts, op, .ge);
+                try jcmpLocalConstSlow(allocator, frame, frame_regs, consts, op, .ge);
             ip += if (cond) 1 else op.c;
             if (ip >= code.len) return error.MissingReturn;
             continue :dispatch code[ip].opcode;
@@ -3305,11 +3330,14 @@ noinline fn vmExecLoop(
             const src = try getRegister(frame_regs, op.b);
             if (!src.isNumber()) {
                 if (frame.interp) |it| {
-                    const n = try it.toNumericJS(src);
+                    const nr = abi_rt.zrt_to_numeric(it, src.bits);
+                    if (nr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(nr.err_code);
+                    const n: JSValue = .{ .bits = nr.val };
                     defer n.deinit();
                     if (n.isBigInt()) {
-                        const res = try it.gcNewBigIntValue(try n.asBigInt().value.negate());
-                        try setRegTracked(frame, frame_regs, op.a, res);
+                        const br = abi_rt.zrt_gc_new_bigint_negate(it, n.bits);
+                        if (br.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(br.err_code);
+                        try setRegTracked(frame, frame_regs, op.a, .{ .bits = br.val });
                     } else {
                         try setRegPrimitive(frame_regs, op.a, JSValue.fromNumber(-n.asNumber()));
                     }
@@ -3341,7 +3369,7 @@ noinline fn vmExecLoop(
         .typeof => {
             const op = code[ip];
             const src = try getRegister(frame_regs, op.b);
-            const t_str = if (frame.interp) |it| (if (it.isFunctionPrototype(src)) "function" else src.typeOf()) else src.typeOf();
+            const t_str = if (frame.interp) |it| (if (abi_rt.zrt_is_function_prototype(it, src.bits) != 0) "function" else src.typeOf()) else src.typeOf();
             const str = try JSValue.newString(allocator, t_str);
             try setRegTracked(frame, frame_regs, op.a, str);
             ip += 1;
@@ -3439,7 +3467,7 @@ noinline fn vmExecLoop(
                     const mut_cb = @constCast(callee_block);
                     mut_cb.call_count +%= 1;
                     if (mut_cb.jit_fn != null or mut_cb.call_count >= abi_jit.HOT_THRESHOLD) {
-                        const cenv: ?*Environment = if (cache.closure_env) |ce| @ptrCast(@alignCast(ce)) else frame.closure_env;
+                        const cenv: ?*abi_rt.EnvHandle = if (cache.closure_env) |ce| @ptrCast(@alignCast(ce)) else frame.closure_env;
                         if (tryInvokeJit(allocator, mut_cb, cenv, registers, callee_reg_base, frame_count, frame_regs, start, arg_count, param_count, op.a, callee_has_rc)) {
                             ip += 1;
                             if (ip >= code.len) return error.MissingReturn;
@@ -3448,13 +3476,15 @@ noinline fn vmExecLoop(
                     }
                 }
 
-                const base_cenv: ?*Environment = if (cache.closure_env) |env| @ptrCast(@alignCast(env)) else null;
+                const base_cenv: ?*abi_rt.EnvHandle = if (cache.closure_env) |env| @ptrCast(@alignCast(env)) else null;
                 const callee_this = if (callee_block.flags.lexical_this)
                     resolveLexicalThis(base_cenv)
                 else
                     this_value;
-                const cur_strict = if (frame.interp) |it| it.strict_mode else false;
-                if (callee_block.flags.is_strict and frame.interp != null) frame.interp.?.strict_mode = true;
+                const cur_strict = if (frame.interp) |it| abi_rt.zrt_get_strict_mode(it) != 0 else false;
+                if (callee_block.flags.is_strict) {
+                    if (frame.interp) |it| abi_rt.zrt_set_strict_mode(it, 1);
+                }
                 const needs_env = callee_block.capture_count > 0 or (!callee_block.flags.is_arrow and callee_block.flags.has_nested_fn);
                 frame.pc = @intCast(ip + 1);
                 frames[frame_count] = CallFrame{
@@ -3462,7 +3492,7 @@ noinline fn vmExecLoop(
                     .pc = 0,
                     .reg_base = @intCast(callee_reg_base),
                     .this_value = callee_this,
-                    .closure_env = if (needs_env) try allocCapturedEnv(frame.interp, base_cenv, callee_this, callee_block) else base_cenv,
+                    .closure_env = if (needs_env) try allocCapturedEnv(allocator, frame.interp, base_cenv, callee_this, callee_block) else base_cenv,
                     .has_rc = callee_has_rc,
                     .return_reg = op.a,
                     .interp = if (cache.interp) |itp| @ptrCast(@alignCast(itp)) else null,
@@ -3535,7 +3565,7 @@ noinline fn vmExecLoop(
                     const mut_cb = @constCast(callee_block);
                     mut_cb.call_count +%= 1;
                     if (mut_cb.jit_fn != null or mut_cb.call_count >= abi_jit.HOT_THRESHOLD) {
-                        const cenv: ?*Environment = if (cache.closure_env) |ce| @ptrCast(@alignCast(ce)) else frame.closure_env;
+                        const cenv: ?*abi_rt.EnvHandle = if (cache.closure_env) |ce| @ptrCast(@alignCast(ce)) else frame.closure_env;
                         if (tryInvokeJit(allocator, mut_cb, cenv, registers, callee_reg_base, frame_count, frame_regs, start, arg_count, param_count, op.a, callee_has_rc)) {
                             ip += 1;
                             if (ip >= code.len) return error.MissingReturn;
@@ -3544,13 +3574,15 @@ noinline fn vmExecLoop(
                     }
                 }
 
-                const base_cenv: ?*Environment = if (cache.closure_env) |cenv| @ptrCast(@alignCast(cenv)) else null;
+                const base_cenv: ?*abi_rt.EnvHandle = if (cache.closure_env) |cenv| @ptrCast(@alignCast(cenv)) else null;
                 const callee_this = if (callee_block.flags.lexical_this)
                     resolveLexicalThis(base_cenv)
                 else
                     JSValue.UNDEFINED;
-                const cur_strict = if (frame.interp) |it| it.strict_mode else false;
-                if (callee_block.flags.is_strict and frame.interp != null) frame.interp.?.strict_mode = true;
+                const cur_strict = if (frame.interp) |it| abi_rt.zrt_get_strict_mode(it) != 0 else false;
+                if (callee_block.flags.is_strict) {
+                    if (frame.interp) |it| abi_rt.zrt_set_strict_mode(it, 1);
+                }
                 const needs_env = callee_block.capture_count > 0 or (!callee_block.flags.is_arrow and callee_block.flags.has_nested_fn);
                 frame.pc = @intCast(ip + 1);
                 frames[frame_count] = CallFrame{
@@ -3558,7 +3590,7 @@ noinline fn vmExecLoop(
                     .pc = 0,
                     .reg_base = @intCast(callee_reg_base),
                     .this_value = callee_this,
-                    .closure_env = if (needs_env) try allocCapturedEnv(frame.interp, base_cenv, callee_this, callee_block) else base_cenv,
+                    .closure_env = if (needs_env) try allocCapturedEnv(allocator, frame.interp, base_cenv, callee_this, callee_block) else base_cenv,
                     .has_rc = callee_has_rc,
                     .return_reg = op.a,
                     .interp = if (cache.interp) |itp| @ptrCast(@alignCast(itp)) else null,
@@ -3621,7 +3653,7 @@ noinline fn vmExecLoop(
                         callee_has_rc = true;
                     }
                 }
-                const base_cenv: ?*Environment = if (cache.closure_env) |env| @ptrCast(@alignCast(env)) else null;
+                const base_cenv: ?*abi_rt.EnvHandle = if (cache.closure_env) |env| @ptrCast(@alignCast(env)) else null;
                 const new_owns_this = !callee_block.flags.lexical_this and needsDeinit(this_value);
                 const callee_this = if (callee_block.flags.lexical_this)
                     resolveLexicalThis(base_cenv)
@@ -3656,15 +3688,17 @@ noinline fn vmExecLoop(
 
                 const saved_return_reg = frame.return_reg;
                 const saved_strict = frame.saved_strict;
-                if (callee_block.flags.is_strict and frame.interp != null) frame.interp.?.strict_mode = true;
+                if (callee_block.flags.is_strict) {
+                    if (frame.interp) |it| abi_rt.zrt_set_strict_mode(it, 1);
+                }
                 const needs_env = callee_block.capture_count > 0 or (!callee_block.flags.is_arrow and callee_block.flags.has_nested_fn);
-                const next_interp: ?*interpreter_mod.Interpreter = if (cache.interp) |itp| @ptrCast(@alignCast(itp)) else frame.interp;
+                const next_interp: ?*abi_rt.RtHandle = if (cache.interp) |itp| @ptrCast(@alignCast(itp)) else frame.interp;
                 frame.* = CallFrame{
                     .block = callee_block,
                     .pc = 0,
                     .reg_base = @intCast(callee_reg_base),
                     .this_value = callee_this,
-                    .closure_env = if (needs_env) try allocCapturedEnv(next_interp, base_cenv, callee_this, callee_block) else base_cenv,
+                    .closure_env = if (needs_env) try allocCapturedEnv(allocator, next_interp, base_cenv, callee_this, callee_block) else base_cenv,
                     .has_rc = callee_has_rc,
                     .return_reg = saved_return_reg,
                     .interp = next_interp,
@@ -3688,7 +3722,7 @@ noinline fn vmExecLoop(
                 if (catch_top > 0) {
                     while (catch_top > 0 and catch_stack[catch_top - 1].frame_idx >= frame_count - 1) catch_top -= 1;
                 }
-                if (frame.interp) |it| it.strict_mode = frame.saved_strict;
+                if (frame.interp) |it| abi_rt.zrt_set_strict_mode(it, @intFromBool(frame.saved_strict));
                 const return_reg = frame.return_reg;
                 frame_count -= 1;
                 if (frame_count == 0) return val;
@@ -3747,7 +3781,7 @@ noinline fn vmExecLoop(
                         callee_has_rc = true;
                     }
                 }
-                const base_cenv: ?*Environment = if (cache.closure_env) |cenv| @ptrCast(@alignCast(cenv)) else null;
+                const base_cenv: ?*abi_rt.EnvHandle = if (cache.closure_env) |cenv| @ptrCast(@alignCast(cenv)) else null;
                 const callee_this = if (callee_block.flags.lexical_this)
                     resolveLexicalThis(base_cenv)
                 else
@@ -3778,15 +3812,17 @@ noinline fn vmExecLoop(
 
                 const saved_return_reg = frame.return_reg;
                 const saved_strict = frame.saved_strict;
-                if (callee_block.flags.is_strict and frame.interp != null) frame.interp.?.strict_mode = true;
+                if (callee_block.flags.is_strict) {
+                    if (frame.interp) |it| abi_rt.zrt_set_strict_mode(it, 1);
+                }
                 const needs_env = callee_block.capture_count > 0 or (!callee_block.flags.is_arrow and callee_block.flags.has_nested_fn);
-                const next_interp: ?*interpreter_mod.Interpreter = if (cache.interp) |itp| @ptrCast(@alignCast(itp)) else frame.interp;
+                const next_interp: ?*abi_rt.RtHandle = if (cache.interp) |itp| @ptrCast(@alignCast(itp)) else frame.interp;
                 frame.* = CallFrame{
                     .block = callee_block,
                     .pc = 0,
                     .reg_base = @intCast(callee_reg_base),
                     .this_value = callee_this,
-                    .closure_env = if (needs_env) try allocCapturedEnv(next_interp, base_cenv, callee_this, callee_block) else base_cenv,
+                    .closure_env = if (needs_env) try allocCapturedEnv(allocator, next_interp, base_cenv, callee_this, callee_block) else base_cenv,
                     .has_rc = callee_has_rc,
                     .return_reg = saved_return_reg,
                     .interp = next_interp,
@@ -3810,7 +3846,7 @@ noinline fn vmExecLoop(
                 if (catch_top > 0) {
                     while (catch_top > 0 and catch_stack[catch_top - 1].frame_idx >= frame_count - 1) catch_top -= 1;
                 }
-                if (frame.interp) |it| it.strict_mode = frame.saved_strict;
+                if (frame.interp) |it| abi_rt.zrt_set_strict_mode(it, @intFromBool(frame.saved_strict));
                 const return_reg = frame.return_reg;
                 frame_count -= 1;
                 if (frame_count == 0) return val;
@@ -3838,7 +3874,7 @@ noinline fn vmExecLoop(
             if (catch_top > 0) {
                 while (catch_top > 0 and catch_stack[catch_top - 1].frame_idx >= frame_count - 1) catch_top -= 1;
             }
-            if (frame.interp) |it| it.strict_mode = frame.saved_strict;
+            if (frame.interp) |it| abi_rt.zrt_set_strict_mode(it, @intFromBool(frame.saved_strict));
             const return_reg = frame.return_reg;
             frame_count -= 1;
             if (frame_count == 0) return val;
@@ -3862,7 +3898,7 @@ noinline fn vmExecLoop(
             if (catch_top > 0) {
                 while (catch_top > 0 and catch_stack[catch_top - 1].frame_idx >= frame_count - 1) catch_top -= 1;
             }
-            if (frame.interp) |it| it.strict_mode = frame.saved_strict;
+            if (frame.interp) |it| abi_rt.zrt_set_strict_mode(it, @intFromBool(frame.saved_strict));
             const return_reg = frame.return_reg;
             frame_count -= 1;
             if (frame_count == 0) return JSValue.UNDEFINED;
@@ -3947,8 +3983,9 @@ noinline fn execNewValue(frame: *CallFrame, frame_regs: []JSValue, op: codeblock
     const start = @as(usize, op.b) + 1;
     const end = start + op.c;
     if (end > frame_regs.len) return error.InvalidRegister;
-    const res = try it.constructValue(callee, frame_regs[start..end], "expression");
-    try setRegValue(frame, frame_regs, op.a, res);
+    const cr = abi_rt.zrt_construct_value(it, callee.bits, @ptrCast(frame_regs[start..end].ptr), end - start);
+    if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+    try setRegValue(frame, frame_regs, op.a, .{ .bits = cr.val });
 }
 
 noinline fn toPropKeySlow(frame: *CallFrame, frame_regs: []JSValue, op: codeblock.Op) !void {
@@ -3957,15 +3994,19 @@ noinline fn toPropKeySlow(frame: *CallFrame, frame_regs: []JSValue, op: codebloc
     const obj = try getRegister(frame_regs, op.b);
     const kv = try getRegister(frame_regs, op.a);
     if (obj.isUndefined() or obj.isNull()) {
-        return it.throwError(.type_error, "Cannot read properties of {s}", .{obj.typeOf()});
+        var mbuf: [96]u8 = undefined;
+        const msg = std.fmt.bufPrint(&mbuf, "Cannot read properties of {s}", .{obj.typeOf()}) catch "Cannot read properties of nullish";
+        return throwRtErr(it, false, msg);
     }
     if (kv.isNumber() or kv.isString() or kv.isSymbol()) return;
-    if (@import("../interpreter.zig").Interpreter.isPrimitiveTag(kv)) {
+    if (isPrimitiveTag(kv)) {
         const sv = try toDisplayStringRt(it, kv);
         try setRegValue(frame, frame_regs, op.a, sv);
         return;
     }
-    const prim = try it.toPrimitive(kv, .string);
+    const pr = abi_rt.zrt_to_primitive_string(it, kv.bits);
+    if (pr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(pr.err_code);
+    const prim: JSValue = .{ .bits = pr.val };
     if (prim.isSymbol()) {
         try setRegValue(frame, frame_regs, op.a, prim);
         return;
@@ -4004,8 +4045,9 @@ noinline fn looseEquality(frame: *CallFrame, registers: []JSValue, op: codeblock
     if (frame.interp) |it| {
         const left = try getRegister(registers, op.b);
         const right = try getRegister(registers, op.c);
-        const res = try it.applyBinaryOp(if (is_ne) .ne else .eq, left, right);
-        try setRegTracked(frame, registers, op.a, res);
+        const cr = abi_rt.zrt_loose_eq(it, left.bits, right.bits, @intFromBool(is_ne));
+        if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+        try setRegTracked(frame, registers, op.a, .{ .bits = cr.val });
     } else return error.UnsupportedOpcode;
 }
 
@@ -4013,16 +4055,21 @@ noinline fn typeofGlobal(allocator: Allocator, frame: *CallFrame, frame_regs: []
     @branchHint(.cold);
     const name = try constantKey(frame.block, op.b);
     if (frame.closure_env) |env| {
-        switch (env.lookup(name)) {
-            .value => |v| {
-                const t_str = if (frame.interp) |it| (if (it.isFunctionPrototype(v)) "function" else v.typeOf()) else v.typeOf();
+        var lr: abi_rt.ZrtEnvLookupResult = .{};
+        abi_rt.zrt_env_lookup(env, name.ptr, name.len, &lr);
+        switch (@as(abi_rt.ZrtEnvLookupKind, @fromBackingInt(lr.kind))) {
+            .found => {
+                const v: JSValue = .{ .bits = lr.val };
+                const t_str = if (frame.interp) |it| (if (abi_rt.zrt_is_function_prototype(it, v.bits) != 0) "function" else v.typeOf()) else v.typeOf();
                 const str = try JSValue.newString(allocator, t_str);
                 try setRegTracked(frame, frame_regs, op.a, str);
                 return;
             },
             .tdz => {
                 if (frame.interp) |it| {
-                    return it.throwError(.reference_error, "Cannot access '{s}' before initialization", .{name});
+                    var mbuf: [128]u8 = undefined;
+                    const msg = std.fmt.bufPrint(&mbuf, "Cannot access '{s}' before initialization", .{name}) catch "Cannot access variable before initialization";
+                    return throwRtErr(it, true, msg);
                 }
                 return error.UnsupportedOpcode;
             },
@@ -4030,14 +4077,12 @@ noinline fn typeofGlobal(allocator: Allocator, frame: *CallFrame, frame_regs: []
         }
     }
     if (frame.interp) |it| {
-        if (it.global_object) |go| {
-            if (go.isObject()) {
-                if (go.asObject().value.getOwn(name)) |v| {
-                    const str = try JSValue.newString(allocator, v.typeOf());
-                    try setRegTracked(frame, frame_regs, op.a, str);
-                    return;
-                }
-            }
+        var gbits: abi_rt.JsBits = 0;
+        if (abi_rt.zrt_global_object_get_own(it, name.ptr, name.len, &gbits) != 0) {
+            const v: JSValue = .{ .bits = gbits };
+            const str = try JSValue.newString(allocator, v.typeOf());
+            try setRegTracked(frame, frame_regs, op.a, str);
+            return;
         }
     }
     const str = try JSValue.newString(allocator, "undefined");
@@ -4049,7 +4094,9 @@ noinline fn notBitsOp(frame: *CallFrame, frame_regs: []JSValue, op: codeblock.Op
     if (src.isNumber()) {
         try setRegPrimitive(frame_regs, op.a, JSValue.fromNumber(@floatFromInt(~numberToInt32(src.asNumber()))));
     } else if (frame.interp) |it| {
-        const i = try it.toInt32JS(src);
+        var i: i32 = 0;
+        const ec = abi_rt.zrt_to_int32(it, src.bits, &i);
+        if (ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(ec);
         try setRegPrimitive(frame_regs, op.a, JSValue.fromNumber(@floatFromInt(~i)));
     } else return error.UnsupportedOpcode;
 }
@@ -4209,14 +4256,14 @@ noinline fn addOp(frame: *CallFrame, registers: []JSValue, allocator: Allocator,
         }
     }
     if (frame.interp) |it| {
-        const res = try it.applyBinaryOp(.add, left, right);
+        const res = try evalBinaryOpRt(it, .add, left, right);
         try setRegTracked(frame, registers, op.a, res);
         return;
     }
     return error.UnsupportedOpcode;
 }
 
-fn arithmeticLocalConst(frame: *CallFrame, registers: []JSValue, block: *const codeblock.CodeBlock, op: codeblock.Op, kind: Arithmetic) !void {
+fn arithmeticLocalConst(allocator: Allocator, frame: *CallFrame, registers: []JSValue, block: *const codeblock.CodeBlock, op: codeblock.Op, kind: Arithmetic) !void {
     const left = try getRegister(registers, op.b);
     if (op.c >= block.constants.len) return error.InvalidConstant;
     const c = block.constants[op.c];
@@ -4232,7 +4279,7 @@ fn arithmeticLocalConst(frame: *CallFrame, registers: []JSValue, block: *const c
         };
         try setRegister(registers, op.a, JSValue.fromNumberFast(result));
     } else if (frame.interp) |it| {
-        var rval = try constantValue(it.gc_allocator, block, op.c);
+        var rval = try constantValue(allocator, block, op.c);
         defer rval.deinit();
         const bop: abi_rt.ZrtBinOp = switch (kind) {
             .add => .add,
@@ -4247,7 +4294,7 @@ fn arithmeticLocalConst(frame: *CallFrame, registers: []JSValue, block: *const c
     } else return error.UnsupportedOpcode;
 }
 
-fn comparisonLocalConst(frame: *CallFrame, registers: []JSValue, block: *const codeblock.CodeBlock, op: codeblock.Op, kind: Comparison) !void {
+fn comparisonLocalConst(allocator: Allocator, frame: *CallFrame, registers: []JSValue, block: *const codeblock.CodeBlock, op: codeblock.Op, kind: Comparison) !void {
     const left = try getRegister(registers, op.b);
     if (op.c >= block.constants.len) return error.InvalidConstant;
     const c = block.constants[op.c];
@@ -4269,7 +4316,7 @@ fn comparisonLocalConst(frame: *CallFrame, registers: []JSValue, block: *const c
             .ne => !eq,
             else => {
                 if (frame.interp) |it| {
-                    var rval = try constantValue(it.gc_allocator, block, op.c);
+                    var rval = try constantValue(allocator, block, op.c);
                     defer rval.deinit();
                     const res = try evalBinaryOpRt(it, comparisonToBinaryOp(kind), left, rval);
                     try setRegTracked(frame, registers, op.a, res);
@@ -4297,13 +4344,13 @@ fn comparisonLocalConst(frame: *CallFrame, registers: []JSValue, block: *const c
         } else if (left.isNull() or left.isUndefined()) {
             try setRegister(registers, op.a, JSValue.fromBool(kind == .ne));
         } else if (frame.interp) |it| {
-            var rval = try constantValue(it.gc_allocator, block, op.c);
+            var rval = try constantValue(allocator, block, op.c);
             defer rval.deinit();
             const res = try evalBinaryOpRt(it, comparisonToBinaryOp(kind), left, rval);
             try setRegTracked(frame, registers, op.a, res);
         } else return error.UnsupportedOpcode;
     } else if (frame.interp) |it| {
-        var rval = try constantValue(it.gc_allocator, block, op.c);
+        var rval = try constantValue(allocator, block, op.c);
         defer rval.deinit();
         const res = try evalBinaryOpRt(it, comparisonToBinaryOp(kind), left, rval);
         try setRegTracked(frame, registers, op.a, res);
@@ -4345,7 +4392,7 @@ noinline fn addLocalConst(frame: *CallFrame, registers: []JSValue, allocator: Al
         }
     }
     if (frame.interp) |it| {
-        const res = try it.applyBinaryOp(.add, left, right);
+        const res = try evalBinaryOpRt(it, .add, left, right);
         try setRegTracked(frame, registers, op.a, res);
         return;
     }
@@ -4379,10 +4426,10 @@ fn isTruthy(registers: []const JSValue, index: u8) !bool {
 }
 
 const GlobalCacheEntry = struct {
-    env: ?*Environment = null,
-    target_env: *Environment = undefined,
+    env: ?*abi_rt.EnvHandle = null,
+    value_ptr: *abi_rt.JsBits = undefined,
     name_ptr: [*]const u8 = undefined,
-    binding_idx: u32 = 0,
+    struct_version: u64 = 0,
     is_mutable: bool = false,
 };
 
@@ -4392,68 +4439,68 @@ pub threadlocal var global_version: u64 = 1;
 pub fn clearGlobalCache() void {
     @memset(&global_cache, .{});
     global_version +%= 1;
-    environment_mod.env_struct_version +%= 1;
+    abi_rt.zrt_env_struct_version_ptr_global().* +%= 1;
 }
 
 noinline fn loadGlobalSlow(
     frame: *CallFrame,
     frame_regs: []JSValue,
     op: codeblock.Op,
-    env: *Environment,
+    env: *abi_rt.EnvHandle,
     name: []const u8,
     entry: *GlobalCacheEntry,
 ) !void {
     @branchHint(.cold);
-    var cur: ?*Environment = env;
-    while (cur) |e| : (cur = e.parent) {
-        if (e.tdz.contains(name)) {
-            if (frame.interp) |it| return it.throwError(.reference_error, "Cannot access '{s}' before initialization", .{name});
-            return error.UnsupportedOpcode;
+    var gs: abi_rt.ZrtGlobalSlot = .{};
+    if (abi_rt.zrt_env_resolve_binding(env, name.ptr, name.len, &gs) == 0) {
+        const v: JSValue = .{ .bits = gs.value_ptr.?.* };
+        entry.* = .{
+            .env = env,
+            .value_ptr = gs.value_ptr.?,
+            .name_ptr = name.ptr,
+            .struct_version = gs.struct_version,
+            .is_mutable = gs.is_mutable != 0,
+        };
+        if (!needsDeinit(v)) {
+            try setRegPrimitive(frame_regs, op.a, v);
+        } else {
+            try setRegValue(frame, frame_regs, op.a, v.retain());
         }
-        if (e.indirect_bindings.count() > 0) {
-            if (e.indirect_bindings.get(name)) |ib| {
-                switch (ib.target_env.lookupLocal(ib.target_name)) {
-                    .tdz => {
-                        if (frame.interp) |it| return it.throwError(.reference_error, "Cannot access '{s}' before initialization", .{name});
-                        return error.UnsupportedOpcode;
-                    },
-                    .value => |v| {
-                        if (!needsDeinit(v)) {
-                            try setRegPrimitive(frame_regs, op.a, v);
-                        } else {
-                            try setRegValue(frame, frame_regs, op.a, v.retain());
-                        }
-                        return;
-                    },
-                    .not_found => {},
-                }
+        return;
+    }
+    var lr: abi_rt.ZrtEnvLookupResult = .{};
+    abi_rt.zrt_env_lookup(env, name.ptr, name.len, &lr);
+    switch (@as(abi_rt.ZrtEnvLookupKind, @fromBackingInt(lr.kind))) {
+        .tdz => {
+            if (frame.interp) |it| {
+                var mbuf: [128]u8 = undefined;
+                const msg = std.fmt.bufPrint(&mbuf, "Cannot access '{s}' before initialization", .{name}) catch "Cannot access variable before initialization";
+                return throwRtErr(it, true, msg);
             }
-        }
-        if (e.bindingIndex(name)) |idx| {
-            const v = e.bindings.items[idx].value;
-            entry.* = .{
-                .env = env,
-                .target_env = e,
-                .name_ptr = name.ptr,
-                .binding_idx = @intCast(idx),
-                .is_mutable = !e.consts.contains(name),
-            };
+            return error.UnsupportedOpcode;
+        },
+        .found => {
+            const v: JSValue = .{ .bits = lr.val };
             if (!needsDeinit(v)) {
                 try setRegPrimitive(frame_regs, op.a, v);
             } else {
                 try setRegValue(frame, frame_regs, op.a, v.retain());
             }
-            return;
-        }
+        },
+        .not_found => {
+            if (frame.interp) |it| {
+                var mbuf: [128]u8 = undefined;
+                const msg = std.fmt.bufPrint(&mbuf, "{s} is not defined", .{name}) catch "Variable is not defined";
+                return throwRtErr(it, true, msg);
+            }
+            return error.UnsupportedOpcode;
+        },
     }
-    if (frame.interp) |it| return it.throwError(.reference_error, "{s} is not defined", .{name});
-    return error.UnsupportedOpcode;
 }
 
 noinline fn storeGlobalSlow(
     frame: *CallFrame,
-    allocator: Allocator,
-    env: *Environment,
+    env: *abi_rt.EnvHandle,
     name: []const u8,
     val: JSValue,
     entry: *GlobalCacheEntry,
@@ -4461,62 +4508,20 @@ noinline fn storeGlobalSlow(
 ) !void {
     @branchHint(.cold);
     global_version +%= 1;
-    var cur: ?*Environment = env;
-    while (cur) |e| : (cur = e.parent) {
-        if (e.tdz.contains(name)) {
-            if (init_mode != 0 and e.bindingIndex(name) == null) {
-                clearGlobalCache();
-                try e.define(allocator, name, val.retain());
-                if (init_mode == 2) try e.markConst(allocator, name);
-                entry.* = .{
-                    .env = env,
-                    .target_env = e,
-                    .name_ptr = name.ptr,
-                    .binding_idx = @intCast(e.bindingIndex(name).?),
-                    .is_mutable = !e.consts.contains(name),
-                };
-                return;
-            }
-            if (frame.interp) |it| return it.throwError(.reference_error, "Cannot access '{s}' before initialization", .{name});
-            return error.UnsupportedOpcode;
-        }
-        if (e.indirect_bindings.count() > 0 and e.indirect_bindings.contains(name)) {
-            if (frame.interp) |it| return it.throwError(.type_error, "Assignment to constant variable.", .{});
-            return error.UnsupportedOpcode;
-        }
-        if (e.bindingIndex(name)) |idx| {
-            if (e.consts.contains(name)) {
-                if (frame.interp) |it| return it.throwError(.type_error, "Assignment to constant variable.", .{});
-                return error.UnsupportedOpcode;
-            }
-            const slot = &e.bindings.items[idx].value;
-            const old = slot.*;
-            slot.* = val.retain();
-            old.deinit();
-            entry.* = .{
-                .env = env,
-                .target_env = e,
-                .name_ptr = name.ptr,
-                .binding_idx = @intCast(idx),
-                .is_mutable = true,
-            };
-            return;
-        }
+    var gs: abi_rt.ZrtGlobalSlot = .{};
+    const prev_ver = abi_rt.zrt_env_struct_version_ptr_global().*;
+    const ec = abi_rt.zrt_env_store(frame.interp, env, name.ptr, name.len, val.bits, init_mode, &gs);
+    if (abi_rt.zrt_env_struct_version_ptr_global().* != prev_ver) {
+        @memset(&global_cache, .{});
     }
-    const is_strict = if (frame.interp) |it| it.strict_mode else false;
-    if (is_strict) {
-        if (frame.interp) |it| return it.throwError(.reference_error, "{s} is not defined", .{name});
-        return error.UnsupportedOpcode;
-    }
-    clearGlobalCache();
-    try env.define(allocator, name, val.retain());
-    if (env.bindingIndex(name)) |idx| {
+    if (ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(ec);
+    if (gs.value_ptr) |vp| {
         entry.* = .{
             .env = env,
-            .target_env = env,
+            .value_ptr = vp,
             .name_ptr = name.ptr,
-            .binding_idx = @intCast(idx),
-            .is_mutable = !env.consts.contains(name),
+            .struct_version = gs.struct_version,
+            .is_mutable = gs.is_mutable != 0,
         };
     }
 }

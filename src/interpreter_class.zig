@@ -2234,7 +2234,7 @@ pub fn invokeFunctionNode(
                     break :blk cur_closure_env.resolveThis();
                 };
                 defer if (resolved_this) actual_this.deinit();
-                const vm_result = bytecode_vm.vmCall(self.gc_allocator, &cb.block, cur_closure_env, actual_this, cur_args, self) catch |err| switch (err) {
+                const vm_result = bytecode_vm.vmCall(self.gc_allocator, &cb.block, @ptrCast(cur_closure_env), actual_this, cur_args, @ptrCast(self)) catch |err| switch (err) {
                     error.UnsupportedOpcode => return err,
                     else => return err,
                 };
