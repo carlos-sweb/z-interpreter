@@ -36,6 +36,7 @@ const analyzeOsrLoop = @import("osr_analysis.zig").analyzeOsrLoop;
 const OsrCompiler = @import("osr_emit.zig").OsrCompiler;
 
 pub noinline fn compile(allocator: Allocator, block: *codeblock.CodeBlock) bool {
+    @import("jit_common.zig").ensureInitialized();
     if (block.jit_fn != null) return true;
     if (block.jit_failed) return false;
 
@@ -231,6 +232,7 @@ pub noinline fn canCompileOsr(block: *const codeblock.CodeBlock, start_ip: usize
 }
 
 pub noinline fn compileOsr(allocator: Allocator, block: *codeblock.CodeBlock, entry: *codeblock.OsrEntry, start_ip: usize, end_ip: usize, prop_ic_ptr: ?*const anyopaque, frame_regs_opt: ?[]const JSValue) bool {
+    @import("jit_common.zig").ensureInitialized();
     if (entry.fn_ptr != null) return true;
     if (entry.failed) return false;
     if (!canCompileOsr(block, start_ip, end_ip)) {

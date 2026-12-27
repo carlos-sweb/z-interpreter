@@ -1,10 +1,11 @@
 //! Shared JIT constants, layout offsets, and emitters used by the
 //! whole-function tiers and the OSR compiler.
 
-
-
 pub const std = @import("std");
 pub const Allocator = std.mem.Allocator;
+pub const abi_jit = @import("abi_jit");
+// TODO(3C-2): remove direct imports of zvalue/zstring/environment/codeblock/vm/builtins
+// once all osr_*.zig and whole_fn.zig/fast_int_ascii.zig read exclusively from g_layout/g_helpers.
 pub const zvalue = @import("zvalue");
 pub const zstring = @import("zstring");
 pub const JSValue = zvalue.JSValue;
@@ -22,6 +23,29 @@ pub const Fpr = abi.Fpr;
 pub const code_memory = @import("code_memory.zig");
 pub const CodeAllocation = code_memory.CodeAllocation;
 pub const Label = masm.Label;
+
+/// Runtime-initialized layout & helper tables filled via `zjit_init`.
+pub var g_layout: abi_jit.JitLayoutTable = .{};
+pub var g_helpers: abi_jit.JitHelperTable = .{};
+pub var g_jit_initialized: bool = false;
+
+pub export fn zjit_init(layout: *const abi_jit.JitLayoutTable, helpers: *const abi_jit.JitHelperTable) callconv(.c) void {
+    g_layout = layout.*;
+    g_helpers = helpers.*;
+    g_jit_initialized = true;
+}
+
+extern fn zrt_fill_jit_layout(out: *abi_jit.JitLayoutTable) callconv(.c) void;
+extern fn zvm_fill_jit_helpers(out: *abi_jit.JitHelperTable) callconv(.c) void;
+
+pub fn ensureInitialized() void {
+    if (g_jit_initialized) return;
+    var layout: abi_jit.JitLayoutTable = .{};
+    var helpers: abi_jit.JitHelperTable = .{};
+    zrt_fill_jit_layout(&layout);
+    zvm_fill_jit_helpers(&helpers);
+    zjit_init(&layout, &helpers);
+}
 
 pub const JitFn = codeblock.JitFn;
 pub const OsrFn = codeblock.OsrFn;

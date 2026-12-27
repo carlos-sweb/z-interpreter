@@ -44,11 +44,7 @@ pub fn canUseFastSelfRec(block: *const codeblock.CodeBlock) bool {
     for (block.ops, 0..) |op, ip| {
         switch (op.opcode) {
             .nop => {},
-            .jle_local_const_false,
-            .jlt_local_const_false,
-            .jge_local_const_false,
-            .jgt_local_const_false,
-            .jeq_local_const_false => {
+            .jle_local_const_false, .jlt_local_const_false, .jge_local_const_false, .jgt_local_const_false, .jeq_local_const_false => {
                 if (op.a >= block.register_count or op.b >= block.constants.len) return false;
                 if (block.constants[op.b] != .number) return false;
                 const target = ip + @as(usize, op.c);
@@ -139,7 +135,10 @@ pub noinline fn findCharCodeAtGetProp(
     if (cs.arg_count != 1) return null;
     const this_r = cs.this_reg orelse return null;
     if (cs.callee) |cal| {
-        if (!cal.isFunction() or cal.asFunction().value.call != string_builtins.stringCharCodeAt) return null;
+        const jit_common = @import("jit_common.zig");
+        jit_common.ensureInitialized();
+        const expected = jit_common.g_helpers.str_char_code_at orelse return null;
+        if (!cal.isFunction() or @as(*const anyopaque, @ptrCast(cal.asFunction().value.call)) != expected) return null;
     }
 
     var found_gp: ?usize = null;
@@ -205,7 +204,7 @@ pub noinline fn findCharCodeAtGetProp(
         const prev = block.ops[gp_ip - 1];
         if ((prev.opcode == .load_local or prev.opcode == .move) and prev.a == this_r and prev.b != this_r) {
             var used_in_span = false;
-            for (gp_ip + 1 .. call_ip) |m_ip| {
+            for (gp_ip + 1..call_ip) |m_ip| {
                 const m_op = block.ops[m_ip];
                 const ud = opUseDefMasks(block, m_op);
                 if ((ud.use & regBit64(this_r)) != 0 or (ud.def & regBit64(prev.b)) != 0) {
@@ -665,13 +664,8 @@ pub noinline fn compileFastSelfRec(
     var const_count: usize = 0;
     for (block.ops) |op| {
         const c_idx: ?usize = switch (op.opcode) {
-            .jle_local_const_false,
-            .jlt_local_const_false,
-            .jge_local_const_false,
-            .jgt_local_const_false,
-            .jeq_local_const_false => op.b,
-            .add_local_const,
-            .sub_local_const => op.c,
+            .jle_local_const_false, .jlt_local_const_false, .jge_local_const_false, .jgt_local_const_false, .jeq_local_const_false => op.b,
+            .add_local_const, .sub_local_const => op.c,
             else => null,
         };
         if (c_idx) |idx| {
@@ -743,11 +737,7 @@ pub noinline fn compileFastSelfRec(
                 const target = (@as(usize, op.b) << 8) | op.c;
                 if (target < block.ops.len) is_jump_target[target] = true;
             },
-            .jle_local_const_false,
-            .jlt_local_const_false,
-            .jge_local_const_false,
-            .jgt_local_const_false,
-            .jeq_local_const_false => {
+            .jle_local_const_false, .jlt_local_const_false, .jge_local_const_false, .jgt_local_const_false, .jeq_local_const_false => {
                 const target = op_idx + @as(usize, op.c);
                 if (target < block.ops.len) is_jump_target[target] = true;
             },
@@ -761,11 +751,7 @@ pub noinline fn compileFastSelfRec(
         const op = block.ops[ip];
         switch (op.opcode) {
             .nop => {},
-            .jle_local_const_false,
-            .jlt_local_const_false,
-            .jge_local_const_false,
-            .jgt_local_const_false,
-            .jeq_local_const_false => {
+            .jle_local_const_false, .jlt_local_const_false, .jge_local_const_false, .jgt_local_const_false, .jeq_local_const_false => {
                 const c_val = block.constants[op.b].number;
                 const target_lbl = op_labels[ip + @as(usize, op.c)];
                 try m.loadF64(.fp0, .sp, @intCast(@as(usize, op.a) * 8));
@@ -1063,11 +1049,7 @@ pub noinline fn compileImpl(
                 const target = (@as(usize, op.b) << 8) | op.c;
                 if (target < block.ops.len) is_jump_target[target] = true;
             },
-            .jeq_local_const_false,
-            .jlt_local_const_false,
-            .jle_local_const_false,
-            .jgt_local_const_false,
-            .jge_local_const_false => {
+            .jeq_local_const_false, .jlt_local_const_false, .jle_local_const_false, .jgt_local_const_false, .jge_local_const_false => {
                 const target = op_idx + @as(usize, op.c);
                 if (target < block.ops.len) is_jump_target[target] = true;
             },
@@ -1095,11 +1077,7 @@ pub noinline fn compileImpl(
             },
             .add, .add_num, .sub_num, .mul_num, .div_num, .add_local_const, .sub_local_const, .neg => {},
             .jump, .jump_if_false, .jump_if_true => {},
-            .jeq_local_const_false,
-            .jlt_local_const_false,
-            .jle_local_const_false,
-            .jgt_local_const_false,
-            .jge_local_const_false => {
+            .jeq_local_const_false, .jlt_local_const_false, .jle_local_const_false, .jgt_local_const_false, .jge_local_const_false => {
                 if (op.a < 64) param_guarded |= (@as(u64, 1) << @intCast(op.a));
             },
             .call_global => {},

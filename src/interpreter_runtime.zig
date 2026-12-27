@@ -43,6 +43,113 @@ const prepareCallEnv = interpreter_mod.prepareCallEnv;
 const evalPreparedFunctionBody = interpreter_mod.evalPreparedFunctionBody;
 const native_helpers = @import("native_helpers.zig");
 const interp = native_helpers.interp;
+const abi_jit = @import("abi_jit");
+
+/// Populates `JitLayoutTable` once at startup using `comptime @offsetOf`
+/// so `jit.o` never needs to import `zvalue`, `zobject`, `zarray`, `zstring`,
+/// `Environment`, `CallFrame`, or `CodeBlock`.
+pub export fn zrt_fill_jit_layout(out: *abi_jit.JitLayoutTable) callconv(.c) void {
+    const zstring = @import("zstring");
+    const StringBox = zvalue.Rc(zstring.ZString);
+    const ZStr = zstring.ZString;
+    const ObjectBox = zvalue.Rc(zvalue.ZObject(JSValue));
+    const ZObj = zvalue.ZObject(JSValue);
+    const PropMap = @TypeOf(@as(ZObj, undefined).properties);
+    const PropDataList = PropMap.DataList;
+    const PropEntry = PropMap.Data;
+    const Prop = @TypeOf(@as(PropEntry, undefined).value);
+    const KeySlice = @TypeOf(@as(PropEntry, undefined).key);
+    const ArrayBox = zvalue.Rc(zvalue.ZArray(JSValue));
+    const ZArr = zvalue.ZArray(JSValue);
+    const ArrList = @FieldType(ZArr, "items");
+    const HoleyState = ZArr.HoleyState;
+    const HoleMaskList = @FieldType(HoleyState, "hole_mask");
+    const CallableBox = zvalue.Rc(zvalue.Callable);
+
+    const str_val_off: i32 = @intCast(@offsetOf(StringBox, "value"));
+    const str_data_ptr_off: i32 = str_val_off + @as(i32, @intCast(@offsetOf(ZStr, "data")));
+    const box_val_off: i32 = @intCast(@offsetOf(ObjectBox, "value"));
+    const zobj_entries_off: i32 = box_val_off + @as(i32, @intCast(@offsetOf(ZObj, "properties") + @offsetOf(PropMap, "entries")));
+    const arr_val_off: i32 = @intCast(@offsetOf(ArrayBox, "value"));
+    const arr_list_off: i32 = arr_val_off + @as(i32, @intCast(@offsetOf(ZArr, "items")));
+    const arr_items_ptr_off: i32 = arr_list_off + @as(i32, @intCast(@offsetOf(ArrList, "items")));
+    const h_mask_off: i32 = @intCast(@offsetOf(HoleyState, "hole_mask"));
+    const h_mask_ptr_off: i32 = h_mask_off + @as(i32, @intCast(@offsetOf(HoleMaskList, "items")));
+
+    const key_byte_mul: usize = blk: {
+        var dummy: PropDataList = .empty;
+        dummy.capacity = 1;
+        dummy.len = 1;
+        dummy.bytes = @ptrFromInt(0x1000);
+        break :blk @intFromPtr(dummy.items(.key).ptr) - 0x1000;
+    };
+    const val_byte_mul: usize = blk: {
+        var dummy: PropDataList = .empty;
+        dummy.capacity = 1;
+        dummy.len = 1;
+        dummy.bytes = @ptrFromInt(0x1000);
+        break :blk @intFromPtr(dummy.items(.value).ptr) - 0x1000;
+    };
+    const key_ptr_off: i32 = blk: {
+        const dummy_key: *KeySlice = @ptrFromInt(0x1000);
+        break :blk @intCast(@intFromPtr(&dummy_key.ptr) - 0x1000);
+    };
+
+    out.* = .{
+        .rc_value_off = str_val_off,
+        .rc_count_off = @intCast(@offsetOf(StringBox, "_count")),
+        .str_data_ptr_off = str_data_ptr_off,
+        .str_data_len_off = str_data_ptr_off + @as(i32, @intCast(@sizeOf(usize))),
+        .obj_rc_off = @intCast(@offsetOf(ObjectBox, "_count")),
+        .obj_val_off = box_val_off,
+        .obj_shape_id_off = box_val_off + @as(i32, @intCast(@offsetOf(ZObj, "shape_id"))),
+        .obj_cached_shape_id_off = box_val_off + @as(i32, @intCast(@offsetOf(ZObj, "cached_shape_id"))),
+        .obj_cached_len_off = box_val_off + @as(i32, @intCast(@offsetOf(ZObj, "cached_len"))),
+        .obj_active_len_off = box_val_off + @as(i32, @intCast(@offsetOf(ZObj, "active_len"))),
+        .obj_is_frozen_off = box_val_off + @as(i32, @intCast(@offsetOf(ZObj, "is_frozen"))),
+        .obj_is_sealed_off = box_val_off + @as(i32, @intCast(@offsetOf(ZObj, "is_sealed"))),
+        .obj_is_error_data_off = box_val_off + @as(i32, @intCast(@offsetOf(ZObj, "is_error_data"))),
+        .obj_is_extensible_off = box_val_off + @as(i32, @intCast(@offsetOf(ZObj, "is_extensible"))),
+        .obj_proto_off = box_val_off + @as(i32, @intCast(@offsetOf(ZObj, "prototype"))),
+        .obj_entries_bytes_off = zobj_entries_off + @as(i32, @intCast(@offsetOf(PropDataList, "bytes"))),
+        .obj_entries_len_off = zobj_entries_off + @as(i32, @intCast(@offsetOf(PropDataList, "len"))),
+        .obj_entries_cap_off = zobj_entries_off + @as(i32, @intCast(@offsetOf(PropDataList, "capacity"))),
+        .raw_obj_shape_id_off = @intCast(@offsetOf(ZObj, "shape_id")),
+        .raw_obj_cached_len_off = @intCast(@offsetOf(ZObj, "cached_len")),
+        .raw_obj_entries_bytes_off = @intCast(@offsetOf(ZObj, "properties") + @offsetOf(PropMap, "entries") + @offsetOf(PropDataList, "bytes")),
+        .prop_entry_stride = @intCast(@sizeOf(Prop)),
+        .prop_value_off = @intCast(@offsetOf(Prop, "value")),
+        .prop_desc_off = @intCast(@offsetOf(Prop, "descriptor")),
+        .key_stride = @intCast(@sizeOf(KeySlice)),
+        .key_ptr_off = key_ptr_off,
+        .key_len_off = key_ptr_off + @as(i32, @intCast(@sizeOf(usize))),
+        .key_byte_offset_mul = key_byte_mul,
+        .value_byte_offset_mul = val_byte_mul,
+        .arr_rc_off = @intCast(@offsetOf(ArrayBox, "_count")),
+        .arr_val_off = arr_val_off,
+        .arr_holey_off = arr_val_off + @as(i32, @intCast(@offsetOf(ZArr, "holey"))),
+        .arr_frozen_off = if (@hasField(ZArr, "is_frozen")) arr_val_off + @as(i32, @intCast(@offsetOf(ZArr, "is_frozen"))) else -1,
+        .arr_items_ptr_off = arr_items_ptr_off,
+        .arr_items_len_off = arr_items_ptr_off + @as(i32, @intCast(@sizeOf(usize))),
+        .arr_items_cap_off = arr_list_off + @as(i32, @intCast(@offsetOf(ArrList, "capacity"))),
+        .h_mask_ptr_off = h_mask_ptr_off,
+        .h_mask_len_off = h_mask_ptr_off + @as(i32, @intCast(@sizeOf(usize))),
+        .h_is_holey_off = @intCast(@offsetOf(HoleyState, "is_holey")),
+        .h_log_len_off = @intCast(@offsetOf(HoleyState, "logical_length")),
+        .h_log_len_size = @intCast(@sizeOf(@FieldType(HoleyState, "logical_length"))),
+        .callable_rc_off = @intCast(@offsetOf(CallableBox, "_count")),
+        .frame_closure_env_off = @intCast(@offsetOf(bytecode_vm.CallFrame, "closure_env")),
+        .frame_has_rc_off = @intCast(@offsetOf(bytecode_vm.CallFrame, "has_rc")),
+        .cb_jit_fn_off = @intCast(@offsetOf(codeblock.CodeBlock, "jit_fn")),
+        .cs_closure_env_off = @intCast(@offsetOf(codeblock.CallSiteCache, "closure_env")),
+        .cs_global_version_off = @intCast(@offsetOf(codeblock.CallSiteCache, "global_version")),
+        .osr_ic_shape_off = @intCast(@offsetOf(codeblock.OsrPropIC, "shape_id")),
+        .osr_ic_slot_off = @intCast(@offsetOf(codeblock.OsrPropIC, "slot_idx")),
+        .osr_ic_slot_byte_off = @intCast(@offsetOf(codeblock.OsrPropIC, "slot_byte_off")),
+        .osr_ic_next_shape_off = @intCast(@offsetOf(codeblock.OsrPropIC, "next_shape")),
+        .osr_ic_cached_shape_off = @intCast(@offsetOf(codeblock.OsrPropIC, "cached_shape_id")),
+    };
+}
 const builtins = @import("builtins.zig");
 
 /// Runs the whole function body on the fiber's stack. A generator (sync or

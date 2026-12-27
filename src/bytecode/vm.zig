@@ -15,6 +15,49 @@ const interpreter_mod = @import("../interpreter.zig");
 const string_builtins = @import("../string_builtins.zig");
 const math_builtins = @import("../math_builtins.zig");
 const globals_builtins = @import("../globals_builtins.zig");
+const abi_jit = @import("abi_jit");
+
+/// Populates `JitHelperTable` once at startup with `callconv(.c)` VM helper
+/// pointers and builtin identity pointers so `jit.o` never imports `vm.zig`
+/// or `*_builtins.zig`.
+pub export fn zvm_fill_jit_helpers(out: *abi_jit.JitHelperTable) callconv(.c) void {
+    out.* = .{
+        .new_array = @ptrCast(&jitNewArray),
+        .new_object = @ptrCast(&jitNewObject),
+        .set_elem_const = @ptrCast(&jitSetElemConst),
+        .get_elem_const = @ptrCast(&jitGetElemConst),
+        .set_elem_holey_or_grow = @ptrCast(&jitSetElemHoleyOrGrow),
+        .check_holey_array = @ptrCast(&jitCheckHoleyArray),
+        .prepare_hoisted_array = @ptrCast(&jitPrepareHoistedArray),
+        .prepare_hoisted_typed_array = @ptrCast(&jitPrepareHoistedTypedArray),
+        .f64_to_int32 = @ptrCast(&jitF64ToInt32),
+        .load_global = @ptrCast(&jitLoadGlobal),
+        .check_math_sqrt = @ptrCast(&jitCheckMathSqrt),
+        .check_string_char_code_at_interp = @ptrCast(&jitCheckStringCharCodeAtInterp),
+        .get_string_char_code_at_guard = @ptrCast(&jitGetStringCharCodeAtGuard),
+        .check_string_char_code_at_block = @ptrCast(&jitCheckStringCharCodeAtBlock),
+        .check_string_char_code_at = @ptrCast(&jitCheckStringCharCodeAt),
+        .string_length = @ptrCast(&jitStringLength),
+        .prepare_whole_fn_string = @ptrCast(&jitPrepareWholeFnString),
+        .string_char_code_at = @ptrCast(&jitStringCharCodeAt),
+        .move_slot = @ptrCast(&jitMoveSlot),
+        .deinit_slot = @ptrCast(&jitDeinitSlot),
+        .bitwise = @ptrCast(&jitBitwise),
+        .set_prop_osr = @ptrCast(&jitSetPropOsr),
+        .get_prop_osr = @ptrCast(&jitGetPropOsr),
+        .set_prop = @ptrCast(&jitSetProp),
+        .get_prop = @ptrCast(&jitGetProp),
+        .math_sqrt = @ptrCast(&math_builtins.mathSqrt),
+        .math_abs = @ptrCast(&math_builtins.mathAbs),
+        .math_floor = @ptrCast(&math_builtins.mathFloor),
+        .math_ceil = @ptrCast(&math_builtins.mathCeil),
+        .math_trunc = @ptrCast(&math_builtins.mathTrunc),
+        .math_imul = @ptrCast(&math_builtins.mathImul),
+        .math_min = @ptrCast(&math_builtins.mathMin),
+        .math_max = @ptrCast(&math_builtins.mathMax),
+        .str_char_code_at = @ptrCast(&string_builtins.stringCharCodeAt),
+    };
+}
 const zparser = @import("zparser");
 const ClosureCtx = interpreter_mod.ClosureCtx;
 
