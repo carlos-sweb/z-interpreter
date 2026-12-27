@@ -159,7 +159,11 @@ pub fn build(b: *std.Build) void {
     const zarray_dep = b.dependency("zarray", .{ .target = target, .optimize = optimize });
     const zarray_module = zarray_dep.module("zarray");
 
-    const zobject_dep = b.dependency("zobject", .{ .target = target, .optimize = optimize });
+    const zobject_dep = b.dependency("zobject", .{
+        .target = target,
+        .optimize = optimize,
+        .@"external-shape-counter" = true,
+    });
     const zobject_module = zobject_dep.module("zobject");
     zvalue_module.addImport("zobject", zobject_module);
 

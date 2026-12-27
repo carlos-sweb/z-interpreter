@@ -45,6 +45,15 @@ const native_helpers = @import("native_helpers.zig");
 const interp = native_helpers.interp;
 const abi_jit = @import("abi_jit");
 
+/// Single authoritative global shape ID counter for multi-`.o` builds.
+/// Matches `z-object/src/zobject.zig::nextGlobalShapeId` (initial value 2, bit 31 = 1).
+var g_shape_id_counter = std.atomic.Value(u32).init(2);
+
+pub export fn zobject_next_shape_id() callconv(.c) u32 {
+    const id = g_shape_id_counter.fetchAdd(1, .monotonic);
+    return 0x8000_0000 | (id & 0x7FFF_FFFF);
+}
+
 /// Populates `JitLayoutTable` once at startup using `comptime @offsetOf`
 /// so `jit.o` never needs to import `zvalue`, `zobject`, `zarray`, `zstring`,
 /// `Environment`, `CallFrame`, or `CodeBlock`.
