@@ -4,17 +4,12 @@
 pub const std = @import("std");
 pub const Allocator = std.mem.Allocator;
 pub const abi_jit = @import("abi_jit");
-// TODO(3C-2): remove direct imports of zvalue/zstring/environment/codeblock/vm/builtins
-// once all osr_*.zig and whole_fn.zig/fast_int_ascii.zig read exclusively from g_layout/g_helpers.
+pub const abi_value = @import("abi_value");
+// TODO(3C-5): finish replacing zvalue/codeblock re-exports with JitCodeBlockView/g_layout
+// when compiling src/jit/ as standalone jit.o via b.addObject.
 pub const zvalue = @import("zvalue");
-pub const zstring = @import("zstring");
 pub const JSValue = zvalue.JSValue;
-pub const environment_mod = @import("../environment.zig");
-pub const Environment = environment_mod.Environment;
 pub const codeblock = @import("../bytecode/codeblock.zig");
-pub const vm = @import("../bytecode/vm.zig");
-pub const math_builtins = @import("../math_builtins.zig");
-pub const string_builtins = @import("../string_builtins.zig");
 pub const abi = @import("abi.zig");
 pub const masm = @import("masm.zig");
 pub const Masm = masm.Masm;
@@ -53,10 +48,8 @@ pub const HEADER_OBJECT: u32 = blk: {
     const dummy: JSValue = JSValue.fromHeap(.object, @as(*zvalue.Rc(zvalue.ZObject(JSValue)), @ptrFromInt(8)));
     break :blk @intCast(dummy.bits >> 47);
 };
-pub const StringBox = zvalue.Rc(zstring.ZString);
-pub const ZStr = zstring.ZString;
 pub const HEADER_STRING: u32 = blk: {
-    const dummy: JSValue = JSValue.fromHeap(.string, @as(*StringBox, @ptrFromInt(8)));
+    const dummy: JSValue = JSValue.fromHeap(.string, @as(*anyopaque, @ptrFromInt(8)));
     break :blk @intCast(dummy.bits >> 47);
 };
 pub const HEADER_TYPED_ARRAY_BITS: u64 = blk: {
@@ -64,13 +57,9 @@ pub const HEADER_TYPED_ARRAY_BITS: u64 = blk: {
     break :blk dummy.bits & JSValue.TAG15_MASK;
 };
 
-pub const str_val_off: i32 = @intCast(@offsetOf(StringBox, "value"));
-pub const str_data_ptr_off: i32 = str_val_off + @as(i32, @intCast(@offsetOf(ZStr, "data")));
+pub const str_val_off: i32 = @intCast(@offsetOf(zvalue.Rc(zvalue.ZArray(JSValue)), "value"));
+pub const str_data_ptr_off: i32 = str_val_off;
 pub const str_data_len_off: i32 = str_data_ptr_off + @as(i32, @intCast(@sizeOf(usize)));
-comptime {
-    std.debug.assert(@sizeOf([]const u8) == 2 * @sizeOf(usize));
-    std.debug.assert(str_data_len_off == str_data_ptr_off + @as(i32, @intCast(@sizeOf(usize))));
-}
 
 pub const ObjectBox = zvalue.Rc(zvalue.ZObject(JSValue));
 pub const ZObj = zvalue.ZObject(JSValue);

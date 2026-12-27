@@ -47,7 +47,6 @@ const osr_ic_cached_shape_off = @import("jit_common.zig").osr_ic_cached_shape_of
 const obj_rc_off = @import("jit_common.zig").obj_rc_off;
 const zobj_is_sealed_offset = @import("jit_common.zig").zobj_is_sealed_offset;
 const zobj_is_error_data_offset = @import("jit_common.zig").zobj_is_error_data_offset;
-const HoleyState = @import("jit_common.zig").HoleyState;
 const arr_holey_off = @import("jit_common.zig").arr_holey_off;
 const arr_items_ptr_off = @import("jit_common.zig").arr_items_ptr_off;
 const arr_items_len_off = @import("jit_common.zig").arr_items_len_off;
@@ -765,7 +764,7 @@ pub noinline fn emitGetPropOrGlobal(
                 try m.load64(.r0, box_r, arr_items_len_off);
                 try m.jmp(store_len_lbl);
                 m.bindLabel(holey_len_lbl);
-                if (comptime @sizeOf(@FieldType(HoleyState, "logical_length")) == 8) {
+                if (jit_common.g_layout.h_log_len_size == 8) {
                     try m.load64(.r0, .r2, h_log_len_off);
                 } else {
                     try m.load32(.r0, .r2, h_log_len_off);

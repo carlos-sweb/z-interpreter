@@ -8,7 +8,6 @@ const codeblock = jit_common.codeblock;
 const Fpr = @import("abi.zig").Fpr;
 const PropIC = @import("jit_common.zig").PropIC;
 const constantName = @import("jit_common.zig").constantName;
-const Prop = @import("jit_common.zig").Prop;
 const MathIntrinsicGuard = @import("jit_common.zig").MathIntrinsicGuard;
 const findCharCodeAtGetProp = @import("whole_fn.zig").findCharCodeAtGetProp;
 const asExactInt32 = @import("osr_emit.zig").asExactInt32;
@@ -1561,7 +1560,7 @@ pub const OsrPrePass = struct {
                         .receiver_shape_id = box.value.shape_id,
                         .is_proto = false,
                         .own_slot_idx = @intCast(slot_idx),
-                        .own_slot_byte_off = @as(u64, @intCast(slot_idx)) * @sizeOf(Prop),
+                        .own_slot_byte_off = @as(u64, @intCast(slot_idx)) * @as(u64, @intCast(jit_common.g_layout.prop_entry_stride)),
                         .expected_callee_bits = expected_bits,
                     };
                 }
