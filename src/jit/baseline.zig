@@ -188,9 +188,6 @@ pub noinline fn canCompileOsr(block: *const codeblock.CodeBlock, start_ip: usize
             .new_object => {
                 if (op.a >= block.register_count) return false;
             },
-            .throw_value => {
-                if (op.b == 0 and op.a >= block.register_count) return false;
-            },
             .set_prop, .set_prop_transition => {
                 if (op.a >= block.register_count or op.c >= block.register_count) return false;
                 if (constantName(block, op.b) == null) return false;

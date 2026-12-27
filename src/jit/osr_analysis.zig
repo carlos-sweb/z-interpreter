@@ -400,9 +400,9 @@ pub const HoistedElemKind = enum(u8) {
 
     pub inline fn expectedTypedKind(self: HoistedElemKind) u64 {
         return switch (self) {
-            .ta_f64 => @intFromEnum(zvalue.TypedKind.f64),
-            .ta_i32 => @intFromEnum(zvalue.TypedKind.i32),
-            .ta_u8 => @intFromEnum(zvalue.TypedKind.u8),
+            .ta_f64 => @backingInt(zvalue.TypedKind.f64),
+            .ta_i32 => @backingInt(zvalue.TypedKind.i32),
+            .ta_u8 => @backingInt(zvalue.TypedKind.u8),
             else => unreachable,
         };
     }
@@ -470,8 +470,8 @@ pub fn isFusableCmpOpcode(opcode: codeblock.Opcode) bool {
 
 pub fn opUseDefMasks(block: *const codeblock.CodeBlock, op: codeblock.Op) struct { use: u64, def: u64 } {
     return switch (op.opcode) {
-        .nop, .return_undefined, .end_catch, .jump => .{ .use = 0, .def = 0 },
-        .return_value, .throw_value, .iter_end => .{ .use = regBit64(op.a), .def = 0 },
+        .nop, .return_undefined, .jump => .{ .use = 0, .def = 0 },
+        .return_value => .{ .use = regBit64(op.a), .def = 0 },
         .load_undefined,
         .load_null,
         .load_true,
@@ -479,10 +479,8 @@ pub fn opUseDefMasks(block: *const codeblock.CodeBlock, op: codeblock.Op) struct
         .load_this,
         .load_const,
         .load_global,
-        .typeof_global,
         .new_object,
         .new_array,
-        .make_closure,
         => .{ .use = 0, .def = regBit64(op.a) },
         .move,
         .load_local,
@@ -490,7 +488,6 @@ pub fn opUseDefMasks(block: *const codeblock.CodeBlock, op: codeblock.Op) struct
         .neg,
         .not,
         .not_bits,
-        .typeof,
         .get_prop,
         .get_elem_const,
         .lt_local_const,
@@ -500,7 +497,6 @@ pub fn opUseDefMasks(block: *const codeblock.CodeBlock, op: codeblock.Op) struct
         .eq_local_const,
         .add_local_const,
         .sub_local_const,
-        .iter_init,
         => .{ .use = regBit64(op.b), .def = regBit64(op.a) },
         .store_global => .{ .use = regBit64(op.b), .def = 0 },
         .add,
@@ -509,7 +505,6 @@ pub fn opUseDefMasks(block: *const codeblock.CodeBlock, op: codeblock.Op) struct
         .mul_num,
         .div_num,
         .mod_num,
-        .pow_num,
         .lt_num,
         .gt_num,
         .le_num,
@@ -549,14 +544,6 @@ pub fn opUseDefMasks(block: *const codeblock.CodeBlock, op: codeblock.Op) struct
                 }
             } else {
                 u = ~@as(u64, 0);
-            }
-            break :blk .{ .use = u, .def = regBit64(op.a) };
-        },
-        .new_value => blk: {
-            var u: u64 = regBit64(op.b);
-            for (0..op.c) |ai| {
-                const ar = @as(usize, op.b) + 1 + ai;
-                if (ar < 64) u |= (@as(u64, 1) << @intCast(ar));
             }
             break :blk .{ .use = u, .def = regBit64(op.a) };
         },
@@ -1021,7 +1008,7 @@ pub const OsrPrePass = struct {
 
                     self.elided_compound_op[idx0] = true;
                     if (tpk_idx) |t| self.elided_compound_op[t] = true;
-                    for (idx0 + 1 .. k + 1) |m| {
+                    for (idx0 + 1..k + 1) |m| {
                         self.compound_span_start[m] = @intCast(start_ip + idx0);
                         const cm = block.ops[start_ip + m];
                         if ((cm.opcode == .get_elem or cm.opcode == .get_elem_const) and cm.b == obj_tmp) {
@@ -1147,7 +1134,7 @@ pub const OsrPrePass = struct {
                     self.elided_compound_op[idx0] = true;
                     self.compound_arr_override[idx0 + 1] = obj_local;
                     self.compound_arr_override[k] = obj_local;
-                    for (idx0 + 1 .. k + 1) |m| {
+                    for (idx0 + 1..k + 1) |m| {
                         if (self.compound_span_start[m] == null) {
                             self.compound_span_start[m] = @intCast(start_ip + idx0);
                         }
@@ -1312,7 +1299,7 @@ pub const OsrPrePass = struct {
                                 self.elided_compound_op[lg_idx] = true;
                                 self.elided_compound_op[gp_idx] = true;
                                 self.elided_math_call[call_idx] = true;
-                                for (gp_idx + 1 .. call_idx + 1) |b_idx| {
+                                for (gp_idx + 1..call_idx + 1) |b_idx| {
                                     if (self.compound_span_start[b_idx] == null) {
                                         self.compound_span_start[b_idx] = @intCast(start_ip + lg_idx);
                                     }
@@ -1360,7 +1347,7 @@ pub const OsrPrePass = struct {
             self.has_char_code_at_guard = true;
             self.elided_compound_op[gp_idx] = true;
             self.char_code_at_str_reg[call_idx] = eff_str_reg;
-            for (first_idx + 1 .. call_idx + 1) |b_idx| {
+            for (first_idx + 1..call_idx + 1) |b_idx| {
                 if (self.compound_span_start[b_idx] == null) {
                     self.compound_span_start[b_idx] = @intCast(start_ip + first_idx);
                 }
@@ -1519,7 +1506,7 @@ pub const OsrPrePass = struct {
                 if ((prev.opcode == .load_local or prev.opcode == .move) and prev.a == this_r and prev.b != this_r) {
                     if ((self.live_out[call_ip] & regBit64(this_r)) == 0) {
                         var used_in_span = false;
-                        for (gp_idx + 1 .. call_idx) |m_idx| {
+                        for (gp_idx + 1..call_idx) |m_idx| {
                             const m_op = block.ops[start_ip + m_idx];
                             const ud = opUseDefMasks(block, m_op);
                             if ((ud.use & regBit64(this_r)) != 0 or (ud.def & regBit64(prev.b)) != 0) {
@@ -1605,7 +1592,7 @@ pub const OsrPrePass = struct {
                 if (first_idx < gp_idx) {
                     self.elided_compound_op[first_idx] = true;
                 }
-                for (first_idx + 1 .. call_idx + 1) |b_idx| {
+                for (first_idx + 1..call_idx + 1) |b_idx| {
                     if (self.compound_span_start[b_idx] == null) {
                         self.compound_span_start[b_idx] = @intCast(start_ip + first_idx);
                     }
