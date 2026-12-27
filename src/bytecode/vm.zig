@@ -503,6 +503,9 @@ pub const CallFrame = struct {
     closure_env: ?*abi_rt.EnvHandle,
     interp: ?*abi_rt.RtHandle = null,
     this_value: JSValue,
+    new_target: JSValue = JSValue.UNDEFINED,
+    args_ptr: ?[*]const JSValue = null,
+    args_count: u32 = 0,
     pc: u32,
     reg_base: u32,
     return_reg: u8,
@@ -1395,6 +1398,12 @@ noinline fn makeClosureOp(frame: *CallFrame, frame_regs: []JSValue, op: codebloc
 noinline fn iterInitOp(allocator: Allocator, frame: *CallFrame, frame_regs: []JSValue, op: codeblock.Op) !void {
     @branchHint(.cold);
     const iterable = try getRegister(frame_regs, op.b);
+    if (frame.interp) |it| {
+        const cr = abi_rt.zrt_iter_init(it, iterable.bits);
+        if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+        try setRegTracked(frame, frame_regs, op.a, .{ .bits = cr.val });
+        return;
+    }
     if (!iterable.isArray() and !iterable.isString()) return error.UnsupportedOpcode;
     const it = try JSValue.newArray(allocator);
     _ = try it.asArray().value.push(iterable.retain());
@@ -1404,16 +1413,24 @@ noinline fn iterInitOp(allocator: Allocator, frame: *CallFrame, frame_regs: []JS
 
 noinline fn iterNextOp(allocator: Allocator, frame: *CallFrame, frame_regs: []JSValue, op: codeblock.Op) !void {
     @branchHint(.cold);
-    const it = try getRegister(frame_regs, op.c);
-    if (!it.isArray() or it.asArray().value.length() < 2) return error.UnsupportedOpcode;
-    const target = it.asArray().value.get(0);
-    const idx_val = it.asArray().value.get(1);
+    const it_val = try getRegister(frame_regs, op.c);
+    if (frame.interp) |it| {
+        var done_flag: u8 = 0;
+        const cr = abi_rt.zrt_iter_next(it, it_val.bits, &done_flag);
+        if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+        try setRegTracked(frame, frame_regs, op.a, .{ .bits = cr.val });
+        try setRegister(frame_regs, op.b, JSValue.fromBool(done_flag != 0));
+        return;
+    }
+    if (!it_val.isArray() or it_val.asArray().value.length() < 2) return error.UnsupportedOpcode;
+    const target = it_val.asArray().value.get(0);
+    const idx_val = it_val.asArray().value.get(1);
     if (!idx_val.isNumber()) return error.UnsupportedOpcode;
     const idx: usize = @intFromFloat(idx_val.asNumber());
     if (target.isArray()) {
         if (idx < target.asArray().value.length()) {
             const val = target.asArray().value.get(idx).retain();
-            it.asArray().value.toSliceMut()[1] = JSValue.fromNumber(@floatFromInt(idx + 1));
+            it_val.asArray().value.toSliceMut()[1] = JSValue.fromNumber(@floatFromInt(idx + 1));
             try setRegTracked(frame, frame_regs, op.a, val);
             try setRegister(frame_regs, op.b, JSValue.fromBool(false));
         } else {
@@ -1423,7 +1440,7 @@ noinline fn iterNextOp(allocator: Allocator, frame: *CallFrame, frame_regs: []JS
     } else if (target.isString()) {
         if (idx < target.asString().value.data.len) {
             const ch = try JSValue.newString(allocator, target.asString().value.data[idx .. idx + 1]);
-            it.asArray().value.toSliceMut()[1] = JSValue.fromNumber(@floatFromInt(idx + 1));
+            it_val.asArray().value.toSliceMut()[1] = JSValue.fromNumber(@floatFromInt(idx + 1));
             try setRegTracked(frame, frame_regs, op.a, ch);
             try setRegister(frame_regs, op.b, JSValue.fromBool(false));
         } else {
@@ -2943,6 +2960,9 @@ noinline fn vmCallDispatch(
         .pc = 0,
         .reg_base = 0,
         .this_value = initial_this,
+        .new_target = if (interp) |it| .{ .bits = abi_rt.zrt_get_construct_new_target(it) } else JSValue.UNDEFINED,
+        .args_ptr = if (args.len > 0) args.ptr else null,
+        .args_count = @intCast(args.len),
         .closure_env = initial_cenv,
         .has_rc = init_has_rc,
         .return_reg = 0,
@@ -3813,6 +3833,9 @@ noinline fn vmExecLoop(
                     .pc = 0,
                     .reg_base = @intCast(callee_reg_base),
                     .this_value = callee_this,
+                    .new_target = JSValue.UNDEFINED,
+                    .args_ptr = if (arg_count > 0) frame_regs.ptr + start else null,
+                    .args_count = arg_count,
                     .closure_env = if (needs_env) try allocCapturedEnv(allocator, frame.interp, base_cenv, callee_this, callee_block) else base_cenv,
                     .has_rc = callee_has_rc,
                     .return_reg = op.a,
@@ -3911,6 +3934,9 @@ noinline fn vmExecLoop(
                     .pc = 0,
                     .reg_base = @intCast(callee_reg_base),
                     .this_value = callee_this,
+                    .new_target = JSValue.UNDEFINED,
+                    .args_ptr = if (arg_count > 0) frame_regs.ptr + start else null,
+                    .args_count = arg_count,
                     .closure_env = if (needs_env) try allocCapturedEnv(allocator, frame.interp, base_cenv, callee_this, callee_block) else base_cenv,
                     .has_rc = callee_has_rc,
                     .return_reg = op.a,
@@ -4474,6 +4500,64 @@ noinline fn vmExecLoop(
             continue :dispatch code[ip].opcode;
         },
         .iter_end => {
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
+        .iter_close => {
+            const op = code[ip];
+            if (frame.interp) |it| {
+                const iter_val = try getRegister(frame_regs, op.a);
+                const ec = abi_rt.zrt_iter_close(it, iter_val.bits);
+                if (ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(ec);
+            }
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
+        .for_in_keys => {
+            const op = code[ip];
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            const obj = try getRegister(frame_regs, op.b);
+            const cr = abi_rt.zrt_for_in_keys(it, obj.bits);
+            if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+            try setRegTracked(frame, frame_regs, op.a, .{ .bits = cr.val });
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
+        .load_new_target => {
+            const op = code[ip];
+            try setRegTracked(frame, frame_regs, op.a, frame.new_target.retain());
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
+        .load_arguments => {
+            const op = code[ip];
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            const ap: ?[*]const abi_rt.JsBits = if (frame.args_count > 0 and frame.args_ptr != null) @ptrCast(frame.args_ptr.?) else null;
+            const cr = abi_rt.zrt_make_arguments(it, ap, frame.args_count);
+            if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+            try setRegTracked(frame, frame_regs, op.a, .{ .bits = cr.val });
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
+        .load_rest_args => {
+            const op = code[ip];
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            const start_idx: usize = op.b;
+            const arr_cr = abi_rt.zrt_gc_new_array(it);
+            if (arr_cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(arr_cr.err_code);
+            const arr_val: JSValue = .{ .bits = arr_cr.val };
+            if (start_idx < frame.args_count and frame.args_ptr != null) {
+                const slice = frame.args_ptr.?[start_idx..frame.args_count];
+                for (slice) |av| {
+                    _ = try arr_val.asArray().value.push(if (needsDeinit(av)) av.retain() else av);
+                }
+            }
+            try setRegTracked(frame, frame_regs, op.a, arr_val);
             ip += 1;
             if (ip >= code.len) return error.MissingReturn;
             continue :dispatch code[ip].opcode;

@@ -115,6 +115,11 @@ pub const Opcode = enum(u8) {
     set_proto = 184,
     array_slice = 185,
     define_data_prop = 186,
+    load_new_target = 161,
+    iter_close = 187,
+    for_in_keys = 188,
+    load_arguments = 189,
+    load_rest_args = 190,
 };
 
 comptime {
@@ -444,7 +449,9 @@ pub fn disassemble(allocator: Allocator, block: *const CodeBlock) ![]u8 {
             .make_closure => try output.print(allocator, " r{d}, #{d}", .{ op.a, op.b }),
             .iter_init => try output.print(allocator, " r{d}, r{d}", .{ op.a, op.b }),
             .iter_next => try output.print(allocator, " r{d}, r{d}, r{d}", .{ op.a, op.b, op.c }),
-            .iter_end => try output.print(allocator, " r{d}", .{op.a}),
+            .iter_end, .iter_close, .load_new_target, .load_arguments => try output.print(allocator, " r{d}", .{op.a}),
+            .for_in_keys => try output.print(allocator, " r{d}, r{d}", .{ op.a, op.b }),
+            .load_rest_args => try output.print(allocator, " r{d}, {d}", .{ op.a, op.b }),
             .setup_catch => try output.print(allocator, " r{d}, {d}", .{ op.a, jumpTarget(op) }),
             .end_catch => {},
             .load_this => try output.print(allocator, " r{d}", .{op.a}),

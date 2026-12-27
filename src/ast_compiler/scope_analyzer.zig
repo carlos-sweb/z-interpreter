@@ -314,6 +314,7 @@ pub const ScopeAnalyzer = struct {
                         .depth = 0,
                         .in_loop = false,
                     });
+                    try self.decl_slots.put(self.allocator, @ptrCast(&pattern.object.rest.?), slot);
                 }
             },
         }
@@ -811,7 +812,8 @@ pub const ScopeAnalyzer = struct {
             .function_like => |ptr| try self.scanNested(zfunctions.asFunctionNode(ptr)),
             .class_like => |ptr| try self.scanClass(zfunctions.asClassNode(ptr)),
             .yield_expr => |yield_expr| if (yield_expr.argument) |argument| try self.scanNode(argument),
-            .super_expr, .new_target, .import_meta => self.has_super = true,
+            .super_expr, .import_meta => self.has_super = true,
+            .new_target => {},
             .import_call => |ic| {
                 self.has_super = true;
                 try self.scanNode(ic.specifier);

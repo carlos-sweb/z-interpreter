@@ -714,3 +714,74 @@ test "medium syntax part 2 parity: elisions, spread (array/call/new/object), adv
     try testing.expectEqual(@as(f64, 1), try runNumber(script, false));
     try testing.expectEqual(@as(f64, 1), try runNumber(script, true));
 }
+
+test "medium syntax part 3 parity: advanced params, for..of + IteratorClose, for..in, arguments, new.target" {
+    const script =
+        \\// 1. Advanced params: lazy defaults + destructuring + rest
+        \\var pdefCalls = 0;
+        \\function pdef() { pdefCalls++; return 5; }
+        \\function fnParams(a = pdef(), [b, c = 3], { x, ...xr }, ...more) {
+        \\  return a + b + c + x + (xr.y || 0) + more.length;
+        \\}
+        \\var pr1 = fnParams(undefined, [1, undefined], { x: 10, y: 20 }, 7, 8, 9);
+        \\var pr2 = fnParams(2, [1, 4], { x: 10 });
+        \\var ok_params = pr1 === 42 && pr2 === 17 && pdefCalls === 1;
+        \\
+        \\// 2. for..of + custom Symbol.iterator + IteratorClose on break/return/throw
+        \\var closed = 0;
+        \\function makeIter(max) {
+        \\  var i = 0;
+        \\  return {
+        \\    [Symbol.iterator]: function() { return this; },
+        \\    next: function() { return i < max ? { value: i++, done: false } : { value: undefined, done: true }; },
+        \\    return: function() { closed++; return { value: undefined, done: true }; }
+        \\  };
+        \\}
+        \\var ofSum = 0;
+        \\for (const [k, v] of [[1, 10], [2, 20]]) { ofSum += k + v; }
+        \\for (const x of makeIter(5)) { if (x === 1) break; }
+        \\function retFromOf() { for (const x of makeIter(5)) { if (x === 0) return 77; } }
+        \\var rv = retFromOf();
+        \\var threw = false;
+        \\try { for (const x of makeIter(5)) { if (x === 0) throw 9; } } catch (e) { threw = e === 9; }
+        \\for (const x of makeIter(2)) {} // normal completion should NOT call return()
+        \\var ok_for_of = ofSum === 33 && rv === 77 && threw && closed === 3;
+        \\
+        \\// 3. for..in (prototype chain, skip symbols & non-enumerable, ignore null/undefined, no duplicates)
+        \\var fiProto = { p: 1, own: 99 };
+        \\var fiObj = Object.create(fiProto);
+        \\fiObj.own = 2;
+        \\var sym = Symbol("s");
+        \\fiObj[sym] = 3;
+        \\Object.defineProperty(fiObj, "hidden", { value: 4, enumerable: false });
+        \\var fiKeys = [];
+        \\for (let k in fiObj) { fiKeys.push(k); }
+        \\for (let k in null) { fiKeys.push("bad"); }
+        \\for (let k in undefined) { fiKeys.push("bad"); }
+        \\var ok_for_in = fiKeys.length === 2 && fiKeys.indexOf("own") >= 0 && fiKeys.indexOf("p") >= 0;
+        \\
+        \\// 4. arguments (more and fewer args than declared params)
+        \\function useArgs(a, b) {
+        \\  return arguments.length * 100 + (arguments[0] || 0) + (arguments[2] || 0);
+        \\}
+        \\var ok_args = useArgs(5, 6, 7, 8) === 412 && useArgs(3) === 103;
+        \\
+        \\// 5. new.target (with new, without new, nested normal call inside ctor)
+        \\function Target() {
+        \\  var inner = (function() { return new.target; })();
+        \\  if (new.target) {
+        \\    this.isTarget = new.target === Target;
+        \\    this.innerUndef = inner === undefined;
+        \\    return;
+        \\  }
+        \\  return new.target;
+        \\}
+        \\var ntCall = Target();
+        \\var ntObj = new Target();
+        \\var ok_nt = ntCall === undefined && ntObj.isTarget && ntObj.innerUndef;
+        \\
+        \\!ok_params ? 301 : !ok_for_of ? 302 : !ok_for_in ? 303 : !ok_args ? 304 : !ok_nt ? 305 : 1;
+    ;
+    try testing.expectEqual(@as(f64, 1), try runNumber(script, false));
+    try testing.expectEqual(@as(f64, 1), try runNumber(script, true));
+}

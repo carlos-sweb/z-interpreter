@@ -75,6 +75,12 @@ comptime {
     _ = rt.zrt_set_proto;
     _ = rt.zrt_array_slice_from;
     _ = rt.zrt_define_data_prop;
+    _ = rt.zrt_iter_init;
+    _ = rt.zrt_iter_next;
+    _ = rt.zrt_iter_close;
+    _ = rt.zrt_for_in_keys;
+    _ = rt.zrt_make_arguments;
+    _ = rt.zrt_get_construct_new_target;
     _ = rt.zrt_env_resolve_this;
     _ = rt.zrt_global_object_box_ptr;
     _ = rt.zrt_fill_jit_layout;

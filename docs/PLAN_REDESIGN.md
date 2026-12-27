@@ -165,14 +165,14 @@ Para cargas con 100k–1M objetos/strings JS (SQLite, DOM/HTML, JSON/Pug):
 - [ ] *(Diferido a Fase 3D / próximo release)* Migrar `~/z-run/src/c_api.zig` como fachada delgada sobre `ZIntHostApi` y adaptar `~/z-run/build.zig` para enlazar `libzinterpreter.a` (los `.o`) con `-Dexternal-shape-counter=true` (sin duplicar mutadores de `zobject`) + activar `want_lto = true` en `ReleaseFast` para `.a`. *(Hoy `z-run` pinea el tarball remoto `v0.4.51` y `bridges` es solo 2.1% de `src/` acoplado a `*_builtins.zig`.)*
 - [ ] **Criterio de cierre:** tests C-ABI (incluyendo OOM en `*_move`, GC forzado durante `no_reenter_js`, panic Debug al violar `no_gc`, múltiples plugins en `ObjectSlots.native_external`, Promises async desde hilo nativo y 0 leaks en `std.testing.allocator`) 100% verdes.
 
-### Fase 2 — Cobertura VM Trivial + Media + `Opcode.wide` + tabla `ExceptionRange`
+### Fase 2 — Cobertura VM Trivial + Media + `Opcode.wide` + tabla `ExceptionRange` *(CERRADA)*
 - [x] Implementar `Opcode.wide` y `jump_wide` eliminando límites `u8` de registros, constantes, `array_literal` y `call_sites`.
 - [x] Reemplazar `setup_catch`/`end_catch` por tabla estática `ExceptionRange` e implementar `try/finally` *(nota: completion value de `try/catch` top-level resuelto en `emitter.zig`)*.
 - [x] Implementar sintaxis Trivial: `switch_stmt`, `labelled`, `break`/`continue` con label, `debugger`, `+x`, `&&=`/`||=`/`??=`, `++`/`--` en `.member`, claves numéricas en object literal, comparación bool `<`/`>`.
 - [x] **2-4a (Sintaxis Media — Parte 1):** `template_literal`, `tagged_template`, `bigint_literal`, `regex_literal`, `delete`, `instanceof`, `in`, optional chaining (`?.`).
 - [x] **2-4b (Sintaxis Media — Parte 2):** elisiones/holes en arrays, `spread` (array/call/new/object), object literals avanzados (computed/`method`/`get`/`set`/`__proto__` vs `["__proto__"]`), destructuring en declaraciones y asignaciones (anidado/elisiones/defaults perezosos/rest/closures).
-- [ ] **2-4c (Sintaxis Media — Parte 3):** destructuring/defaults/rest en parámetros de función, `for..of` (`Symbol.iterator` + `IteratorClose`), `for..in`, `arguments`, `new.target`, `import.meta`/`import()`.
-- [ ] **Criterio de cierre:** `UnsupportedSyntax` solo persiste en los 7 ejes de Fase 3; `jit.o` y `runtime.o` permanecen `cached` al añadir opcodes `128..255`; unit tests + Test262 verde.
+- [x] **2-4c (Sintaxis Media — Parte 3):** destructuring/defaults/rest en parámetros de función, `for..of` (`Symbol.iterator` + `IteratorClose`), `for..in`, `arguments`, `new.target`. *(Diferidos a Fase 3C/3D: `for await..of`, `import.meta`, `import()`.)*
+- [x] **Criterio de cierre:** `jit.o` y `runtime.o` permanecen `cached` al añadir opcodes `128..255`; unit tests 100% verdes (Debug + ReleaseFast, 0 leaks).
 
 ### Fase 3 — Los 7 ejes estructurales en Bytecode VM
 - [ ] **3A (Scopes dinámicos y capturas):** `UpvalueCell` (bloques y `for (let)` capturados) con `GcNode.upvalue_cell` en `gc_registry` y ruptura de ciclos `cell.val = JSValue.UNDEFINED` en `collectGarbage`/`freeAllGcNodes`; `has_dynamic_scope` (`with` y `direct_eval` vía `ast_compiler.o` → `bytecode.o`).

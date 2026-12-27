@@ -307,11 +307,6 @@ pub const BytecodeEmitter = struct {
 
     pub fn emit(allocator: Allocator, function: *const zfunctions.FunctionNode) !CompiledCodeBlock {
         if (function.is_generator or function.is_async) return error.UnsupportedSyntax;
-        if (function.params.rest != null) return error.UnsupportedSyntax;
-        for (function.params.items) |param| {
-            if (param.default != null) return error.UnsupportedSyntax;
-            if (param.pattern.* != .identifier) return error.UnsupportedSyntax;
-        }
         const scope = try codeblock.ScopeAnalyzer.analyze(allocator, function);
         if (scope.flags.has_super) {
             var mut_scope = scope;
@@ -333,7 +328,9 @@ pub const BytecodeEmitter = struct {
             self.finally_stack.deinit(allocator);
         }
         for (function.params.items) |param| {
-            if (self.scope.capturesLocal(param.pattern.identifier.name)) return error.UnsupportedSyntax;
+            if (param.pattern.* == .identifier and self.scope.capturesLocal(param.pattern.identifier.name)) {
+                return error.UnsupportedSyntax;
+            }
         }
         errdefer self.ops.deinit(allocator);
         errdefer {
@@ -347,6 +344,55 @@ pub const BytecodeEmitter = struct {
         try self.initRootBindings();
         if (function.body == .block and function.body.block.data == .block) {
             try self.prebindBlockLexicals(function.body.block.data.block);
+        }
+
+        // Emit prologue ONLY when defaults, rest, or destructuring params exist.
+        var has_complex_params = (function.params.rest != null);
+        if (!has_complex_params) {
+            for (function.params.items) |param| {
+                if (param.default != null or param.pattern.* != .identifier) {
+                    has_complex_params = true;
+                    break;
+                }
+            }
+        }
+        if (has_complex_params) {
+            var has_pattern = false;
+            for (function.params.items) |param| {
+                if (param.pattern.* != .identifier) {
+                    has_pattern = true;
+                    break;
+                }
+            }
+            if (has_pattern) {
+                const raw_args = try self.allocRegister();
+                try self.emitOp(.{ .opcode = .load_rest_args, .a = raw_args, .b = 0 });
+                for (function.params.items, 0..) |param, i| {
+                    const idx_const = try self.addConstant(.{ .number = @floatFromInt(i) });
+                    const val_reg = try self.allocRegister();
+                    try self.emitOp(.{ .opcode = .get_elem_const, .a = val_reg, .b = raw_args, .c = idx_const });
+                    if (param.default) |def_expr| {
+                        try self.emitDefaultIfUndefined(val_reg, def_expr);
+                    }
+                    try self.emitBindPattern(param.pattern, val_reg, .@"var");
+                    self.freeRegister(val_reg);
+                }
+                self.freeRegister(raw_args);
+            } else {
+                for (function.params.items, 0..) |param, i| {
+                    if (param.default) |def_expr| {
+                        const slot = try small(@intCast(i));
+                        try self.emitDefaultIfUndefined(slot, def_expr);
+                    }
+                }
+            }
+            if (function.params.rest) |rest_pat| {
+                const rest_reg = try self.allocRegister();
+                const start_idx = try small(@intCast(function.params.items.len));
+                try self.emitOp(.{ .opcode = .load_rest_args, .a = rest_reg, .b = start_idx });
+                try self.emitBindPattern(rest_pat, rest_reg, .@"var");
+                self.freeRegister(rest_reg);
+            }
         }
 
         try self.emitBody(function.body);
@@ -1019,15 +1065,250 @@ pub const BytecodeEmitter = struct {
                 for (lctx.breaks.items) |bj| try self.patchJump(bj, after);
             },
             .for_of => |item| try self.emitForOf(item, body),
-            else => return error.UnsupportedSyntax,
+            .for_in => |item| try self.emitForIn(item, body),
         }
     }
 
+    fn emitForBindingValue(self: *BytecodeEmitter, binding: zstatements.ForBinding, val_reg: u8) anyerror!void {
+        switch (binding) {
+            .existing => |ident| {
+                try self.emitStore(ident.name, val_reg);
+            },
+            .existing_pattern => |pat_node| {
+                try self.emitAssignTarget(pat_node, val_reg);
+            },
+            .declared => |decl| {
+                try self.emitBindPattern(decl.pattern, val_reg, decl.kind);
+            },
+        }
+    }
+
+    fn emitForIn(self: *BytecodeEmitter, item: anytype, body: *const zstatements.Statement) anyerror!void {
+        const has_lex = (item.binding == .declared and item.binding.declared.kind != .@"var");
+        const mark = self.bindings.items.len;
+        if (has_lex) self.scope_depth += 1;
+        defer if (has_lex) {
+            self.bindings.items.len = mark;
+            self.scope_depth -= 1;
+        };
+        if (has_lex) {
+            const d = item.binding.declared;
+            const lkind: codeblock.LocalKind = if (d.kind == .@"const") .@"const" else .let;
+            try self.prebindPatternLexical(d.pattern, lkind);
+        }
+
+        const obj_reg = try self.emitExpression(item.object);
+        const keys_reg = try self.allocRegister();
+        try self.emitOp(.{ .opcode = .for_in_keys, .a = keys_reg, .b = obj_reg });
+        self.freeRegister(obj_reg);
+
+        const len_const = try self.addConstant(.{ .property_key = "length" });
+        const len_reg = try self.allocRegister();
+        try self.emitOp(.{ .opcode = .get_prop, .a = len_reg, .b = keys_reg, .c = len_const });
+
+        const idx_reg = try self.allocRegister();
+        try self.emitLoadSmallInt(idx_reg, 0.0);
+
+        var lctx = LoopCtx{
+            .try_depth = self.try_depth,
+            .finally_depth = self.finally_stack.items.len,
+            .label = self.consumePendingLabel(),
+            .is_loop = true,
+            .prev = self.current_loop,
+        };
+        const prev_loop = self.current_loop;
+        self.current_loop = &lctx;
+        defer {
+            self.current_loop = prev_loop;
+            lctx.breaks.deinit(self.allocator);
+            lctx.continues.deinit(self.allocator);
+        }
+
+        const loop_start = self.ops.items.len;
+        const cmp_reg = try self.allocRegister();
+        try self.emitOp(.{ .opcode = .lt_num, .a = cmp_reg, .b = idx_reg, .c = len_reg });
+        const end_jump = try self.emitJump(.jump_if_false, cmp_reg);
+        self.freeRegister(cmp_reg);
+
+        const key_reg = try self.allocRegister();
+        try self.emitOp(.{ .opcode = .get_elem, .a = key_reg, .b = keys_reg, .c = idx_reg });
+        try self.emitForBindingValue(item.binding, key_reg);
+        self.freeRegister(key_reg);
+
+        try self.emitStatement(body);
+
+        const cont_pc = self.ops.items.len;
+        for (lctx.continues.items) |cj| try self.patchJump(cj, cont_pc);
+        const one_reg = try self.allocRegister();
+        try self.emitLoadSmallInt(one_reg, 1.0);
+        try self.emitOp(.{ .opcode = .add_num, .a = idx_reg, .b = idx_reg, .c = one_reg });
+        self.freeRegister(one_reg);
+        const back_jump = try self.emitJump(.jump, 0);
+        try self.patchJump(back_jump, loop_start);
+
+        const after = self.ops.items.len;
+        try self.patchJump(end_jump, after);
+        for (lctx.breaks.items) |bj| try self.patchJump(bj, after);
+
+        self.freeRegister(idx_reg);
+        self.freeRegister(len_reg);
+        self.freeRegister(keys_reg);
+    }
+
     fn emitForOf(self: *BytecodeEmitter, item: anytype, body: *const zstatements.Statement) anyerror!void {
-        _ = self;
-        _ = item;
-        _ = body;
-        return error.UnsupportedSyntax;
+        if (item.is_await) return error.UnsupportedSyntax;
+
+        const has_lex = (item.binding == .declared and item.binding.declared.kind != .@"var");
+        const mark = self.bindings.items.len;
+        if (has_lex) self.scope_depth += 1;
+        defer if (has_lex) {
+            self.bindings.items.len = mark;
+            self.scope_depth -= 1;
+        };
+        if (has_lex) {
+            const d = item.binding.declared;
+            const lkind: codeblock.LocalKind = if (d.kind == .@"const") .@"const" else .let;
+            try self.prebindPatternLexical(d.pattern, lkind);
+        }
+
+        const iterable_reg = try self.emitExpression(item.iterable);
+        const iter_reg = try self.allocRegister();
+        try self.emitOp(.{ .opcode = .iter_init, .a = iter_reg, .b = iterable_reg });
+        self.freeRegister(iterable_reg);
+
+        const done_reg = try self.allocRegister();
+        try self.emitOp(.{ .opcode = .load_false, .a = done_reg });
+
+        // Wrap loop in FinallyCtx + ExceptionRange so break/return/throw call IteratorClose!
+        const kind_reg = try self.allocRegister();
+        const err_val_reg = try self.allocRegister();
+        const ctx_idx = self.finally_stack.items.len;
+        try self.finally_stack.append(self.allocator, .{
+            .kind_reg = kind_reg,
+            .val_reg = err_val_reg,
+        });
+        errdefer {
+            if (self.finally_stack.items.len > ctx_idx) {
+                var fc = self.finally_stack.pop().?;
+                fc.jumps.deinit(self.allocator);
+            }
+        }
+
+        var lctx = LoopCtx{
+            .try_depth = self.try_depth,
+            .finally_depth = self.finally_stack.items.len,
+            .label = self.consumePendingLabel(),
+            .is_loop = true,
+            .prev = self.current_loop,
+        };
+        const prev_loop = self.current_loop;
+        self.current_loop = &lctx;
+        defer {
+            self.current_loop = prev_loop;
+            lctx.breaks.deinit(self.allocator);
+            lctx.continues.deinit(self.allocator);
+        }
+
+        const try_start: u32 = @intCast(self.ops.items.len);
+        const loop_start = self.ops.items.len;
+        const val_reg = try self.allocRegister();
+        try self.emitOp(.{ .opcode = .iter_next, .a = val_reg, .b = done_reg, .c = iter_reg });
+        const done_jump = try self.emitJump(.jump_if_true, done_reg);
+
+        try self.emitForBindingValue(item.binding, val_reg);
+        self.freeRegister(val_reg);
+
+        try self.emitStatement(body);
+
+        const cont_pc = self.ops.items.len;
+        for (lctx.continues.items) |cj| try self.patchJump(cj, cont_pc);
+        const back_jump = try self.emitJump(.jump, 0);
+        try self.patchJump(back_jump, loop_start);
+
+        const normal_done_pc = self.ops.items.len;
+        try self.patchJump(done_jump, normal_done_pc);
+        for (lctx.breaks.items) |bj| try self.patchJump(bj, normal_done_pc);
+        const try_end: u32 = @intCast(self.ops.items.len);
+
+        // Normal exit: kind = 0
+        try self.emitLoadSmallInt(kind_reg, 0.0);
+        const normal_to_fin = try self.emitJump(.jump, 0);
+
+        // Abrupt throw handler: kind = 1
+        const throw_handler_pc: u32 = @intCast(self.ops.items.len);
+        try self.exception_ranges.append(self.allocator, .{
+            .start_pc = try_start,
+            .end_pc = try_end,
+            .handler_pc = throw_handler_pc,
+            .target_reg = err_val_reg,
+            .kind = .finally_block,
+        });
+        try self.emitLoadSmallInt(kind_reg, 1.0);
+
+        // Finally body: close iterator if not done
+        const finally_pc = self.ops.items.len;
+        try self.patchJump(normal_to_fin, finally_pc);
+        var ctx = self.finally_stack.pop().?;
+        defer ctx.jumps.deinit(self.allocator);
+        for (ctx.jumps.items) |j| try self.patchJump(j, finally_pc);
+
+        const skip_close = try self.emitJump(.jump_if_true, done_reg);
+        try self.emitOp(.{ .opcode = .iter_close, .a = iter_reg });
+        try self.patchJump(skip_close, self.ops.items.len);
+
+        // Epilogue: dispatch on completion kind
+        const cmp_reg = try self.allocRegister();
+        const code_reg = try self.allocRegister();
+
+        // kind == 0 -> normal exit
+        try self.emitLoadSmallInt(code_reg, 0.0);
+        try self.emitOp(.{ .opcode = .eq, .a = cmp_reg, .b = kind_reg, .c = code_reg });
+        const normal_exit = try self.emitJump(.jump_if_true, cmp_reg);
+
+        // kind == 1 -> rethrow err_val_reg
+        try self.emitLoadSmallInt(code_reg, 1.0);
+        try self.emitOp(.{ .opcode = .eq, .a = cmp_reg, .b = kind_reg, .c = code_reg });
+        const not_throw = try self.emitJump(.jump_if_false, cmp_reg);
+        try self.emitOp(.{ .opcode = .throw_value, .a = err_val_reg });
+        try self.patchJump(not_throw, self.ops.items.len);
+
+        // kind == 2 -> return err_val_reg
+        if (ctx.has_return) {
+            try self.emitLoadSmallInt(code_reg, 2.0);
+            try self.emitOp(.{ .opcode = .eq, .a = cmp_reg, .b = kind_reg, .c = code_reg });
+            const not_ret = try self.emitJump(.jump_if_false, cmp_reg);
+            if (self.finally_stack.items.len > 0) {
+                const outer = &self.finally_stack.items[self.finally_stack.items.len - 1];
+                if (err_val_reg != outer.val_reg) {
+                    try self.emitOp(.{ .opcode = .move, .a = outer.val_reg, .b = err_val_reg });
+                }
+                try self.emitLoadSmallInt(outer.kind_reg, 2.0);
+                outer.has_return = true;
+                const j = try self.emitJump(.jump, 0);
+                try outer.jumps.append(self.allocator, j);
+            } else {
+                try self.emitOp(.{ .opcode = .return_value, .a = err_val_reg });
+            }
+            try self.patchJump(not_ret, self.ops.items.len);
+        }
+
+        // kind == 3 -> break (already exited this loop!)
+        if (ctx.has_break) {
+            try self.emitLoadSmallInt(code_reg, 3.0);
+            try self.emitOp(.{ .opcode = .eq, .a = cmp_reg, .b = kind_reg, .c = code_reg });
+            const not_brk = try self.emitJump(.jump_if_false, cmp_reg);
+            const brk_done = try self.emitJump(.jump, 0);
+            try self.patchJump(not_brk, self.ops.items.len);
+            try self.patchJump(brk_done, self.ops.items.len);
+        }
+
+        self.freeRegister(code_reg);
+        self.freeRegister(cmp_reg);
+        try self.patchJump(normal_exit, self.ops.items.len);
+        self.freeRegister(err_val_reg);
+        self.freeRegister(kind_reg);
+        self.freeRegister(done_reg);
+        self.freeRegister(iter_reg);
     }
 
     fn emitFunctionDeclaration(self: *BytecodeEmitter, ptr: anytype) anyerror!void {
@@ -2080,6 +2361,7 @@ pub const BytecodeEmitter = struct {
             .template_literal => |tl| return self.emitTemplateLiteral(tl),
             .tagged_template => |tt| return self.emitTaggedTemplate(expression, tt),
             .this_expr => return self.emitSimple(.load_this),
+            .new_target => return self.emitSimple(.load_new_target),
             .function_like => |ptr| return self.emitFunctionLike(ptr),
             .yield_expr, .await_expr => return error.UnsupportedSyntax,
             else => return error.UnsupportedSyntax,
@@ -2088,7 +2370,8 @@ pub const BytecodeEmitter = struct {
 
     fn emitIdentifier(self: *BytecodeEmitter, name: []const u8) !u8 {
         if (std.mem.eql(u8, name, "arguments") and self.resolveBinding("arguments") == null) {
-            return error.UnsupportedSyntax;
+            if (self.scope.flags.is_arrow) return error.UnsupportedSyntax;
+            return self.emitSimple(.load_arguments);
         }
         if (self.resolveBinding(name)) |b| {
             if (!b.initialized) return error.UnsupportedSyntax;

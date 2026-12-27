@@ -267,6 +267,13 @@ pub extern fn zrt_define_accessor(rt: *RtHandle, obj: JsBits, key: JsBits, fn_va
 pub extern fn zrt_set_proto(rt: *RtHandle, obj: JsBits, proto: JsBits) callconv(.c) u32;
 pub extern fn zrt_array_slice_from(rt: *RtHandle, arr: JsBits, start_idx: usize) callconv(.c) CallResult;
 pub extern fn zrt_define_data_prop(rt: *RtHandle, obj: JsBits, key: JsBits, val: JsBits) callconv(.c) u32;
+// Corte 2-4c: iter protocol + IteratorClose, for..in, arguments, new.target
+pub extern fn zrt_iter_init(rt: *RtHandle, iterable: JsBits) callconv(.c) CallResult;
+pub extern fn zrt_iter_next(rt: *RtHandle, iterator: JsBits, out_done: *u8) callconv(.c) CallResult;
+pub extern fn zrt_iter_close(rt: *RtHandle, iterator: JsBits) callconv(.c) u32;
+pub extern fn zrt_for_in_keys(rt: *RtHandle, obj: JsBits) callconv(.c) CallResult;
+pub extern fn zrt_make_arguments(rt: *RtHandle, args_ptr: ?[*]const JsBits, args_len: usize) callconv(.c) CallResult;
+pub extern fn zrt_get_construct_new_target(rt: *const RtHandle) callconv(.c) JsBits;
 pub const ZrtFastFnInfo = extern struct {
     func: NativeFastFn,
     user_ctx: ?*anyopaque = null,

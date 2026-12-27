@@ -141,6 +141,10 @@ pub const Opcode = enum(u8) {
     set_proto = 184,
     array_slice = 185,
     define_data_prop = 186,
+    iter_close = 187,
+    for_in_keys = 188,
+    load_arguments = 189,
+    load_rest_args = 190,
 };
 
 pub const Op = extern struct {

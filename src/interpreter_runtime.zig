@@ -896,6 +896,166 @@ pub export fn zrt_define_data_prop(rt: *abi_rt.RtHandle, obj_bits: abi_rt.JsBits
     return @backingInt(abi_rt.ErrCode.ok);
 }
 
+fn iterInitInner(it: *Interpreter, iterable: JSValue) !JSValue {
+    const binding = @import("interpreter_binding.zig");
+    return binding.resolveIterator(it, iterable);
+}
+
+pub export fn zrt_iter_init(rt: *abi_rt.RtHandle, iterable_bits: abi_rt.JsBits) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const res = iterInitInner(it, .{ .bits = iterable_bits }) catch |err| {
+        return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
+fn iterNextInner(it: *Interpreter, iterator: JSValue, out_done: *u8) !JSValue {
+    const next_fn = try it.getProperty(iterator, "next");
+    defer next_fn.deinit();
+    const step_res = try it.callValue(next_fn, iterator, &.{}, "iterator.next");
+    defer step_res.deinit();
+    if (!step_res.isObject()) {
+        return it.throwError(.type_error, "Iterator result is not an object", .{});
+    }
+    const done_val = try it.getProperty(step_res, "done");
+    defer done_val.deinit();
+    if (@import("coercion.zig").isTruthy(done_val)) {
+        out_done.* = 1;
+        return JSValue.UNDEFINED;
+    }
+    out_done.* = 0;
+    return it.getProperty(step_res, "value");
+}
+
+pub export fn zrt_iter_next(rt: *abi_rt.RtHandle, iterator_bits: abi_rt.JsBits, out_done: *u8) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const res = iterNextInner(it, .{ .bits = iterator_bits }, out_done) catch |err| {
+        return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
+pub export fn zrt_iter_close(rt: *abi_rt.RtHandle, iterator_bits: abi_rt.JsBits) callconv(.c) u32 {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const binding = @import("interpreter_binding.zig");
+    binding.closeIterator(it, .{ .bits = iterator_bits }) catch |err| {
+        return @backingInt(zrtErrCode(err));
+    };
+    return @backingInt(abi_rt.ErrCode.ok);
+}
+
+fn forInKeysInner(it: *Interpreter, target: JSValue) !JSValue {
+    const arena = it.gc_allocator;
+    var out = try it.gcNewArray();
+    errdefer out.deinit();
+    if (target.isNull() or target.isUndefined()) return out;
+
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(arena);
+
+    if (target.isArray()) {
+        const len = target.asArray().value.length();
+        var buf: [32]u8 = undefined;
+        for (0..len) |i| {
+            if (target.asArray().value.isHole(i)) continue;
+            const k = try std.fmt.bufPrint(&buf, "{d}", .{i});
+            const owned = try it.gcNewString(k);
+            _ = out.asArray().value.push(owned) catch |err| {
+                owned.deinit();
+                return err;
+            };
+            try seen.put(arena, owned.asString().value.data, {});
+        }
+        if (it.array_props.get(@intFromPtr(target.asArray()))) |bag| {
+            var iter = bag.asObject().value.properties.iterator();
+            while (iter.next()) |entry| {
+                const k = entry.key_ptr.*;
+                if (@import("builtin_helpers.zig").isSymbolKey(k)) continue;
+                if (seen.contains(k)) continue;
+                try seen.put(arena, k, {});
+                if (!entry.value_ptr.descriptor.enumerable) continue;
+                const ks = try it.gcNewString(k);
+                _ = out.asArray().value.push(ks) catch |err| {
+                    ks.deinit();
+                    return err;
+                };
+            }
+        }
+        return out;
+    }
+
+    if (target.isString()) {
+        const s = target.asString().value.data;
+        var buf: [32]u8 = undefined;
+        for (0..s.len) |i| {
+            const k = try std.fmt.bufPrint(&buf, "{d}", .{i});
+            const ks = try it.gcNewString(k);
+            _ = out.asArray().value.push(ks) catch |err| {
+                ks.deinit();
+                return err;
+            };
+        }
+        return out;
+    }
+
+    if (target.isObject()) {
+        var cur: ?*zvalue.ZObject(JSValue) = &target.asObject().value;
+        while (cur) |obj| : (cur = obj.getPrototype()) {
+            var iter = obj.properties.iterator();
+            while (iter.next()) |entry| {
+                const k = entry.key_ptr.*;
+                if (@import("builtin_helpers.zig").isSymbolKey(k)) continue;
+                if (seen.contains(k)) continue;
+                try seen.put(arena, k, {});
+                if (!entry.value_ptr.descriptor.enumerable) continue;
+                const ks = try it.gcNewString(k);
+                _ = out.asArray().value.push(ks) catch |err| {
+                    ks.deinit();
+                    return err;
+                };
+            }
+        }
+    }
+    return out;
+}
+
+pub export fn zrt_for_in_keys(rt: *abi_rt.RtHandle, obj_bits: abi_rt.JsBits) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const res = forInKeysInner(it, .{ .bits = obj_bits }) catch |err| {
+        return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
+fn makeArgumentsInner(it: *Interpreter, args_ptr: ?[*]const abi_rt.JsBits, args_len: usize) !JSValue {
+    var obj = try it.ordinaryObject();
+    errdefer obj.deinit();
+    var buf: [32]u8 = undefined;
+    if (args_len > 0 and args_ptr != null) {
+        const slice = args_ptr.?[0..args_len];
+        for (slice, 0..) |ab, i| {
+            const k = try std.fmt.bufPrint(&buf, "{d}", .{i});
+            const v: JSValue = .{ .bits = ab };
+            try obj.objectDefine(k, v.retain(), .{ .writable = true, .enumerable = true, .configurable = true });
+        }
+    }
+    try obj.objectDefine("length", JSValue.fromNumber(@floatFromInt(args_len)), .{ .writable = true, .enumerable = false, .configurable = true });
+    return obj;
+}
+
+pub export fn zrt_make_arguments(rt: *abi_rt.RtHandle, args_ptr: ?[*]const abi_rt.JsBits, args_len: usize) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const res = makeArgumentsInner(it, args_ptr, args_len) catch |err| {
+        return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
+pub export fn zrt_get_construct_new_target(rt: *const abi_rt.RtHandle) callconv(.c) abi_rt.JsBits {
+    const it: *const Interpreter = @ptrCast(@alignCast(rt));
+    return if (it.construct_new_target) |nt| nt.bits else JSValue.UNDEFINED.bits;
+}
+
 pub export fn zrt_env_resolve_this(env_h: ?*abi_rt.EnvHandle) callconv(.c) abi_rt.JsBits {
     var cur: ?*Environment = if (env_h) |h| @ptrCast(@alignCast(h)) else null;
     while (cur) |e| : (cur = e.parent) {
