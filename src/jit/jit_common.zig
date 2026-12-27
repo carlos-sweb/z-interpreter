@@ -35,18 +35,6 @@ pub export fn zjit_init(layout: *const abi_jit.JitLayoutTable, helpers: *const a
     g_jit_initialized = true;
 }
 
-extern fn zrt_fill_jit_layout(out: *abi_jit.JitLayoutTable) callconv(.c) void;
-extern fn zvm_fill_jit_helpers(out: *abi_jit.JitHelperTable) callconv(.c) void;
-
-pub fn ensureInitialized() void {
-    if (g_jit_initialized) return;
-    var layout: abi_jit.JitLayoutTable = .{};
-    var helpers: abi_jit.JitHelperTable = .{};
-    zrt_fill_jit_layout(&layout);
-    zvm_fill_jit_helpers(&helpers);
-    zjit_init(&layout, &helpers);
-}
-
 pub const JitFn = codeblock.JitFn;
 pub const OsrFn = codeblock.OsrFn;
 pub const JitGlobalSlot = codeblock.JitGlobalSlot;

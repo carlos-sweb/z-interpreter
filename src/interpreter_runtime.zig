@@ -148,6 +148,9 @@ pub export fn zrt_fill_jit_layout(out: *abi_jit.JitLayoutTable) callconv(.c) voi
         .osr_ic_slot_byte_off = @intCast(@offsetOf(codeblock.OsrPropIC, "slot_byte_off")),
         .osr_ic_next_shape_off = @intCast(@offsetOf(codeblock.OsrPropIC, "next_shape")),
         .osr_ic_cached_shape_off = @intCast(@offsetOf(codeblock.OsrPropIC, "cached_shape_id")),
+        .typed_kind_f64 = @backingInt(zvalue.TypedKind.f64),
+        .typed_kind_i32 = @backingInt(zvalue.TypedKind.i32),
+        .typed_kind_u8 = @backingInt(zvalue.TypedKind.u8),
     };
 }
 const builtins = @import("builtins.zig");

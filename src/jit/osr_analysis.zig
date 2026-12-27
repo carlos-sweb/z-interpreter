@@ -2,11 +2,9 @@
 
 const std = @import("jit_common.zig").std;
 const Allocator = @import("jit_common.zig").Allocator;
-const zvalue = @import("jit_common.zig").zvalue;
-const JSValue = @import("jit_common.zig").JSValue;
-const codeblock = @import("jit_common.zig").codeblock;
-const vm = @import("jit_common.zig").vm;
-const math_builtins = @import("jit_common.zig").math_builtins;
+const jit_common = @import("jit_common.zig");
+const JSValue = jit_common.JSValue;
+const codeblock = jit_common.codeblock;
 const Fpr = @import("abi.zig").Fpr;
 const PropIC = @import("jit_common.zig").PropIC;
 const constantName = @import("jit_common.zig").constantName;
@@ -218,17 +216,18 @@ pub const MathIntrinsicKind = enum {
 pub fn classifyMathIntrinsicCall(cs: *const codeblock.CallSiteCache) ?MathIntrinsicKind {
     const callee = cs.callee orelse return null;
     if (!callee.isFunction()) return null;
-    const fn_ptr = callee.asFunction().value.call;
+    const fn_ptr: *const anyopaque = @ptrCast(callee.asFunction().value.call);
+    const h = &jit_common.g_helpers;
     if (cs.arg_count == 1) {
-        if (fn_ptr == math_builtins.mathSqrt) return .sqrt;
-        if (fn_ptr == math_builtins.mathAbs) return .abs;
-        if (fn_ptr == math_builtins.mathFloor) return .floor;
-        if (fn_ptr == math_builtins.mathCeil) return .ceil;
-        if (fn_ptr == math_builtins.mathTrunc) return .trunc;
+        if (h.math_sqrt != null and fn_ptr == h.math_sqrt.?) return .sqrt;
+        if (h.math_abs != null and fn_ptr == h.math_abs.?) return .abs;
+        if (h.math_floor != null and fn_ptr == h.math_floor.?) return .floor;
+        if (h.math_ceil != null and fn_ptr == h.math_ceil.?) return .ceil;
+        if (h.math_trunc != null and fn_ptr == h.math_trunc.?) return .trunc;
     } else if (cs.arg_count == 2) {
-        if (fn_ptr == math_builtins.mathImul) return .imul;
-        if (fn_ptr == math_builtins.mathMin) return .min2;
-        if (fn_ptr == math_builtins.mathMax) return .max2;
+        if (h.math_imul != null and fn_ptr == h.math_imul.?) return .imul;
+        if (h.math_min != null and fn_ptr == h.math_min.?) return .min2;
+        if (h.math_max != null and fn_ptr == h.math_max.?) return .max2;
     }
     return null;
 }
@@ -400,9 +399,9 @@ pub const HoistedElemKind = enum(u8) {
 
     pub inline fn expectedTypedKind(self: HoistedElemKind) u64 {
         return switch (self) {
-            .ta_f64 => @backingInt(zvalue.TypedKind.f64),
-            .ta_i32 => @backingInt(zvalue.TypedKind.i32),
-            .ta_u8 => @backingInt(zvalue.TypedKind.u8),
+            .ta_f64 => jit_common.g_layout.typed_kind_f64,
+            .ta_i32 => jit_common.g_layout.typed_kind_i32,
+            .ta_u8 => jit_common.g_layout.typed_kind_u8,
             else => unreachable,
         };
     }
@@ -1984,7 +1983,10 @@ pub noinline fn analyzeHoistedArrays(
                 if (cand_written[k] and @hasField(@TypeOf(arr.*), "is_frozen") and arr.is_frozen) continue;
                 if (arr.items.items.len > 0x7FFF_F000) continue;
                 if (arr.holey != null) {
-                    vm.maybeCompactFilledHoleyArray(arr);
+                    if (jit_common.g_helpers.compact_filled_holey_array) |fp| {
+                        const compact_fn: *const fn (*anyopaque) callconv(.c) void = @ptrCast(@alignCast(fp));
+                        compact_fn(@ptrCast(arr));
+                    }
                 }
                 if (arr.holey) |h| {
                     if (h.sparse != null or h.has_element_descriptors or !h.length_writable) continue;

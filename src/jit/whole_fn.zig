@@ -2,12 +2,10 @@
 
 const std = @import("jit_common.zig").std;
 const Allocator = @import("jit_common.zig").Allocator;
+const abi_jit = @import("jit_common.zig").abi_jit;
 const JSValue = @import("jit_common.zig").JSValue;
-const environment_mod = @import("jit_common.zig").environment_mod;
 const codeblock = @import("jit_common.zig").codeblock;
 const CodeAllocation = @import("jit_common.zig").CodeAllocation;
-const vm = @import("jit_common.zig").vm;
-const string_builtins = @import("jit_common.zig").string_builtins;
 const abi = @import("jit_common.zig").abi;
 const masm = @import("jit_common.zig").masm;
 const Masm = @import("jit_common.zig").Masm;
@@ -135,9 +133,7 @@ pub noinline fn findCharCodeAtGetProp(
     if (cs.arg_count != 1) return null;
     const this_r = cs.this_reg orelse return null;
     if (cs.callee) |cal| {
-        const jit_common = @import("jit_common.zig");
-        jit_common.ensureInitialized();
-        const expected = jit_common.g_helpers.str_char_code_at orelse return null;
+        const expected = @import("jit_common.zig").g_helpers.str_char_code_at orelse return null;
         if (!cal.isFunction() or @as(*const anyopaque, @ptrCast(cal.asFunction().value.call)) != expected) return null;
     }
 
@@ -925,11 +921,15 @@ pub noinline fn compileImpl(
     const use_fast_int_ascii = (slots_opt == null and canCompileFastIntAscii(allocator, block, &str_analysis));
     const general_entry_lbl = try m.createLabel();
     if (use_fast_int_ascii) {
-        var guard_opt: ?vm.StringCharCodeAtGuard = null;
+        var guard_opt: ?abi_jit.StringCharCodeAtGuard = null;
         if (str_analysis.has_char_code_at) {
-            var g: vm.StringCharCodeAtGuard = .{};
-            if (vm.jitGetStringCharCodeAtGuard(block, &g) == 0) {
-                guard_opt = g;
+            const GetGuardFn = *const fn (*const codeblock.CodeBlock, *abi_jit.StringCharCodeAtGuard) callconv(.c) u8;
+            if (@import("jit_common.zig").g_helpers.get_string_char_code_at_guard) |fp| {
+                const get_guard: GetGuardFn = @ptrCast(@alignCast(fp));
+                var g: abi_jit.StringCharCodeAtGuard = .{};
+                if (get_guard(block, &g) == 0) {
+                    guard_opt = g;
+                }
             }
         }
         try emitFastIntAsciiTier(allocator, &m, block, &str_analysis, guard_opt, general_entry_lbl);
@@ -1020,7 +1020,7 @@ pub noinline fn compileImpl(
 
     if (single_str_param) |sp| {
         try m.loadJsSlot(.r3, sp);
-        try m.callC(@intFromPtr(&vm.jitPrepareWholeFnString), &.{
+        try m.callC(@intFromPtr(@import("jit_common.zig").g_helpers.prepare_whole_fn_string.?), &.{
             .{ .imm64 = @intFromPtr(block) },
             .{ .gpr = .r3 },
             .{ .imm32 = @intFromBool(str_analysis.has_char_code_at) },
@@ -1030,7 +1030,7 @@ pub noinline fn compileImpl(
         try m.test64(.r0, .r0);
         try m.branch(.ne, bailout_label);
     } else if (str_analysis.has_char_code_at) {
-        try m.callC(@intFromPtr(&vm.jitCheckStringCharCodeAtBlock), &.{
+        try m.callC(@intFromPtr(@import("jit_common.zig").g_helpers.check_string_char_code_at_block.?), &.{
             .{ .imm64 = @intFromPtr(block) },
         }, true);
         try m.test64(.r0, .r0);

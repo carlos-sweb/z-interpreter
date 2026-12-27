@@ -121,6 +121,68 @@ pub const PropIC = extern struct {
     _pad: u32 = 0,
 };
 
+pub const JitConstKind = enum(u8) {
+    number = 0,
+    string = 1,
+    boolean = 2,
+    property_key = 3,
+    other = 4,
+};
+
+pub const JitConstantView = extern struct {
+    kind: JitConstKind = .other,
+    bool_val: bool = false,
+    _pad: [2]u8 = .{ 0, 0 },
+    ptr: ?[*]const u8 = null,
+    len: usize = 0,
+    num_val: f64 = 0,
+};
+
+pub const JitCallSiteView = extern struct {
+    callee_bits: JsBits = 0,
+    callee_fn_ptr: ?*const anyopaque = null,
+    target_block: ?*const anyopaque = null,
+    global_name_ptr: ?[*]const u8 = null,
+    global_name_len: usize = 0,
+    global_version: u64 = 0,
+    arg_count: u8 = 0,
+    this_reg: u8 = 0,
+    has_this_reg: bool = false,
+    has_callee: bool = false,
+    is_function_callee: bool = false,
+    _pad: [3]u8 = .{ 0, 0, 0 },
+};
+
+pub const JitCodeBlockView = extern struct {
+    ops_ptr: [*]const JitOp,
+    ops_len: usize = 0,
+    consts_ptr: ?[*]const JitConstantView = null,
+    consts_len: usize = 0,
+    call_sites_ptr: ?[*]const JitCallSiteView = null,
+    call_sites_len: usize = 0,
+    name_ptr: ?[*]const u8 = null,
+    name_len: usize = 0,
+    register_count: u8 = 0,
+    param_count: u8 = 0,
+    local_count: u8 = 0,
+    has_try: bool = false,
+    has_exception_table: bool = false,
+    jit_failed: bool = false,
+    jit_pure_leaf: bool = false,
+    _pad: u8 = 0,
+    jit_fn: ?*const anyopaque = null,
+    jit_string_param_mask: u64 = 0,
+};
+
+pub const StringCharCodeAtGuard = extern struct {
+    sproto_box_addr: u64 = 0,
+    expected_shape_id: u32 = 0,
+    _pad: u32 = 0,
+    expected_bytes_addr: u64 = 0,
+    rec_addr: u64 = 0,
+    expected_val_bits: u64 = 0,
+};
+
 pub const OsrPropIC = extern struct {
     shape_id: u32 = 0,
     slot_idx: u32 = 0,
@@ -191,6 +253,11 @@ pub const JitLayoutTable = extern struct {
     osr_ic_slot_byte_off: i32 = 0,
     osr_ic_next_shape_off: i32 = 0,
     osr_ic_cached_shape_off: i32 = 0,
+    // TypedArray kind tags for OSR hoisting (avoids importing zvalue.TypedKind)
+    typed_kind_f64: u8 = 0,
+    typed_kind_i32: u8 = 0,
+    typed_kind_u8: u8 = 0,
+    _pad_kinds: u8 = 0,
 };
 
 /// Out-of-line runtime helper callbacks & intrinsic identity pointers
@@ -224,6 +291,7 @@ pub const JitHelperTable = extern struct {
     get_prop_osr: ?*const anyopaque = null,
     set_prop: ?*const anyopaque = null,
     get_prop: ?*const anyopaque = null,
+    compact_filled_holey_array: ?*const anyopaque = null,
     // Intrinsic identity pointers (pointer equality checks only)
     math_sqrt: ?*const anyopaque = null,
     math_abs: ?*const anyopaque = null,

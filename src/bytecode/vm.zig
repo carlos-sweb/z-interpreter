@@ -17,6 +17,26 @@ const math_builtins = @import("../math_builtins.zig");
 const globals_builtins = @import("../globals_builtins.zig");
 const abi_jit = @import("abi_jit");
 
+pub export fn jitCompactFilledHoleyArray(arr_ptr: *anyopaque) callconv(.c) void {
+    const arr: *zvalue.ZArray(JSValue) = @ptrCast(@alignCast(arr_ptr));
+    maybeCompactFilledHoleyArray(arr);
+}
+
+extern fn zrt_fill_jit_layout(out: *abi_jit.JitLayoutTable) callconv(.c) void;
+extern fn zjit_init(layout: *const abi_jit.JitLayoutTable, helpers: *const abi_jit.JitHelperTable) callconv(.c) void;
+
+threadlocal var tl_jit_initialized: bool = false;
+
+pub inline fn ensureJitInitialized() void {
+    if (tl_jit_initialized) return;
+    var layout: abi_jit.JitLayoutTable = .{};
+    var helpers: abi_jit.JitHelperTable = .{};
+    zrt_fill_jit_layout(&layout);
+    zvm_fill_jit_helpers(&helpers);
+    zjit_init(&layout, &helpers);
+    tl_jit_initialized = true;
+}
+
 /// Populates `JitHelperTable` once at startup with `callconv(.c)` VM helper
 /// pointers and builtin identity pointers so `jit.o` never imports `vm.zig`
 /// or `*_builtins.zig`.
@@ -47,12 +67,13 @@ pub export fn zvm_fill_jit_helpers(out: *abi_jit.JitHelperTable) callconv(.c) vo
         .get_prop_osr = @ptrCast(&jitGetPropOsr),
         .set_prop = @ptrCast(&jitSetProp),
         .get_prop = @ptrCast(&jitGetProp),
-        .math_sqrt = @ptrCast(&math_builtins.mathSqrt),
-        .math_abs = @ptrCast(&math_builtins.mathAbs),
-        .math_floor = @ptrCast(&math_builtins.mathFloor),
-        .math_ceil = @ptrCast(&math_builtins.mathCeil),
-        .math_trunc = @ptrCast(&math_builtins.mathTrunc),
-        .math_imul = @ptrCast(&math_builtins.mathImul),
+        .compact_filled_holey_array = @ptrCast(&jitCompactFilledHoleyArray),
+        .math_sqrt = @ptrCast(math_builtins.mathSqrt),
+        .math_abs = @ptrCast(math_builtins.mathAbs),
+        .math_floor = @ptrCast(math_builtins.mathFloor),
+        .math_ceil = @ptrCast(math_builtins.mathCeil),
+        .math_trunc = @ptrCast(math_builtins.mathTrunc),
+        .math_imul = @ptrCast(math_builtins.mathImul),
         .math_min = @ptrCast(&math_builtins.mathMin),
         .math_max = @ptrCast(&math_builtins.mathMax),
         .str_char_code_at = @ptrCast(&string_builtins.stringCharCodeAt),
@@ -1198,6 +1219,7 @@ noinline fn tryInvokeJitTopLevel(
 ) ?JSValue {
     @branchHint(.cold);
     if (mut_cb.jit_fn == null) {
+        ensureJitInitialized();
         if (!baseline_jit.compile(allocator, mut_cb)) return null;
     }
     const jfn = mut_cb.jit_fn orelse return null;
@@ -1245,6 +1267,7 @@ noinline fn tryInvokeJit(
     @branchHint(.cold);
     if (dst_reg >= frame_regs.len) return false;
     if (mut_cb.jit_fn == null) {
+        ensureJitInitialized();
         if (!baseline_jit.compile(allocator, mut_cb)) return false;
     }
     const jfn = mut_cb.jit_fn orelse return false;
@@ -2083,6 +2106,7 @@ noinline fn tryEnterOsr(
     if (entry.fn_ptr == null) {
         entry.count +%= 1;
         if (entry.count < baseline_jit.OSR_THRESHOLD) return start_ip;
+        ensureJitInitialized();
         if (!baseline_jit.compileOsr(allocator.*, mut_cb, entry, start_ip, end_ip, prop_ic, frame_regs)) return start_ip;
     }
     const ofn = entry.fn_ptr orelse return start_ip;

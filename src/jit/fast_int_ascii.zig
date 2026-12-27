@@ -1,9 +1,9 @@
 //! FastIntAscii tier (int32 + ASCII string ops) for whole-function JIT.
 
 const Allocator = @import("jit_common.zig").Allocator;
+const abi_jit = @import("jit_common.zig").abi_jit;
 const JSValue = @import("jit_common.zig").JSValue;
 const codeblock = @import("jit_common.zig").codeblock;
-const vm = @import("jit_common.zig").vm;
 const abi = @import("jit_common.zig").abi;
 const Masm = @import("jit_common.zig").Masm;
 const Gpr = @import("jit_common.zig").Gpr;
@@ -512,7 +512,7 @@ pub noinline fn canCompileFastIntAscii(
 
 pub noinline fn emitInlineCharCodeAtGuard(
     m: *Masm,
-    guard: *const vm.StringCharCodeAtGuard,
+    guard: *const abi_jit.StringCharCodeAtGuard,
     slow_lbl: Label,
 ) !void {
     try m.movImm64(.r0, guard.sproto_box_addr);
@@ -544,7 +544,7 @@ pub noinline fn emitFastIntAsciiTier(
     m: *Masm,
     block: *const codeblock.CodeBlock,
     str_analysis: *const WholeFnStringAnalysis,
-    guard_opt: ?vm.StringCharCodeAtGuard,
+    guard_opt: ?abi_jit.StringCharCodeAtGuard,
     general_entry_lbl: Label,
 ) !void {
     var fast_op_labels = try allocator.alloc(Label, block.ops.len);
