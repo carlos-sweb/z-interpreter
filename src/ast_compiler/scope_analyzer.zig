@@ -19,7 +19,8 @@ pub const Flags = packed struct(u16) {
     is_strict: bool = false,
     has_super: bool = false,
     has_nested_fn: bool = false,
-    _reserved: u7 = 0,
+    has_dynamic_scope: bool = false,
+    _reserved: u6 = 0,
 };
 
 pub const LocalKind = enum { parameter, @"var", let, @"const", function, class, catch_binding };
@@ -123,6 +124,7 @@ pub const ScopeAnalyzer = struct {
     loop_depth: u16 = 0,
     has_super: bool = false,
     has_nested_fn: bool = false,
+    has_dynamic_scope: bool = false,
 
     pub fn analyze(allocator: Allocator, function: *const zfunctions.FunctionNode) anyerror!ScopeAnalysis {
         var self = ScopeAnalyzer{ .allocator = allocator };
@@ -161,6 +163,14 @@ pub const ScopeAnalyzer = struct {
             .expression => |expression| try self.scanNode(expression),
         }
 
+        if (self.has_dynamic_scope) {
+            for (self.locals.items) |local| {
+                if (!self.captured_names.contains(local.name)) {
+                    try self.captured_names.put(allocator, local.name, {});
+                    try self.captured.append(allocator, local.name);
+                }
+            }
+        }
         const locals = try self.locals.toOwnedSlice(allocator);
         errdefer allocator.free(locals);
         const captured = try self.captured.toOwnedSlice(allocator);
@@ -183,6 +193,7 @@ pub const ScopeAnalyzer = struct {
                 .lexical_this = function.kind == .arrow,
                 .has_super = self.has_super,
                 .has_nested_fn = self.has_nested_fn,
+                .has_dynamic_scope = self.has_dynamic_scope,
                 .is_strict = functionHasUseStrict(function),
             },
         };
@@ -204,6 +215,14 @@ pub const ScopeAnalyzer = struct {
         try self.predeclDirectLexicals(statements);
         for (statements) |statement| try self.walkStatement(statement);
 
+        if (self.has_dynamic_scope) {
+            for (self.locals.items) |local| {
+                if (!self.captured_names.contains(local.name)) {
+                    try self.captured_names.put(allocator, local.name, {});
+                    try self.captured.append(allocator, local.name);
+                }
+            }
+        }
         const locals = try self.locals.toOwnedSlice(allocator);
         errdefer allocator.free(locals);
         const captured = try self.captured.toOwnedSlice(allocator);
@@ -691,6 +710,7 @@ pub const ScopeAnalyzer = struct {
                 }
             },
             .with_stmt => |item| {
+                self.has_dynamic_scope = true;
                 try self.scanNode(item.object);
                 try self.walkStatement(item.body);
             },
@@ -798,6 +818,9 @@ pub const ScopeAnalyzer = struct {
             },
             .sequence => |items| for (items) |item| try self.scanNode(item),
             .call => |call| {
+                if (!call.optional and call.callee.data == .identifier and std.mem.eql(u8, call.callee.data.identifier, "eval")) {
+                    self.has_dynamic_scope = true;
+                }
                 try self.scanNode(call.callee);
                 for (call.args) |argument| try self.scanNode(argument);
             },

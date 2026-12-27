@@ -1056,6 +1056,49 @@ pub export fn zrt_get_construct_new_target(rt: *const abi_rt.RtHandle) callconv(
     return if (it.construct_new_target) |nt| nt.bits else JSValue.UNDEFINED.bits;
 }
 
+pub export fn zrt_with_check(rt: *abi_rt.RtHandle, obj_bits: abi_rt.JsBits, is_empty: u8) callconv(.c) u32 {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const allow_empty_with = !it.strict_mode or
+        (it.current_source != null and std.mem.startsWith(u8, it.current_source.?, "#!"));
+    if (allow_empty_with and is_empty != 0) {
+        const obj: JSValue = .{ .bits = obj_bits };
+        if (obj.isNull() or obj.isUndefined()) {
+            const err = it.throwError(.type_error, "Cannot convert undefined or null to object", .{});
+            return @backingInt(zrtErrCode(err));
+        }
+        return @backingInt(abi_rt.ErrCode.ok);
+    }
+    const err = it.throwError(.syntax_error, "Strict mode code may not include a with statement", .{});
+    return @backingInt(zrtErrCode(err));
+}
+
+fn directEvalInner(it: *Interpreter, env_h: ?*abi_rt.EnvHandle, callee: JSValue, args_ptr: ?[*]const abi_rt.JsBits, args_len: usize) !JSValue {
+    const env: *Environment = if (env_h) |eh| @ptrCast(@alignCast(eh)) else it.script_env orelse return error.InvalidArgument;
+    if (callee.isFunction()) {
+        if (it.eval_fn) |ev| {
+            if (callee.asFunction() == ev.asFunction()) {
+                if (args_len == 0 or args_ptr == null) return JSValue.UNDEFINED;
+                const arg0: JSValue = .{ .bits = args_ptr.?[0] };
+                if (!arg0.isString()) return arg0.retain();
+                return it.evalSource(env, arg0.asString().value.data);
+            }
+        }
+    }
+    if (args_len == 0 or args_ptr == null) {
+        return it.callValue(callee, JSValue.UNDEFINED, &.{}, "eval");
+    }
+    const args: []const JSValue = @as([*]const JSValue, @ptrCast(args_ptr.?))[0..args_len];
+    return it.callValue(callee, JSValue.UNDEFINED, args, "eval");
+}
+
+pub export fn zrt_direct_eval(rt: *abi_rt.RtHandle, env_h: ?*abi_rt.EnvHandle, callee_bits: abi_rt.JsBits, args_ptr: ?[*]const abi_rt.JsBits, args_len: usize) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const res = directEvalInner(it, env_h, .{ .bits = callee_bits }, args_ptr, args_len) catch |err| {
+        return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
 pub export fn zrt_env_resolve_this(env_h: ?*abi_rt.EnvHandle) callconv(.c) abi_rt.JsBits {
     var cur: ?*Environment = if (env_h) |h| @ptrCast(@alignCast(h)) else null;
     while (cur) |e| : (cur = e.parent) {

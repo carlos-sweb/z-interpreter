@@ -120,6 +120,8 @@ pub const Opcode = enum(u8) {
     for_in_keys = 188,
     load_arguments = 189,
     load_rest_args = 190,
+    push_with_env = 162,
+    direct_eval = 166,
 };
 
 comptime {
@@ -251,7 +253,8 @@ pub const Flags = packed struct(u16) {
     is_strict: bool = false,
     has_super: bool = false,
     has_nested_fn: bool = false,
-    _reserved: u7 = 0,
+    has_dynamic_scope: bool = false,
+    _reserved: u6 = 0,
 };
 
 pub const ExceptionHandler = struct {
@@ -452,6 +455,8 @@ pub fn disassemble(allocator: Allocator, block: *const CodeBlock) ![]u8 {
             .iter_end, .iter_close, .load_new_target, .load_arguments => try output.print(allocator, " r{d}", .{op.a}),
             .for_in_keys => try output.print(allocator, " r{d}, r{d}", .{ op.a, op.b }),
             .load_rest_args => try output.print(allocator, " r{d}, {d}", .{ op.a, op.b }),
+            .push_with_env => try output.print(allocator, " r{d}, {d}", .{ op.a, op.b }),
+            .direct_eval => try output.print(allocator, " r{d}, r{d}, r{d}", .{ op.a, op.b, op.c }),
             .setup_catch => try output.print(allocator, " r{d}, {d}", .{ op.a, jumpTarget(op) }),
             .end_catch => {},
             .load_this => try output.print(allocator, " r{d}", .{op.a}),

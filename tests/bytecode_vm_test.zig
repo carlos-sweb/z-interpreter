@@ -785,3 +785,47 @@ test "medium syntax part 3 parity: advanced params, for..of + IteratorClose, for
     try testing.expectEqual(@as(f64, 1), try runNumber(script, false));
     try testing.expectEqual(@as(f64, 1), try runNumber(script, true));
 }
+
+test "phase 3A-1 parity: catch destructuring, with strict SyntaxError, direct eval" {
+    const script =
+        \\// 1. catch destructuring with default
+        \\var cd = "";
+        \\try {
+        \\  throw { code: 404 };
+        \\} catch ({ code, msg = "not_found" }) {
+        \\  cd = code + ":" + msg;
+        \\}
+        \\var ok_catch = cd === "404:not_found";
+        \\
+        \\// 2. with statement throws SyntaxError in strict mode
+        \\var with_err = false;
+        \\try { eval("with ({ a: 1 }) { a; }"); } catch (e) { with_err = e instanceof SyntaxError; }
+        \\var ok_with = with_err;
+        \\
+        \\// 3. direct eval (string, non-string, empty)
+        \\var ok_eval = eval("20 + 22") === 42 && eval(7) === 7 && eval() === undefined;
+        \\
+        \\// 4. shadowed eval invokes local binding
+        \\function useShadow() {
+        \\  var eval = function(x) { return x * 2; };
+        \\  return eval(21);
+        \\}
+        \\var ok_shadow = useShadow() === 42;
+        \\
+        \\!ok_catch ? 401 : !ok_with ? 402 : !ok_eval ? 403 : !ok_shadow ? 404 : 1;
+    ;
+    try testing.expectEqual(@as(f64, 1), try runNumber(script, false));
+    try testing.expectEqual(@as(f64, 1), try runNumber(script, true));
+
+    // direct eval reading and mutating local variables inside a bytecode function
+    const local_eval_script =
+        \\function testLocalEval() {
+        \\  var a = 5;
+        \\  eval("a = a * 2 + 1");
+        \\  return a;
+        \\}
+        \\testLocalEval();
+    ;
+    try testing.expectEqual(@as(f64, 11), try runNumber(local_eval_script, false));
+    try testing.expectEqual(@as(f64, 11), try runNumber(local_eval_script, true));
+}

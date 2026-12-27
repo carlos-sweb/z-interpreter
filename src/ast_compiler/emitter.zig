@@ -706,6 +706,12 @@ pub const BytecodeEmitter = struct {
             .throw_stmt => |arg| try self.emitThrow(arg),
             .switch_stmt => |item| try self.emitSwitch(item),
             .labelled => |item| try self.emitLabelled(item),
+            .with_stmt => |item| {
+                const is_empty: u8 = if (item.body.data == .block and item.body.data.block.len == 0) 1 else 0;
+                const obj_reg = if (is_empty != 0) try self.emitExpression(item.object) else try self.emitSimple(.load_undefined);
+                try self.emitOp(.{ .opcode = .push_with_env, .a = obj_reg, .b = is_empty });
+                self.freeRegister(obj_reg);
+            },
             .debugger => {},
             .empty => {},
             .break_stmt => |label| {
@@ -1386,18 +1392,22 @@ pub const BytecodeEmitter = struct {
             self.scope_depth -= 1;
         }
         if (handler.param) |param| {
-            if (param.* != .identifier) return error.UnsupportedSyntax;
-            const p_slot = self.scope.patternSlot(param) orelse return error.UnsupportedSyntax;
-            const p_name = param.identifier.name;
-            try self.bindings.append(self.allocator, .{
-                .name = p_name,
-                .slot = p_slot,
-                .kind = .catch_binding,
-                .depth = self.scope_depth,
-                .captured = false,
-                .initialized = true,
-            });
-            try self.emitStore(p_name, err_reg);
+            if (param.* == .identifier) {
+                const p_slot = self.scope.patternSlot(param) orelse return error.UnsupportedSyntax;
+                const p_name = param.identifier.name;
+                try self.bindings.append(self.allocator, .{
+                    .name = p_name,
+                    .slot = p_slot,
+                    .kind = .catch_binding,
+                    .depth = self.scope_depth,
+                    .captured = false,
+                    .initialized = true,
+                });
+                try self.emitStore(p_name, err_reg);
+            } else {
+                try self.prebindPatternLexical(param, .catch_binding);
+                try self.emitBindPattern(param, err_reg, .let);
+            }
         }
         if (completion_reg) |res_reg| {
             try self.emitCompletionBlock(handler.body, res_reg);
@@ -2846,7 +2856,25 @@ pub const BytecodeEmitter = struct {
         var this_reg: ?u8 = null;
         const unwrapped = unwrapParen(call.callee);
         if (unwrapped.data == .identifier and std.mem.eql(u8, unwrapped.data.identifier, "eval")) {
-            return error.UnsupportedSyntax;
+            const callee_reg = try self.emitIdentifier("eval");
+            const args_arr = try self.allocRegister();
+            try self.emitOp(.{ .opcode = .new_array, .a = args_arr, .b = 0 });
+            for (call.args) |arg| {
+                if (arg.data == .spread) {
+                    const sp_reg = try self.emitExpression(arg.data.spread);
+                    try self.emitOp(.{ .opcode = .array_push_spread, .a = args_arr, .b = sp_reg });
+                    self.freeRegister(sp_reg);
+                } else {
+                    const v_reg = try self.emitExpression(arg);
+                    try self.emitOp(.{ .opcode = .array_push, .a = args_arr, .b = v_reg });
+                    self.freeRegister(v_reg);
+                }
+            }
+            const dst = try self.allocRegister();
+            try self.emitOp(.{ .opcode = .direct_eval, .a = dst, .b = args_arr, .c = callee_reg });
+            self.freeRegister(args_arr);
+            self.freeRegister(callee_reg);
+            return dst;
         }
         var global_call_name: ?[]const u8 = null;
         var callee = if (unwrapped.data == .member) blk: {

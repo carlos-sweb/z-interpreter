@@ -175,7 +175,8 @@ Para cargas con 100k–1M objetos/strings JS (SQLite, DOM/HTML, JSON/Pug):
 - [x] **Criterio de cierre:** `jit.o` y `runtime.o` permanecen `cached` al añadir opcodes `128..255`; unit tests 100% verdes (Debug + ReleaseFast, 0 leaks).
 
 ### Fase 3 — Los 7 ejes estructurales en Bytecode VM
-- [ ] **3A (Scopes dinámicos y capturas):** `UpvalueCell` (bloques y `for (let)` capturados) con `GcNode.upvalue_cell` en `gc_registry` y ruptura de ciclos `cell.val = JSValue.UNDEFINED` en `collectGarbage`/`freeAllGcNodes`; `has_dynamic_scope` (`with` y `direct_eval` vía `ast_compiler.o` → `bytecode.o`).
+- [x] **3A-1 (Scopes dinámicos y `catch` destructuring):** `has_dynamic_scope` (promoción de locales a `Environment`), `with_stmt` (`push_with_env` / `zrt_with_check`), `direct_eval` (`zrt_direct_eval` leyendo y mutando locales reales) y `catch` destructuring.
+- [ ] **3A-2 (UpvalueCell):** `UpvalueCell` (bloques y `for (let)` capturados) con `GcNode.upvalue_cell` en `gc_registry` y ruptura de ciclos `cell.val = JSValue.UNDEFINED` en `collectGarbage`/`freeAllGcNodes`.
 - [ ] **3B (Clases):** `ClassBlueprint`, `define_class`, `super_call`/`super_get_prop`/`super_set_prop`, `#private` + brands, `home_object`, static blocks y decorators en VM.
 - [ ] **3C (Suspensión y recursos):** `VmGeneratorFrame` para `async`/`await`, `function*`/`yield`/`yield*`, `async function*`; `using`/`await using` con `add_disposable` y `dispose_scope`.
 - [ ] **3D (Entrada unificada, ESM nativo y multi-realm):** migrar `runScriptFile`, `runPreload`, `evalLegacyScriptModule`, `evaluateModule` (live bindings sobre `UpvalueCell` + TLA en `VmGeneratorFrame`), `evalSource*` y multi-realm (`realm` en `CallFrame`) a `ast_compiler.o` → `bytecode.o`; añadir **Synthetic Native Modules** (`register_native_module`) en `ZIntHostApi` / `interpreter_module.zig`.

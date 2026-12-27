@@ -3826,7 +3826,7 @@ noinline fn vmExecLoop(
                 if (callee_block.flags.is_strict) {
                     if (frame.interp) |it| abi_rt.zrt_set_strict_mode(it, 1);
                 }
-                const needs_env = callee_block.capture_count > 0 or (!callee_block.flags.is_arrow and callee_block.flags.has_nested_fn);
+                const needs_env = callee_block.capture_count > 0 or callee_block.flags.has_dynamic_scope or (!callee_block.flags.is_arrow and callee_block.flags.has_nested_fn);
                 frame.pc = @intCast(ip + 1);
                 frames[frame_count] = CallFrame{
                     .block = callee_block,
@@ -3927,7 +3927,7 @@ noinline fn vmExecLoop(
                 if (callee_block.flags.is_strict) {
                     if (frame.interp) |it| abi_rt.zrt_set_strict_mode(it, 1);
                 }
-                const needs_env = callee_block.capture_count > 0 or (!callee_block.flags.is_arrow and callee_block.flags.has_nested_fn);
+                const needs_env = callee_block.capture_count > 0 or callee_block.flags.has_dynamic_scope or (!callee_block.flags.is_arrow and callee_block.flags.has_nested_fn);
                 frame.pc = @intCast(ip + 1);
                 frames[frame_count] = CallFrame{
                     .block = callee_block,
@@ -4038,7 +4038,7 @@ noinline fn vmExecLoop(
                 if (callee_block.flags.is_strict) {
                     if (frame.interp) |it| abi_rt.zrt_set_strict_mode(it, 1);
                 }
-                const needs_env = callee_block.capture_count > 0 or (!callee_block.flags.is_arrow and callee_block.flags.has_nested_fn);
+                const needs_env = callee_block.capture_count > 0 or callee_block.flags.has_dynamic_scope or (!callee_block.flags.is_arrow and callee_block.flags.has_nested_fn);
                 const next_interp: ?*abi_rt.RtHandle = if (cache.interp) |itp| @ptrCast(@alignCast(itp)) else frame.interp;
                 frame.* = CallFrame{
                     .block = callee_block,
@@ -4162,7 +4162,7 @@ noinline fn vmExecLoop(
                 if (callee_block.flags.is_strict) {
                     if (frame.interp) |it| abi_rt.zrt_set_strict_mode(it, 1);
                 }
-                const needs_env = callee_block.capture_count > 0 or (!callee_block.flags.is_arrow and callee_block.flags.has_nested_fn);
+                const needs_env = callee_block.capture_count > 0 or callee_block.flags.has_dynamic_scope or (!callee_block.flags.is_arrow and callee_block.flags.has_nested_fn);
                 const next_interp: ?*abi_rt.RtHandle = if (cache.interp) |itp| @ptrCast(@alignCast(itp)) else frame.interp;
                 frame.* = CallFrame{
                     .block = callee_block,
@@ -4558,6 +4558,31 @@ noinline fn vmExecLoop(
                 }
             }
             try setRegTracked(frame, frame_regs, op.a, arr_val);
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
+        .push_with_env => {
+            const op = code[ip];
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            const obj = try getRegister(frame_regs, op.a);
+            const ec = abi_rt.zrt_with_check(it, obj.bits, op.b);
+            if (ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(ec);
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
+        .direct_eval => {
+            const op = code[ip];
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            const args_arr = try getRegister(frame_regs, op.b);
+            const callee = try getRegister(frame_regs, op.c);
+            if (!args_arr.isArray()) return error.UnsupportedOpcode;
+            const slice = args_arr.asArray().value.toSlice();
+            const ap: ?[*]const abi_rt.JsBits = if (slice.len > 0) @ptrCast(slice.ptr) else null;
+            const cr = abi_rt.zrt_direct_eval(it, frame.closure_env, callee.bits, ap, slice.len);
+            if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+            try setRegTracked(frame, frame_regs, op.a, .{ .bits = cr.val });
             ip += 1;
             if (ip >= code.len) return error.MissingReturn;
             continue :dispatch code[ip].opcode;
