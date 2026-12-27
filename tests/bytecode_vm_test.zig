@@ -1000,3 +1000,78 @@ test "phase 3B-1 parity: classes, constructors, static/get/set/computed, extends
     try testing.expectEqual(@as(f64, 1), try runNumber(script, false));
     try testing.expectEqual(@as(f64, 1), try runNumber(script, true));
 }
+
+test "phase 3B-2 parity: public/static fields, #private + brand + in, static blocks, decorators" {
+    const script =
+        \\// 1. Public and static fields + init order + computed field key
+        \\var order = "";
+        \\function rec(tag, v) { order += tag; return v; }
+        \\var fk = "dynField";
+        \\class Fields {
+        \\  static s = rec("S", 10);
+        \\  a = rec("A", 1);
+        \\  [fk] = rec("D", 2);
+        \\  constructor() { order += "C"; }
+        \\}
+        \\var fi = new Fields();
+        \\var ok_fields = Fields.s === 10 && fi.a === 1 && fi.dynField === 2 && order === "SADC";
+        \\
+        \\// 2. #private fields, methods, getters/setters
+        \\class Secret {
+        \\  #val = 0;
+        \\  constructor(v) { this.#val = v; }
+        \\  get #double() { return this.#val * 2; }
+        \\  set #double(nv) { this.#val = nv / 2; }
+        \\  #add(x) { return this.#double + x; }
+        \\  run(x) { this.#double = 20; return this.#add(x); }
+        \\  static has(obj) { return #val in obj; }
+        \\}
+        \\var sec = new Secret(3);
+        \\var ok_priv = sec.run(5) === 25;
+        \\
+        \\// 3. #private brand check (TypeError on foreign object) + `#x in obj`
+        \\var brand_err = false;
+        \\try { sec.run.call({}, 1); } catch (e) { brand_err = e instanceof TypeError; }
+        \\var ok_brand = brand_err && Secret.has(sec) && !Secret.has({});
+        \\
+        \\// 4. static { ... } block reading & mutating enclosing scope (top-level)
+        \\var ext = 5;
+        \\class WithStatic {
+        \\  static total = 0;
+        \\  static {
+        \\    WithStatic.total = ext * 4;
+        \\    ext = 99;
+        \\  }
+        \\}
+        \\var ok_static_blk = WithStatic.total === 20 && ext === 99;
+        \\
+        \\// 5. Stage 3 class decorator
+        \\function tag(cls, ctx) {
+        \\  cls.decorated = ctx.kind === "class" && ctx.name === "Dec";
+        \\  return cls;
+        \\}
+        \\@tag
+        \\class Dec {}
+        \\var ok_dec = Dec.decorated === true;
+        \\
+        \\// 6. fields + #private + static block inside a bytecode function
+        \\function makeInside() {
+        \\  var base = 7;
+        \\  class Local {
+        \\    #x = base;
+        \\    static out = 0;
+        \\    static {
+        \\      Local.out = base + 3;
+        \\      base = 100;
+        \\    }
+        \\    read() { return this.#x; }
+        \\  }
+        \\  return Local.out + new Local().read();
+        \\}
+        \\var ok_fn_3b2 = makeInside() === 110;
+        \\
+        \\!ok_fields ? 611 : !ok_priv ? 612 : !ok_brand ? 613 : !ok_static_blk ? 614 : !ok_dec ? 615 : !ok_fn_3b2 ? 616 : 1;
+    ;
+    try testing.expectEqual(@as(f64, 1), try runNumber(script, false));
+    try testing.expectEqual(@as(f64, 1), try runNumber(script, true));
+}

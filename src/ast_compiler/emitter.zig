@@ -1415,21 +1415,8 @@ pub const BytecodeEmitter = struct {
         self.freeRegister(fn_reg);
     }
 
-    fn validateClassFor3B1(cnode: *const zfunctions.ClassNode) !void {
-        if (cnode.decorators.len > 0) return error.UnsupportedSyntax;
-        for (cnode.elements) |el| {
-            if (el.decorators.len > 0) return error.UnsupportedSyntax;
-            switch (el.kind) {
-                .field, .static_block => return error.UnsupportedSyntax,
-                .method, .get, .set => {},
-            }
-            if (el.key == .private) return error.UnsupportedSyntax;
-        }
-    }
-
     fn emitClassDeclaration(self: *BytecodeEmitter, ptr: anytype) anyerror!void {
         const cnode = zfunctions.asClassNode(ptr);
-        try validateClassFor3B1(cnode);
         const const_idx = try self.addConstant(.{ .function_node = @ptrCast(cnode) });
         const cls_reg = try self.allocRegister();
         try self.emitOp(.{ .opcode = .define_class, .a = cls_reg, .b = const_idx });
@@ -1459,7 +1446,6 @@ pub const BytecodeEmitter = struct {
 
     fn emitClassLike(self: *BytecodeEmitter, ptr: anytype) anyerror!u8 {
         const cnode = zfunctions.asClassNode(ptr);
-        try validateClassFor3B1(cnode);
         const const_idx = try self.addConstant(.{ .function_node = @ptrCast(cnode) });
         const cls_reg = try self.allocRegister();
         try self.emitOp(.{ .opcode = .define_class, .a = cls_reg, .b = const_idx });
