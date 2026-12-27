@@ -1,15 +1,19 @@
-//! Unit tests for the baseline JIT (moved verbatim from baseline.zig).
+//! Unit tests for the baseline JIT (moved from src/jit/baseline_test.zig).
 
-const std = @import("jit_common.zig").std;
-const JSValue = @import("jit_common.zig").JSValue;
-const vm = @import("jit_common.zig").vm;
-const masm = @import("masm.zig");
-const x64_asm = @import("x64_asm.zig");
-const ArrayBox = @import("jit_common.zig").ArrayBox;
+const std = @import("std");
+const zinterpreter = @import("zinterpreter");
+const Interpreter = zinterpreter.Interpreter;
+const jit_common = zinterpreter.jit_common;
+const JSValue = @import("zvalue").JSValue;
+const vm = zinterpreter.bytecode_vm;
+const masm = zinterpreter.jit_masm;
+const x64_asm = zinterpreter.jit_x64_asm;
+const ArrayBox = jit_common.ArrayBox;
 
 test "baseline JIT compiles and executes fib(20), NaN arithmetic, string bailout, global reassignment, and stack overflow" {
     if (!comptime masm.is_supported_host) return;
-    const Interpreter = @import("../interpreter.zig").Interpreter;
+    const Interpreter_unused = Interpreter;
+    _ = Interpreter_unused;
 
     // 1. fib(20) == 6765 + string bailout fib("10") + global reassignment
     {
@@ -90,7 +94,8 @@ test "baseline JIT compiles and executes fib(20), NaN arithmetic, string bailout
 
 test "baseline JIT compiles closures with load_global/store_global, multiple closure instances, and const/heap bailouts" {
     if (!comptime masm.is_supported_host) return;
-    const Interpreter = @import("../interpreter.zig").Interpreter;
+    const Interpreter_unused = Interpreter;
+    _ = Interpreter_unused;
 
     // 1. Closure counter (> 50 calls) + two independent closure instances sharing one CodeBlock
     {
@@ -153,7 +158,8 @@ test "baseline JIT compiles closures with load_global/store_global, multiple clo
 
 test "baseline JIT OSR compiles hot array loops, handles mid-loop type bailout without duplicating iterations, and isolates multiple loops" {
     if (!comptime masm.is_supported_host) return;
-    const Interpreter = @import("../interpreter.zig").Interpreter;
+    const Interpreter_unused = Interpreter;
+    _ = Interpreter_unused;
 
     // 1. Hot loop with new_array + set_elem_const + get_elem_const (> 100 iterations, 0 leaks)
     {
@@ -307,7 +313,8 @@ test "baseline JIT OSR compiles hot array loops, handles mid-loop type bailout w
 
 test "baseline JIT Phase 3B executes div_num, mod_num, neg, bitwise, comparisons, jump_if_false/true, dynamic get_elem/set_elem, and IEEE 754 edge cases" {
     if (!comptime masm.is_supported_host) return;
-    const Interpreter = @import("../interpreter.zig").Interpreter;
+    const Interpreter_unused = Interpreter;
+    _ = Interpreter_unused;
 
     // 1. Prime check / compute with div_num, mod_num, neg, comparisons, and jump_if_false/jump_if_true
     {
@@ -437,7 +444,8 @@ test "baseline JIT Phase 3B executes div_num, mod_num, neg, bitwise, comparisons
 
 test "baseline JIT OSR compiles direct calls to closures and helper functions, handles callee/global reassignment bailout, and handles heap arg bailout" {
     if (!comptime masm.is_supported_host) return;
-    const Interpreter = @import("../interpreter.zig").Interpreter;
+    const Interpreter_unused = Interpreter;
+    _ = Interpreter_unused;
 
     // 1. OSR loop calling closure c() (arg_count == 0) and helper add2(x, y) (arg_count == 2) > 200 times (0 leaks)
     {
@@ -556,7 +564,8 @@ test "baseline JIT OSR compiles direct calls to closures and helper functions, h
 
 test "baseline JIT Phase 4B fast self-recursion executes fib(20), handles deep recursion bailout, and handles global reassignment" {
     if (!comptime masm.is_supported_host) return;
-    const Interpreter = @import("../interpreter.zig").Interpreter;
+    const Interpreter_unused = Interpreter;
+    _ = Interpreter_unused;
 
     // 1. fib(20) == 6765 with 0 leaks
     {
@@ -625,7 +634,8 @@ test "baseline JIT Phase 4B fast self-recursion executes fib(20), handles deep r
 
 test "baseline JIT Phase 4C caches hot numeric locals in xmm4..xmm15, handles NaN canonicalization and mid-loop bailout" {
     if (!comptime masm.is_supported_host) return;
-    const Interpreter = @import("../interpreter.zig").Interpreter;
+    const Interpreter_unused = Interpreter;
+    _ = Interpreter_unused;
 
     // 1. Pure numeric loop with multiple accumulators and arithmetic/bitwise ops
     {
@@ -694,7 +704,8 @@ test "baseline JIT Phase 4C caches hot numeric locals in xmm4..xmm15, handles Na
 
 test "baseline JIT Phase 4D eliminates bailouts in bitwise sieve with array, mod_num, inline RC" {
     if (!comptime masm.is_supported_host) return;
-    const Interpreter = @import("../interpreter.zig").Interpreter;
+    const Interpreter_unused = Interpreter;
+    _ = Interpreter_unused;
 
     var allocating = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer allocating.deinit();
@@ -729,7 +740,8 @@ test "baseline JIT Phase 4D eliminates bailouts in bitwise sieve with array, mod
 
 test "baseline JIT Phase 5A hot loop reading and writing object properties (IC hit, 0 leaks)" {
     if (!comptime masm.is_supported_host) return;
-    const Interpreter = @import("../interpreter.zig").Interpreter;
+    const Interpreter_unused = Interpreter;
+    _ = Interpreter_unused;
 
     var allocating = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer allocating.deinit();
@@ -758,7 +770,8 @@ test "baseline JIT Phase 5A hot loop reading and writing object properties (IC h
 
 test "baseline JIT Phase 5A polymorphic loop alternating 2 shapes fallback" {
     if (!comptime masm.is_supported_host) return;
-    const Interpreter = @import("../interpreter.zig").Interpreter;
+    const Interpreter_unused = Interpreter;
+    _ = Interpreter_unused;
 
     var allocating = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer allocating.deinit();
@@ -787,7 +800,8 @@ test "baseline JIT Phase 5A polymorphic loop alternating 2 shapes fallback" {
 
 test "baseline JIT Phase 5A frozen object and accessor fall back to slow path" {
     if (!comptime masm.is_supported_host) return;
-    const Interpreter = @import("../interpreter.zig").Interpreter;
+    const Interpreter_unused = Interpreter;
+    _ = Interpreter_unused;
 
     var allocating = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer allocating.deinit();
@@ -827,7 +841,7 @@ test "baseline JIT OSR preserves non-hoisted ArrayBox across uncached index load
     const allocator = std.testing.allocator;
     var writer = std.Io.Writer.Allocating.init(allocator);
     defer writer.deinit();
-    var interp = try @import("../interpreter.zig").Interpreter.init(allocator, &writer.writer);
+    var interp = try Interpreter.init(allocator, &writer.writer);
     defer interp.deinit();
     interp.compile_options.use_bytecode_vm = true;
 
@@ -869,7 +883,7 @@ test "baseline JIT Phase J1: new Array(n) bytecode+OSR, member compound assign s
     const allocator = std.testing.allocator;
     var writer = std.Io.Writer.Allocating.init(allocator);
     defer writer.deinit();
-    var interp = try @import("../interpreter.zig").Interpreter.init(allocator, &writer.writer);
+    var interp = try Interpreter.init(allocator, &writer.writer);
     defer interp.deinit();
     interp.compile_options.use_bytecode_vm = true;
 
@@ -912,7 +926,7 @@ test "bytecode VM regressions: array defineProperty accessor, omitted params res
     const allocator = std.testing.allocator;
     var writer = std.Io.Writer.Allocating.init(allocator);
     defer writer.deinit();
-    var interp = try @import("../interpreter.zig").Interpreter.init(allocator, &writer.writer);
+    var interp = try Interpreter.init(allocator, &writer.writer);
     defer interp.deinit();
     interp.compile_options.use_bytecode_vm = true;
 
@@ -968,7 +982,7 @@ test "baseline JIT Phase J2.1: Math.sqrt OSR intrinsic (IEEE-754 + monkey-patch 
     const allocator = std.testing.allocator;
     var writer = std.Io.Writer.Allocating.init(allocator);
     defer writer.deinit();
-    var interp = try @import("../interpreter.zig").Interpreter.init(allocator, &writer.writer);
+    var interp = try Interpreter.init(allocator, &writer.writer);
     defer interp.deinit();
     interp.compile_options.use_bytecode_vm = true;
 
@@ -1052,7 +1066,7 @@ test "baseline JIT Phase J2.2B: hoisted (ptr, len), RC bailout on heap overwrite
     const allocator = std.testing.allocator;
     var writer = std.Io.Writer.Allocating.init(allocator);
     defer writer.deinit();
-    var interp = try @import("../interpreter.zig").Interpreter.init(allocator, &writer.writer);
+    var interp = try Interpreter.init(allocator, &writer.writer);
     defer interp.deinit();
     interp.compile_options.use_bytecode_vm = true;
 
@@ -1161,7 +1175,8 @@ test "baseline JIT Phase J2.2B: hoisted (ptr, len), RC bailout on heap overwrite
 
 test "baseline JIT Phase J2.2A: let and const OSR loops, lexical shadowing, const TypeError, TDZ ReferenceError, and for-let closures" {
     if (!comptime masm.is_supported_host) return;
-    const Interpreter = @import("../interpreter.zig").Interpreter;
+    const Interpreter_unused = Interpreter;
+    _ = Interpreter_unused;
 
     var allocating = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer allocating.deinit();
@@ -1291,7 +1306,8 @@ test "baseline JIT Phase J2.2A: let and const OSR loops, lexical shadowing, cons
 
 test "baseline JIT Phase J2.2A: TypedArray OSR fast-path (Float64Array, Int32Array, Uint8Array, length, NaN/-0, wrap-around, and OOB)" {
     if (!comptime masm.is_supported_host) return;
-    const Interpreter = @import("../interpreter.zig").Interpreter;
+    const Interpreter_unused = Interpreter;
+    _ = Interpreter_unused;
 
     var allocating = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer allocating.deinit();
@@ -1405,7 +1421,8 @@ test "baseline JIT Phase J2.2A: TypedArray OSR fast-path (Float64Array, Int32Arr
 
 test "baseline JIT Phase J2.3: OSR object property IC (nbody object array, polymorphism, prototype, defineProperty accessor/readonly, freeze, heap overwrite)" {
     if (!comptime masm.is_supported_host) return;
-    const Interpreter = @import("../interpreter.zig").Interpreter;
+    const Interpreter_unused = Interpreter;
+    _ = Interpreter_unused;
 
     var allocating = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer allocating.deinit();
@@ -1598,7 +1615,8 @@ test "baseline JIT Phase J2.3: OSR object property IC (nbody object array, polym
 
 test "baseline JIT Phase J2.4: String .length and .charCodeAt intrinsics in whole-function JIT + OSR, read-only String args, UTF-16 surrogates, edge indices, and prototype mutation" {
     if (!comptime masm.is_supported_host) return;
-    const Interpreter = @import("../interpreter.zig").Interpreter;
+    const Interpreter_unused = Interpreter;
+    _ = Interpreter_unused;
 
     var allocating = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer allocating.deinit();
@@ -1711,7 +1729,8 @@ test "baseline JIT Phase J2.4: String .length and .charCodeAt intrinsics in whol
 
 test "baseline JIT Phase J2.4B: FastIntAscii tier for rut_dv, borrowed string args in OSR, XMM preservation across pure leaf calls, overflow/UTF-16/prototype fallback" {
     if (!comptime masm.is_supported_host) return;
-    const Interpreter = @import("../interpreter.zig").Interpreter;
+    const Interpreter_unused = Interpreter;
+    _ = Interpreter_unused;
 
     var allocating = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer allocating.deinit();
@@ -1839,8 +1858,10 @@ test "baseline JIT Phase J2.4B: FastIntAscii tier for rut_dv, borrowed string ar
 
 test "baseline JIT string layout offsets, charCodeAt bounds-check NaN, and OSR 8-byte fast-path" {
     if (!comptime masm.is_supported_host) return;
-    const jit_common = @import("jit_common.zig");
-    const Interpreter = @import("../interpreter.zig").Interpreter;
+    const base_str_ptr = jit_common.str_data_ptr_off;
+    _ = base_str_ptr;
+    const Interpreter_unused = Interpreter;
+    _ = Interpreter_unused;
 
     // 1. Runtime validation of str_data_ptr_off and str_data_len_off against a real StringBox
     try std.testing.expect(jit_common.str_data_len_off != jit_common.str_data_ptr_off);
@@ -1921,7 +1942,8 @@ test "baseline JIT string layout offsets, charCodeAt bounds-check NaN, and OSR 8
 
 test "baseline JIT FastIntAscii micro-optimizations: reverse loop bounds elision, OOB non-pattern, -0 mul, magic mod 11, and cmov ternary" {
     if (!comptime masm.is_supported_host) return;
-    const Interpreter = @import("../interpreter.zig").Interpreter;
+    const Interpreter_unused = Interpreter;
+    _ = Interpreter_unused;
 
     var allocating = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer allocating.deinit();
@@ -2005,7 +2027,8 @@ test "baseline JIT FastIntAscii micro-optimizations: reverse loop bounds elision
 
 test "baseline JIT Phase J2.5: OSR binary search i32 index elision, nested matmul hoisted arrays, and hash i32 mul/Math.imul fast paths" {
     if (!comptime masm.is_supported_host) return;
-    const Interpreter = @import("../interpreter.zig").Interpreter;
+    const Interpreter_unused = Interpreter;
+    _ = Interpreter_unused;
 
     var allocating = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer allocating.deinit();
@@ -2124,7 +2147,8 @@ test "baseline JIT Phase J2.5: OSR binary search i32 index elision, nested matmu
 
 test "baseline JIT Phase J3.1 & J3.2: OSR heap property ICs, inline load_global slots, and Math intrinsics (abs/floor/ceil/trunc/min/max/imul)" {
     if (!comptime masm.is_supported_host) return;
-    const Interpreter = @import("../interpreter.zig").Interpreter;
+    const Interpreter_unused = Interpreter;
+    _ = Interpreter_unused;
 
     var allocating = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer allocating.deinit();
@@ -2264,7 +2288,8 @@ test "baseline JIT Phase J3.1 & J3.2: OSR heap property ICs, inline load_global 
 
 test "baseline JIT Phase J3.3: OSR inlining of small leaf functions and prototype methods, mutation bailout, getters, and sloppy this" {
     if (!comptime masm.is_supported_host) return;
-    const Interpreter = @import("../interpreter.zig").Interpreter;
+    const Interpreter_unused = Interpreter;
+    _ = Interpreter_unused;
 
     var allocating = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer allocating.deinit();
@@ -2325,7 +2350,8 @@ test "baseline JIT Phase J3.3: OSR inlining of small leaf functions and prototyp
 
 test "baseline JIT J-Port 0: SSE4.1 fallback, slab cleanup on bailout, and TLS-free JitRuntimeContext" {
     if (!comptime masm.is_supported_host) return;
-    const Interpreter = @import("../interpreter.zig").Interpreter;
+    const Interpreter_unused = Interpreter;
+    _ = Interpreter_unused;
     const code_memory = masm.code_memory;
 
     // 1. SSE2-only fallback for Math.floor/ceil/trunc (no roundsd emitted)

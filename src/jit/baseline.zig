@@ -520,8 +520,3 @@ pub noinline fn compileOsrImpl(
     try oc.emitExitsAndEpilogue();
     return m.finalizeExecutable();
 }
-
-
-test {
-    _ = @import("baseline_test.zig");
-}

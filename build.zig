@@ -69,6 +69,32 @@ pub fn build(b: *std.Build) void {
     build_options.addOption(bool, "enable_crypto_jws", enable_crypto_jws);
     const build_options_module = build_options.createModule();
 
+    // Isolated ABI modules (no shared abi/root.zig).
+    // Each downstream .o imports only the subset it needs to prevent cache invalidation.
+    const abi_value_module = b.addModule("abi_value", .{
+        .root_source_file = b.path("src/abi/value_abi.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const abi_rt_module = b.addModule("abi_rt", .{
+        .root_source_file = b.path("src/abi/rt_abi.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "abi_value", .module = abi_value_module }},
+    });
+    const abi_ir_module = b.addModule("abi_ir", .{
+        .root_source_file = b.path("src/abi/ir_abi.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "abi_value", .module = abi_value_module }},
+    });
+    const abi_jit_module = b.addModule("abi_jit", .{
+        .root_source_file = b.path("src/abi/jit_abi.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "abi_value", .module = abi_value_module }},
+    });
+
     const zparser_dep = b.dependency("zparser", .{ .target = target, .optimize = optimize });
     const zparser_module = zparser_dep.module("zparser");
 
@@ -338,107 +364,45 @@ pub fn build(b: *std.Build) void {
     const bench_vm_step = b.step("bench-vm", "Benchmark VM and AST walker on fib");
     bench_vm_step.dependOn(&run_vm_bench.step);
 
-    const test_step = b.step("test", "Run all tests");
+    const test_step = b.step("test", "Run all tests (supports -Dfilter=...)");
 
-    const test_files = [_][]const u8{
-        "tests/literals_test.zig",
-        "tests/operators_test.zig",
-        "tests/control_flow_test.zig",
-        "tests/functions_test.zig",
-        "tests/closures_test.zig",
-        "tests/console_test.zig",
-        "tests/not_implemented_test.zig",
-        "tests/integration_test.zig",
-        "tests/exceptions_test.zig",
-        "tests/switch_test.zig",
-        "tests/labels_test.zig",
-        "tests/bitwise_test.zig",
-        "tests/new_prototype_test.zig",
-        "tests/iteration_test.zig",
-        "tests/builtins_test.zig",
-        "tests/date_test.zig",
-        "tests/eval_test.zig",
-        "tests/prototypes_test.zig",
-        "tests/robustness_test.zig",
-        "tests/destructuring_test.zig",
-        "tests/methods_test.zig",
-        "tests/classes_test.zig",
-        "tests/private_test.zig",
-        "tests/hoisting_test.zig",
-        "tests/promise_test.zig",
-        "tests/generator_test.zig",
-        "tests/async_test.zig",
-        "tests/async_generator_test.zig",
-        "tests/refcount_test.zig",
-        "tests/module_test.zig",
-        "tests/function_methods_test.zig",
-        "tests/stack_guard_test.zig",
-        "tests/descriptors_test.zig",
-        "tests/constructors_test.zig",
-        "tests/arguments_test.zig",
-        "tests/symbol_test.zig",
-        "tests/array_methods_full_test.zig",
-        "tests/string_methods_full_test.zig",
-        "tests/map_set_test.zig",
-        "tests/regex_test.zig",
-        "tests/accessor_test.zig",
-        "tests/globals_a2_test.zig",
-        "tests/bigint_test.zig",
-        "tests/proxy_test.zig",
-        "tests/buffer_test.zig",
-        "tests/typed_array_test.zig",
-        "tests/typed_array_methods_test.zig",
-        "tests/temporal_test.zig",
-        "tests/temporal_order_test.zig",
-        "tests/gc_variant_coverage_test.zig",
-        "tests/toprimitive_test.zig",
-        "tests/bytecode_vm_test.zig",
-        "tests/toml_test.zig",
-        "tests/yaml_test.zig",
-        "tests/args_test.zig",
-        "tests/voca_test.zig",
-        "tests/crypto_test.zig",
-        "tests/realm_test.zig",
-        "tests/shadowrealm_test.zig",
-    };
+    // Unified test runner (replaces 59 separate b.addTest binaries).
+    const all_tests = b.addTest(.{
+        .name = "all_tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/all_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+        .filters = if (test_filter) |f| &.{f} else &.{},
+    });
+    all_tests.root_module.addImport("zinterpreter", zinterpreter_module);
+    all_tests.root_module.addImport("build_options", build_options_module);
+    if (ztoml_module) |m| all_tests.root_module.addImport("ztoml", m);
+    if (zyaml_module) |m| all_tests.root_module.addImport("zyaml", m);
+    if (zargs_module) |m| all_tests.root_module.addImport("zargs", m);
+    if (zvoca_module) |m| all_tests.root_module.addImport("zvoca", m);
+    if (zuuid_module) |m| all_tests.root_module.addImport("zuuid", m);
+    if (zcrypto_module) |m| all_tests.root_module.addImport("zcrypto", m);
+    all_tests.root_module.addImport("zparser", zparser_module);
+    all_tests.root_module.addImport("zstatements", zstatements_module);
+    all_tests.root_module.addImport("zfunctions", zfunctions_module);
+    all_tests.root_module.addImport("zvalue", zvalue_module);
+    all_tests.root_module.addImport("znumber", znumber_module);
+    all_tests.root_module.addImport("zmath", zmath_module);
+    if (zjson_module) |m| all_tests.root_module.addImport("zjson", m);
+    all_tests.root_module.addImport("zstring", zstring_module);
+    all_tests.root_module.addImport("zdate", zdate_module);
+    all_tests.root_module.addImport("zregex", zregex_module);
+    all_tests.root_module.addImport("ztemporal", ztemporal_module);
+    if (regex_lib_lp) |lp| all_tests.root_module.addObjectFile(lp);
+    if (yaml_lib_lp) |lp| all_tests.root_module.addObjectFile(lp);
+    if (yaml_stub_lib) |lib| all_tests.root_module.linkLibrary(lib);
+    if (toml_lib_lp) |lp| all_tests.root_module.addObjectFile(lp);
+    if (toml_stub_lib) |lib| all_tests.root_module.linkLibrary(lib);
 
-    inline for (test_files) |test_file| {
-        const unit_tests = b.addTest(.{
-            .root_module = b.createModule(.{
-                .root_source_file = b.path(test_file),
-                .target = target,
-                .optimize = optimize,
-            }),
-        });
-
-        unit_tests.root_module.addImport("zinterpreter", zinterpreter_module);
-        unit_tests.root_module.addImport("build_options", build_options_module);
-        if (ztoml_module) |m| unit_tests.root_module.addImport("ztoml", m);
-        if (zyaml_module) |m| unit_tests.root_module.addImport("zyaml", m);
-        if (zargs_module) |m| unit_tests.root_module.addImport("zargs", m);
-        if (zvoca_module) |m| unit_tests.root_module.addImport("zvoca", m);
-        if (zuuid_module) |m| unit_tests.root_module.addImport("zuuid", m);
-        if (zcrypto_module) |m| unit_tests.root_module.addImport("zcrypto", m);
-        unit_tests.root_module.addImport("zparser", zparser_module);
-        unit_tests.root_module.addImport("zstatements", zstatements_module);
-        unit_tests.root_module.addImport("zfunctions", zfunctions_module);
-        unit_tests.root_module.addImport("zvalue", zvalue_module);
-        unit_tests.root_module.addImport("znumber", znumber_module);
-        unit_tests.root_module.addImport("zmath", zmath_module);
-        if (zjson_module) |m| unit_tests.root_module.addImport("zjson", m);
-        unit_tests.root_module.addImport("zstring", zstring_module);
-        unit_tests.root_module.addImport("zdate", zdate_module);
-        unit_tests.root_module.addImport("zregex", zregex_module);
-        unit_tests.root_module.addImport("ztemporal", ztemporal_module);
-        if (regex_lib_lp) |lp| unit_tests.root_module.addObjectFile(lp);
-        if (yaml_lib_lp) |lp| unit_tests.root_module.addObjectFile(lp);
-        if (yaml_stub_lib) |lib| unit_tests.root_module.linkLibrary(lib);
-        if (toml_lib_lp) |lp| unit_tests.root_module.addObjectFile(lp);
-        if (toml_stub_lib) |lib| unit_tests.root_module.linkLibrary(lib);
-
-        const run_unit_tests = b.addRunArtifact(unit_tests);
-        test_step.dependOn(&run_unit_tests.step);
-    }
+    const run_all_tests = b.addRunArtifact(all_tests);
+    test_step.dependOn(&run_all_tests.step);
 
     const src_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -485,6 +449,21 @@ pub fn build(b: *std.Build) void {
 
     const test_src_step = b.step("test-src", "Run unit tests in src/ (supports -Dfilter=...)");
     test_src_step.dependOn(&run_src_tests.step);
+
+    const test_abi_step = b.step("test-abi", "Compile and validate the 4 isolated ABI modules (abi_value, abi_rt, abi_ir, abi_jit)");
+    const abi_test_specs = [_]struct { name: []const u8, mod: *std.Build.Module }{
+        .{ .name = "abi_value", .mod = abi_value_module },
+        .{ .name = "abi_rt", .mod = abi_rt_module },
+        .{ .name = "abi_ir", .mod = abi_ir_module },
+        .{ .name = "abi_jit", .mod = abi_jit_module },
+    };
+    for (abi_test_specs) |spec| {
+        const abi_test = b.addTest(.{
+            .name = b.fmt("test_{s}", .{spec.name}),
+            .root_module = spec.mod,
+        });
+        test_abi_step.dependOn(&b.addRunArtifact(abi_test).step);
+    }
 
     const check_step = b.step("check", "Compile src unit tests without executing (for cross-compilation checks)");
     const install_src_tests = b.addInstallBinFile(src_tests.getEmittedBin(), "src_tests");
