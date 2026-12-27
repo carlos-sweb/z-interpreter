@@ -301,6 +301,7 @@ pub const BytecodeEmitter = struct {
     next_register: u16,
     max_register: u16,
     scope_depth: u16 = 0,
+    block_env_depth: u16 = 0,
     try_depth: u16 = 0,
     current_loop: ?*LoopCtx = null,
     pending_label: ?[]const u8 = null,
@@ -581,7 +582,7 @@ pub const BytecodeEmitter = struct {
                     .slot = slot,
                     .kind = lkind,
                     .depth = self.scope_depth,
-                    .captured = (self.scope_depth == 0 and self.scope.capturesLocal(ident.name)),
+                    .captured = self.scope.capturesLocal(ident.name),
                     .initialized = false,
                 });
             },
@@ -600,7 +601,7 @@ pub const BytecodeEmitter = struct {
                         .slot = slot,
                         .kind = lkind,
                         .depth = self.scope_depth,
-                        .captured = (self.scope_depth == 0 and self.scope.capturesLocal(rest.name)),
+                        .captured = self.scope.capturesLocal(rest.name),
                         .initialized = false,
                     });
                 }
@@ -659,6 +660,7 @@ pub const BytecodeEmitter = struct {
         switch (statement.data) {
             .block => |items| {
                 const mark = self.bindings.items.len;
+                const env_mark = self.block_env_depth;
                 self.scope_depth += 1;
                 defer {
                     self.bindings.items.len = mark;
@@ -666,6 +668,10 @@ pub const BytecodeEmitter = struct {
                 }
                 try self.prebindBlockLexicals(items);
                 for (items) |item| try self.emitStatement(item);
+                while (self.block_env_depth > env_mark) {
+                    try self.emitOp(.{ .opcode = .pop_env });
+                    self.block_env_depth -= 1;
+                }
             },
             .return_stmt => |value| {
                 if (self.finally_stack.items.len > 0) {
@@ -782,6 +788,12 @@ pub const BytecodeEmitter = struct {
                 try self.emitOp(.{ .opcode = .store_local, .a = local_slot, .b = val_reg });
             }
             self.bindings.items[b_idx].initialized = true;
+        } else if (self.scope_depth > 0) {
+            self.bindings.items[b_idx].initialized = true;
+            const is_const_flag: u8 = if (var_kind == .@"const") 1 else 0;
+            const constant = try self.addConstant(.{ .property_key = name });
+            try self.emitOp(.{ .opcode = .push_env_var, .a = constant, .b = is_const_flag, .c = val_reg });
+            self.block_env_depth += 1;
         } else {
             self.bindings.items[b_idx].initialized = true;
             const init_mode: u8 = if (var_kind == .@"const") 2 else 1;
@@ -914,6 +926,17 @@ pub const BytecodeEmitter = struct {
                     try self.emitOp(.{ .opcode = .load_undefined, .a = local_slot });
                 }
                 self.bindings.items[b_idx].initialized = true;
+            } else if (self.scope_depth > 0) {
+                const val_reg = if (declarator.init) |init|
+                    try self.emitExpression(init)
+                else
+                    try self.emitSimple(.load_undefined);
+                self.bindings.items[b_idx].initialized = true;
+                const is_const_flag: u8 = if (variable.kind == .@"const") 1 else 0;
+                const constant = try self.addConstant(.{ .property_key = name });
+                try self.emitOp(.{ .opcode = .push_env_var, .a = constant, .b = is_const_flag, .c = val_reg });
+                self.block_env_depth += 1;
+                self.freeRegister(val_reg);
             } else {
                 const val_reg = if (declarator.init) |init|
                     try self.emitExpression(init)
@@ -1027,8 +1050,31 @@ pub const BytecodeEmitter = struct {
                     self.bindings.items.len = lex_mark;
                     self.scope_depth -= 1;
                 };
+                const CapturedLoopVar = struct {
+                    b_idx: usize,
+                    name: []const u8,
+                    slot: u8,
+                    is_const: u8,
+                    const_idx: u8,
+                };
+                var cap_vars: std.ArrayListUnmanaged(CapturedLoopVar) = .empty;
+                defer cap_vars.deinit(self.allocator);
                 if (has_lex_init) {
                     try self.prebindVariableLexical(c_style.init.?.decl);
+                    var bi = lex_mark;
+                    while (bi < self.bindings.items.len) : (bi += 1) {
+                        if (self.bindings.items[bi].captured) {
+                            const b = &self.bindings.items[bi];
+                            try cap_vars.append(self.allocator, .{
+                                .b_idx = bi,
+                                .name = b.name,
+                                .slot = try small(b.slot),
+                                .is_const = if (b.kind == .@"const") 1 else 0,
+                                .const_idx = try self.addConstant(.{ .property_key = b.name }),
+                            });
+                            b.captured = false;
+                        }
+                    }
                 }
                 if (c_style.init) |init| switch (init) {
                     .decl => |variable| try self.emitVariable(variable),
@@ -1058,9 +1104,23 @@ pub const BytecodeEmitter = struct {
                     end_jump = try self.emitJump(.jump_if_false, condition);
                     self.freeRegister(condition);
                 }
+                for (cap_vars.items) |cv| {
+                    try self.emitOp(.{ .opcode = .push_env_var, .a = cv.const_idx, .b = cv.is_const, .c = cv.slot });
+                    self.block_env_depth += 1;
+                    self.bindings.items[cv.b_idx].captured = true;
+                }
                 try self.emitStatement(body);
                 const update_pc = self.ops.items.len;
                 for (lctx.continues.items) |cj| try self.patchJump(cj, update_pc);
+                var ci = cap_vars.items.len;
+                while (ci > 0) {
+                    ci -= 1;
+                    const cv = cap_vars.items[ci];
+                    try self.emitOp(.{ .opcode = .load_global, .a = cv.slot, .b = cv.const_idx });
+                    try self.emitOp(.{ .opcode = .pop_env });
+                    self.block_env_depth -= 1;
+                    self.bindings.items[cv.b_idx].captured = false;
+                }
                 if (c_style.update) |update| {
                     try self.emitEffectExpression(update);
                 }
@@ -1136,6 +1196,7 @@ pub const BytecodeEmitter = struct {
         const end_jump = try self.emitJump(.jump_if_false, cmp_reg);
         self.freeRegister(cmp_reg);
 
+        const iter_env_mark = self.block_env_depth;
         const key_reg = try self.allocRegister();
         try self.emitOp(.{ .opcode = .get_elem, .a = key_reg, .b = keys_reg, .c = idx_reg });
         try self.emitForBindingValue(item.binding, key_reg);
@@ -1145,6 +1206,10 @@ pub const BytecodeEmitter = struct {
 
         const cont_pc = self.ops.items.len;
         for (lctx.continues.items) |cj| try self.patchJump(cj, cont_pc);
+        while (self.block_env_depth > iter_env_mark) {
+            try self.emitOp(.{ .opcode = .pop_env });
+            self.block_env_depth -= 1;
+        }
         const one_reg = try self.allocRegister();
         try self.emitLoadSmallInt(one_reg, 1.0);
         try self.emitOp(.{ .opcode = .add_num, .a = idx_reg, .b = idx_reg, .c = one_reg });
@@ -1221,6 +1286,7 @@ pub const BytecodeEmitter = struct {
         try self.emitOp(.{ .opcode = .iter_next, .a = val_reg, .b = done_reg, .c = iter_reg });
         const done_jump = try self.emitJump(.jump_if_true, done_reg);
 
+        const iter_env_mark = self.block_env_depth;
         try self.emitForBindingValue(item.binding, val_reg);
         self.freeRegister(val_reg);
 
@@ -1228,6 +1294,10 @@ pub const BytecodeEmitter = struct {
 
         const cont_pc = self.ops.items.len;
         for (lctx.continues.items) |cj| try self.patchJump(cj, cont_pc);
+        while (self.block_env_depth > iter_env_mark) {
+            try self.emitOp(.{ .opcode = .pop_env });
+            self.block_env_depth -= 1;
+        }
         const back_jump = try self.emitJump(.jump, 0);
         try self.patchJump(back_jump, loop_start);
 

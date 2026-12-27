@@ -755,11 +755,11 @@ pub const ScopeAnalyzer = struct {
         if (analysis.flags.has_super) self.has_super = true;
         for (analysis.free_names) |name| {
             if (self.resolveActive(name)) |decl| {
-                const is_scoped_lex = switch (decl.kind) {
-                    .let, .@"const", .class, .catch_binding => decl.depth > 0 or decl.in_loop,
+                const is_unsupported_lex = switch (decl.kind) {
+                    .class, .catch_binding => decl.depth > 0 or decl.in_loop,
                     else => false,
                 };
-                if (is_scoped_lex) return error.UnsupportedSyntax;
+                if (is_unsupported_lex) return error.UnsupportedSyntax;
                 try self.markCaptured(name);
             } else {
                 try self.addFree(name);
@@ -877,7 +877,7 @@ test "scope analyzer marks locals captured by a nested closure" {
     try std.testing.expectEqualStrings("global", analysis.free_names[0]);
 }
 
-test "scope analyzer assigns distinct slots for shadowed let/const and rejects for-let closures" {
+test "scope analyzer assigns distinct slots for shadowed let/const and captures for-let closures" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const p1 = try zfunctions.Parser.init(arena_state.allocator(), "function f(x) { let a = 1; { let a = 2; const x = 3; } for (let i = 0; i < 4; i++) {} for (let i = 0; i < 4; i++) {} }");
@@ -888,5 +888,7 @@ test "scope analyzer assigns distinct slots for shadowed let/const and rejects f
 
     const p2 = try zfunctions.Parser.init(arena_state.allocator(), "function g() { for (let i = 0; i < 3; i++) { const fn = () => i; } }");
     const s2 = try p2.parseStatement();
-    try std.testing.expectError(error.UnsupportedSyntax, ScopeAnalyzer.analyze(std.testing.allocator, zfunctions.asFunctionNode(s2.data.function_declaration)));
+    var a2 = try ScopeAnalyzer.analyze(std.testing.allocator, zfunctions.asFunctionNode(s2.data.function_declaration));
+    defer a2.deinit(std.testing.allocator);
+    try std.testing.expect(a2.capturesLocal("i"));
 }

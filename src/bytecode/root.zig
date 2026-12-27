@@ -243,6 +243,13 @@ const _test_stubs = if (builtin.is_test) struct {
     export fn zrt_clone_upvalue(_: *abi_rt.RtHandle, _: abi_rt.JsBits) callconv(.c) abi_rt.CallResult {
         return .{};
     }
+    export fn zrt_push_env_var(_: *abi_rt.RtHandle, parent: *abi_rt.EnvHandle, _: [*]const u8, _: usize, _: abi_rt.JsBits, _: u8, out_env: *?*abi_rt.EnvHandle) callconv(.c) u32 {
+        out_env.* = parent;
+        return 0;
+    }
+    export fn zrt_pop_env(env: *abi_rt.EnvHandle) callconv(.c) ?*abi_rt.EnvHandle {
+        return env;
+    }
     export fn zrt_inspect_fast_fn(_: abi_rt.JsBits, _: *abi_rt.ZrtFastFnInfo) callconv(.c) u8 {
         return 0;
     }

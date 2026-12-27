@@ -869,3 +869,56 @@ test "phase 3A-2: GC-managed UpvalueCell ABI (new/load/store/clone/cycle break)"
     cyc.deinit();
     interp.collectGarbage();
 }
+
+test "phase 3A-3 parity: per-iteration for(let), for..of(let), for..in(let), and nested block captures" {
+    const script =
+        \\// 1. for (let i = 0; i < 5; i++) with closure read, closure mutate, and body mutate + update
+        \\var fns1 = [];
+        \\var muts = [];
+        \\for (let i = 0; i < 5; i++) {
+        \\  fns1.push(function() { return i; });
+        \\  muts.push(function() { i += 10; return i; });
+        \\}
+        \\var bodyMut = [];
+        \\for (let j = 0; j < 6; j++) {
+        \\  j += 1;
+        \\  bodyMut.push(function() { return j; });
+        \\}
+        \\var ok_for_let =
+        \\  fns1[0]() === 0 && fns1[2]() === 2 && fns1[4]() === 4 &&
+        \\  muts[1]() === 11 && fns1[1]() === 11 && fns1[2]() === 2 &&
+        \\  bodyMut.length === 3 && bodyMut[0]() === 1 && bodyMut[1]() === 3 && bodyMut[2]() === 5;
+        \\
+        \\// 2. for (let x of ...) capturing binding per iteration
+        \\var fnsOf = [];
+        \\for (let x of [10, 20, 30]) {
+        \\  fnsOf.push(function() { return x; });
+        \\}
+        \\var ok_for_of_let = fnsOf[0]() === 10 && fnsOf[1]() === 20 && fnsOf[2]() === 30;
+        \\
+        \\// 3. for (let k in ...) capturing binding per iteration
+        \\var fnsIn = [];
+        \\for (let k in { a: 1, b: 2, c: 3 }) {
+        \\  fnsIn.push(function() { return k; });
+        \\}
+        \\var joined = fnsIn[0]() + fnsIn[1]() + fnsIn[2]();
+        \\var ok_for_in_let = fnsIn.length === 3 && joined.indexOf("a") >= 0 && joined.indexOf("b") >= 0 && joined.indexOf("c") >= 0;
+        \\
+        \\// 4. Nested blocks with shadowed let/const captured by closures
+        \\var fOut, fIn;
+        \\{
+        \\  let x = 1;
+        \\  fOut = function() { return x; };
+        \\  {
+        \\    const x = 99;
+        \\    fIn = function() { return x; };
+        \\  }
+        \\  x = 2;
+        \\}
+        \\var ok_blocks = fOut() === 2 && fIn() === 99;
+        \\
+        \\!ok_for_let ? 501 : !ok_for_of_let ? 502 : !ok_for_in_let ? 503 : !ok_blocks ? 504 : 1;
+    ;
+    try testing.expectEqual(@as(f64, 1), try runNumber(script, false));
+    try testing.expectEqual(@as(f64, 1), try runNumber(script, true));
+}

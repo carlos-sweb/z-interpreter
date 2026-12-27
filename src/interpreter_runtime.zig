@@ -1156,6 +1156,35 @@ pub export fn zrt_clone_upvalue(rt: *abi_rt.RtHandle, cell_obj_bits: abi_rt.JsBi
     return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
 }
 
+pub export fn zrt_push_env_var(
+    rt: *abi_rt.RtHandle,
+    parent_h: *abi_rt.EnvHandle,
+    name_ptr: [*]const u8,
+    name_len: usize,
+    init_val_bits: abi_rt.JsBits,
+    is_const: u8,
+    out_env: *?*abi_rt.EnvHandle,
+) callconv(.c) u32 {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const parent: *Environment = @ptrCast(@alignCast(parent_h));
+    const child_env = it.gcChildEnv(parent) catch |err| return @backingInt(zrtErrCode(err));
+    const name = name_ptr[0..name_len];
+    const init_val: JSValue = .{ .bits = init_val_bits };
+    child_env.define(it.gc_allocator, name, init_val.retain()) catch |err| return @backingInt(zrtErrCode(err));
+    if (is_const != 0) {
+        child_env.markConst(it.gc_allocator, name) catch |err| return @backingInt(zrtErrCode(err));
+    }
+    zrt_env_struct_version_ptr_global().* +%= 1;
+    out_env.* = @ptrCast(child_env);
+    return @backingInt(abi_rt.ErrCode.ok);
+}
+
+pub export fn zrt_pop_env(env_h: *abi_rt.EnvHandle) callconv(.c) ?*abi_rt.EnvHandle {
+    const env: *Environment = @ptrCast(@alignCast(env_h));
+    zrt_env_struct_version_ptr_global().* +%= 1;
+    return if (env.parent) |p| @ptrCast(p) else null;
+}
+
 pub export fn zrt_env_resolve_this(env_h: ?*abi_rt.EnvHandle) callconv(.c) abi_rt.JsBits {
     var cur: ?*Environment = if (env_h) |h| @ptrCast(@alignCast(h)) else null;
     while (cur) |e| : (cur = e.parent) {

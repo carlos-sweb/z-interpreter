@@ -87,6 +87,8 @@ comptime {
     _ = rt.zrt_load_upvalue;
     _ = rt.zrt_store_upvalue;
     _ = rt.zrt_clone_upvalue;
+    _ = rt.zrt_push_env_var;
+    _ = rt.zrt_pop_env;
     _ = rt.zrt_env_resolve_this;
     _ = rt.zrt_global_object_box_ptr;
     _ = rt.zrt_fill_jit_layout;

@@ -145,6 +145,7 @@ pub const Opcode = enum(u8) {
     for_in_keys = 188,
     load_arguments = 189,
     load_rest_args = 190,
+    push_env_var = 191,
 };
 
 pub const Op = extern struct {

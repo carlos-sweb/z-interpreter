@@ -4629,6 +4629,30 @@ noinline fn vmExecLoop(
             if (ip >= code.len) return error.MissingReturn;
             continue :dispatch code[ip].opcode;
         },
+        .push_env_var => {
+            const op = code[ip];
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            const parent = frame.closure_env orelse return error.UnsupportedOpcode;
+            const name = try constantKey(frame.block, op.a);
+            const init_val = try getRegister(frame_regs, op.c);
+            var child_env: ?*abi_rt.EnvHandle = null;
+            const ec = abi_rt.zrt_push_env_var(it, parent, name.ptr, name.len, init_val.bits, op.b, &child_env);
+            if (ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(ec);
+            frame.closure_env = child_env;
+            clearGlobalCache();
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
+        .pop_env => {
+            if (frame.closure_env) |env| {
+                frame.closure_env = abi_rt.zrt_pop_env(env);
+                clearGlobalCache();
+            }
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
         .setup_catch => {
             try setupCatchOp(catch_stack, &catch_top, frame_count, reg_top, frame.block, code[ip]);
             ip += 1;

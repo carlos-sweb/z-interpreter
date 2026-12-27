@@ -282,6 +282,9 @@ pub extern fn zrt_new_upvalue(rt: *RtHandle, init_val: JsBits) callconv(.c) Call
 pub extern fn zrt_load_upvalue(cell_obj: JsBits) callconv(.c) JsBits;
 pub extern fn zrt_store_upvalue(rt: *RtHandle, cell_obj: JsBits, new_val: JsBits) callconv(.c) void;
 pub extern fn zrt_clone_upvalue(rt: *RtHandle, cell_obj: JsBits) callconv(.c) CallResult;
+// Corte 3A-3: per-iteration/block lexical Environment push/pop
+pub extern fn zrt_push_env_var(rt: *RtHandle, parent: *EnvHandle, name_ptr: [*]const u8, name_len: usize, init_val: JsBits, is_const: u8, out_env: *?*EnvHandle) callconv(.c) u32;
+pub extern fn zrt_pop_env(env: *EnvHandle) callconv(.c) ?*EnvHandle;
 pub const ZrtFastFnInfo = extern struct {
     func: NativeFastFn,
     user_ctx: ?*anyopaque = null,
