@@ -142,7 +142,7 @@ Para cargas con 100k–1M objetos/strings JS (SQLite, DOM/HTML, JSON/Pug):
 - [x] Crear `src/abi/value_abi.zig` (incluyendo `ZIntAlloc`), `src/abi/rt_abi.zig` (incluyendo diseño base de `ZIntHostApi`, `ObjectSlots.native_external`, `persistent_roots`, handle-scope y `NativeFastFlags`), `src/abi/ir_abi.zig` y `src/abi/jit_abi.zig` como 4 módulos independientes en `build.zig`.
 - [x] Añadir opción `-Dexternal-shape-counter=true` (default `false`) en `~/z-object` con `extern fn zobject_next_shape_id() callconv(.c) u32`.
 - [x] Desacoplar `jit.o` con `JitLayoutTable`, `JitHelperTable`, `JitOp` (`0..127` / `0..64` activos) y lista blanca cerrada; mover `src/jit/baseline_test.zig` a `tests/jit_baseline_test.zig`.
-- [ ] *(Diferido al inicio de Fase 1A)* Desacoplar `bridges.o` eliminando `@import("interpreter.zig")` de `temporal_builtin_abi.zig`.
+- [ ] *(Diferido a Fase 1C sobre `ZIntHostApi`)* Desacoplar `bridges.o` eliminando `@import("interpreter.zig")` de `temporal_builtin_abi.zig`.
 - [x] Unificar los 59 `test_files` en `tests/all_tests.zig` enlazando los `.o` + añadir step `zig build objs`.
 - [x] **Criterio de cierre:** `zig build test` (Debug + ReleaseFast, 0 leaks) 100% verde; `zig build objs --summary all` confirma `jit.o` en `cached` al editar `bytecode/vm.zig`; `test-abi` y `test-jit` (incl. los 4 unit tests de `code_memory.zig`) en verde.
 

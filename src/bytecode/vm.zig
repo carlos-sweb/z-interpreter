@@ -2512,6 +2512,10 @@ pub fn clearPropIC() void {
     @memset(&tl_prop_ic, .{});
 }
 
+pub export fn zvm_clear_prop_ic() callconv(.c) void {
+    clearPropIC();
+}
+
 pub fn vmCall(allocator: Allocator, block: *const codeblock.CodeBlock, closure_env: ?*Environment, this_value: JSValue, args: []const JSValue, interp: ?*interpreter_mod.Interpreter) !JSValue {
     const use_tl = !vm_buf_in_use;
     if (use_tl) vm_buf_in_use = true;

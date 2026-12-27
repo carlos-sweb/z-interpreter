@@ -6,6 +6,7 @@ const zfunctions = @import("zfunctions");
 const zparser = @import("zparser");
 const zstatements = @import("zstatements");
 const codeblock = @import("codeblock.zig");
+const abi_ir = @import("abi_ir");
 
 pub const CompiledCodeBlock = struct {
     block: codeblock.CodeBlock,
@@ -20,7 +21,7 @@ pub const CompiledCodeBlock = struct {
         }
         allocator.free(self.block.captured_names);
         allocator.free(self.block.captured_is_lexical);
-        @import("vm.zig").clearPropIC();
+        abi_ir.zvm_clear_prop_ic();
         for (self.block.call_target_cache) |*c| {
             if (c.callee) |v| {
                 var val = v;

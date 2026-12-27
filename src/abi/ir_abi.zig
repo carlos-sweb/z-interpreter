@@ -150,6 +150,8 @@ pub const ConstantDesc = extern struct {
     ptr: ?[*]const u8 = null,
     len: usize = 0,
     num_val: f64 = 0,
+    // TODO(Fase 4): transient opaque *zfunctions.FunctionNode handle while AST Tree-Walker lives.
+    func_node_handle: ?*anyopaque = null,
 };
 
 pub const ExceptionKind = enum(u8) {
@@ -230,6 +232,8 @@ pub const CompiledChunk = extern struct {
     classes_len: usize = 0,
     module_meta: ModuleMeta = .{},
 };
+
+pub extern fn zvm_clear_prop_ic() callconv(.c) void;
 
 comptime {
     std.debug.assert(@sizeOf(Op) == 4);
