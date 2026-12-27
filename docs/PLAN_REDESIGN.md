@@ -147,7 +147,7 @@ Para cargas con 100k–1M objetos/strings JS (SQLite, DOM/HTML, JSON/Pug):
 - [x] **Criterio de cierre:** `zig build test` (Debug + ReleaseFast, 0 leaks) 100% verde; `zig build objs --summary all` confirma `jit.o` en `cached` al editar `bytecode/vm.zig`; `test-abi` y `test-jit` (incl. los 4 unit tests de `code_memory.zig`) en verde.
 
 ### Fase 1A — Partición en `ast_compiler.o`, `bytecode.o` y `runtime.o`
-- [ ] Encerrar `zparser`/`zstatements`/`zfunctions` + `ScopeAnalyzer` + `BytecodeEmitter` en `ast_compiler.o` emitiendo `*ChunkHandle` POD (`abi_ir`), recibiendo `*const ZIntAlloc` desde `runtime.o` en `zint_compile_*`/`zint_free_chunk` para preservar detección de 0 leaks con `std.testing.allocator`.
+- [x] Encerrar `zparser`/`zstatements`/`zfunctions` + `ScopeAnalyzer` + `BytecodeEmitter` en `ast_compiler.o` emitiendo `*ChunkHandle` POD (`abi_ir`), recibiendo `*const ZIntAlloc` desde `runtime.o` en `zint_compile_*`/`zint_free_chunk` para preservar detección de 0 leaks con `std.testing.allocator`.
 - [ ] Separar `bytecode.o` (`vm.zig`) y `runtime.o` (conservando builtins + fallback Tree-Walker y AST temporal hasta Fase 4; **sin importar `abi_ir`**).
 - [ ] Proveer el único `export fn zobject_next_shape_id` en `runtime.o` y pasar `env_struct_version` por `*const u64`.
 - [ ] **Criterio de cierre:** `zig build objs --summary all` + `stat` demuestran que editar `bytecode.o` o añadir un opcode `>= 128` en `abi_ir.zig` deja `runtime.o` (con los 22K LOC de builtins), `jit.o` y `bridges.o` en `cached`; 100% unit tests + Test262 sin regresiones.

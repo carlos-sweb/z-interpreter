@@ -214,7 +214,18 @@ pub const Constant = union(enum) {
     function_node: *zfunctions.FunctionNode,
 };
 
-pub const Flags = scope_analyzer.Flags;
+pub const Flags = packed struct(u16) {
+    is_arrow: bool = false,
+    is_generator: bool = false,
+    is_async: bool = false,
+    needs_arguments: bool = false,
+    lexical_this: bool = false,
+    has_try: bool = false,
+    is_strict: bool = false,
+    has_super: bool = false,
+    has_nested_fn: bool = false,
+    _reserved: u7 = 0,
+};
 
 pub const ExceptionHandler = struct {
     start_pc: u32,
@@ -395,12 +406,105 @@ pub fn jumpTarget(op: Op) usize {
     return (@as(usize, op.b) << 8) | op.c;
 }
 
-pub const scope_analyzer = @import("scope_analyzer.zig");
-pub const LocalKind = scope_analyzer.LocalKind;
-pub const Local = scope_analyzer.Local;
-pub const ScopeAnalysis = scope_analyzer.ScopeAnalysis;
-pub const ScopeAnalyzer = scope_analyzer.ScopeAnalyzer;
+pub const CompiledCodeBlock = struct {
+    block: CodeBlock,
 
-test {
-    _ = scope_analyzer;
-}
+    pub fn deinit(self: *CompiledCodeBlock, allocator: Allocator) void {
+        self.block.deinitJit(allocator);
+        allocator.free(self.block.ops);
+        allocator.free(self.block.constants);
+        allocator.free(self.block.exception_table);
+        for (self.block.captured_names) |name| {
+            allocator.free(name);
+        }
+        allocator.free(self.block.captured_names);
+        allocator.free(self.block.captured_is_lexical);
+        @import("abi_ir").zvm_clear_prop_ic();
+        for (self.block.call_target_cache) |*c| {
+            if (c.callee) |v| {
+                var val = v;
+                val.deinit();
+            }
+        }
+        allocator.free(self.block.call_target_cache);
+        self.* = undefined;
+    }
+
+    pub fn fromIrBlock(allocator: Allocator, ir: *const @import("abi_ir").IrCompiledBlock) !CompiledCodeBlock {
+        const ops = try allocator.alloc(Op, ir.ops_len);
+        errdefer allocator.free(ops);
+        if (ir.ops_len > 0 and ir.ops_ptr != null) {
+            const src_ops = ir.ops_ptr.?[0..ir.ops_len];
+            for (src_ops, 0..) |so, i| {
+                ops[i] = .{
+                    .opcode = @fromBackingInt(@intCast(@backingInt(so.opcode))),
+                    .a = so.a,
+                    .b = so.b,
+                    .c = so.c,
+                };
+            }
+        }
+
+        const constants = try allocator.alloc(Constant, ir.constants_len);
+        errdefer allocator.free(constants);
+        if (ir.constants_len > 0 and ir.constants_ptr != null) {
+            const src_c = ir.constants_ptr.?[0..ir.constants_len];
+            for (src_c, 0..) |sc, i| {
+                constants[i] = switch (sc.kind) {
+                    .number => .{ .number = sc.num_val },
+                    .boolean => .{ .boolean = sc.bool_val },
+                    .string => .{ .string = if (sc.ptr) |p| p[0..sc.len] else "" },
+                    .bigint => .{ .bigint = if (sc.ptr) |p| p[0..sc.len] else "" },
+                    .property_key => .{ .property_key = if (sc.ptr) |p| p[0..sc.len] else "" },
+                    .func_index => .{ .function_node = @ptrCast(@alignCast(sc.func_node_handle.?)) },
+                    else => .{ .boolean = false },
+                };
+            }
+        }
+
+        const call_target_cache = try allocator.alloc(CallSiteCache, ir.call_sites_len);
+        errdefer allocator.free(call_target_cache);
+        if (ir.call_sites_len > 0 and ir.call_sites_ptr != null) {
+            const src_cs = ir.call_sites_ptr.?[0..ir.call_sites_len];
+            for (src_cs, 0..) |sc, i| {
+                call_target_cache[i] = .{
+                    .arg_count = sc.arg_count,
+                    .this_reg = if (sc.has_this_reg) sc.this_reg else null,
+                    .global_name = if (sc.global_name_ptr) |p| p[0..sc.global_name_len] else null,
+                };
+            }
+        }
+
+        const captured_names = try allocator.alloc([]const u8, ir.captured_names_len);
+        errdefer allocator.free(captured_names);
+        var duped: usize = 0;
+        errdefer for (captured_names[0..duped]) |n| allocator.free(n);
+        if (ir.captured_names_len > 0 and ir.captured_names_ptr != null) {
+            const src_n = ir.captured_names_ptr.?[0..ir.captured_names_len];
+            for (src_n, 0..) |sn, i| {
+                captured_names[i] = try allocator.dupe(u8, if (sn.ptr) |p| p[0..sn.len] else "");
+                duped += 1;
+            }
+        }
+
+        const captured_is_lexical = try allocator.alloc(bool, ir.captured_is_lexical_len);
+        errdefer allocator.free(captured_is_lexical);
+        if (ir.captured_is_lexical_len > 0 and ir.captured_is_lexical_ptr != null) {
+            @memcpy(captured_is_lexical, ir.captured_is_lexical_ptr.?[0..ir.captured_is_lexical_len]);
+        }
+
+        return .{ .block = .{
+            .ops = ops,
+            .constants = constants,
+            .call_target_cache = call_target_cache,
+            .captured_names = captured_names,
+            .captured_is_lexical = captured_is_lexical,
+            .local_count = ir.local_count,
+            .register_count = ir.register_count,
+            .param_count = ir.param_count,
+            .capture_count = ir.capture_count,
+            .flags = @bitCast(ir.flags_bits),
+            .name = if (ir.name_ptr) |p| p[0..ir.name_len] else null,
+        } };
+    }
+};

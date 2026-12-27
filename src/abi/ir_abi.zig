@@ -235,6 +235,69 @@ pub const CompiledChunk = extern struct {
 
 pub extern fn zvm_clear_prop_ic() callconv(.c) void;
 
+pub const IrSlice = extern struct {
+    ptr: ?[*]const u8 = null,
+    len: usize = 0,
+};
+
+pub const IrCallSite = extern struct {
+    arg_count: u8 = 0,
+    this_reg: u8 = 0,
+    has_this_reg: bool = false,
+    _pad: [5]u8 = .{ 0, 0, 0, 0, 0 },
+    global_name_ptr: ?[*]const u8 = null,
+    global_name_len: usize = 0,
+};
+
+pub const IrCompileStatus = enum(u32) {
+    ok = 0,
+    unsupported_syntax = 1,
+    unknown_local = 2,
+    out_of_memory = 3,
+    too_many_registers = 4,
+    other_error = 5,
+};
+
+/// POD compiled bytecode block transferred from `ast_compiler.o` to `runtime.o`/`bytecode.o`.
+/// All owned slices are allocated via the caller-supplied `*const abi_value.ZIntAlloc`
+/// and must be freed via `zint_free_chunk`.
+pub const IrCompiledBlock = extern struct {
+    ops_ptr: ?[*]Op = null,
+    ops_len: usize = 0,
+    constants_ptr: ?[*]ConstantDesc = null,
+    constants_len: usize = 0,
+    call_sites_ptr: ?[*]IrCallSite = null,
+    call_sites_len: usize = 0,
+    captured_names_ptr: ?[*]IrSlice = null,
+    captured_names_len: usize = 0,
+    captured_is_lexical_ptr: ?[*]bool = null,
+    captured_is_lexical_len: usize = 0,
+    name_ptr: ?[*]const u8 = null,
+    name_len: usize = 0,
+    local_count: u16 = 0,
+    register_count: u16 = 0,
+    param_count: u16 = 0,
+    capture_count: u16 = 0,
+    flags_bits: u16 = 0,
+    _pad: [6]u8 = .{ 0, 0, 0, 0, 0, 0 },
+};
+
+pub extern fn zint_compile_fn_ast(
+    alloc: *const value_abi.ZIntAlloc,
+    fn_node_ptr: *const anyopaque,
+    out: *IrCompiledBlock,
+) callconv(.c) IrCompileStatus;
+pub extern fn zint_compile_script_ast(
+    alloc: *const value_abi.ZIntAlloc,
+    stmts_ptr: [*]const u8,
+    stmts_len: usize,
+    out: *IrCompiledBlock,
+) callconv(.c) IrCompileStatus;
+pub extern fn zint_free_chunk(
+    alloc: *const value_abi.ZIntAlloc,
+    chunk: *IrCompiledBlock,
+) callconv(.c) void;
+
 comptime {
     std.debug.assert(@sizeOf(Op) == 4);
     std.debug.assert(@alignOf(Op) == 1);

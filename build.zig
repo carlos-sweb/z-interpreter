@@ -122,6 +122,27 @@ pub fn build(b: *std.Build) void {
     const zfunctions_dep = b.dependency("zfunctions", .{ .target = target, .optimize = optimize });
     const zfunctions_module = zfunctions_dep.module("zfunctions");
 
+    // Standalone AST compiler object (`ast_compiler.o`):
+    // imports ONLY abi_value, abi_ir, zparser, zstatements, zfunctions.
+    const ast_compiler_obj_module = b.createModule(.{
+        .root_source_file = b.path("src/ast_compiler/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "abi_value", .module = abi_value_module },
+            .{ .name = "abi_ir", .module = abi_ir_module },
+            .{ .name = "zparser", .module = zparser_module },
+            .{ .name = "zstatements", .module = zstatements_module },
+            .{ .name = "zfunctions", .module = zfunctions_module },
+        },
+    });
+    const ast_compiler_obj = b.addObject(.{
+        .name = "ast_compiler",
+        .root_module = ast_compiler_obj_module,
+    });
+    const install_ast_compiler_obj = b.addInstallFileWithDir(ast_compiler_obj.getEmittedBin(), .{ .custom = "obj" }, "ast_compiler.o");
+    objs_step.dependOn(&install_ast_compiler_obj.step);
+
     const zvalue_dep = b.dependency("zvalue", .{ .target = target, .optimize = optimize });
     const zvalue_module = zvalue_dep.module("zvalue");
 
@@ -253,6 +274,7 @@ pub fn build(b: *std.Build) void {
     zinterpreter_module.addImport("abi_ir", abi_ir_module);
     zinterpreter_module.addImport("abi_jit", abi_jit_module);
     zinterpreter_module.addObject(jit_obj);
+    zinterpreter_module.addObject(ast_compiler_obj);
     if (ztoml_module) |m| zinterpreter_module.addImport("ztoml", m);
     if (zyaml_module) |m| zinterpreter_module.addImport("zyaml", m);
     if (zargs_module) |m| zinterpreter_module.addImport("zargs", m);
@@ -447,6 +469,7 @@ pub fn build(b: *std.Build) void {
     src_tests.root_module.addImport("abi_ir", abi_ir_module);
     src_tests.root_module.addImport("abi_jit", abi_jit_module);
     src_tests.root_module.addObject(jit_obj);
+    src_tests.root_module.addObject(ast_compiler_obj);
     if (ztoml_module) |m| src_tests.root_module.addImport("ztoml", m);
     if (zyaml_module) |m| src_tests.root_module.addImport("zyaml", m);
     if (zargs_module) |m| src_tests.root_module.addImport("zargs", m);
@@ -502,6 +525,27 @@ pub fn build(b: *std.Build) void {
     test_jit_step.dependOn(&run_jit_tests.step);
     test_step.dependOn(&run_jit_tests.step);
 
+    const test_ast_compiler_step = b.step("test-ast-compiler", "Run standalone unit tests for src/ast_compiler/");
+    const ast_compiler_tests = b.addTest(.{
+        .name = "test_ast_compiler",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/ast_compiler/root.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "abi_value", .module = abi_value_module },
+                .{ .name = "abi_ir", .module = abi_ir_module },
+                .{ .name = "zparser", .module = zparser_module },
+                .{ .name = "zstatements", .module = zstatements_module },
+                .{ .name = "zfunctions", .module = zfunctions_module },
+            },
+        }),
+        .filters = if (test_filter) |f| &.{f} else &.{},
+    });
+    const run_ast_compiler_tests = b.addRunArtifact(ast_compiler_tests);
+    test_ast_compiler_step.dependOn(&run_ast_compiler_tests.step);
+    test_step.dependOn(&run_ast_compiler_tests.step);
+
     const test_abi_step = b.step("test-abi", "Compile and validate the 4 isolated ABI modules (abi_value, abi_rt, abi_ir, abi_jit)");
     const abi_test_specs = [_]struct { name: []const u8, mod: *std.Build.Module }{
         .{ .name = "abi_value", .mod = abi_value_module },
@@ -517,8 +561,9 @@ pub fn build(b: *std.Build) void {
         test_abi_step.dependOn(&b.addRunArtifact(abi_test).step);
     }
 
-    const check_step = b.step("check", "Compile jit.o and src unit tests without executing (for fast checks)");
+    const check_step = b.step("check", "Compile jit.o, ast_compiler.o, and src unit tests without executing");
     check_step.dependOn(&jit_obj.step);
+    check_step.dependOn(&ast_compiler_obj.step);
     const install_src_tests = b.addInstallBinFile(src_tests.getEmittedBin(), "src_tests");
     check_step.dependOn(&install_src_tests.step);
 

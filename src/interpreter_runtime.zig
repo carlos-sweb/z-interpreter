@@ -28,8 +28,9 @@ const zstatements = @import("zstatements");
 const zfunctions = @import("zfunctions");
 const zvalue = @import("zvalue");
 const JSValue = zvalue.JSValue;
-const bytecode_emitter = @import("bytecode/emitter.zig");
 const bytecode_vm = @import("bytecode/vm.zig");
+const abi_ir = @import("abi_ir");
+const abi_value = @import("abi_value");
 const codeblock = @import("bytecode/codeblock.zig");
 const fiber_mod = @import("fiber.zig");
 
@@ -580,14 +581,37 @@ pub fn run(self: *Interpreter, source: []const u8) anyerror!JSValue {
         else => return err,
     };
     if (self.compile_options.use_bytecode_vm) {
-        var compiled = bytecode_emitter.BytecodeEmitter.emitScript(self.gc_allocator, program) catch |err| switch (err) {
-            error.UnsupportedSyntax, error.UnknownLocal => blk: {
+        const za_s = struct {
+            fn allocFn(ctx: ?*anyopaque, len: usize, log2_align: u8) callconv(.c) ?[*]u8 {
+                const a: *const Allocator = @ptrCast(@alignCast(ctx.?));
+                return a.rawAlloc(len, @fromBackingInt(@intCast(log2_align)), @returnAddress());
+            }
+            fn freeFn(ctx: ?*anyopaque, ptr: [*]u8, len: usize, log2_align: u8) callconv(.c) void {
+                const a: *const Allocator = @ptrCast(@alignCast(ctx.?));
+                a.rawFree(ptr[0..len], @fromBackingInt(@intCast(log2_align)), @returnAddress());
+            }
+        };
+        const za: abi_value.ZIntAlloc = .{
+            .ctx = @ptrCast(@constCast(&self.gc_allocator)),
+            .alloc = za_s.allocFn,
+            .free = za_s.freeFn,
+        };
+        var ir_chunk: abi_ir.IrCompiledBlock = .{};
+        const status = abi_ir.zint_compile_script_ast(&za, @ptrCast(program.ptr), program.len, &ir_chunk);
+        var compiled: ?codeblock.CompiledCodeBlock = switch (status) {
+            .ok => blk: {
+                defer abi_ir.zint_free_chunk(&za, &ir_chunk);
+                break :blk try codeblock.CompiledCodeBlock.fromIrBlock(self.gc_allocator, &ir_chunk);
+            },
+            .unsupported_syntax, .unknown_local => blk: {
                 if (self.compile_options.disasm) {
                     _ = self.console_error_writer.writeAll("warning: bytecode compilation fallback to tree-walker (unsupported syntax)\n") catch {};
                 }
                 break :blk null;
             },
-            else => return err,
+            .out_of_memory => return error.OutOfMemory,
+            .too_many_registers => return error.TooManyRegisters,
+            .other_error => return error.UnsupportedSyntax,
         };
         if (compiled) |*block| {
             if (self.strict_mode) block.block.flags.is_strict = true;

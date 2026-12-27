@@ -5,33 +5,218 @@ const Allocator = std.mem.Allocator;
 const zfunctions = @import("zfunctions");
 const zparser = @import("zparser");
 const zstatements = @import("zstatements");
-const codeblock = @import("codeblock.zig");
 const abi_ir = @import("abi_ir");
+const abi_value = @import("abi_value");
+const scope_analyzer = @import("scope_analyzer.zig");
+
+/// Pure local IR facade backed 100% by `abi_ir` and `scope_analyzer.zig`
+/// (zero `codeblock.zig`, `vm.zig`, `zvalue`, `zstring`, `zobject`, `abi_jit`, or `interpreter*`).
+const codeblock = struct {
+    pub const Opcode = abi_ir.Opcode;
+    pub const Op = abi_ir.Op;
+    pub const Flags = scope_analyzer.Flags;
+    pub const LocalKind = scope_analyzer.LocalKind;
+    pub const Local = scope_analyzer.Local;
+    pub const ScopeAnalysis = scope_analyzer.ScopeAnalysis;
+    pub const ScopeAnalyzer = scope_analyzer.ScopeAnalyzer;
+
+    pub const Constant = union(enum) {
+        number: f64,
+        string: []const u8,
+        boolean: bool,
+        bigint: []const u8,
+        property_key: []const u8,
+        function_node: *zfunctions.FunctionNode,
+    };
+
+    pub const CallSiteCache = struct {
+        arg_count: u8 = 0,
+        this_reg: ?u8 = null,
+        global_name: ?[]const u8 = null,
+    };
+
+    pub const CodeBlock = struct {
+        ops: []Op,
+        constants: []Constant,
+        call_target_cache: []CallSiteCache = &.{},
+        captured_names: []const []const u8 = &.{},
+        captured_is_lexical: []const bool = &.{},
+        local_count: u16 = 0,
+        register_count: u16 = 0,
+        param_count: u16 = 0,
+        capture_count: u16 = 0,
+        flags: Flags = .{},
+        name: ?[]const u8 = null,
+    };
+
+    pub inline fn jumpTarget(op: Op) usize {
+        return (@as(usize, op.b) << 8) | op.c;
+    }
+};
 
 pub const CompiledCodeBlock = struct {
     block: codeblock.CodeBlock,
 
     pub fn deinit(self: *CompiledCodeBlock, allocator: Allocator) void {
-        self.block.deinitJit(allocator);
         allocator.free(self.block.ops);
         allocator.free(self.block.constants);
-        allocator.free(self.block.exception_table);
         for (self.block.captured_names) |name| {
             allocator.free(name);
         }
         allocator.free(self.block.captured_names);
         allocator.free(self.block.captured_is_lexical);
-        abi_ir.zvm_clear_prop_ic();
-        for (self.block.call_target_cache) |*c| {
-            if (c.callee) |v| {
-                var val = v;
-                val.deinit();
-            }
-        }
         allocator.free(self.block.call_target_cache);
+        abi_ir.zvm_clear_prop_ic();
         self.* = undefined;
     }
 };
+
+fn allocatorFromZInt(za: *const abi_value.ZIntAlloc) Allocator {
+    const S = struct {
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
+            const a: *const abi_value.ZIntAlloc = @ptrCast(@alignCast(ctx));
+            return a.alloc(a.ctx, len, @backingInt(alignment));
+        }
+        fn freeFn(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, _: usize) void {
+            const a: *const abi_value.ZIntAlloc = @ptrCast(@alignCast(ctx));
+            a.free(a.ctx, buf.ptr, buf.len, @backingInt(alignment));
+        }
+        const vtable: Allocator.VTable = .{
+            .alloc = allocFn,
+            .resize = Allocator.noResize,
+            .remap = Allocator.noRemap,
+            .free = freeFn,
+        };
+    };
+    return .{
+        .ptr = @ptrCast(@constCast(za)),
+        .vtable = &S.vtable,
+    };
+}
+
+fn fillIrBlock(allocator: Allocator, compiled: *CompiledCodeBlock, out: *abi_ir.IrCompiledBlock) !void {
+    const b = &compiled.block;
+    const ops = try allocator.alloc(abi_ir.Op, b.ops.len);
+    errdefer allocator.free(ops);
+    @memcpy(ops, b.ops);
+
+    const consts = try allocator.alloc(abi_ir.ConstantDesc, b.constants.len);
+    errdefer allocator.free(consts);
+    for (b.constants, 0..) |c, i| {
+        consts[i] = switch (c) {
+            .number => |n| .{ .kind = .number, .num_val = n },
+            .boolean => |bv| .{ .kind = .boolean, .bool_val = bv },
+            .string => |s| .{ .kind = .string, .ptr = s.ptr, .len = s.len },
+            .bigint => |s| .{ .kind = .bigint, .ptr = s.ptr, .len = s.len },
+            .property_key => |s| .{ .kind = .property_key, .ptr = s.ptr, .len = s.len },
+            .function_node => |fn_ptr| .{ .kind = .func_index, .func_node_handle = @ptrCast(fn_ptr) },
+        };
+    }
+
+    const cs = try allocator.alloc(abi_ir.IrCallSite, b.call_target_cache.len);
+    errdefer allocator.free(cs);
+    for (b.call_target_cache, 0..) |c, i| {
+        cs[i] = .{
+            .arg_count = c.arg_count,
+            .this_reg = c.this_reg orelse 0,
+            .has_this_reg = c.this_reg != null,
+            .global_name_ptr = if (c.global_name) |gn| gn.ptr else null,
+            .global_name_len = if (c.global_name) |gn| gn.len else 0,
+        };
+    }
+
+    const cap_names = try allocator.alloc(abi_ir.IrSlice, b.captured_names.len);
+    errdefer allocator.free(cap_names);
+    var duped: usize = 0;
+    errdefer for (cap_names[0..duped]) |sn| {
+        if (sn.ptr) |p| allocator.free(@constCast(p[0..sn.len]));
+    };
+    for (b.captured_names, 0..) |n, i| {
+        const copy = try allocator.dupe(u8, n);
+        cap_names[i] = .{ .ptr = copy.ptr, .len = copy.len };
+        duped += 1;
+    }
+
+    const cap_lex = try allocator.alloc(bool, b.captured_is_lexical.len);
+    errdefer allocator.free(cap_lex);
+    @memcpy(cap_lex, b.captured_is_lexical);
+
+    out.* = .{
+        .ops_ptr = if (ops.len > 0) ops.ptr else null,
+        .ops_len = ops.len,
+        .constants_ptr = if (consts.len > 0) consts.ptr else null,
+        .constants_len = consts.len,
+        .call_sites_ptr = if (cs.len > 0) cs.ptr else null,
+        .call_sites_len = cs.len,
+        .captured_names_ptr = if (cap_names.len > 0) cap_names.ptr else null,
+        .captured_names_len = cap_names.len,
+        .captured_is_lexical_ptr = if (cap_lex.len > 0) cap_lex.ptr else null,
+        .captured_is_lexical_len = cap_lex.len,
+        .name_ptr = if (b.name) |n| n.ptr else null,
+        .name_len = if (b.name) |n| n.len else 0,
+        .local_count = b.local_count,
+        .register_count = b.register_count,
+        .param_count = b.param_count,
+        .capture_count = b.capture_count,
+        .flags_bits = @bitCast(b.flags),
+    };
+}
+
+fn statusForError(err: anyerror) abi_ir.IrCompileStatus {
+    return switch (err) {
+        error.UnsupportedSyntax => .unsupported_syntax,
+        error.UnknownLocal => .unknown_local,
+        error.OutOfMemory => .out_of_memory,
+        error.TooManyRegisters => .too_many_registers,
+        else => .other_error,
+    };
+}
+
+pub export fn zint_compile_fn_ast(
+    alloc_za: *const abi_value.ZIntAlloc,
+    fn_node_ptr: *const anyopaque,
+    out: *abi_ir.IrCompiledBlock,
+) callconv(.c) abi_ir.IrCompileStatus {
+    const allocator = allocatorFromZInt(alloc_za);
+    const fnode: *const zfunctions.FunctionNode = @ptrCast(@alignCast(fn_node_ptr));
+    var compiled = BytecodeEmitter.emit(allocator, fnode) catch |err| return statusForError(err);
+    defer compiled.deinit(allocator);
+    fillIrBlock(allocator, &compiled, out) catch |err| return statusForError(err);
+    return .ok;
+}
+
+pub export fn zint_compile_script_ast(
+    alloc_za: *const abi_value.ZIntAlloc,
+    stmts_ptr: [*]const u8,
+    stmts_len: usize,
+    out: *abi_ir.IrCompiledBlock,
+) callconv(.c) abi_ir.IrCompileStatus {
+    const allocator = allocatorFromZInt(alloc_za);
+    const stmts: []const *const zstatements.Statement = @as([*]const *const zstatements.Statement, @ptrCast(@alignCast(stmts_ptr)))[0..stmts_len];
+    var compiled = BytecodeEmitter.emitScript(allocator, stmts) catch |err| return statusForError(err);
+    defer compiled.deinit(allocator);
+    fillIrBlock(allocator, &compiled, out) catch |err| return statusForError(err);
+    return .ok;
+}
+
+pub export fn zint_free_chunk(
+    alloc_za: *const abi_value.ZIntAlloc,
+    chunk: *abi_ir.IrCompiledBlock,
+) callconv(.c) void {
+    const allocator = allocatorFromZInt(alloc_za);
+    if (chunk.captured_names_ptr) |p| {
+        const names = p[0..chunk.captured_names_len];
+        for (names) |sn| {
+            if (sn.ptr) |np| allocator.free(@constCast(np[0..sn.len]));
+        }
+        allocator.free(names);
+    }
+    if (chunk.captured_is_lexical_ptr) |p| allocator.free(p[0..chunk.captured_is_lexical_len]);
+    if (chunk.call_sites_ptr) |p| allocator.free(p[0..chunk.call_sites_len]);
+    if (chunk.constants_ptr) |p| allocator.free(p[0..chunk.constants_len]);
+    if (chunk.ops_ptr) |p| allocator.free(p[0..chunk.ops_len]);
+    chunk.* = .{};
+}
 
 /// Lowers the arithmetic, branch, and bare-call subset. Unsupported syntax is
 /// reported during compilation; it still executes through the AST walker.
@@ -1726,7 +1911,7 @@ fn small(value: u16) !u8 {
     return @intCast(value);
 }
 
-test "emitter disassembles an add function" {
+test "emitter emits add function opcodes" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const parser = try zfunctions.Parser.init(arena_state.allocator(), "function add(a, b) { return a + b; }");
@@ -1734,12 +1919,12 @@ test "emitter disassembles an add function" {
     const function = zfunctions.asFunctionNode(statement.data.function_declaration);
     var compiled = try BytecodeEmitter.emit(std.testing.allocator, function);
     defer compiled.deinit(std.testing.allocator);
-    const text = try codeblock.disassemble(std.testing.allocator, &compiled.block);
-    defer std.testing.allocator.free(text);
-    try std.testing.expectEqualStrings(
-        "0000 add r2, r0, r1\n" ++
-            "0001 return_value r2\n" ++
-            "0002 return_undefined\n",
-        text,
-    );
+    try std.testing.expectEqual(@as(usize, 3), compiled.block.ops.len);
+    try std.testing.expectEqual(abi_ir.Opcode.add, compiled.block.ops[0].opcode);
+    try std.testing.expectEqual(@as(u8, 2), compiled.block.ops[0].a);
+    try std.testing.expectEqual(@as(u8, 0), compiled.block.ops[0].b);
+    try std.testing.expectEqual(@as(u8, 1), compiled.block.ops[0].c);
+    try std.testing.expectEqual(abi_ir.Opcode.return_value, compiled.block.ops[1].opcode);
+    try std.testing.expectEqual(@as(u8, 2), compiled.block.ops[1].a);
+    try std.testing.expectEqual(abi_ir.Opcode.return_undefined, compiled.block.ops[2].opcode);
 }
