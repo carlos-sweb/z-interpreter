@@ -12,6 +12,7 @@ const JSValue = zvalue.JSValue;
 
 const coercion = @import("coercion.zig");
 const bytecode_emitter = @import("bytecode/emitter.zig");
+const codeblock = @import("bytecode/codeblock.zig");
 const bytecode_vm = @import("bytecode/vm.zig");
 
 const interpreter_mod = @import("interpreter.zig");
@@ -372,7 +373,7 @@ pub fn makeClosure(self: *Interpreter, env: *Environment, fnode: *zfunctions.Fun
     closure_env.escaping = true;
     try self.gcTrackEnvironment(closure_env);
 
-    const body_strict = fnode.body == .block and @import("bytecode/codeblock.zig").hasUseStrict(fnode.body.block.data.block);
+    const body_strict = fnode.body == .block and @import("interpreter_runtime.zig").hasUseStrict(fnode.body.block.data.block);
     const ctx = try arena.create(ClosureCtx);
     ctx.* = .{
         .interp = self,
@@ -467,7 +468,7 @@ pub fn encodePrivateKey(self: *Interpreter, class_id: *anyopaque, name: []const 
 }
 
 pub fn normalizePrivateInProgram(allocator: Allocator, source: []const u8, stmts: []const *zstatements.Statement) anyerror!void {
-    const strict = @import("bytecode/codeblock.zig").hasUseStrict(stmts);
+    const strict = @import("interpreter_runtime.zig").hasUseStrict(stmts);
     return normalizePrivateInProgramMode(allocator, source, stmts, strict);
 }
 
@@ -517,7 +518,7 @@ fn normalizePrivateInPattern(allocator: Allocator, source: []const u8, pattern: 
 }
 
 fn normalizePrivateInFunction(allocator: Allocator, source: []const u8, fnode: *zfunctions.FunctionNode, outer_strict: bool) anyerror!void {
-    const body_strict = fnode.body == .block and @import("bytecode/codeblock.zig").hasUseStrict(fnode.body.block.data.block);
+    const body_strict = fnode.body == .block and @import("interpreter_runtime.zig").hasUseStrict(fnode.body.block.data.block);
     const strict = outer_strict or body_strict;
     if (strict) {
         const fn_name: ?[]const u8 = switch (fnode.kind) {
@@ -1997,7 +1998,7 @@ pub fn getOrCompileBytecode(self: *Interpreter, fnode: *const zfunctions.Functio
     cb.* = compiled;
     if (self.strict_mode) cb.block.flags.is_strict = true;
     if (self.compile_options.disasm) {
-        const text = bytecode_emitter.disassemble(self.gc_allocator, &cb.block) catch null;
+        const text = codeblock.disassemble(self.gc_allocator, &cb.block) catch null;
         if (text) |t| {
             defer self.gc_allocator.free(t);
             _ = self.console_error_writer.writeAll(t) catch {};

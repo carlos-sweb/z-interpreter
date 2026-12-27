@@ -566,7 +566,7 @@ fn runScriptBody(self: *Interpreter, path_opt: ?[]const u8, source: []const u8) 
     );
     self.current_source = parsed.source;
     const program = parsed.program;
-    const is_strict = @import("bytecode/codeblock.zig").hasUseStrict(program);
+    const is_strict = @import("interpreter_runtime.zig").hasUseStrict(program);
     interpreter_mod.normalizePrivateInProgramMode(ast_arena, parsed.source, program, is_strict) catch |err| switch (err) {
         error.InvalidOctalLiteral => {
             _ = self.throwError(.syntax_error, "Octal literals are not allowed in strict mode", .{}) catch {};
@@ -742,7 +742,7 @@ fn parseModuleGraph(self: *Interpreter, specifier: []const u8, referrer: ?[]cons
         }
     }
     const is_module = parse_as_module or has_module_syntax;
-    const is_strict = is_module or @import("bytecode/codeblock.zig").hasUseStrict(program);
+    const is_strict = is_module or @import("interpreter_runtime.zig").hasUseStrict(program);
     try interpreter_mod.normalizePrivateInProgramMode(ast_arena, parsed.source, program, is_strict);
     if (is_module) {
         var declared_privates: std.StringHashMapUnmanaged(void) = .empty;

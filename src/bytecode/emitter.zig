@@ -1495,7 +1495,7 @@ pub const BytecodeEmitter = struct {
         @memset(is_target, false);
         for (self.ops.items) |op| {
             if (isJumpWithTarget(op.opcode)) {
-                const t = jumpTarget(op);
+                const t = codeblock.jumpTarget(op);
                 if (t <= len) is_target[t] = true;
             }
         }
@@ -1508,7 +1508,7 @@ pub const BytecodeEmitter = struct {
         while (i < len) {
             pc_map[i] = new_len;
             if (i + 1 < len and !is_target[i + 1] and self.ops.items[i + 1].opcode == .jump_if_false and self.ops.items[i + 1].a == self.ops.items[i].a and fusedCmpOpcode(self.ops.items[i].opcode) != null) {
-                const target = jumpTarget(self.ops.items[i + 1]);
+                const target = codeblock.jumpTarget(self.ops.items[i + 1]);
                 if (target > i + 1 and target - i <= 255) {
                     pc_map[i + 1] = new_len + 1;
                     new_len += 1;
@@ -1527,7 +1527,7 @@ pub const BytecodeEmitter = struct {
         while (r < len) {
             if (r + 1 < len and !is_target[r + 1] and self.ops.items[r + 1].opcode == .jump_if_false and self.ops.items[r + 1].a == self.ops.items[r].a) {
                 if (fusedCmpOpcode(self.ops.items[r].opcode)) |fused_op| {
-                    const target = jumpTarget(self.ops.items[r + 1]);
+                    const target = codeblock.jumpTarget(self.ops.items[r + 1]);
                     if (target > r + 1 and target - r <= 255) {
                         const new_target = pc_map[target];
                         const old_op = self.ops.items[r];
@@ -1545,7 +1545,7 @@ pub const BytecodeEmitter = struct {
             }
             var op = self.ops.items[r];
             if (isJumpWithTarget(op.opcode)) {
-                const new_target = pc_map[jumpTarget(op)];
+                const new_target = pc_map[codeblock.jumpTarget(op)];
                 op.b = @intCast(new_target >> 8);
                 op.c = @intCast(new_target & 0xFF);
             }
@@ -1726,52 +1726,6 @@ fn small(value: u16) !u8 {
     return @intCast(value);
 }
 
-pub fn disassemble(allocator: Allocator, block: *const codeblock.CodeBlock) ![]u8 {
-    var output: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer output.deinit(allocator);
-    for (block.ops, 0..) |op, index| {
-        try output.print(allocator, "{d:0>4} {s}", .{ index, @tagName(op.opcode) });
-        switch (op.opcode) {
-            .load_const => try output.print(allocator, " r{d}, #{d}", .{ op.a, op.b }),
-            .load_local, .load_global, .load_capture => try output.print(allocator, " r{d}, @{d}", .{ op.a, op.b }),
-            .store_local, .store_global, .store_capture => try output.print(allocator, " @{d}, r{d}", .{ op.a, op.b }),
-            .neg, .not, .not_bits, .typeof => try output.print(allocator, " r{d}, r{d}", .{ op.a, op.b }),
-            .typeof_global => try output.print(allocator, " r{d}, #{d}", .{ op.a, op.b }),
-            .add, .sub_num, .mul_num, .div_num, .mod_num, .pow_num, .lt_num, .gt_num, .le_num, .ge_num, .eq, .ne, .loose_eq, .loose_ne, .and_bits, .or_bits, .xor_bits, .shl, .shr, .ushr => try output.print(allocator, " r{d}, r{d}, r{d}", .{ op.a, op.b, op.c }),
-            .add_local_const, .sub_local_const, .lt_local_const, .gt_local_const, .le_local_const, .ge_local_const, .eq_local_const => try output.print(allocator, " r{d}, @{d}, #{d}", .{ op.a, op.b, op.c }),
-            .jeq_local_const_false, .jlt_local_const_false, .jle_local_const_false, .jgt_local_const_false, .jge_local_const_false => try output.print(allocator, " @{d}, #{d}, +{d}", .{ op.a, op.b, op.c }),
-            .jump => try output.print(allocator, " {d}", .{jumpTarget(op)}),
-            .jump_if_true, .jump_if_false, .jump_if_not_nullish => try output.print(allocator, " r{d}, {d}", .{ op.a, jumpTarget(op) }),
-            .call, .call_global, .tail_call, .tail_call_global => try output.print(allocator, " r{d}, r{d}, [cache:{d}]", .{ op.a, op.b, op.c }),
-            .move => try output.print(allocator, " r{d}, r{d}", .{ op.a, op.b }),
-            .new_object => try output.print(allocator, " r{d}", .{op.a}),
-            .new_array => try output.print(allocator, " r{d}, {d}", .{ op.a, op.b }),
-            .get_prop => try output.print(allocator, " r{d}, r{d}, #{d}", .{ op.a, op.b, op.c }),
-            .set_prop, .set_prop_transition => try output.print(allocator, " r{d}, #{d}, r{d}", .{ op.a, op.b, op.c }),
-            .get_elem => try output.print(allocator, " r{d}, r{d}, r{d}", .{ op.a, op.b, op.c }),
-            .get_elem_const => try output.print(allocator, " r{d}, r{d}, #{d}", .{ op.a, op.b, op.c }),
-            .set_elem => try output.print(allocator, " r{d}, r{d}, r{d}", .{ op.a, op.b, op.c }),
-            .set_elem_const => try output.print(allocator, " r{d}, #{d}, r{d}", .{ op.a, op.b, op.c }),
-            .make_closure => try output.print(allocator, " r{d}, #{d}", .{ op.a, op.b }),
-            .iter_init => try output.print(allocator, " r{d}, r{d}", .{ op.a, op.b }),
-            .iter_next => try output.print(allocator, " r{d}, r{d}, r{d}", .{ op.a, op.b, op.c }),
-            .iter_end => try output.print(allocator, " r{d}", .{op.a}),
-            .setup_catch => try output.print(allocator, " r{d}, {d}", .{ op.a, jumpTarget(op) }),
-            .end_catch => {},
-            .load_this => try output.print(allocator, " r{d}", .{op.a}),
-            .throw_value => try output.print(allocator, " r{d}", .{op.a}),
-            .return_value => try output.print(allocator, " r{d}", .{op.a}),
-            else => {},
-        }
-        try output.append(allocator, '\n');
-    }
-    return output.toOwnedSlice(allocator);
-}
-
-pub fn jumpTarget(op: codeblock.Op) usize {
-    return (@as(usize, op.b) << 8) | op.c;
-}
-
 test "emitter disassembles an add function" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1780,7 +1734,7 @@ test "emitter disassembles an add function" {
     const function = zfunctions.asFunctionNode(statement.data.function_declaration);
     var compiled = try BytecodeEmitter.emit(std.testing.allocator, function);
     defer compiled.deinit(std.testing.allocator);
-    const text = try disassemble(std.testing.allocator, &compiled.block);
+    const text = try codeblock.disassemble(std.testing.allocator, &compiled.block);
     defer std.testing.allocator.free(text);
     try std.testing.expectEqualStrings(
         "0000 add r2, r0, r1\n" ++

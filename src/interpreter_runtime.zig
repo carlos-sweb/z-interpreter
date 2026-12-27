@@ -45,6 +45,21 @@ const native_helpers = @import("native_helpers.zig");
 const interp = native_helpers.interp;
 const abi_jit = @import("abi_jit");
 
+/// TODO(Fase 4): temporary AST Tree-Walker helper (mirrors scope_analyzer.hasUseStrict).
+pub fn hasUseStrict(statements: anytype) bool {
+    for (statements) |stmt| {
+        switch (stmt.data) {
+            .expr_stmt => |expr| {
+                if (expr.data == .string_literal) {
+                    if (std.mem.eql(u8, expr.data.string_literal, "use strict")) return true;
+                } else break;
+            },
+            else => break,
+        }
+    }
+    return false;
+}
+
 /// Single authoritative global shape ID counter for multi-`.o` builds.
 /// Matches `z-object/src/zobject.zig::nextGlobalShapeId` (initial value 2, bit 31 = 1).
 var g_shape_id_counter = std.atomic.Value(u32).init(2);
@@ -552,7 +567,7 @@ pub fn run(self: *Interpreter, source: []const u8) anyerror!JSValue {
     const parsed = try @import("interpreter_class.zig").parseProgramWithAsi(ast_arena, source, self.stack_limit, null);
     self.current_source = parsed.source;
     const program = parsed.program;
-    if (codeblock.hasUseStrict(program)) self.strict_mode = true;
+    if (hasUseStrict(program)) self.strict_mode = true;
     interpreter_mod.normalizePrivateInProgramMode(ast_arena, parsed.source, program, self.strict_mode) catch |err| switch (err) {
         error.InvalidOctalLiteral => {
             _ = self.throwError(.syntax_error, "Octal literals are not allowed in strict mode", .{}) catch {};
@@ -593,7 +608,7 @@ pub fn run(self: *Interpreter, source: []const u8) anyerror!JSValue {
                 return err;
             };
             if (self.compile_options.disasm) {
-                const text = bytecode_emitter.disassemble(self.gc_allocator, &block.block) catch null;
+                const text = codeblock.disassemble(self.gc_allocator, &block.block) catch null;
                 if (text) |t| {
                     defer self.gc_allocator.free(t);
                     _ = self.console_error_writer.writeAll(t) catch {};
@@ -976,7 +991,7 @@ pub fn evalShadowRealmSource(
     };
     self.current_source = parsed.source;
     const program = parsed.program;
-    const is_eval_strict = codeblock.hasUseStrict(program);
+    const is_eval_strict = hasUseStrict(program);
 
     interpreter_mod.normalizePrivateInProgramMode(ast_arena, parsed.source, program, is_eval_strict) catch |err| switch (err) {
         error.InvalidOctalLiteral => return self.throwError(.syntax_error, "Octal literals are not allowed in strict mode", .{}),
@@ -1049,7 +1064,7 @@ fn evalSourceImpl(self: *Interpreter, scope: *Environment, src: []const u8, is_d
     };
     self.current_source = parsed.source;
     const program = parsed.program;
-    const eval_is_strict = (is_direct and (self.strict_mode or !self.in_sloppy_eval)) or codeblock.hasUseStrict(program);
+    const eval_is_strict = (is_direct and (self.strict_mode or !self.in_sloppy_eval)) or hasUseStrict(program);
     interpreter_mod.normalizePrivateInProgramMode(ast_arena, parsed.source, program, eval_is_strict) catch |err| switch (err) {
         error.InvalidOctalLiteral => return self.throwError(.syntax_error, "Octal literals are not allowed in strict mode", .{}),
         error.InvalidStrictAssignment => return self.throwError(.syntax_error, "Unexpected eval or arguments in strict mode", .{}),
@@ -1093,7 +1108,7 @@ fn evalSourceImpl(self: *Interpreter, scope: *Environment, src: []const u8, is_d
         }
     }
     if (!is_direct) {
-        return evalIndirectParsed(self, scope, program, codeblock.hasUseStrict(program));
+        return evalIndirectParsed(self, scope, program, hasUseStrict(program));
     }
     const eval_scope = try self.gcChildEnv(scope);
     const c = try self.evalBody(eval_scope, program);
@@ -1415,7 +1430,7 @@ pub fn evalScriptSource(self: *Interpreter, src: []const u8) anyerror!JSValue {
     self.current_source = parsed.source;
     const program = parsed.program;
     const prev_strict = self.strict_mode;
-    self.strict_mode = codeblock.hasUseStrict(program);
+    self.strict_mode = hasUseStrict(program);
     defer self.strict_mode = prev_strict;
 
     interpreter_mod.normalizePrivateInProgramMode(ast_arena, parsed.source, program, self.strict_mode) catch |err| switch (err) {
