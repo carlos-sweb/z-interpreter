@@ -1323,6 +1323,20 @@ pub export fn zrt_eval_import_call(rt: *abi_rt.RtHandle, env_h: *abi_rt.EnvHandl
     return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
 }
 
+pub export fn zrt_enter_fn_realm(rt: *abi_rt.RtHandle, fn_bits: abi_rt.JsBits) callconv(.c) ?*anyopaque {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const fn_val: JSValue = .{ .bits = fn_bits };
+    const target_realm = if (fn_val.isFunction()) it.fnRealm(fn_val) else return null;
+    const prev = it.switchRealm(target_realm);
+    return if (prev) |p| @ptrCast(p) else null;
+}
+
+pub export fn zrt_restore_realm(rt: *abi_rt.RtHandle, prev_realm: ?*anyopaque) callconv(.c) void {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const prev: ?*interpreter_mod.Realm = if (prev_realm) |p| @ptrCast(@alignCast(p)) else null;
+    it.restoreRealm(prev);
+}
+
 pub export fn zrt_env_resolve_this(env_h: ?*abi_rt.EnvHandle) callconv(.c) abi_rt.JsBits {
     var cur: ?*Environment = if (env_h) |h| @ptrCast(@alignCast(h)) else null;
     while (cur) |e| : (cur = e.parent) {

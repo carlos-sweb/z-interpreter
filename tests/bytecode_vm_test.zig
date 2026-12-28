@@ -1510,3 +1510,54 @@ test "phase 3D-3 parity: unified bytecode entrypoints and ESM native imports + l
         interp.collectGarbage();
     }
 }
+
+test "phase 3D-4 parity: import.defer(), import.source(), and multi-realm CallFrame" {
+    const abi_rt = @import("abi_rt");
+    const JSValue = @import("zvalue").JSValue;
+    const setup =
+        \\var code = 0;
+        \\(async function() {
+        \\  // 831: import.defer() resolves synthetic native module namespace
+        \\  var d = await import.defer("z:defer-test");
+        \\  if (d.val !== 99) { code = 831; return; }
+        \\
+        \\  // 832: import.source() resolves <module source> synthetic object
+        \\  var s = await import.source("<module source>");
+        \\  if (typeof s !== "object" || s === null) { code = 832; return; }
+        \\
+        \\  // 833: cross-realm call via ShadowRealm preserves caller realm
+        \\  var sr = new ShadowRealm();
+        \\  var fn = sr.evaluate("x => x * 2 + 1");
+        \\  if (fn(20) !== 41) { code = 833; return; }
+        \\
+        \\  code = 1;
+        \\})();
+    ;
+    for ([_]bool{ false, true }) |use_vm| {
+        var out = std.Io.Writer.Allocating.init(testing.allocator);
+        defer out.deinit();
+        var interp = try zinterpreter.Interpreter.init(testing.allocator, &out.writer);
+        defer interp.deinit();
+        interp.compile_options.use_bytecode_vm = use_vm;
+
+        const api = abi_rt.zrt_host_api();
+        const rt: *abi_rt.RtHandle = @ptrCast(&interp);
+        {
+            const ns = try interp.gcNewObject();
+            defer ns.deinit();
+            try testing.expectEqual(@as(u32, 0), api.set_prop(rt, ns.bits, "val", "val".len, JSValue.fromNumber(99).bits));
+            try testing.expectEqual(@as(u32, 0), api.register_native_module(rt, "z:defer-test", "z:defer-test".len, ns.bits));
+        }
+
+        {
+            const r1 = try interp.run(setup);
+            defer r1.deinit();
+            try interp.runEventLoop();
+            const r2 = try interp.run("code;");
+            defer r2.deinit();
+            try testing.expect(r2.isNumber());
+            try testing.expectEqual(@as(f64, 1), r2.asNumber());
+        }
+        interp.collectGarbage();
+    }
+}

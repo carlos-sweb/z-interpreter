@@ -297,6 +297,9 @@ pub extern fn zrt_dispose_scope(rt: *RtHandle, env: *EnvHandle, has_throw: u8, t
 // Corte 3D-1: import.meta and dynamic import()
 pub extern fn zrt_eval_import_meta(rt: *RtHandle, env: *EnvHandle) callconv(.c) CallResult;
 pub extern fn zrt_eval_import_call(rt: *RtHandle, env: *EnvHandle, spec_val: JsBits, opts_val: JsBits, phase: u8) callconv(.c) CallResult;
+// Corte 3D-4: multi-realm CallFrame save/restore
+pub extern fn zrt_enter_fn_realm(rt: *RtHandle, fn_bits: JsBits) callconv(.c) ?*anyopaque;
+pub extern fn zrt_restore_realm(rt: *RtHandle, prev_realm: ?*anyopaque) callconv(.c) void;
 pub const ZrtFastFnInfo = extern struct {
     func: NativeFastFn,
     user_ctx: ?*anyopaque = null,

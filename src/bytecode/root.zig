@@ -274,6 +274,10 @@ const _test_stubs = if (builtin.is_test) struct {
     export fn zrt_eval_import_call(_: *abi_rt.RtHandle, _: *abi_rt.EnvHandle, _: abi_rt.JsBits, _: abi_rt.JsBits, _: u8) callconv(.c) abi_rt.CallResult {
         return .{};
     }
+    export fn zrt_enter_fn_realm(_: *abi_rt.RtHandle, _: abi_rt.JsBits) callconv(.c) ?*anyopaque {
+        return null;
+    }
+    export fn zrt_restore_realm(_: *abi_rt.RtHandle, _: ?*anyopaque) callconv(.c) void {}
     export fn zrt_inspect_fast_fn(_: abi_rt.JsBits, _: *abi_rt.ZrtFastFnInfo) callconv(.c) u8 {
         return 0;
     }

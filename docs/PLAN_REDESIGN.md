@@ -186,7 +186,8 @@ Para cargas con 100k–1M objetos/strings JS (SQLite, DOM/HTML, JSON/Pug):
 - [x] **3D-1 (`import.meta` + `import()`):** `load_import_meta = 192`, `import_call = 193`, `zrt_eval_import_meta`, `zrt_eval_import_call` y `evalImportCallValues` compartida.
 - [x] **3D-2 (`register_native_module`):** Synthetic Native Modules en `ZIntHostApi` / `interpreter_module.zig` (caché ESM, enraizado en GC).
 - [x] **3D-3 (Entrada unificada bytecode):** helper `tryRunProgramBytecode` unificando `run()`, `runPreload()`, `runScriptFile()`, `evalLegacyScriptModule()` y `evalSource()` estricto (con fallback limpio ante `UnsupportedSyntax`/`UnsupportedOpcode`).
-- [ ] **3D-4 (ESM top-level en bytecode + multi-realm):** `emitModule` (live bindings sobre `UpvalueCell` + TLA en `VmGeneratorFrame`), `realm` en `CallFrame` y cierre de `import.defer()`/`import.source()` en bytecode.
+- [x] **3D-4 (`import.defer()`/`import.source()` + multi-realm `CallFrame`):** opcodes `import_call_defer = 194` y `import_call_source = 195`, `saved_realm`/`has_saved_realm` en `CallFrame` con `zrt_enter_fn_realm`/`zrt_restore_realm`.
+- [ ] **3D-5 (`emitModule` top-level ESM):** compilación bytecode del cuerpo top-level ESM con live bindings sobre `UpvalueCell` y TLA en `VmGeneratorFrame`.
 - [ ] **Criterio de cierre:** contador instrumentado de entradas al Tree-Walker = **0** en toda la suite de unit tests (Debug + ReleaseFast, 0 leaks, incluyendo ciclos de closures recursivos y módulos nativos sintéticos) y Test262 completo.
 
 ### Fase 4 — Eliminación del Tree-Walker y re-validación final

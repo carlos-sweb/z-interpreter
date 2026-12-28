@@ -134,6 +134,8 @@ pub const Opcode = enum(u8) {
     dispose_scope = 152,
     load_import_meta = 192,
     import_call = 193,
+    import_call_defer = 194,
+    import_call_source = 195,
 };
 
 comptime {
@@ -477,7 +479,7 @@ pub fn disassemble(allocator: Allocator, block: *const CodeBlock) ![]u8 {
             .add_disposable => try output.print(allocator, " r{d}, {d}", .{ op.a, op.b }),
             .dispose_scope => try output.print(allocator, " r{d}, r{d}", .{ op.a, op.b }),
             .load_import_meta => try output.print(allocator, " r{d}", .{op.a}),
-            .import_call => try output.print(allocator, " r{d}, r{d}, r{d}", .{ op.a, op.b, op.c }),
+            .import_call, .import_call_defer, .import_call_source => try output.print(allocator, " r{d}, r{d}, r{d}", .{ op.a, op.b, op.c }),
             .setup_catch => try output.print(allocator, " r{d}, {d}", .{ op.a, jumpTarget(op) }),
             .end_catch => {},
             .load_this => try output.print(allocator, " r{d}", .{op.a}),

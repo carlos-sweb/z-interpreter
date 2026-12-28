@@ -514,6 +514,20 @@ pub const CallFrame = struct {
     owns_this: bool = false,
 };
 
+const SavedRealm = struct {
+    realm: ?*anyopaque = null,
+    active: bool = false,
+};
+
+inline fn restoreFrameState(frame: *const CallFrame, saved_realm: SavedRealm) void {
+    if (frame.interp) |it| {
+        abi_rt.zrt_set_strict_mode(it, @intFromBool(frame.saved_strict));
+        if (saved_realm.active) {
+            abi_rt.zrt_restore_realm(it, saved_realm.realm);
+        }
+    }
+}
+
 fn resolveLexicalThis(env: ?*abi_rt.EnvHandle) JSValue {
     return .{ .bits = abi_rt.zrt_env_resolve_this(env) };
 }
@@ -1478,6 +1492,7 @@ fn hasActiveExceptionHandler(frames: []const CallFrame, catch_top: usize) bool {
 
 noinline fn handleJsThrow(
     frames: []CallFrame,
+    saved_realms: []SavedRealm,
     frame_count: *usize,
     registers: []JSValue,
     reg_top: *usize,
@@ -1507,7 +1522,7 @@ noinline fn handleJsThrow(
                 frame_count.* -= 1;
             }
             const cur_frame = &frames[fi];
-            if (cur_frame.interp) |it| abi_rt.zrt_set_strict_mode(it, @intFromBool(cur_frame.saved_strict));
+            restoreFrameState(cur_frame, saved_realms[fi]);
             const target_reg_top = cur_frame.reg_base + cur_frame.block.register_count;
             if (reg_top.* > target_reg_top) {
                 for (registers[target_reg_top..reg_top.*]) |*r| deinitSlot(r);
@@ -1539,7 +1554,7 @@ noinline fn handleJsThrow(
             frame_count.* -= 1;
         }
         const cur_frame = &frames[target_frame_idx];
-        if (cur_frame.interp) |it| abi_rt.zrt_set_strict_mode(it, @intFromBool(cur_frame.saved_strict));
+        restoreFrameState(cur_frame, saved_realms[target_frame_idx]);
         for (registers[handler.reg_top..reg_top.*]) |*r| deinitSlot(r);
         reg_top.* = handler.reg_top;
         cur_frame.pc = handler.target_pc;
@@ -1561,6 +1576,7 @@ noinline fn handleJsThrow(
 
 noinline fn throwValueOp(
     frames: []CallFrame,
+    saved_realms: []SavedRealm,
     frame_count: *usize,
     registers: []JSValue,
     reg_top: *usize,
@@ -1577,14 +1593,14 @@ noinline fn throwValueOp(
                 _ = abi_rt.zrt_throw_err(it, 0, msg.ptr, msg.len);
                 var thrown_bits: abi_rt.JsBits = 0;
                 if (abi_rt.zrt_take_pending_exception(it, &thrown_bits) != 0) {
-                    return handleJsThrow(frames, frame_count, registers, reg_top, catch_stack, catch_top, .{ .bits = thrown_bits });
+                    return handleJsThrow(frames, saved_realms, frame_count, registers, reg_top, catch_stack, catch_top, .{ .bits = thrown_bits });
                 }
             }
         }
         return error.UnsupportedOpcode;
     }
     const thrown = (try getRegister(frame_regs, op.a)).retain();
-    return handleJsThrow(frames, frame_count, registers, reg_top, catch_stack, catch_top, thrown);
+    return handleJsThrow(frames, saved_realms, frame_count, registers, reg_top, catch_stack, catch_top, thrown);
 }
 
 noinline fn jcmpLocalConstSlow(allocator: Allocator, frame: *CallFrame, frame_regs: []const JSValue, constants: []const codeblock.Constant, op: codeblock.Op, kind: Comparison) !bool {
@@ -2661,6 +2677,7 @@ noinline fn tryEnterOsr(
 
 threadlocal var tl_registers: [MAX_REGISTERS]JSValue = undefined;
 threadlocal var tl_frames: [MAX_FRAMES]CallFrame = undefined;
+threadlocal var tl_saved_realms: [MAX_FRAMES]SavedRealm = undefined;
 threadlocal var tl_prop_ic: [256]PropIC = @splat(.{});
 threadlocal var vm_buf_in_use: bool = false;
 
@@ -2893,13 +2910,15 @@ pub fn vmCall(allocator: Allocator, block: *const codeblock.CodeBlock, closure_e
 
     const frames: []CallFrame = if (use_tl) &tl_frames else try allocator.alloc(CallFrame, MAX_FRAMES);
     defer if (!use_tl) allocator.free(frames);
+    const saved_realms: []SavedRealm = if (use_tl) &tl_saved_realms else try allocator.alloc(SavedRealm, MAX_FRAMES);
+    defer if (!use_tl) allocator.free(saved_realms);
 
     var reg_top: usize = 0;
     const prev_obj_pool_len = obj_pool_len;
     const prev_arr_pool_len = arr_pool_len;
     defer vmCallCleanup(registers, reg_top, prev_obj_pool_len, prev_arr_pool_len);
 
-    return vmCallDispatch(allocator, block, closure_env, this_value, args, interp, frames, registers, &reg_top);
+    return vmCallDispatch(allocator, block, closure_env, this_value, args, interp, frames, saved_realms, registers, &reg_top);
 }
 
 noinline fn vmCallDispatch(
@@ -2910,6 +2929,7 @@ noinline fn vmCallDispatch(
     args: []const JSValue,
     interp: ?*abi_rt.RtHandle,
     frames: []CallFrame,
+    saved_realms: []SavedRealm,
     registers: []JSValue,
     reg_top_out: *usize,
 ) !JSValue {
@@ -2969,12 +2989,14 @@ noinline fn vmCallDispatch(
         .interp = interp,
         .saved_strict = prev_strict,
     };
+    saved_realms[0] = .{};
     frame_count = 1;
 
     while (true) {
         const val = vmExecLoop(
             allocator,
             frames,
+            saved_realms,
             &frame_count,
             registers,
             &reg_top,
@@ -2992,7 +3014,7 @@ noinline fn vmCallDispatch(
             if (err == error.JsThrow and has_handler and interp != null) {
                 var thrown_bits: abi_rt.JsBits = 0;
                 if (abi_rt.zrt_take_pending_exception(interp.?, &thrown_bits) != 0) {
-                    _ = try handleJsThrow(frames, &frame_count, registers, &reg_top, &catch_stack, &catch_top, .{ .bits = thrown_bits });
+                    _ = try handleJsThrow(frames, saved_realms, &frame_count, registers, &reg_top, &catch_stack, &catch_top, .{ .bits = thrown_bits });
                     reg_top_out.* = reg_top;
                     continue;
                 }
@@ -3006,6 +3028,7 @@ noinline fn vmCallDispatch(
 noinline fn vmExecLoop(
     allocator: Allocator,
     frames: []CallFrame,
+    saved_realms: []SavedRealm,
     frame_count_ptr: *usize,
     registers: []JSValue,
     reg_top_ptr: *usize,
@@ -3697,7 +3720,7 @@ noinline fn vmExecLoop(
                 if (catch_top > 0) {
                     while (catch_top > 0 and catch_stack[catch_top - 1].frame_idx >= frame_count - 1) catch_top -= 1;
                 }
-                if (frame.interp) |it| abi_rt.zrt_set_strict_mode(it, @intFromBool(frame.saved_strict));
+                restoreFrameState(frame, saved_realms[frame_count - 1]);
                 const return_reg = frame.return_reg;
                 frame_count -= 1;
                 if (frame_count == 0) return ret_val;
@@ -3827,6 +3850,7 @@ noinline fn vmExecLoop(
                 if (callee_block.flags.is_strict) {
                     if (frame.interp) |it| abi_rt.zrt_set_strict_mode(it, 1);
                 }
+                const prev_realm: ?*anyopaque = if (frame.interp) |it| abi_rt.zrt_enter_fn_realm(it, callee.bits) else null;
                 const needs_env = callee_block.capture_count > 0 or callee_block.flags.has_dynamic_scope or (!callee_block.flags.is_arrow and callee_block.flags.has_nested_fn);
                 frame.pc = @intCast(ip + 1);
                 frames[frame_count] = CallFrame{
@@ -3843,6 +3867,7 @@ noinline fn vmExecLoop(
                     .interp = if (cache.interp) |itp| @ptrCast(@alignCast(itp)) else null,
                     .saved_strict = cur_strict,
                 };
+                saved_realms[frame_count] = .{ .realm = prev_realm, .active = frame.interp != null };
                 frame = &frames[frame_count];
                 frame_count += 1;
                 reg_top = new_reg_top;
@@ -3928,6 +3953,7 @@ noinline fn vmExecLoop(
                 if (callee_block.flags.is_strict) {
                     if (frame.interp) |it| abi_rt.zrt_set_strict_mode(it, 1);
                 }
+                const prev_realm: ?*anyopaque = if (frame.interp) |it| abi_rt.zrt_enter_fn_realm(it, callee.bits) else null;
                 const needs_env = callee_block.capture_count > 0 or callee_block.flags.has_dynamic_scope or (!callee_block.flags.is_arrow and callee_block.flags.has_nested_fn);
                 frame.pc = @intCast(ip + 1);
                 frames[frame_count] = CallFrame{
@@ -3944,6 +3970,7 @@ noinline fn vmExecLoop(
                     .interp = if (cache.interp) |itp| @ptrCast(@alignCast(itp)) else null,
                     .saved_strict = cur_strict,
                 };
+                saved_realms[frame_count] = .{ .realm = prev_realm, .active = frame.interp != null };
                 frame = &frames[frame_count];
                 frame_count += 1;
                 reg_top = new_reg_top;
@@ -4039,8 +4066,9 @@ noinline fn vmExecLoop(
                 if (callee_block.flags.is_strict) {
                     if (frame.interp) |it| abi_rt.zrt_set_strict_mode(it, 1);
                 }
-                const needs_env = callee_block.capture_count > 0 or callee_block.flags.has_dynamic_scope or (!callee_block.flags.is_arrow and callee_block.flags.has_nested_fn);
                 const next_interp: ?*abi_rt.RtHandle = if (cache.interp) |itp| @ptrCast(@alignCast(itp)) else frame.interp;
+                if (next_interp) |it| _ = abi_rt.zrt_enter_fn_realm(it, callee.bits);
+                const needs_env = callee_block.capture_count > 0 or callee_block.flags.has_dynamic_scope or (!callee_block.flags.is_arrow and callee_block.flags.has_nested_fn);
                 frame.* = CallFrame{
                     .block = callee_block,
                     .pc = 0,
@@ -4070,7 +4098,7 @@ noinline fn vmExecLoop(
                 if (catch_top > 0) {
                     while (catch_top > 0 and catch_stack[catch_top - 1].frame_idx >= frame_count - 1) catch_top -= 1;
                 }
-                if (frame.interp) |it| abi_rt.zrt_set_strict_mode(it, @intFromBool(frame.saved_strict));
+                restoreFrameState(frame, saved_realms[frame_count - 1]);
                 const return_reg = frame.return_reg;
                 frame_count -= 1;
                 if (frame_count == 0) return val;
@@ -4163,8 +4191,9 @@ noinline fn vmExecLoop(
                 if (callee_block.flags.is_strict) {
                     if (frame.interp) |it| abi_rt.zrt_set_strict_mode(it, 1);
                 }
-                const needs_env = callee_block.capture_count > 0 or callee_block.flags.has_dynamic_scope or (!callee_block.flags.is_arrow and callee_block.flags.has_nested_fn);
                 const next_interp: ?*abi_rt.RtHandle = if (cache.interp) |itp| @ptrCast(@alignCast(itp)) else frame.interp;
+                if (next_interp) |it| _ = abi_rt.zrt_enter_fn_realm(it, callee.bits);
+                const needs_env = callee_block.capture_count > 0 or callee_block.flags.has_dynamic_scope or (!callee_block.flags.is_arrow and callee_block.flags.has_nested_fn);
                 frame.* = CallFrame{
                     .block = callee_block,
                     .pc = 0,
@@ -4194,7 +4223,7 @@ noinline fn vmExecLoop(
                 if (catch_top > 0) {
                     while (catch_top > 0 and catch_stack[catch_top - 1].frame_idx >= frame_count - 1) catch_top -= 1;
                 }
-                if (frame.interp) |it| abi_rt.zrt_set_strict_mode(it, @intFromBool(frame.saved_strict));
+                restoreFrameState(frame, saved_realms[frame_count - 1]);
                 const return_reg = frame.return_reg;
                 frame_count -= 1;
                 if (frame_count == 0) return val;
@@ -4222,7 +4251,7 @@ noinline fn vmExecLoop(
             if (catch_top > 0) {
                 while (catch_top > 0 and catch_stack[catch_top - 1].frame_idx >= frame_count - 1) catch_top -= 1;
             }
-            if (frame.interp) |it| abi_rt.zrt_set_strict_mode(it, @intFromBool(frame.saved_strict));
+            restoreFrameState(frame, saved_realms[frame_count - 1]);
             const return_reg = frame.return_reg;
             frame_count -= 1;
             if (frame_count == 0) return val;
@@ -4246,7 +4275,7 @@ noinline fn vmExecLoop(
             if (catch_top > 0) {
                 while (catch_top > 0 and catch_stack[catch_top - 1].frame_idx >= frame_count - 1) catch_top -= 1;
             }
-            if (frame.interp) |it| abi_rt.zrt_set_strict_mode(it, @intFromBool(frame.saved_strict));
+            restoreFrameState(frame, saved_realms[frame_count - 1]);
             const return_reg = frame.return_reg;
             frame_count -= 1;
             if (frame_count == 0) return JSValue.UNDEFINED;
@@ -4717,13 +4746,19 @@ noinline fn vmExecLoop(
             if (ip >= code.len) return error.MissingReturn;
             continue :dispatch code[ip].opcode;
         },
-        .import_call => {
+        .import_call, .import_call_defer, .import_call_source => {
             const op = code[ip];
             const it = frame.interp orelse return error.UnsupportedOpcode;
             const env = frame.closure_env orelse return error.UnsupportedOpcode;
             const spec_val = try getRegister(frame_regs, op.b);
             const opts_val = try getRegister(frame_regs, op.c);
-            const cr = abi_rt.zrt_eval_import_call(it, env, spec_val.bits, opts_val.bits, 0);
+            const phase: u8 = switch (op.opcode) {
+                .import_call => 0,
+                .import_call_defer => 1,
+                .import_call_source => 2,
+                else => unreachable,
+            };
+            const cr = abi_rt.zrt_eval_import_call(it, env, spec_val.bits, opts_val.bits, phase);
             if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
             try setRegTracked(frame, frame_regs, op.a, .{ .bits = cr.val });
             ip += 1;
@@ -4744,7 +4779,7 @@ noinline fn vmExecLoop(
         },
         .throw_value => {
             frame.pc = @intCast(ip);
-            frame = try throwValueOp(frames, &frame_count, registers, &reg_top, catch_stack, &catch_top, frame_regs, code[ip]);
+            frame = try throwValueOp(frames, saved_realms, &frame_count, registers, &reg_top, catch_stack, &catch_top, frame_regs, code[ip]);
             reg_top_out.* = reg_top;
             code = frame.block.ops;
             ip = frame.pc;
