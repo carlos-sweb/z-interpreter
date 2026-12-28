@@ -300,6 +300,26 @@ pub extern fn zrt_eval_import_call(rt: *RtHandle, env: *EnvHandle, spec_val: JsB
 // Corte 3D-4: multi-realm CallFrame save/restore
 pub extern fn zrt_enter_fn_realm(rt: *RtHandle, fn_bits: JsBits) callconv(.c) ?*anyopaque;
 pub extern fn zrt_restore_realm(rt: *RtHandle, prev_realm: ?*anyopaque) callconv(.c) void;
+// Corte 4-1b: active bytecode VM stack root registration for GC
+pub const ZvmRootMarkValueFn = *const fn (ctx: ?*anyopaque, bits: JsBits) callconv(.c) void;
+pub const ZvmRootMarkEnvFn = *const fn (ctx: ?*anyopaque, env: *EnvHandle) callconv(.c) void;
+pub const ZvmActiveRoots = extern struct {
+    frames_ptr: ?*const anyopaque = null,
+    frame_count_ptr: ?*const usize = null,
+    registers_ptr: ?[*]const JsBits = null,
+    reg_top_ptr: ?*const usize = null,
+    walk_fn: *const fn (
+        state: *const ZvmActiveRoots,
+        ctx: ?*anyopaque,
+        mark_val: ZvmRootMarkValueFn,
+        mark_env: ZvmRootMarkEnvFn,
+    ) callconv(.c) void,
+    prev: ?*ZvmActiveRoots = null,
+};
+pub extern fn zrt_vm_roots_push(rt: *RtHandle, node: *ZvmActiveRoots) callconv(.c) void;
+pub extern fn zrt_vm_roots_pop(rt: *RtHandle, node: *ZvmActiveRoots) callconv(.c) void;
+// Corte 4-1c: ToNumeric single-step update (`++` / `--`, opcode 197)
+pub extern fn zrt_numeric_step(rt: *RtHandle, val: JsBits, is_inc: u8, out_old: *JsBits) callconv(.c) CallResult;
 pub const ZrtFastFnInfo = extern struct {
     func: NativeFastFn,
     user_ctx: ?*anyopaque = null,

@@ -150,6 +150,9 @@ pub const Opcode = enum(u8) {
     import_call = 193,
     import_call_defer = 194,
     import_call_source = 195,
+    to_string = 196,
+    update_step = 197,
+    to_number = 198,
 };
 
 pub const Op = extern struct {

@@ -1125,6 +1125,22 @@ pub fn markRoots(self: *Interpreter, marker: *Marker) void {
     if (self.symbol_has_instance) |v| marker.value(v);
     if (self.symbol_dispose) |v| marker.value(v);
     if (self.symbol_async_dispose) |v| marker.value(v);
+    const abi_rt = @import("abi_rt");
+    const VmRootCb = struct {
+        fn markVal(ctx: ?*anyopaque, bits: abi_rt.JsBits) callconv(.c) void {
+            const m: *Marker = @ptrCast(@alignCast(ctx.?));
+            m.value(.{ .bits = bits });
+        }
+        fn markEnv(ctx: ?*anyopaque, env_h: *abi_rt.EnvHandle) callconv(.c) void {
+            const m: *Marker = @ptrCast(@alignCast(ctx.?));
+            const env: *Environment = @ptrCast(@alignCast(env_h));
+            m.environment(env);
+        }
+    };
+    var vm_node = self.vm_roots_head;
+    while (vm_node) |node| : (vm_node = node.prev) {
+        node.walk_fn(node, marker, VmRootCb.markVal, VmRootCb.markEnv);
+    }
 }
 
 /// GC prep (phase 4): tears down one node already determined to be

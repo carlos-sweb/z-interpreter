@@ -554,6 +554,12 @@ inline fn setRegPrimitive(registers: []JSValue, index: u8, val: JSValue) !void {
     slot.* = val;
 }
 
+inline fn gcTrackIfInterp(frame: *const CallFrame, v: JSValue) void {
+    if (frame.interp) |itp| {
+        _ = abi_rt.zrt_gc_track(itp, v.bits);
+    }
+}
+
 inline fn setRegValue(frame: *CallFrame, registers: []JSValue, index: u8, val: JSValue) !void {
     if (index >= registers.len) {
         val.deinit();
@@ -2955,6 +2961,49 @@ noinline fn vmCallDispatch(
     const prop_ic: *[256]PropIC = &tl_prop_ic;
 
     var frame_count: usize = 0;
+    var reg_top: usize = 0;
+    const VmRootsWalker = struct {
+        fn walk(
+            state: *const abi_rt.ZvmActiveRoots,
+            ctx: ?*anyopaque,
+            mark_val: abi_rt.ZvmRootMarkValueFn,
+            mark_env: abi_rt.ZvmRootMarkEnvFn,
+        ) callconv(.c) void {
+            const fc = if (state.frame_count_ptr) |p| p.* else 0;
+            if (state.frames_ptr) |fp| {
+                const frs: [*]const CallFrame = @ptrCast(@alignCast(fp));
+                for (frs[0..fc]) |*fr| {
+                    if (fr.closure_env) |ce| mark_env(ctx, ce);
+                    mark_val(ctx, fr.this_value.bits);
+                    mark_val(ctx, fr.new_target.bits);
+                    for (fr.block.call_target_cache) |*cs| {
+                        if (cs.callee) |callee| mark_val(ctx, callee.bits);
+                    }
+                }
+            }
+            const rt_len = if (state.reg_top_ptr) |p| p.* else 0;
+            if (state.registers_ptr) |rp| {
+                for (rp[0..rt_len]) |bits| {
+                    mark_val(ctx, bits);
+                }
+            }
+            for (obj_pool[0..obj_pool_len]) |b| {
+                mark_val(ctx, JSValue.fromObject(b).bits);
+            }
+            for (arr_pool[0..arr_pool_len]) |b| {
+                mark_val(ctx, JSValue.fromArray(b).bits);
+            }
+        }
+    };
+    var active_roots: abi_rt.ZvmActiveRoots = .{
+        .frames_ptr = frames.ptr,
+        .frame_count_ptr = &frame_count,
+        .registers_ptr = @ptrCast(registers.ptr),
+        .reg_top_ptr = &reg_top,
+        .walk_fn = VmRootsWalker.walk,
+    };
+    if (interp) |it| abi_rt.zrt_vm_roots_push(it, &active_roots);
+    defer if (interp) |it| abi_rt.zrt_vm_roots_pop(it, &active_roots);
     errdefer {
         for (frames[0..frame_count]) |*fr| {
             if (fr.owns_this) {
@@ -2963,7 +3012,6 @@ noinline fn vmCallDispatch(
             }
         }
     }
-    var reg_top: usize = 0;
     var max_reg_water_mark: usize = 0;
 
     if (block.register_count > MAX_REGISTERS) return error.OutOfMemory;
@@ -3711,6 +3759,7 @@ noinline fn vmExecLoop(
             const src = try getRegister(frame_regs, op.b);
             const t_str = if (frame.interp) |it| (if (abi_rt.zrt_is_function_prototype(it, src.bits) != 0) "function" else src.typeOf()) else src.typeOf();
             const str = try JSValue.newString(allocator, t_str);
+            gcTrackIfInterp(frame, str);
             try setRegTracked(frame, frame_regs, op.a, str);
             ip += 1;
             if (ip >= code.len) return error.MissingReturn;
@@ -3815,7 +3864,14 @@ noinline fn vmExecLoop(
 
             const this_value = if (cache.this_reg) |r| frame_regs[r] else JSValue.UNDEFINED;
             if (cache.target_block) |callee_block| {
-                if (frame_count >= MAX_FRAMES) return error.StackOverflow;
+                if (frame_count >= MAX_FRAMES) {
+                    if (frame.interp) |it| {
+                        const msg = "Maximum call stack size exceeded";
+                        const ec = abi_rt.zrt_throw_err(it, 2, msg.ptr, msg.len);
+                        return errFromRtCode(ec);
+                    }
+                    return error.StackOverflow;
+                }
                 const callee_reg_base = reg_top;
                 const new_reg_top = callee_reg_base + callee_block.register_count;
                 if (new_reg_top > MAX_REGISTERS) return error.OutOfMemory;
@@ -3895,6 +3951,8 @@ noinline fn vmExecLoop(
                 if (ip >= code.len) return error.MissingReturn;
                 continue :dispatch code[0].opcode;
             } else {
+                frame_count_ptr.* = frame_count;
+                reg_top_ptr.* = reg_top;
                 try callNativeFallback(allocator, frame, frame_regs, op.a, callee, this_value, frame_regs[start..end]);
                 ip += 1;
                 if (ip >= code.len) return error.MissingReturn;
@@ -3918,7 +3976,14 @@ noinline fn vmExecLoop(
             }
             const callee = cache.callee.?;
             if (cache.target_block) |callee_block| {
-                if (frame_count >= MAX_FRAMES) return error.StackOverflow;
+                if (frame_count >= MAX_FRAMES) {
+                    if (frame.interp) |it| {
+                        const msg = "Maximum call stack size exceeded";
+                        const ec = abi_rt.zrt_throw_err(it, 2, msg.ptr, msg.len);
+                        return errFromRtCode(ec);
+                    }
+                    return error.StackOverflow;
+                }
                 const callee_reg_base = reg_top;
                 const new_reg_top = callee_reg_base + callee_block.register_count;
                 if (new_reg_top > MAX_REGISTERS) return error.OutOfMemory;
@@ -3998,6 +4063,8 @@ noinline fn vmExecLoop(
                 if (ip >= code.len) return error.MissingReturn;
                 continue :dispatch code[0].opcode;
             } else {
+                frame_count_ptr.* = frame_count;
+                reg_top_ptr.* = reg_top;
                 try callNativeFallback(allocator, frame, frame_regs, op.a, callee, JSValue.UNDEFINED, frame_regs[start..end]);
                 ip += 1;
                 if (ip >= code.len) return error.MissingReturn;
@@ -4104,6 +4171,10 @@ noinline fn vmExecLoop(
                 if (ip >= code.len) return error.MissingReturn;
                 continue :dispatch code[0].opcode;
             } else {
+                frame_count_ptr.* = frame_count;
+                reg_top_ptr.* = reg_top;
+                frame_count_ptr.* = frame_count;
+                reg_top_ptr.* = reg_top;
                 try callNativeFallback(allocator, frame, frame_regs, op.a, callee, this_value, frame_regs[start..end]);
                 const raw_val = try getRegister(frame_regs, op.a);
                 const is_prim = !needsDeinit(raw_val);
@@ -4229,6 +4300,10 @@ noinline fn vmExecLoop(
                 if (ip >= code.len) return error.MissingReturn;
                 continue :dispatch code[0].opcode;
             } else {
+                frame_count_ptr.* = frame_count;
+                reg_top_ptr.* = reg_top;
+                frame_count_ptr.* = frame_count;
+                reg_top_ptr.* = reg_top;
                 try callNativeFallback(allocator, frame, frame_regs, op.a, callee, JSValue.UNDEFINED, frame_regs[start..end]);
                 const raw_val = try getRegister(frame_regs, op.a);
                 const is_prim = !needsDeinit(raw_val);
@@ -4434,6 +4509,8 @@ noinline fn vmExecLoop(
             if (op.c >= cache_slice.len) return error.InvalidRegister;
             const cache = &cache_slice[op.c];
             const this_value = if (cache.this_reg) |r| frame_regs[r] else JSValue.UNDEFINED;
+            frame_count_ptr.* = frame_count;
+            reg_top_ptr.* = reg_top;
             try callNativeFallback(allocator, frame, frame_regs, op.a, callee, this_value, args_arr.asArray().value.toSlice());
             ip += 1;
             if (ip >= code.len) return error.MissingReturn;
@@ -4782,6 +4859,57 @@ noinline fn vmExecLoop(
             if (ip >= code.len) return error.MissingReturn;
             continue :dispatch code[ip].opcode;
         },
+        .to_string => {
+            const op = code[ip];
+            const src = try getRegister(frame_regs, op.b);
+            if (src.isString()) {
+                try setRegValue(frame, frame_regs, op.a, src.retain());
+            } else if (frame.interp) |it| {
+                const cr = abi_rt.zrt_to_display_string(it, src.bits);
+                if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+                try setRegTracked(frame, frame_regs, op.a, .{ .bits = cr.val });
+            } else return error.UnsupportedOpcode;
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
+        .update_step => {
+            const op = code[ip];
+            const src = try getRegister(frame_regs, op.b);
+            if (src.isNumber()) {
+                const n = src.asNumber();
+                const next = if (op.c != 0) n + 1.0 else n - 1.0;
+                try setRegPrimitive(frame_regs, op.a, src);
+                try setRegPrimitive(frame_regs, op.b, JSValue.fromNumberFast(next));
+            } else if (frame.interp) |it| {
+                var old_bits: abi_rt.JsBits = JSValue.UNDEFINED.bits;
+                const cr = abi_rt.zrt_numeric_step(it, src.bits, op.c, &old_bits);
+                if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+                try setRegTracked(frame, frame_regs, op.a, .{ .bits = old_bits });
+                try setRegTracked(frame, frame_regs, op.b, .{ .bits = cr.val });
+            } else return error.UnsupportedOpcode;
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
+        .to_number => {
+            const op = code[ip];
+            const src = try getRegister(frame_regs, op.b);
+            if (src.isNumber()) {
+                try setRegPrimitive(frame_regs, op.a, src);
+            } else if (src.isBigInt()) {
+                if (frame.interp) |it| {
+                    return throwRtErr(it, false, "Cannot convert a BigInt value to a number");
+                }
+                return error.UnsupportedOpcode;
+            } else if (frame.interp) |it| {
+                const res = try evalBinaryOpRt(it, .sub, src, JSValue.fromNumberFast(0.0));
+                try setRegTracked(frame, frame_regs, op.a, res);
+            } else return error.UnsupportedOpcode;
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
         .setup_catch => {
             try setupCatchOp(catch_stack, &catch_top, frame_count, reg_top, frame.block, code[ip]);
             ip += 1;
@@ -4912,6 +5040,7 @@ noinline fn typeofGlobal(allocator: Allocator, frame: *CallFrame, frame_regs: []
                 const v: JSValue = .{ .bits = lr.val };
                 const t_str = if (frame.interp) |it| (if (abi_rt.zrt_is_function_prototype(it, v.bits) != 0) "function" else v.typeOf()) else v.typeOf();
                 const str = try JSValue.newString(allocator, t_str);
+                gcTrackIfInterp(frame, str);
                 try setRegTracked(frame, frame_regs, op.a, str);
                 return;
             },
@@ -4931,11 +5060,13 @@ noinline fn typeofGlobal(allocator: Allocator, frame: *CallFrame, frame_regs: []
         if (abi_rt.zrt_global_object_get_own(it, name.ptr, name.len, &gbits) != 0) {
             const v: JSValue = .{ .bits = gbits };
             const str = try JSValue.newString(allocator, v.typeOf());
+            gcTrackIfInterp(frame, str);
             try setRegTracked(frame, frame_regs, op.a, str);
             return;
         }
     }
     const str = try JSValue.newString(allocator, "undefined");
+    gcTrackIfInterp(frame, str);
     try setRegTracked(frame, frame_regs, op.a, str);
 }
 
@@ -4943,6 +5074,21 @@ noinline fn notBitsOp(frame: *CallFrame, frame_regs: []JSValue, op: codeblock.Op
     const src = try getRegister(frame_regs, op.b);
     if (src.isNumber()) {
         try setRegPrimitive(frame_regs, op.a, JSValue.fromNumber(@floatFromInt(~numberToInt32(src.asNumber()))));
+    } else if (src.isBigInt()) {
+        if (frame.interp) |it| {
+            const one_cr = abi_rt.zrt_new_bigint(it, "1", 1);
+            if (one_cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(one_cr.err_code);
+            const one_val: JSValue = .{ .bits = one_cr.val };
+            defer one_val.deinit();
+            const neg_one_cr = abi_rt.zrt_gc_new_bigint_negate(it, one_val.bits);
+            if (neg_one_cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(neg_one_cr.err_code);
+            const neg_one: JSValue = .{ .bits = neg_one_cr.val };
+            defer neg_one.deinit();
+            const res = try evalBinaryOpRt(it, .bit_xor, src, neg_one);
+            try setRegTracked(frame, frame_regs, op.a, res);
+            return;
+        }
+        return error.UnsupportedOpcode;
     } else if (frame.interp) |it| {
         var i: i32 = 0;
         const ec = abi_rt.zrt_to_int32(it, src.bits, &i);
@@ -5106,12 +5252,14 @@ noinline fn addOp(frame: *CallFrame, registers: []JSValue, allocator: Allocator,
                 @memcpy(sbuf[0..s_l.len], s_l);
                 @memcpy(sbuf[s_l.len .. s_l.len + s_r.len], s_r);
                 const result = try JSValue.newString(allocator, sbuf[0 .. s_l.len + s_r.len]);
+                gcTrackIfInterp(frame, result);
                 try setRegTracked(frame, registers, op.a, result);
                 return;
             }
             const combined = try std.fmt.allocPrint(allocator, "{s}{s}", .{ s_l, s_r });
             defer allocator.free(combined);
             const result = try JSValue.newString(allocator, combined);
+            gcTrackIfInterp(frame, result);
             try setRegTracked(frame, registers, op.a, result);
             return;
         }
@@ -5242,12 +5390,14 @@ noinline fn addLocalConst(frame: *CallFrame, registers: []JSValue, allocator: Al
                 @memcpy(sbuf[0..s_l.len], s_l);
                 @memcpy(sbuf[s_l.len .. s_l.len + s_r.len], s_r);
                 const result = try JSValue.newString(allocator, sbuf[0 .. s_l.len + s_r.len]);
+                gcTrackIfInterp(frame, result);
                 try setRegTracked(frame, registers, op.a, result);
                 return;
             }
             const combined = try std.fmt.allocPrint(allocator, "{s}{s}", .{ s_l, s_r });
             defer allocator.free(combined);
             const result = try JSValue.newString(allocator, combined);
+            gcTrackIfInterp(frame, result);
             try setRegTracked(frame, registers, op.a, result);
             return;
         }

@@ -126,6 +126,7 @@ pub const ScopeAnalyzer = struct {
     has_nested_fn: bool = false,
     has_dynamic_scope: bool = false,
     in_class_eval: bool = false,
+    needs_arguments: bool = false,
 
     pub fn analyze(allocator: Allocator, function: *const zfunctions.FunctionNode) anyerror!ScopeAnalysis {
         var self = ScopeAnalyzer{ .allocator = allocator };
@@ -195,6 +196,7 @@ pub const ScopeAnalyzer = struct {
                 .has_super = self.has_super,
                 .has_nested_fn = self.has_nested_fn,
                 .has_dynamic_scope = self.has_dynamic_scope,
+                .needs_arguments = self.needs_arguments,
                 .is_strict = functionHasUseStrict(function),
             },
         };
@@ -756,6 +758,9 @@ pub const ScopeAnalyzer = struct {
         var analysis = try ScopeAnalyzer.analyze(self.allocator, nested);
         defer analysis.deinit(self.allocator);
         if (analysis.flags.has_super) self.has_super = true;
+        if (analysis.flags.is_arrow and analysis.flags.needs_arguments) {
+            self.needs_arguments = true;
+        }
         for (analysis.free_names) |name| {
             if (self.resolveActive(name)) |decl| {
                 const is_unsupported_lex = switch (decl.kind) {
@@ -794,7 +799,12 @@ pub const ScopeAnalyzer = struct {
 
     fn scanNode(self: *ScopeAnalyzer, node: *const zparser.Node) anyerror!void {
         switch (node.data) {
-            .identifier => |name| try self.addFree(name),
+            .identifier => |name| {
+                if (std.mem.eql(u8, name, "arguments") and self.resolveActive("arguments") == null) {
+                    self.needs_arguments = true;
+                }
+                try self.addFree(name);
+            },
             .template_literal => |template| for (template.expressions) |expression| try self.scanNode(expression),
             .tagged_template => |template| {
                 try self.scanNode(template.tag);

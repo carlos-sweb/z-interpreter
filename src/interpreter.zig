@@ -881,8 +881,8 @@ const interpreter_stmt = @import("interpreter_stmt.zig");
 const interpreter_expr = @import("interpreter_expr.zig");
 
 pub const CompileOptions = struct {
-    /// Disabled by default while bytecode coverage is deliberately narrow.
-    use_bytecode_vm: bool = false,
+    /// Enabled by default (Phase 4): bytecode VM is the primary execution engine.
+    use_bytecode_vm: bool = true,
     disasm: bool = false,
 };
 
@@ -918,6 +918,8 @@ pub const Interpreter = struct {
     /// Instrumented counter of fallbacks from `use_bytecode_vm = true` to the
     /// AST Tree-Walker (Phase 3 closing criterion before Phase 4 removal).
     tw_fallbacks: TreeWalkerFallbackStats = .{},
+    /// Intrusive linked list head of active bytecode VM frame/register root sets.
+    vm_roots_head: ?*@import("abi_rt").ZvmActiveRoots = null,
     /// The "all live GC objects" registry (phase 4) -- see `GcNode`/
     /// `GcRegistry`'s own doc comments.
     gc_registry: GcRegistry = .empty,

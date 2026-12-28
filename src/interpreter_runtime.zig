@@ -143,7 +143,7 @@ pub export fn zrt_to_display_string(
     val_bits: abi_rt.JsBits,
 ) callconv(.c) abi_rt.CallResult {
     const it: *Interpreter = @ptrCast(@alignCast(rt));
-    const s = @import("coercion.zig").toDisplayString(it.gc_allocator, .{ .bits = val_bits }) catch |err| {
+    const s = it.toDisplayStringJS(it.gc_allocator, .{ .bits = val_bits }) catch |err| {
         return .{ .err_code = @backingInt(zrtErrCode(err)) };
     };
     defer it.gc_allocator.free(s);
@@ -304,24 +304,11 @@ pub export fn zrt_env_store(
             return @backingInt(abi_rt.ErrCode.ok);
         }
     }
-    const is_strict = if (it_opt) |it| it.strict_mode else false;
-    if (is_strict) {
-        if (it_opt) |it| {
-            const err = it.throwError(.reference_error, "{s} is not defined", .{name});
-            return @backingInt(zrtErrCode(err));
-        }
-        return @backingInt(abi_rt.ErrCode.unsupported);
+    if (it_opt) |it| {
+        const err = it.throwError(.reference_error, "{s} is not defined", .{name});
+        return @backingInt(zrtErrCode(err));
     }
-    env.define(alloc, name, val.retain()) catch |err| return @backingInt(zrtErrCode(err));
-    environment_mod.env_struct_version +%= 1;
-    if (env.bindingIndex(name)) |idx| {
-        out_slot.* = .{
-            .value_ptr = @ptrCast(&env.bindings.items[idx].value.bits),
-            .struct_version = environment_mod.env_struct_version,
-            .is_mutable = @intFromBool(!env.consts.contains(name)),
-        };
-    }
-    return @backingInt(abi_rt.ErrCode.ok);
+    return @backingInt(abi_rt.ErrCode.unsupported);
 }
 
 pub export fn zrt_alloc_captured_env(
@@ -628,7 +615,11 @@ pub export fn zrt_throw_err(
 ) callconv(.c) u32 {
     const it: *Interpreter = @ptrCast(@alignCast(rt));
     const msg = msg_ptr[0..msg_len];
-    const kind: zvalue.ErrorKind = if (err_kind == 1) .reference_error else .type_error;
+    const kind: zvalue.ErrorKind = switch (err_kind) {
+        1 => .reference_error,
+        2 => .range_error,
+        else => .type_error,
+    };
     const err = it.throwError(kind, "{s}", .{msg});
     return @backingInt(zrtErrCode(err));
 }
@@ -1013,6 +1004,34 @@ fn forInKeysInner(it: *Interpreter, target: JSValue) !JSValue {
         return out;
     }
 
+    if (target.isProxy()) {
+        const object_builtins = @import("object_builtins.zig");
+        const property_desc = @import("property_desc.zig");
+        const keys = try object_builtins.ownPropertyKeyList(it, arena, target);
+        defer object_builtins.freeOwnedKeys(arena, keys);
+        for (keys) |k| {
+            if (@import("builtin_helpers.zig").isSymbolKey(k)) continue;
+            if (seen.contains(k)) continue;
+            try seen.put(arena, k, {});
+            const kv = try property_desc.keyToValue(it, k);
+            defer kv.deinit();
+            const desc = try object_builtins.objectGetOwnPropertyDescriptor(it, arena, JSValue.UNDEFINED, &.{ target, kv });
+            defer desc.deinit();
+            if (desc.isObject()) {
+                if (desc.asObject().value.get("enumerable")) |en| {
+                    if (@import("coercion.zig").isTruthy(en)) {
+                        const ks = try it.gcNewString(k);
+                        _ = out.asArray().value.push(ks) catch |err| {
+                            ks.deinit();
+                            return err;
+                        };
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
     if (target.isObject()) {
         var cur: ?*zvalue.ZObject(JSValue) = &target.asObject().value;
         while (cur) |obj| : (cur = obj.getPrototype()) {
@@ -1055,6 +1074,17 @@ fn makeArgumentsInner(it: *Interpreter, args_ptr: ?[*]const abi_rt.JsBits, args_
         }
     }
     try obj.objectDefine("length", JSValue.fromNumber(@floatFromInt(args_len)), .{ .writable = true, .enumerable = false, .configurable = true });
+    if (it.symbol_iterator) |sym_iter| {
+        if (it.protos.array.isObject()) {
+            const enc_key = try it.encodeKey(sym_iter);
+            defer it.gc_allocator.free(enc_key);
+            const arr_iter_fn = try it.getProperty(it.protos.array, enc_key);
+            defer arr_iter_fn.deinit();
+            if (!arr_iter_fn.isUndefined()) {
+                try obj.objectDefine(enc_key, arr_iter_fn.retain(), .{ .writable = true, .enumerable = false, .configurable = true });
+            }
+        }
+    }
     return obj;
 }
 
@@ -1350,6 +1380,55 @@ pub export fn zrt_restore_realm(rt: *abi_rt.RtHandle, prev_realm: ?*anyopaque) c
     const it: *Interpreter = @ptrCast(@alignCast(rt));
     const prev: ?*interpreter_mod.Realm = if (prev_realm) |p| @ptrCast(@alignCast(p)) else null;
     it.restoreRealm(prev);
+}
+
+pub export fn zrt_vm_roots_push(rt: *abi_rt.RtHandle, node: *abi_rt.ZvmActiveRoots) callconv(.c) void {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    node.prev = it.vm_roots_head;
+    it.vm_roots_head = node;
+}
+
+pub export fn zrt_vm_roots_pop(rt: *abi_rt.RtHandle, node: *abi_rt.ZvmActiveRoots) callconv(.c) void {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    if (it.vm_roots_head == node) {
+        it.vm_roots_head = node.prev;
+    } else {
+        var cur = it.vm_roots_head;
+        while (cur) |c| : (cur = c.prev) {
+            if (c.prev == node) {
+                c.prev = node.prev;
+                break;
+            }
+        }
+    }
+    node.prev = null;
+}
+
+fn numericStepInner(it: *Interpreter, raw_val: JSValue, is_inc: bool, out_old: *JSValue) !JSValue {
+    const prim = try it.toPrimitive(raw_val, .number);
+    if (prim.isBigInt()) {
+        out_old.* = prim;
+        const one = try it.gcNewBigInt("1");
+        defer one.deinit();
+        const op: abi_rt.ZrtBinOp = if (is_inc) .add else .sub;
+        const cr = zrt_eval_binary_op(@ptrCast(it), op, prim.bits, one.bits);
+        if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return error.JsThrow;
+        return .{ .bits = cr.val };
+    }
+    defer prim.deinit();
+    const num = try @import("coercion.zig").toNumber(prim);
+    out_old.* = JSValue.fromNumber(num);
+    return JSValue.fromNumber(if (is_inc) num + 1.0 else num - 1.0);
+}
+
+pub export fn zrt_numeric_step(rt: *abi_rt.RtHandle, val_bits: abi_rt.JsBits, is_inc: u8, out_old_bits: *abi_rt.JsBits) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    var old_val: JSValue = JSValue.UNDEFINED;
+    const new_val = numericStepInner(it, .{ .bits = val_bits }, is_inc != 0, &old_val) catch |err| {
+        return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    out_old_bits.* = old_val.bits;
+    return .{ .val = new_val.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
 }
 
 pub export fn zrt_env_resolve_this(env_h: ?*abi_rt.EnvHandle) callconv(.c) abi_rt.JsBits {

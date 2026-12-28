@@ -279,6 +279,11 @@ const _test_stubs = if (builtin.is_test) struct {
         return null;
     }
     export fn zrt_restore_realm(_: *abi_rt.RtHandle, _: ?*anyopaque) callconv(.c) void {}
+    export fn zrt_vm_roots_push(_: *abi_rt.RtHandle, _: *abi_rt.ZvmActiveRoots) callconv(.c) void {}
+    export fn zrt_vm_roots_pop(_: *abi_rt.RtHandle, _: *abi_rt.ZvmActiveRoots) callconv(.c) void {}
+    export fn zrt_numeric_step(_: *abi_rt.RtHandle, _: abi_rt.JsBits, _: u8, _: *abi_rt.JsBits) callconv(.c) abi_rt.CallResult {
+        return .{};
+    }
     export fn zrt_inspect_fast_fn(_: abi_rt.JsBits, _: *abi_rt.ZrtFastFnInfo) callconv(.c) u8 {
         return 0;
     }

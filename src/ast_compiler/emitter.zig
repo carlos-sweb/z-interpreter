@@ -421,6 +421,13 @@ pub const BytecodeEmitter = struct {
             }
         }
 
+        if (self.scope.flags.needs_arguments and !self.scope.flags.is_arrow and self.resolveBinding("arguments") == null) {
+            const args_reg = try self.emitSimple(.load_arguments);
+            const args_const = try self.addConstant(.{ .property_key = "arguments" });
+            try self.emitOp(.{ .opcode = .store_global, .a = args_const, .b = args_reg, .c = 3 });
+            self.freeRegister(args_reg);
+        }
+
         try self.emitBody(function.body);
         try self.fuseCmpJumps();
         const ops = try self.ops.toOwnedSlice(allocator);
@@ -492,12 +499,31 @@ pub const BytecodeEmitter = struct {
         try self.initRootBindings();
         try self.prebindBlockLexicals(statements);
 
+        // Hoist top-level function declarations before running the script body
+        // so `const r = f(); function f() { return 7; } r;` matches ECMA-262.
+        for (statements) |statement| {
+            if (statement.data == .function_declaration) {
+                try self.emitStatement(statement);
+            }
+        }
+
         var last_register: ?u8 = null;
         for (statements, 0..) |statement, idx| {
             if (last_register) |prev| self.freeRegister(prev);
             switch (statement.data) {
+                .function_declaration => {
+                    last_register = null;
+                },
                 .expr_stmt => |expr| {
                     last_register = try self.emitExpression(expr);
+                },
+                .if_stmt => |item| {
+                    if (idx + 1 == statements.len) {
+                        last_register = try self.emitIfScriptCompletion(item);
+                    } else {
+                        try self.emitStatement(statement);
+                        last_register = null;
+                    }
                 },
                 .try_stmt => |item| {
                     if (idx + 1 == statements.len) {
@@ -1737,6 +1763,24 @@ pub const BytecodeEmitter = struct {
         return self.emitOp(.{ .opcode = .load_const, .a = reg, .b = idx });
     }
 
+    fn emitIfScriptCompletion(self: *BytecodeEmitter, item: anytype) anyerror!u8 {
+        const result_reg = try self.allocRegister();
+        try self.emitOp(.{ .opcode = .load_undefined, .a = result_reg });
+        const cond = try self.emitExpression(item.test_expr);
+        const false_jump = try self.emitJump(.jump_if_false, cond);
+        self.freeRegister(cond);
+        try self.emitCompletionBlock(item.consequent, result_reg);
+        if (item.alternate) |alt| {
+            const end_jump = try self.emitJump(.jump, 0);
+            try self.patchJump(false_jump, self.ops.items.len);
+            try self.emitCompletionBlock(alt, result_reg);
+            try self.patchJump(end_jump, self.ops.items.len);
+        } else {
+            try self.patchJump(false_jump, self.ops.items.len);
+        }
+        return result_reg;
+    }
+
     fn emitCompletionBlock(self: *BytecodeEmitter, stmt: *const zstatements.Statement, result_reg: u8) anyerror!void {
         try self.emitOp(.{ .opcode = .load_undefined, .a = result_reg });
         switch (stmt.data) {
@@ -1766,6 +1810,20 @@ pub const BytecodeEmitter = struct {
                     try self.emitOp(.{ .opcode = .move, .a = result_reg, .b = r });
                 }
                 self.freeRegister(r);
+            },
+            .if_stmt => |item| {
+                const cond = try self.emitExpression(item.test_expr);
+                const false_jump = try self.emitJump(.jump_if_false, cond);
+                self.freeRegister(cond);
+                try self.emitCompletionBlock(item.consequent, result_reg);
+                if (item.alternate) |alt| {
+                    const end_jump = try self.emitJump(.jump, 0);
+                    try self.patchJump(false_jump, self.ops.items.len);
+                    try self.emitCompletionBlock(alt, result_reg);
+                    try self.patchJump(end_jump, self.ops.items.len);
+                } else {
+                    try self.patchJump(false_jump, self.ops.items.len);
+                }
             },
             else => try self.emitStatement(stmt),
         }
@@ -2194,7 +2252,11 @@ pub const BytecodeEmitter = struct {
                     acc = q_reg;
                 }
             }
-            const expr_reg = try self.emitReadOperand(expr);
+            const raw_reg = try self.emitReadOperand(expr);
+            const expr_reg = try self.allocRegister();
+            // Force ToPrimitive(expr, "string") -> ToString before concatenation.
+            try self.emitOp(.{ .opcode = .to_string, .a = expr_reg, .b = raw_reg });
+            self.freeRegister(raw_reg);
             if (acc) |a| {
                 const next = try self.allocRegister();
                 try self.emitOp(.{ .opcode = .add, .a = next, .b = a, .c = expr_reg });
@@ -2202,13 +2264,7 @@ pub const BytecodeEmitter = struct {
                 self.freeRegister(a);
                 acc = next;
             } else {
-                // Force ToString via `"" + expr` when first quasi is empty.
-                const empty_reg = try self.emitConstant(.{ .string = "" });
-                const next = try self.allocRegister();
-                try self.emitOp(.{ .opcode = .add, .a = next, .b = empty_reg, .c = expr_reg });
-                self.freeRegister(expr_reg);
-                self.freeRegister(empty_reg);
-                acc = next;
+                acc = expr_reg;
             }
         }
         const last_q = tl.quasis[tl.expressions.len];
@@ -2783,8 +2839,9 @@ pub const BytecodeEmitter = struct {
 
     fn emitIdentifier(self: *BytecodeEmitter, name: []const u8) !u8 {
         if (std.mem.eql(u8, name, "arguments") and self.resolveBinding("arguments") == null) {
-            if (self.scope.flags.is_arrow) return error.UnsupportedSyntax;
-            return self.emitSimple(.load_arguments);
+            if (!self.scope.flags.is_arrow) return self.emitSimple(.load_arguments);
+            // Inside an arrow function, fall through to load_global("arguments")
+            // to inherit the enclosing non-arrow function's `arguments`.
         }
         if (self.resolveBinding(name)) |b| {
             if (!b.initialized) return error.UnsupportedSyntax;
@@ -2837,11 +2894,8 @@ pub const BytecodeEmitter = struct {
         switch (unary.op) {
             .plus => {
                 const operand = try self.emitReadOperand(unary.operand);
-                const zero_reg = try self.allocRegister();
-                try self.emitLoadSmallInt(zero_reg, 0.0);
                 const destination = try self.allocRegister();
-                try self.emitOp(.{ .opcode = .sub_num, .a = destination, .b = operand, .c = zero_reg });
-                self.freeRegister(zero_reg);
+                try self.emitOp(.{ .opcode = .to_number, .a = destination, .b = operand });
                 self.freeRegister(operand);
                 return destination;
             },
@@ -2926,15 +2980,8 @@ pub const BytecodeEmitter = struct {
                         key_reg = kr;
                     }
                     const num_reg = try self.allocRegister();
-                    const zero_reg = try self.allocRegister();
-                    try self.emitLoadSmallInt(zero_reg, 0.0);
-                    try self.emitOp(.{ .opcode = .sub_num, .a = num_reg, .b = old_reg, .c = zero_reg });
-                    const one_reg = zero_reg;
-                    try self.emitLoadSmallInt(one_reg, 1.0);
                     const new_reg = old_reg;
-                    const opcode: codeblock.Opcode = if (is_inc) .add_num else .sub_num;
-                    try self.emitOp(.{ .opcode = opcode, .a = new_reg, .b = num_reg, .c = one_reg });
-                    self.freeRegister(one_reg);
+                    try self.emitOp(.{ .opcode = .update_step, .a = num_reg, .b = new_reg, .c = @intFromBool(is_inc) });
                     if (key_reg) |kr| {
                         try self.emitOp(.{ .opcode = .set_elem, .a = obj_reg, .b = kr, .c = new_reg });
                         self.freeRegister(kr);
@@ -2963,27 +3010,19 @@ pub const BytecodeEmitter = struct {
                     }
                 }
                 if (self.getLocalSlot(op_unwrap)) |local_slot| {
-                    const one_idx = try self.addConstant(.{ .number = 1.0 });
-                    const super_op: codeblock.Opcode = if (is_inc) .add_local_const else .sub_local_const;
                     const dst = try self.allocRegister();
-                    if (is_post) {
-                        try self.emitOp(.{ .opcode = .load_local, .a = dst, .b = local_slot });
-                        try self.emitOp(.{ .opcode = super_op, .a = local_slot, .b = local_slot, .c = one_idx });
-                    } else {
-                        try self.emitOp(.{ .opcode = super_op, .a = local_slot, .b = local_slot, .c = one_idx });
+                    try self.emitOp(.{ .opcode = .update_step, .a = dst, .b = local_slot, .c = @intFromBool(is_inc) });
+                    if (!is_post) {
                         try self.emitOp(.{ .opcode = .load_local, .a = dst, .b = local_slot });
                     }
                     return dst;
                 }
                 const old_reg = try self.emitIdentifier(name);
-                const one_reg = try self.emitConstant(.{ .number = 1.0 });
-                const new_reg = try self.allocRegister();
-                const opcode: codeblock.Opcode = if (is_inc) .add_num else .sub_num;
-                try self.emitOp(.{ .opcode = opcode, .a = new_reg, .b = old_reg, .c = one_reg });
-                try self.emitStore(name, new_reg);
-                self.freeRegister(one_reg);
-                const ret = if (is_post) old_reg else new_reg;
-                self.freeRegister(if (ret == old_reg) new_reg else old_reg);
+                const num_reg = try self.allocRegister();
+                try self.emitOp(.{ .opcode = .update_step, .a = num_reg, .b = old_reg, .c = @intFromBool(is_inc) });
+                try self.emitStore(name, old_reg);
+                const ret = if (is_post) num_reg else old_reg;
+                self.freeRegister(if (ret == num_reg) old_reg else num_reg);
                 return ret;
             },
         }
@@ -3351,6 +3390,9 @@ pub const BytecodeEmitter = struct {
             try self.emitOp(.{ .opcode = .call_spread, .a = callee, .b = callee, .c = slot });
             self.freeRegister(args_arr);
             if (this_reg) |r| self.freeRegister(r);
+            if (is_tail) {
+                try self.emitOp(.{ .opcode = .return_value, .a = callee });
+            }
             return callee;
         }
         const argument_slots: u16 = std.math.cast(u16, call.args.len) orelse return error.TooManyRegisters;

@@ -99,6 +99,9 @@ comptime {
     _ = rt.zrt_eval_import_call;
     _ = rt.zrt_enter_fn_realm;
     _ = rt.zrt_restore_realm;
+    _ = rt.zrt_vm_roots_push;
+    _ = rt.zrt_vm_roots_pop;
+    _ = rt.zrt_numeric_step;
     _ = rt.zrt_env_resolve_this;
     _ = rt.zrt_global_object_box_ptr;
     _ = rt.zrt_fill_jit_layout;

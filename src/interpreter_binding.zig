@@ -533,7 +533,8 @@ pub fn copyDataProperties(self: *Interpreter, arena: std.mem.Allocator, target: 
             if (desc.asObject().value.get("enumerable")) |en| {
                 if (coercion.isTruthy(en)) {
                     const prop_val = try self.getProperty(from, k);
-                    try target.objectDefine(k, prop_val, .{ .writable = true, .enumerable = true, .configurable = true });
+                    const existing_borrowed = if (target.asObject().value.getOwnRecord(k)) |rec| rec.descriptor.borrowed_key else false;
+                    try target.objectDefine(k, prop_val, .{ .writable = true, .enumerable = true, .configurable = true, .borrowed_key = existing_borrowed });
                 }
             }
         }
