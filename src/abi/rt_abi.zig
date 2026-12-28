@@ -287,6 +287,10 @@ pub extern fn zrt_push_env_var(rt: *RtHandle, parent: *EnvHandle, name_ptr: [*]c
 pub extern fn zrt_pop_env(env: *EnvHandle) callconv(.c) ?*EnvHandle;
 // Corte 3B-1: core classes, inheritance, super (opcode 153)
 pub extern fn zrt_define_class(rt: *RtHandle, env: *EnvHandle, class_node_ptr: *anyopaque) callconv(.c) CallResult;
+// Corte 3C-1: VmGeneratorFrame GC-tracked suspension ABI (opcode 167)
+pub extern fn zrt_vm_gen_new(rt: *RtHandle, reg_count: usize, env: ?*EnvHandle, this_val: JsBits, code_block_ptr: ?*anyopaque, is_async: u8) callconv(.c) CallResult;
+pub extern fn zrt_vm_gen_save(gen_obj: JsBits, pc: u32, state: u8, pending_val: JsBits, regs_ptr: ?[*]const JsBits, regs_len: usize) callconv(.c) u32;
+pub extern fn zrt_vm_gen_load(gen_obj: JsBits, out_pc: *u32, out_state: *u8, out_pending_val: *JsBits, regs_ptr: ?[*]JsBits, regs_len: usize) callconv(.c) u32;
 pub const ZrtFastFnInfo = extern struct {
     func: NativeFastFn,
     user_ctx: ?*anyopaque = null,

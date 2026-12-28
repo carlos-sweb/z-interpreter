@@ -90,6 +90,9 @@ comptime {
     _ = rt.zrt_push_env_var;
     _ = rt.zrt_pop_env;
     _ = rt.zrt_define_class;
+    _ = rt.zrt_vm_gen_new;
+    _ = rt.zrt_vm_gen_save;
+    _ = rt.zrt_vm_gen_load;
     _ = rt.zrt_env_resolve_this;
     _ = rt.zrt_global_object_box_ptr;
     _ = rt.zrt_fill_jit_layout;

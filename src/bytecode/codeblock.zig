@@ -129,6 +129,7 @@ pub const Opcode = enum(u8) {
     pop_env = 163,
     push_env_var = 191,
     define_class = 153,
+    yield_value = 167,
 };
 
 comptime {
@@ -468,6 +469,7 @@ pub fn disassemble(allocator: Allocator, block: *const CodeBlock) ![]u8 {
             .pop_env => {},
             .push_env_var => try output.print(allocator, " #{d}, {d}, r{d}", .{ op.a, op.b, op.c }),
             .define_class => try output.print(allocator, " r{d}, #{d}", .{ op.a, op.b }),
+            .yield_value => try output.print(allocator, " r{d}, r{d}", .{ op.a, op.b }),
             .setup_catch => try output.print(allocator, " r{d}, {d}", .{ op.a, jumpTarget(op) }),
             .end_catch => {},
             .load_this => try output.print(allocator, " r{d}", .{op.a}),

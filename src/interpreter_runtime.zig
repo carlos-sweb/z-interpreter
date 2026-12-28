@@ -1195,6 +1195,75 @@ pub export fn zrt_define_class(rt: *abi_rt.RtHandle, env_h: *abi_rt.EnvHandle, c
     return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
 }
 
+fn newVmGenInner(it: *Interpreter, reg_count: usize, env_h: ?*abi_rt.EnvHandle, this_bits: abi_rt.JsBits, code_block_ptr: ?*anyopaque, is_async: bool) !JSValue {
+    const gc = @import("interpreter_gc.zig");
+    const env: ?*Environment = if (env_h) |eh| @ptrCast(@alignCast(eh)) else null;
+    const f = try gc.gcNewVmGenFrame(it, reg_count, env, .{ .bits = this_bits }, code_block_ptr, is_async);
+    const obj = try it.ordinaryObject();
+    errdefer obj.deinit();
+    const zobj = &obj.asObject().value;
+    const ext = try zobj.allocator.create(@import("zobject").NativeExternal);
+    ext.* = .{
+        .ptr = @ptrCast(f),
+        .type_tag = gc.VM_GEN_TYPE_TAG,
+        .fin = null,
+        .fin_ctx = null,
+    };
+    zobj.native_external = ext;
+    return obj;
+}
+
+fn unwrapVmGenFrame(gen_obj_bits: abi_rt.JsBits) ?*@import("interpreter_gc.zig").VmGeneratorFrame {
+    const obj: JSValue = .{ .bits = gen_obj_bits };
+    if (!obj.isObject()) return null;
+    const ext = obj.asObject().value.native_external orelse return null;
+    if (ext.type_tag != @import("interpreter_gc.zig").VM_GEN_TYPE_TAG) return null;
+    const p = ext.ptr orelse return null;
+    return @ptrCast(@alignCast(p));
+}
+
+pub export fn zrt_vm_gen_new(rt: *abi_rt.RtHandle, reg_count: usize, env_h: ?*abi_rt.EnvHandle, this_bits: abi_rt.JsBits, code_block_ptr: ?*anyopaque, is_async: u8) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const res = newVmGenInner(it, reg_count, env_h, this_bits, code_block_ptr, is_async != 0) catch |err| {
+        return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
+pub export fn zrt_vm_gen_save(gen_obj_bits: abi_rt.JsBits, pc: u32, state: u8, pending_bits: abi_rt.JsBits, regs_ptr: ?[*]const abi_rt.JsBits, regs_len: usize) callconv(.c) u32 {
+    const f = unwrapVmGenFrame(gen_obj_bits) orelse return @backingInt(abi_rt.ErrCode.invalid_argument);
+    f.pc = pc;
+    f.state = @fromBackingInt(state);
+    const old_pending = f.pending_val;
+    f.pending_val = (JSValue{ .bits = pending_bits }).retain();
+    old_pending.deinit();
+    if (regs_len > 0 and regs_ptr != null) {
+        const count = @min(regs_len, f.regs.len);
+        const src = regs_ptr.?[0..count];
+        for (src, 0..) |rb, i| {
+            const old_r = f.regs[i];
+            f.regs[i] = (JSValue{ .bits = rb }).retain();
+            old_r.deinit();
+        }
+    }
+    return @backingInt(abi_rt.ErrCode.ok);
+}
+
+pub export fn zrt_vm_gen_load(gen_obj_bits: abi_rt.JsBits, out_pc: *u32, out_state: *u8, out_pending_bits: *abi_rt.JsBits, regs_ptr: ?[*]abi_rt.JsBits, regs_len: usize) callconv(.c) u32 {
+    const f = unwrapVmGenFrame(gen_obj_bits) orelse return @backingInt(abi_rt.ErrCode.invalid_argument);
+    out_pc.* = f.pc;
+    out_state.* = @backingInt(f.state);
+    out_pending_bits.* = f.pending_val.retain().bits;
+    if (regs_len > 0 and regs_ptr != null) {
+        const count = @min(regs_len, f.regs.len);
+        const dst = regs_ptr.?[0..count];
+        for (0..count) |i| {
+            dst[i] = f.regs[i].retain().bits;
+        }
+    }
+    return @backingInt(abi_rt.ErrCode.ok);
+}
+
 pub export fn zrt_env_resolve_this(env_h: ?*abi_rt.EnvHandle) callconv(.c) abi_rt.JsBits {
     var cur: ?*Environment = if (env_h) |h| @ptrCast(@alignCast(h)) else null;
     while (cur) |e| : (cur = e.parent) {

@@ -53,9 +53,28 @@ const builtins = @import("builtins.zig");
 const fiber_mod = @import("fiber.zig");
 
 pub const UPVALUE_TYPE_TAG: u64 = 0x5550_5641_4C55_4531;
+pub const VM_GEN_TYPE_TAG: u64 = 0x564D_4745_4E5F_4631;
 
 pub const UpvalueCell = struct {
     val: JSValue = JSValue.UNDEFINED,
+};
+
+pub const VmGenState = enum(u8) {
+    suspended_start = 0,
+    suspended_yield = 1,
+    executing = 2,
+    completed = 3,
+};
+
+pub const VmGeneratorFrame = struct {
+    code_block_ptr: ?*anyopaque = null,
+    env: ?*Environment = null,
+    this_value: JSValue = JSValue.UNDEFINED,
+    pending_val: JSValue = JSValue.UNDEFINED,
+    regs: []JSValue = &.{},
+    pc: u32 = 0,
+    state: VmGenState = .suspended_start,
+    is_async: bool = false,
 };
 
 const GcNode = union(enum) {
@@ -125,6 +144,7 @@ const GcNode = union(enum) {
     /// A Proxy.revocable revoke function's proxy (null once revoked).
     revoke_ctx: *builtins.RevokeCtx,
     upvalue_cell: *UpvalueCell,
+    vm_gen_frame: *VmGeneratorFrame,
     array_iter_ctx: *builtins.ArrayIterCtx,
     wrapped_fn_ctx: *interpreter_mod.WrappedFnCtx,
 
@@ -195,7 +215,7 @@ const Marker = struct {
         if (v.isObject()) {
             if (self.interp.generator_fibers.get(@intFromPtr(v.asObject()))) |fs| self.context(fs);
             if (v.asObject().value.native_external) |ext| {
-                if (ext.type_tag == UPVALUE_TYPE_TAG) {
+                if (ext.type_tag == UPVALUE_TYPE_TAG or ext.type_tag == VM_GEN_TYPE_TAG) {
                     if (ext.ptr) |p| self.context(p);
                 }
             }
@@ -256,6 +276,12 @@ const Marker = struct {
             },
             .revoke_ctx => |c| self.value(c.proxy),
             .upvalue_cell => |c| self.value(c.val),
+            .vm_gen_frame => |f| {
+                if (f.env) |e| self.environment(e);
+                self.value(f.this_value);
+                self.value(f.pending_val);
+                for (f.regs) |r| self.value(r);
+            },
             .array_iter_ctx => |c| {
                 self.value(c.source);
                 for (c.items) |item| self.value(item);
@@ -657,6 +683,26 @@ pub fn gcNewUpvalueCell(self: *Interpreter, init_val: JSValue) !*UpvalueCell {
     }
     try self.gcTrackNode(.{ .upvalue_cell = cell });
     return cell;
+}
+pub fn gcNewVmGenFrame(self: *Interpreter, reg_count: usize, env: ?*Environment, this_val: JSValue, code_block_ptr: ?*anyopaque, is_async: bool) !*VmGeneratorFrame {
+    const f = try self.gc_allocator.create(VmGeneratorFrame);
+    errdefer self.gc_allocator.destroy(f);
+    const regs: []JSValue = if (reg_count > 0) try self.gc_allocator.alloc(JSValue, reg_count) else &.{};
+    errdefer if (regs.len > 0) self.gc_allocator.free(regs);
+    if (regs.len > 0) @memset(regs, JSValue.UNDEFINED);
+    f.* = .{
+        .code_block_ptr = code_block_ptr,
+        .env = env,
+        .this_value = this_val.retain(),
+        .pending_val = JSValue.UNDEFINED,
+        .regs = regs,
+        .pc = 0,
+        .state = .suspended_start,
+        .is_async = is_async,
+    };
+    errdefer f.this_value.deinit();
+    try self.gcTrackNode(.{ .vm_gen_frame = f });
+    return f;
 }
 pub fn gcTrackArrayIterCtx(self: *Interpreter, c: *builtins.ArrayIterCtx) !void {
     try self.gcTrackNode(.{ .array_iter_ctx = c });
@@ -1352,6 +1398,22 @@ pub fn freeGarbageNode(self: *Interpreter, node: GcNode, sweeper: *Sweeper) void
             c.val = JSValue.UNDEFINED;
             sweeper.value(old);
             self.gc_allocator.destroy(c);
+        },
+        .vm_gen_frame => |f| {
+            const old_this = f.this_value;
+            const old_pending = f.pending_val;
+            f.this_value = JSValue.UNDEFINED;
+            f.pending_val = JSValue.UNDEFINED;
+            f.env = null;
+            sweeper.value(old_this);
+            sweeper.value(old_pending);
+            for (f.regs) |*r| {
+                const rv = r.*;
+                r.* = JSValue.UNDEFINED;
+                sweeper.value(rv);
+            }
+            if (f.regs.len > 0) self.gc_allocator.free(f.regs);
+            self.gc_allocator.destroy(f);
         },
         .array_iter_ctx => |c| {
             sweeper.value(c.source);

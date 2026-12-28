@@ -4669,6 +4669,13 @@ noinline fn vmExecLoop(
             if (ip >= code.len) return error.MissingReturn;
             continue :dispatch code[ip].opcode;
         },
+        .yield_value => {
+            const op = code[ip];
+            // Placeholder dispatch for upcoming direct VmGeneratorFrame bytecode lowering (Corte 3C-2).
+            const v = try getRegister(frame_regs, op.b);
+            try setRegTracked(frame, frame_regs, op.a, v.retain());
+            return error.UnsupportedOpcode;
+        },
         .setup_catch => {
             try setupCatchOp(catch_stack, &catch_top, frame_count, reg_top, frame.block, code[ip]);
             ip += 1;

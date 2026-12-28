@@ -1075,3 +1075,94 @@ test "phase 3B-2 parity: public/static fields, #private + brand + in, static blo
     try testing.expectEqual(@as(f64, 1), try runNumber(script, false));
     try testing.expectEqual(@as(f64, 1), try runNumber(script, true));
 }
+
+test "phase 3C-1: VmGeneratorFrame GC save/load/cycle-break and sync generator parity" {
+    // 1. Direct VmGeneratorFrame GC tracing + save/load + cycle break (0 leaks, 0 write-after-free)
+    {
+        var out = std.Io.Writer.Allocating.init(testing.allocator);
+        defer out.deinit();
+        var interp = try zinterpreter.Interpreter.init(testing.allocator, &out.writer);
+        defer interp.deinit();
+        const abi_rt = @import("abi_rt");
+        const JSValue = @import("zvalue").JSValue;
+        const rt: *abi_rt.RtHandle = @ptrCast(&interp);
+
+        const g_cr = abi_rt.zrt_vm_gen_new(rt, 2, null, JSValue.UNDEFINED.bits, null, 0);
+        try testing.expectEqual(@backingInt(abi_rt.ErrCode.ok), g_cr.err_code);
+        const g: JSValue = .{ .bits = g_cr.val };
+
+        const regs_in = [_]abi_rt.JsBits{ JSValue.fromNumber(11).bits, JSValue.fromNumber(22).bits };
+        try testing.expectEqual(@backingInt(abi_rt.ErrCode.ok), abi_rt.zrt_vm_gen_save(g.bits, 7, 1, JSValue.fromNumber(99).bits, &regs_in, regs_in.len));
+
+        var out_pc: u32 = 0;
+        var out_state: u8 = 0;
+        var out_pending: abi_rt.JsBits = 0;
+        var regs_out = [_]abi_rt.JsBits{ 0, 0 };
+        try testing.expectEqual(@backingInt(abi_rt.ErrCode.ok), abi_rt.zrt_vm_gen_load(g.bits, &out_pc, &out_state, &out_pending, &regs_out, regs_out.len));
+        try testing.expectEqual(@as(u32, 7), out_pc);
+        try testing.expectEqual(@as(u8, 1), out_state);
+        try testing.expectEqual(@as(f64, 99), (JSValue{ .bits = out_pending }).asNumber());
+        try testing.expectEqual(@as(f64, 11), (JSValue{ .bits = regs_out[0] }).asNumber());
+        try testing.expectEqual(@as(f64, 22), (JSValue{ .bits = regs_out[1] }).asNumber());
+        (JSValue{ .bits = out_pending }).deinit();
+        (JSValue{ .bits = regs_out[0] }).deinit();
+        (JSValue{ .bits = regs_out[1] }).deinit();
+
+        // Self-cycle in pending_val must be collected cleanly with 0 leaks
+        try testing.expectEqual(@backingInt(abi_rt.ErrCode.ok), abi_rt.zrt_vm_gen_save(g.bits, 8, 1, g.bits, null, 0));
+        g.deinit();
+        interp.collectGarbage();
+    }
+
+    // 2. Sync generators parity: yield + .next(v), yield*, .return(v)+finally, .throw(e)+catch, for..of/spread, GC of suspended gen
+    const script =
+        \\// 701: yield + passing values via .next(x)
+        \\function* echo() {
+        \\  var a = yield 1;
+        \\  var b = yield a + 2;
+        \\  return b * 3;
+        \\}
+        \\var g1 = echo();
+        \\var ok_next = g1.next().value === 1 && g1.next(10).value === 12 && g1.next(5).value === 15;
+        \\
+        \\// 702: yield* delegating to another generator and array iterable
+        \\function* inner() { yield 2; yield 3; }
+        \\function* outer() { yield 1; yield* inner(); yield* [4, 5]; }
+        \\var outArr = [...outer()];
+        \\var ok_delegate = outArr.length === 5 && outArr[0] === 1 && outArr[2] === 3 && outArr[4] === 5;
+        \\
+        \\// 703: .return(v) triggers finally
+        \\var finRan = false;
+        \\function* withFin() {
+        \\  try { yield 10; yield 20; } finally { finRan = true; }
+        \\}
+        \\var g3 = withFin();
+        \\var r3a = g3.next();
+        \\var r3b = g3.return(99);
+        \\var ok_ret = r3a.value === 10 && r3b.value === 99 && r3b.done && finRan;
+        \\
+        \\// 704: .throw(e) caught inside generator try/catch
+        \\function* withCatch() {
+        \\  try { yield 1; } catch (e) { return e + "!"; }
+        \\}
+        \\var g4 = withCatch();
+        \\g4.next();
+        \\var r4 = g4.throw("err");
+        \\var ok_throw = r4.value === "err!" && r4.done;
+        \\
+        \\// 705: for..of consuming generator
+        \\var sum = 0;
+        \\for (const v of inner()) sum += v;
+        \\var ok_for_of = sum === 5;
+        \\
+        \\// 706: suspended generator dropped without completing
+        \\var g6 = echo();
+        \\g6.next();
+        \\g6 = null;
+        \\var ok_drop = true;
+        \\
+        \\!ok_next ? 701 : !ok_delegate ? 702 : !ok_ret ? 703 : !ok_throw ? 704 : !ok_for_of ? 705 : !ok_drop ? 706 : 1;
+    ;
+    try testing.expectEqual(@as(f64, 1), try runNumber(script, false));
+    try testing.expectEqual(@as(f64, 1), try runNumber(script, true));
+}
