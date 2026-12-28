@@ -384,7 +384,8 @@ pub const BytecodeEmitter = struct {
                     const val_reg = try self.allocRegister();
                     try self.emitOp(.{ .opcode = .get_elem_const, .a = val_reg, .b = raw_args, .c = idx_const });
                     if (param.default) |def_expr| {
-                        try self.emitDefaultIfUndefined(val_reg, def_expr);
+                        const def_name: ?[]const u8 = if (param.pattern.* == .identifier) param.pattern.identifier.name else null;
+                        try self.emitDefaultIfUndefinedNamed(val_reg, def_expr, def_name);
                     }
                     try self.emitBindPattern(param.pattern, val_reg, .@"var");
                     self.freeRegister(val_reg);
@@ -394,7 +395,20 @@ pub const BytecodeEmitter = struct {
                 for (function.params.items, 0..) |param, i| {
                     if (param.default) |def_expr| {
                         const slot = try small(@intCast(i));
-                        try self.emitDefaultIfUndefined(slot, def_expr);
+                        const param_name: ?[]const u8 = if (param.pattern.* == .identifier) param.pattern.identifier.name else null;
+                        // Direct self-reference in parameter default (`(x = x) => x`) is a TDZ ReferenceError.
+                        if (param_name != null and unwrapParen(def_expr).data == .identifier and std.mem.eql(u8, unwrapParen(def_expr).data.identifier, param_name.?)) {
+                            const undef_reg = try self.emitSimple(.load_undefined);
+                            const cmp_reg = try self.allocRegister();
+                            try self.emitOp(.{ .opcode = .eq, .a = cmp_reg, .b = slot, .c = undef_reg });
+                            self.freeRegister(undef_reg);
+                            const skip_jump = try self.emitJump(.jump_if_false, cmp_reg);
+                            self.freeRegister(cmp_reg);
+                            try self.emitOp(.{ .opcode = .throw_value, .a = 0, .b = 2 });
+                            try self.patchJump(skip_jump, self.ops.items.len);
+                            continue;
+                        }
+                        try self.emitDefaultIfUndefinedNamed(slot, def_expr, param_name);
                     }
                 }
             }
@@ -461,7 +475,7 @@ pub const BytecodeEmitter = struct {
             .register_count = self.max_register,
             .param_count = scope.param_count,
             .capture_count = @intCast(scope.captured_locals.len),
-            .flags = scope.flags,
+            .flags = self.scope.flags,
             .name = functionName(function),
         } };
     }
@@ -583,7 +597,7 @@ pub const BytecodeEmitter = struct {
             .register_count = self.max_register,
             .param_count = 0,
             .capture_count = 0,
-            .flags = scope.flags,
+            .flags = self.scope.flags,
             .name = null,
         } };
     }
@@ -1189,7 +1203,8 @@ pub const BytecodeEmitter = struct {
                     try self.emitIterDestrStep(iter_reg, done_reg, val_reg);
                     if (maybe_el) |el| {
                         if (el.default) |def_expr| {
-                            try self.emitDefaultIfUndefined(val_reg, def_expr);
+                            const def_name: ?[]const u8 = if (el.pattern.* == .identifier) el.pattern.identifier.name else null;
+                            try self.emitDefaultIfUndefinedNamed(val_reg, def_expr, def_name);
                         }
                         try self.emitBindPattern(el.pattern, val_reg, var_kind);
                     }
@@ -1482,6 +1497,18 @@ pub const BytecodeEmitter = struct {
                             });
                             b.captured = false;
                         }
+                    }
+                    // Closures inside for-let header (init/test/update) need full
+                    // ECMA-262 CreatePerIterationEnvironment semantics.
+                    if (cap_vars.items.len > 0) {
+                        if (c_style.init) |init| switch (init) {
+                            .decl => |v| for (v.declarators) |d| {
+                                if (d.init) |e| if (exprContainsFunction(e)) return error.UnsupportedSyntax;
+                            },
+                            .expr => |e| if (exprContainsFunction(e)) return error.UnsupportedSyntax,
+                        };
+                        if (c_style.test_expr) |t| if (exprContainsFunction(t)) return error.UnsupportedSyntax;
+                        if (c_style.update) |u| if (exprContainsFunction(u)) return error.UnsupportedSyntax;
                     }
                 }
                 if (c_style.init) |init| switch (init) {
@@ -2511,6 +2538,46 @@ pub const BytecodeEmitter = struct {
         return callee_slot;
     }
 
+    fn exprContainsFunction(node: *const zparser.Node) bool {
+        return switch (node.data) {
+            .function_like, .class_like => true,
+            .paren, .spread, .await_expr => |inner| exprContainsFunction(inner),
+            .unary => |u| exprContainsFunction(u.operand),
+            .binary => |b| exprContainsFunction(b.left) or exprContainsFunction(b.right),
+            .logical => |l| exprContainsFunction(l.left) or exprContainsFunction(l.right),
+            .assignment => |a| exprContainsFunction(a.target) or exprContainsFunction(a.value),
+            .conditional => |c| exprContainsFunction(c.test_expr) or exprContainsFunction(c.consequent) or exprContainsFunction(c.alternate),
+            .sequence => |items| blk: {
+                for (items) |it| if (exprContainsFunction(it)) break :blk true;
+                break :blk false;
+            },
+            .call => |c| blk: {
+                if (exprContainsFunction(c.callee)) break :blk true;
+                for (c.args) |a| if (exprContainsFunction(a)) break :blk true;
+                break :blk false;
+            },
+            .new_expr => |ne| blk: {
+                if (exprContainsFunction(ne.callee)) break :blk true;
+                if (ne.args) |args| for (args) |a| if (exprContainsFunction(a)) break :blk true;
+                break :blk false;
+            },
+            .member => |m| exprContainsFunction(m.object) or (m.computed and exprContainsFunction(m.property)),
+            .array_literal => |items| blk: {
+                for (items) |maybe_it| if (maybe_it) |it| if (exprContainsFunction(it)) break :blk true;
+                break :blk false;
+            },
+            .object_literal => |items| blk: {
+                for (items) |it| switch (it) {
+                    .spread => |s| if (exprContainsFunction(s)) break :blk true,
+                    .property => |p| if ((p.computed and exprContainsFunction(p.key)) or exprContainsFunction(p.value)) break :blk true,
+                };
+                break :blk false;
+            },
+            .yield_expr => |y| if (y.argument) |a| exprContainsFunction(a) else false,
+            else => false,
+        };
+    }
+
     fn isOptionalChain(node: *const zparser.Node) bool {
         var cur = node;
         while (true) {
@@ -2535,6 +2602,7 @@ pub const BytecodeEmitter = struct {
         var cur = root;
         while (true) {
             switch (cur.data) {
+                .paren => |inner| cur = inner,
                 .member => |m| {
                     try steps.append(self.allocator, cur);
                     cur = m.object;
@@ -2969,9 +3037,12 @@ pub const BytecodeEmitter = struct {
 
     fn emitIdentifier(self: *BytecodeEmitter, name: []const u8) !u8 {
         if (std.mem.eql(u8, name, "arguments") and self.resolveBinding("arguments") == null) {
-            if (!self.scope.flags.is_arrow) return self.emitSimple(.load_arguments);
-            // Inside an arrow function, fall through to load_global("arguments")
-            // to inherit the enclosing non-arrow function's `arguments`.
+            // Prologue materializes a single per-call `arguments` object into env;
+            // arrows inherit it lexically via the same load_global lookup.
+            const destination = try self.allocRegister();
+            const constant = try self.addConstant(.{ .property_key = name });
+            try self.emitOp(.{ .opcode = .load_global, .a = destination, .b = constant });
+            return destination;
         }
         if (self.resolveBinding(name)) |b| {
             if (!b.initialized) return error.UnsupportedSyntax;
@@ -3649,7 +3720,8 @@ pub const BytecodeEmitter = struct {
                 if (a.op != .assign) return error.UnsupportedSyntax;
                 const tmp = try self.allocRegister();
                 if (src_reg != tmp) try self.emitOp(.{ .opcode = .move, .a = tmp, .b = src_reg });
-                try self.emitDefaultIfUndefined(tmp, a.value);
+                const target_name: ?[]const u8 = if (unwrapParen(a.target).data == .identifier) unwrapParen(a.target).data.identifier else null;
+                try self.emitDefaultIfUndefinedNamed(tmp, a.value, target_name);
                 try self.emitAssignTarget(a.target, tmp);
                 try self.emitOp(.{ .opcode = .load_undefined, .a = tmp });
                 self.freeRegister(tmp);
@@ -3694,6 +3766,14 @@ pub const BytecodeEmitter = struct {
                 self.freeRegister(iter_reg);
             },
             .object_literal => |items| {
+                // ECMA-262 destructuring assignment evaluates computed member target keys
+                // before reading the source property, then calls ToPropertyKey after.
+                for (items) |item| {
+                    if (item == .property) {
+                        const t = unwrapParen(item.property.value);
+                        if (t.data == .member and t.data.member.computed) return error.UnsupportedSyntax;
+                    }
+                }
                 var has_rest = false;
                 for (items) |item| {
                     if (item == .spread) {
@@ -3807,7 +3887,7 @@ pub const BytecodeEmitter = struct {
                                 const key_reg = try self.emitExpression(prop.key);
                                 const fn_reg = try self.emitFunctionLike(prop.value.data.function_like);
                                 try self.emitOp(.{ .opcode = .to_prop_key, .a = key_reg, .b = dst });
-                                try self.emitOp(.{ .opcode = .set_elem, .a = dst, .b = key_reg, .c = fn_reg });
+                                try self.emitOp(.{ .opcode = .define_data_prop, .a = dst, .b = key_reg, .c = fn_reg });
                                 self.freeRegister(fn_reg);
                                 self.freeRegister(key_reg);
                             } else {

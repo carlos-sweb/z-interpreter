@@ -141,11 +141,13 @@ pub const ScopeAnalyzer = struct {
 
         for (function.params.items) |param| {
             try self.addParamPattern(param.pattern);
+            try self.scanPatternDefaults(param.pattern);
             if (param.default) |default| try self.scanNode(default);
         }
         self.param_count = @intCast(self.locals.items.len);
         if (function.params.rest) |rest| {
             try self.addParamPattern(rest);
+            try self.scanPatternDefaults(rest);
             self.param_count += 1;
         }
 
@@ -578,6 +580,7 @@ pub const ScopeAnalyzer = struct {
                 if (variable.kind == .@"var") {
                     for (variable.declarators) |declarator| {
                         try self.checkVarPatternNoLexicalShadow(declarator.pattern);
+                        try self.scanPatternDefaults(declarator.pattern);
                         if (declarator.init) |init| try self.scanNode(init);
                     }
                 } else {

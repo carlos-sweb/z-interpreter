@@ -920,6 +920,11 @@ fn defineDataPropInner(it: *Interpreter, obj: JSValue, key_val: JSValue, val: JS
     if (!obj.isObject()) return error.InvalidArgument;
     const pk = try it.encodeKey(key_val);
     defer it.gc_allocator.free(pk);
+    if (val.isFunction() and val.asFunction().value.name.len == 0) {
+        if (val.asFunction().value.statics == null or !val.asFunction().value.statics.?.asObject().value.hasOwnProperty("name")) {
+            @import("interpreter_class.zig").setFunctionName(it, val, pk, null) catch {};
+        }
+    }
     try obj.objectDefine(pk, val.retain(), .{ .writable = true, .enumerable = true, .configurable = true });
 }
 
@@ -1035,6 +1040,55 @@ fn forInKeysInner(it: *Interpreter, target: JSValue) !JSValue {
         return out;
     }
 
+    if (target.isTypedArray()) {
+        const len = target.asTypedArray().value.length();
+        var buf: [32]u8 = undefined;
+        for (0..len) |i| {
+            const k = try std.fmt.bufPrint(&buf, "{d}", .{i});
+            const ks = try it.gcNewString(k);
+            _ = out.asArray().value.push(ks) catch |err| {
+                ks.deinit();
+                return err;
+            };
+            try seen.put(arena, ks.asString().value.data, {});
+        }
+        if (it.extraProps(target)) |bag| {
+            var iter = bag.asObject().value.properties.iterator();
+            while (iter.next()) |entry| {
+                const k = entry.key_ptr.*;
+                if (@import("builtin_helpers.zig").isSymbolKey(k)) continue;
+                if (seen.contains(k)) continue;
+                try seen.put(arena, k, {});
+                if (!entry.value_ptr.descriptor.enumerable) continue;
+                const ks = try it.gcNewString(k);
+                _ = out.asArray().value.push(ks) catch |err| {
+                    ks.deinit();
+                    return err;
+                };
+            }
+        }
+        return out;
+    }
+
+    if (target.isFunction()) {
+        if (target.asFunction().value.statics) |bag| {
+            var iter = bag.asObject().value.properties.iterator();
+            while (iter.next()) |entry| {
+                const k = entry.key_ptr.*;
+                if (@import("builtin_helpers.zig").isSymbolKey(k)) continue;
+                if (seen.contains(k)) continue;
+                try seen.put(arena, k, {});
+                if (!entry.value_ptr.descriptor.enumerable) continue;
+                const ks = try it.gcNewString(k);
+                _ = out.asArray().value.push(ks) catch |err| {
+                    ks.deinit();
+                    return err;
+                };
+            }
+        }
+        return out;
+    }
+
     if (target.isString()) {
         const s = target.asString().value.data;
         var buf: [32]u8 = undefined;
@@ -1107,18 +1161,29 @@ pub export fn zrt_for_in_keys(rt: *abi_rt.RtHandle, obj_bits: abi_rt.JsBits) cal
 }
 
 fn makeArgumentsInner(it: *Interpreter, args_ptr: ?[*]const abi_rt.JsBits, args_len: usize) !JSValue {
-    var obj = try it.ordinaryObject();
-    errdefer obj.deinit();
-    var buf: [32]u8 = undefined;
+    var arguments = try it.gcNewArray();
+    errdefer arguments.deinit();
     if (args_len > 0 and args_ptr != null) {
         const slice = args_ptr.?[0..args_len];
-        for (slice, 0..) |ab, i| {
-            const k = try std.fmt.bufPrint(&buf, "{d}", .{i});
+        for (slice) |ab| {
             const v: JSValue = .{ .bits = ab };
-            try obj.objectDefine(k, v.retain(), .{ .writable = true, .enumerable = true, .configurable = true });
+            _ = try arguments.asArray().value.push(v.retain());
         }
     }
-    try obj.objectDefine("length", JSValue.fromNumber(@floatFromInt(args_len)), .{ .writable = true, .enumerable = false, .configurable = true });
+    try it.arguments_arrays.put(it.gc_allocator, @intFromPtr(arguments.asArray()), {});
+    if (it.protos.object.isObject()) {
+        try it.setOwnedPrototype(arguments, it.protos.object);
+    }
+    const bag = it.array_props.get(@intFromPtr(arguments.asArray())) orelse blk: {
+        const b = try it.gcNewObject();
+        try it.array_props.put(it.gc_allocator, @intFromPtr(arguments.asArray()), b);
+        break :blk b;
+    };
+    try bag.asObject().value.defineProperty("length", JSValue.fromNumber(@floatFromInt(args_len)), .{
+        .writable = true,
+        .enumerable = false,
+        .configurable = true,
+    });
     if (it.symbol_iterator) |sym_iter| {
         if (it.protos.array.isObject()) {
             const enc_key = try it.encodeKey(sym_iter);
@@ -1126,11 +1191,24 @@ fn makeArgumentsInner(it: *Interpreter, args_ptr: ?[*]const abi_rt.JsBits, args_
             const arr_iter_fn = try it.getProperty(it.protos.array, enc_key);
             defer arr_iter_fn.deinit();
             if (!arr_iter_fn.isUndefined()) {
-                try obj.objectDefine(enc_key, arr_iter_fn.retain(), .{ .writable = true, .enumerable = false, .configurable = true });
+                try bag.asObject().value.defineProperty(enc_key, arr_iter_fn.retain(), .{
+                    .writable = true,
+                    .enumerable = false,
+                    .configurable = true,
+                });
             }
         }
     }
-    return obj;
+    if (it.strict_mode) {
+        if (it.throw_type_error) |tte| {
+            try bag.asObject().value.defineAccessor("callee", tte.retain(), tte.retain(), JSValue.UNDEFINED);
+            if (bag.asObject().value.getOwnRecordMut("callee")) |rec| {
+                rec.descriptor.enumerable = false;
+                rec.descriptor.configurable = false;
+            }
+        }
+    }
+    return arguments;
 }
 
 pub export fn zrt_make_arguments(rt: *abi_rt.RtHandle, args_ptr: ?[*]const abi_rt.JsBits, args_len: usize) callconv(.c) abi_rt.CallResult {

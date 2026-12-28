@@ -1603,11 +1603,12 @@ noinline fn throwValueOp(
     op: codeblock.Op,
 ) !*CallFrame {
     @branchHint(.cold);
-    if (op.b == 1) {
+    if (op.b == 1 or op.b == 2) {
         if (frame_count.* > 0) {
             if (frames[frame_count.* - 1].interp) |it| {
-                const msg = "Assignment to constant variable.";
-                _ = abi_rt.zrt_throw_err(it, 0, msg.ptr, msg.len);
+                const err_kind: u8 = if (op.b == 2) 1 else 0;
+                const msg = if (op.b == 2) "Cannot access parameter before initialization" else "Assignment to constant variable.";
+                _ = abi_rt.zrt_throw_err(it, err_kind, msg.ptr, msg.len);
                 var thrown_bits: abi_rt.JsBits = 0;
                 if (abi_rt.zrt_take_pending_exception(it, &thrown_bits) != 0) {
                     return handleJsThrow(frames, saved_realms, frame_count, registers, reg_top, catch_stack, catch_top, .{ .bits = thrown_bits });
@@ -3048,7 +3049,7 @@ noinline fn vmCallDispatch(
         if (interp) |it| abi_rt.zrt_set_strict_mode(it, @intFromBool(prev_strict));
     }
 
-    const needs_env = block.capture_count > 0 or (!block.flags.is_arrow and block.flags.has_nested_fn);
+    const needs_env = block.capture_count > 0 or block.flags.has_dynamic_scope or (!block.flags.is_arrow and (block.flags.has_nested_fn or block.flags.needs_arguments));
     const initial_cenv = if (needs_env) try allocCapturedEnv(allocator, interp, closure_env, initial_this, block) else closure_env;
 
     frames[0] = CallFrame{
@@ -3935,7 +3936,7 @@ noinline fn vmExecLoop(
                     if (frame.interp) |it| abi_rt.zrt_set_strict_mode(it, 1);
                 }
                 const prev_realm: ?*anyopaque = if (frame.interp) |it| abi_rt.zrt_enter_fn_realm(it, callee.bits) else null;
-                const needs_env = callee_block.capture_count > 0 or callee_block.flags.has_dynamic_scope or (!callee_block.flags.is_arrow and callee_block.flags.has_nested_fn);
+                const needs_env = callee_block.capture_count > 0 or callee_block.flags.has_dynamic_scope or (!callee_block.flags.is_arrow and (callee_block.flags.has_nested_fn or callee_block.flags.needs_arguments));
                 frame.pc = @intCast(ip + 1);
                 frames[frame_count] = CallFrame{
                     .block = callee_block,
@@ -4047,7 +4048,7 @@ noinline fn vmExecLoop(
                     if (frame.interp) |it| abi_rt.zrt_set_strict_mode(it, 1);
                 }
                 const prev_realm: ?*anyopaque = if (frame.interp) |it| abi_rt.zrt_enter_fn_realm(it, callee.bits) else null;
-                const needs_env = callee_block.capture_count > 0 or callee_block.flags.has_dynamic_scope or (!callee_block.flags.is_arrow and callee_block.flags.has_nested_fn);
+                const needs_env = callee_block.capture_count > 0 or callee_block.flags.has_dynamic_scope or (!callee_block.flags.is_arrow and (callee_block.flags.has_nested_fn or callee_block.flags.needs_arguments));
                 frame.pc = @intCast(ip + 1);
                 frames[frame_count] = CallFrame{
                     .block = callee_block,
@@ -4163,7 +4164,7 @@ noinline fn vmExecLoop(
                 }
                 const next_interp: ?*abi_rt.RtHandle = if (cache.interp) |itp| @ptrCast(@alignCast(itp)) else frame.interp;
                 if (next_interp) |it| _ = abi_rt.zrt_enter_fn_realm(it, callee.bits);
-                const needs_env = callee_block.capture_count > 0 or callee_block.flags.has_dynamic_scope or (!callee_block.flags.is_arrow and callee_block.flags.has_nested_fn);
+                const needs_env = callee_block.capture_count > 0 or callee_block.flags.has_dynamic_scope or (!callee_block.flags.is_arrow and (callee_block.flags.has_nested_fn or callee_block.flags.needs_arguments));
                 frame.* = CallFrame{
                     .block = callee_block,
                     .pc = 0,
@@ -4292,7 +4293,7 @@ noinline fn vmExecLoop(
                 }
                 const next_interp: ?*abi_rt.RtHandle = if (cache.interp) |itp| @ptrCast(@alignCast(itp)) else frame.interp;
                 if (next_interp) |it| _ = abi_rt.zrt_enter_fn_realm(it, callee.bits);
-                const needs_env = callee_block.capture_count > 0 or callee_block.flags.has_dynamic_scope or (!callee_block.flags.is_arrow and callee_block.flags.has_nested_fn);
+                const needs_env = callee_block.capture_count > 0 or callee_block.flags.has_dynamic_scope or (!callee_block.flags.is_arrow and (callee_block.flags.has_nested_fn or callee_block.flags.needs_arguments));
                 frame.* = CallFrame{
                     .block = callee_block,
                     .pc = 0,
