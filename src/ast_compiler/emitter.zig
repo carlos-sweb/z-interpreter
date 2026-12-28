@@ -2578,6 +2578,17 @@ pub const BytecodeEmitter = struct {
             .tagged_template => |tt| return self.emitTaggedTemplate(expression, tt),
             .this_expr => return self.emitSimple(.load_this),
             .new_target => return self.emitSimple(.load_new_target),
+            .import_meta => return self.emitSimple(.load_import_meta),
+            .import_call => |ic| {
+                if (ic.phase != .evaluation) return error.UnsupportedSyntax;
+                const spec_reg = try self.emitExpression(ic.specifier);
+                const opts_reg = if (ic.options) |o| try self.emitExpression(o) else try self.emitSimple(.load_undefined);
+                const dst = try self.allocRegister();
+                try self.emitOp(.{ .opcode = .import_call, .a = dst, .b = spec_reg, .c = opts_reg });
+                self.freeRegister(opts_reg);
+                self.freeRegister(spec_reg);
+                return dst;
+            },
             .function_like => |ptr| return self.emitFunctionLike(ptr),
             .class_like => |ptr| return self.emitClassLike(ptr),
             .yield_expr, .await_expr => return error.UnsupportedSyntax,

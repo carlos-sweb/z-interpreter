@@ -4706,6 +4706,30 @@ noinline fn vmExecLoop(
             if (ip >= code.len) return error.MissingReturn;
             continue :dispatch code[ip].opcode;
         },
+        .load_import_meta => {
+            const op = code[ip];
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            const env = frame.closure_env orelse return error.UnsupportedOpcode;
+            const cr = abi_rt.zrt_eval_import_meta(it, env);
+            if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+            try setRegTracked(frame, frame_regs, op.a, .{ .bits = cr.val });
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
+        .import_call => {
+            const op = code[ip];
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            const env = frame.closure_env orelse return error.UnsupportedOpcode;
+            const spec_val = try getRegister(frame_regs, op.b);
+            const opts_val = try getRegister(frame_regs, op.c);
+            const cr = abi_rt.zrt_eval_import_call(it, env, spec_val.bits, opts_val.bits, 0);
+            if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+            try setRegTracked(frame, frame_regs, op.a, .{ .bits = cr.val });
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
         .setup_catch => {
             try setupCatchOp(catch_stack, &catch_top, frame_count, reg_top, frame.block, code[ip]);
             ip += 1;

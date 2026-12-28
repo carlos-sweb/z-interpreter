@@ -146,6 +146,8 @@ pub const Opcode = enum(u8) {
     load_arguments = 189,
     load_rest_args = 190,
     push_env_var = 191,
+    load_import_meta = 192,
+    import_call = 193,
 };
 
 pub const Op = extern struct {

@@ -1299,6 +1299,30 @@ pub export fn zrt_dispose_scope(rt: *abi_rt.RtHandle, env_h: *abi_rt.EnvHandle, 
     return @backingInt(abi_rt.ErrCode.ok);
 }
 
+pub export fn zrt_eval_import_meta(rt: *abi_rt.RtHandle, env_h: *abi_rt.EnvHandle) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const env: *Environment = @ptrCast(@alignCast(env_h));
+    const res = @import("interpreter_module.zig").evalImportMeta(it, env) catch |err| {
+        return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
+pub export fn zrt_eval_import_call(rt: *abi_rt.RtHandle, env_h: *abi_rt.EnvHandle, spec_bits: abi_rt.JsBits, opts_bits: abi_rt.JsBits, phase_raw: u8) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const env: *Environment = @ptrCast(@alignCast(env_h));
+    const phase: zparser.ImportPhase = switch (phase_raw) {
+        0 => .evaluation,
+        1 => .defer_phase,
+        2 => .source,
+        else => return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(abi_rt.ErrCode.invalid_argument) },
+    };
+    const res = @import("interpreter_module.zig").evalImportCallValues(it, env, .{ .bits = spec_bits }, .{ .bits = opts_bits }, phase) catch |err| {
+        return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
 pub export fn zrt_env_resolve_this(env_h: ?*abi_rt.EnvHandle) callconv(.c) abi_rt.JsBits {
     var cur: ?*Environment = if (env_h) |h| @ptrCast(@alignCast(h)) else null;
     while (cur) |e| : (cur = e.parent) {

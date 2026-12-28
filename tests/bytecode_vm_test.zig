@@ -1322,3 +1322,44 @@ test "phase 3C-3 parity: using (LIFO, null/undef, return, SuppressedError, TypeE
         try testing.expectEqual(@as(f64, 1), r2.asNumber());
     }
 }
+
+test "phase 3D-1 parity: dynamic import() promise rejection and sync specifier throw" {
+    const setup =
+        \\var code = 0;
+        \\(async function() {
+        \\  // 801: import(missing) returns a Promise that rejects cleanly
+        \\  var p = import("./does-not-exist-3d1.js");
+        \\  var isPromise = p instanceof Promise;
+        \\  var rej1 = false;
+        \\  try { await p; } catch (e) { rej1 = true; }
+        \\  if (!(isPromise && rej1)) { code = 801; return; }
+        \\
+        \\  // 802: non-object import options rejects with TypeError
+        \\  var rej2 = false;
+        \\  try { await import("./x.js", 123); } catch (e) { rej2 = e instanceof TypeError; }
+        \\  if (!rej2) { code = 802; return; }
+        \\
+        \\  // 803: synchronous throw inside specifier expression propagates synchronously
+        \\  var syncErr = false;
+        \\  function boom() { throw new RangeError("spec"); }
+        \\  try { import(boom()); } catch (e) { syncErr = e instanceof RangeError; }
+        \\  if (!syncErr) { code = 803; return; }
+        \\
+        \\  code = 1;
+        \\})();
+    ;
+    for ([_]bool{ false, true }) |use_vm| {
+        var out = std.Io.Writer.Allocating.init(testing.allocator);
+        defer out.deinit();
+        var interp = try zinterpreter.Interpreter.init(testing.allocator, &out.writer);
+        defer interp.deinit();
+        interp.compile_options.use_bytecode_vm = use_vm;
+        const r1 = try interp.run(setup);
+        defer r1.deinit();
+        try interp.runEventLoop();
+        const r2 = try interp.run("code;");
+        defer r2.deinit();
+        try testing.expect(r2.isNumber());
+        try testing.expectEqual(@as(f64, 1), r2.asNumber());
+    }
+}

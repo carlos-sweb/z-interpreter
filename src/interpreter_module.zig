@@ -116,16 +116,6 @@ const DynamicImportCtx = struct {
 
 /// Evaluates `import(specifier[, options])` (ECMA-262 13.3.10.1 EvaluateImportCall).
 pub fn evalImportCall(self: *Interpreter, env: *Environment, ic: anytype) anyerror!JSValue {
-    // Step 1: GetActiveScriptOrModule() — prefer lexical ModuleRecord so
-    // closures defined in module A invoked from module B resolve against A.
-    const referrer: ?[]const u8 = blk: {
-        if (env.resolveModuleRecord()) |mr_ptr| {
-            const rec: *ModuleRecord = @ptrCast(@alignCast(mr_ptr));
-            break :blk rec.path;
-        }
-        break :blk self.current_module_path orelse self.entry_module_path;
-    };
-
     // Steps 2-5: Evaluate specifier & optional options synchronously.
     // Abrupt completions here propagate synchronously, NOT as a rejected Promise.
     const spec_val = try self.evalExpression(env, ic.specifier);
@@ -135,6 +125,19 @@ pub fn evalImportCall(self: *Interpreter, env: *Environment, ic: anytype) anyerr
     else
         JSValue.UNDEFINED;
     defer opts_val.deinit();
+    return evalImportCallValues(self, env, spec_val, opts_val, ic.phase);
+}
+
+pub fn evalImportCallValues(self: *Interpreter, env: *Environment, spec_val: JSValue, opts_val: JSValue, phase: zparser.ImportPhase) anyerror!JSValue {
+    // Step 1: GetActiveScriptOrModule() — prefer lexical ModuleRecord so
+    // closures defined in module A invoked from module B resolve against A.
+    const referrer: ?[]const u8 = blk: {
+        if (env.resolveModuleRecord()) |mr_ptr| {
+            const rec: *ModuleRecord = @ptrCast(@alignCast(mr_ptr));
+            break :blk rec.path;
+        }
+        break :blk self.current_module_path orelse self.entry_module_path;
+    };
 
     // Step 6: NewPromiseCapability(%Promise%).
     const gc = self.gc_allocator;
@@ -217,7 +220,7 @@ pub fn evalImportCall(self: *Interpreter, env: *Environment, ic: anytype) anyerr
         .specifier = try ast_arena.dupe(u8, spec_str),
         .referrer = if (referrer) |r| try ast_arena.dupe(u8, r) else null,
         .attr_type = attr_type,
-        .phase = ic.phase,
+        .phase = phase,
     };
     const handler = try self.gcNewFunction(.{ .ctx = ctx, .name = "", .call = dynamicImportJob });
     try self.pending_jobs.append(gc, .{
