@@ -344,8 +344,7 @@ pub const ScopeAnalyzer = struct {
         return switch (variable_kind) {
             .@"var" => .@"var",
             .let => .let,
-            .@"const" => .@"const",
-            .using, .await_using => return error.UnsupportedSyntax,
+            .@"const", .using, .await_using => .@"const",
         };
     }
 
@@ -485,7 +484,6 @@ pub const ScopeAnalyzer = struct {
         switch (statement.data) {
             .block => |items| for (items) |item| try self.precollectVarsInStatement(item),
             .variable => |variable| {
-                if (variable.kind == .using or variable.kind == .await_using) return error.UnsupportedSyntax;
                 if (variable.kind == .@"var") {
                     for (variable.declarators) |declarator| try self.precollectVarPattern(declarator.pattern);
                 }

@@ -672,6 +672,13 @@ pub const BytecodeEmitter = struct {
     fn emitStatement(self: *BytecodeEmitter, statement: *const zstatements.Statement) anyerror!void {
         switch (statement.data) {
             .block => |items| {
+                var has_using = false;
+                for (items) |item| {
+                    if (item.data == .variable and (item.data.variable.kind == .using or item.data.variable.kind == .await_using)) {
+                        has_using = true;
+                        break;
+                    }
+                }
                 const mark = self.bindings.items.len;
                 const env_mark = self.block_env_depth;
                 self.scope_depth += 1;
@@ -680,10 +687,83 @@ pub const BytecodeEmitter = struct {
                     self.scope_depth -= 1;
                 }
                 try self.prebindBlockLexicals(items);
-                for (items) |item| try self.emitStatement(item);
-                while (self.block_env_depth > env_mark) {
-                    try self.emitOp(.{ .opcode = .pop_env });
-                    self.block_env_depth -= 1;
+                if (!has_using) {
+                    for (items) |item| try self.emitStatement(item);
+                    while (self.block_env_depth > env_mark) {
+                        try self.emitOp(.{ .opcode = .pop_env });
+                        self.block_env_depth -= 1;
+                    }
+                } else {
+                    const kind_reg = try self.allocRegister();
+                    const err_val_reg = try self.allocRegister();
+                    const ctx_idx = self.finally_stack.items.len;
+                    try self.finally_stack.append(self.allocator, .{
+                        .kind_reg = kind_reg,
+                        .val_reg = err_val_reg,
+                    });
+                    errdefer {
+                        if (self.finally_stack.items.len > ctx_idx) {
+                            var fc = self.finally_stack.pop().?;
+                            fc.jumps.deinit(self.allocator);
+                        }
+                    }
+                    const try_start: u32 = @intCast(self.ops.items.len);
+                    for (items) |item| try self.emitStatement(item);
+                    const try_end: u32 = @intCast(self.ops.items.len);
+                    try self.emitLoadSmallInt(kind_reg, 0.0);
+                    const normal_to_fin = try self.emitJump(.jump, 0);
+                    const throw_handler_pc: u32 = @intCast(self.ops.items.len);
+                    try self.exception_ranges.append(self.allocator, .{
+                        .start_pc = try_start,
+                        .end_pc = try_end,
+                        .handler_pc = throw_handler_pc,
+                        .target_reg = err_val_reg,
+                        .kind = .finally_block,
+                    });
+                    try self.emitLoadSmallInt(kind_reg, 1.0);
+                    const finally_pc = self.ops.items.len;
+                    try self.patchJump(normal_to_fin, finally_pc);
+                    var ctx = self.finally_stack.pop().?;
+                    defer ctx.jumps.deinit(self.allocator);
+                    for (ctx.jumps.items) |j| try self.patchJump(j, finally_pc);
+                    while (self.block_env_depth > env_mark) {
+                        try self.emitOp(.{ .opcode = .pop_env });
+                        self.block_env_depth -= 1;
+                    }
+                    try self.emitOp(.{ .opcode = .dispose_scope, .a = err_val_reg, .b = kind_reg });
+                    const cmp_reg = try self.allocRegister();
+                    const code_reg = try self.allocRegister();
+                    try self.emitLoadSmallInt(code_reg, 0.0);
+                    try self.emitOp(.{ .opcode = .eq, .a = cmp_reg, .b = kind_reg, .c = code_reg });
+                    const normal_exit = try self.emitJump(.jump_if_true, cmp_reg);
+                    try self.emitLoadSmallInt(code_reg, 1.0);
+                    try self.emitOp(.{ .opcode = .eq, .a = cmp_reg, .b = kind_reg, .c = code_reg });
+                    const not_throw = try self.emitJump(.jump_if_false, cmp_reg);
+                    try self.emitOp(.{ .opcode = .throw_value, .a = err_val_reg });
+                    try self.patchJump(not_throw, self.ops.items.len);
+                    if (ctx.has_return) {
+                        try self.emitLoadSmallInt(code_reg, 2.0);
+                        try self.emitOp(.{ .opcode = .eq, .a = cmp_reg, .b = kind_reg, .c = code_reg });
+                        const not_ret = try self.emitJump(.jump_if_false, cmp_reg);
+                        if (self.finally_stack.items.len > 0) {
+                            const outer = &self.finally_stack.items[self.finally_stack.items.len - 1];
+                            if (err_val_reg != outer.val_reg) {
+                                try self.emitOp(.{ .opcode = .move, .a = outer.val_reg, .b = err_val_reg });
+                            }
+                            try self.emitLoadSmallInt(outer.kind_reg, 2.0);
+                            outer.has_return = true;
+                            const j = try self.emitJump(.jump, 0);
+                            try outer.jumps.append(self.allocator, j);
+                        } else {
+                            try self.emitOp(.{ .opcode = .return_value, .a = err_val_reg });
+                        }
+                        try self.patchJump(not_ret, self.ops.items.len);
+                    }
+                    self.freeRegister(code_reg);
+                    self.freeRegister(cmp_reg);
+                    try self.patchJump(normal_exit, self.ops.items.len);
+                    self.freeRegister(err_val_reg);
+                    self.freeRegister(kind_reg);
                 }
             },
             .return_stmt => |value| {
@@ -906,10 +986,14 @@ pub const BytecodeEmitter = struct {
     }
 
     fn emitVariable(self: *BytecodeEmitter, variable: anytype) !void {
+        const is_using = (variable.kind == .using or variable.kind == .await_using);
+        const is_async_using: u8 = if (variable.kind == .await_using) 1 else 0;
+        if (is_using and variable.kind == .await_using) return error.UnsupportedSyntax;
         for (variable.declarators) |declarator| {
             if (declarator.pattern.* != .identifier) {
                 const init = declarator.init orelse return error.UnsupportedSyntax;
                 const val_reg = try self.emitExpression(init);
+                if (is_using) try self.emitOp(.{ .opcode = .add_disposable, .a = val_reg, .b = is_async_using });
                 try self.emitBindPattern(declarator.pattern, val_reg, variable.kind);
                 self.freeRegister(val_reg);
                 continue;
@@ -939,14 +1023,16 @@ pub const BytecodeEmitter = struct {
                 } else {
                     try self.emitOp(.{ .opcode = .load_undefined, .a = local_slot });
                 }
+                if (is_using) try self.emitOp(.{ .opcode = .add_disposable, .a = local_slot, .b = is_async_using });
                 self.bindings.items[b_idx].initialized = true;
             } else if (self.scope_depth > 0) {
                 const val_reg = if (declarator.init) |init|
                     try self.emitExpression(init)
                 else
                     try self.emitSimple(.load_undefined);
+                if (is_using) try self.emitOp(.{ .opcode = .add_disposable, .a = val_reg, .b = is_async_using });
                 self.bindings.items[b_idx].initialized = true;
-                const is_const_flag: u8 = if (variable.kind == .@"const") 1 else 0;
+                const is_const_flag: u8 = if (variable.kind == .@"const" or is_using) 1 else 0;
                 const constant = try self.addConstant(.{ .property_key = name });
                 try self.emitOp(.{ .opcode = .push_env_var, .a = constant, .b = is_const_flag, .c = val_reg });
                 self.block_env_depth += 1;
@@ -956,8 +1042,9 @@ pub const BytecodeEmitter = struct {
                     try self.emitExpression(init)
                 else
                     try self.emitSimple(.load_undefined);
+                if (is_using) try self.emitOp(.{ .opcode = .add_disposable, .a = val_reg, .b = is_async_using });
                 self.bindings.items[b_idx].initialized = true;
-                const init_mode: u8 = if (variable.kind == .@"const") 2 else 1;
+                const init_mode: u8 = if (variable.kind == .@"const" or is_using) 2 else 1;
                 const constant = try self.addConstant(.{ .property_key = name });
                 try self.emitOp(.{ .opcode = .store_global, .a = constant, .b = val_reg, .c = init_mode });
                 self.freeRegister(val_reg);

@@ -1264,6 +1264,41 @@ pub export fn zrt_vm_gen_load(gen_obj_bits: abi_rt.JsBits, out_pc: *u32, out_sta
     return @backingInt(abi_rt.ErrCode.ok);
 }
 
+pub export fn zrt_add_disposable(rt: *abi_rt.RtHandle, env_h: *abi_rt.EnvHandle, val_bits: abi_rt.JsBits, is_async: u8) callconv(.c) u32 {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const env: *Environment = @ptrCast(@alignCast(env_h));
+    const stmt = @import("interpreter_stmt.zig");
+    stmt.addDisposableResource(it, env, .{ .bits = val_bits }, is_async != 0) catch |err| {
+        return @backingInt(zrtErrCode(err));
+    };
+    return @backingInt(abi_rt.ErrCode.ok);
+}
+
+pub export fn zrt_dispose_scope(rt: *abi_rt.RtHandle, env_h: *abi_rt.EnvHandle, has_throw: u8, thrown_bits: abi_rt.JsBits, out_thrown_bits: *abi_rt.JsBits) callconv(.c) u32 {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const env: *Environment = @ptrCast(@alignCast(env_h));
+    const stmt = @import("interpreter_stmt.zig");
+    const init_outcome: stmt.Outcome = if (has_throw != 0)
+        .{ .thrown = (JSValue{ .bits = thrown_bits }).retain() }
+    else
+        .{ .completion = .{ .type = .normal, .value = JSValue.UNDEFINED } };
+    const comp = stmt.disposeResources(it, env, init_outcome) catch |err| {
+        if (err == error.JsThrow) {
+            if (it.pending_exception) |pe| {
+                it.pending_exception = null;
+                out_thrown_bits.* = pe.bits;
+            } else {
+                out_thrown_bits.* = JSValue.UNDEFINED.bits;
+            }
+            return @backingInt(abi_rt.ErrCode.js_throw);
+        }
+        return @backingInt(zrtErrCode(err));
+    };
+    comp.value.deinit();
+    out_thrown_bits.* = JSValue.UNDEFINED.bits;
+    return @backingInt(abi_rt.ErrCode.ok);
+}
+
 pub export fn zrt_env_resolve_this(env_h: ?*abi_rt.EnvHandle) callconv(.c) abi_rt.JsBits {
     var cur: ?*Environment = if (env_h) |h| @ptrCast(@alignCast(h)) else null;
     while (cur) |e| : (cur = e.parent) {

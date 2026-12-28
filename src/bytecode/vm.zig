@@ -4676,6 +4676,36 @@ noinline fn vmExecLoop(
             try setRegTracked(frame, frame_regs, op.a, v.retain());
             return error.UnsupportedOpcode;
         },
+        .add_disposable => {
+            const op = code[ip];
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            const env = frame.closure_env orelse return error.UnsupportedOpcode;
+            const val = try getRegister(frame_regs, op.a);
+            const ec = abi_rt.zrt_add_disposable(it, env, val.bits, op.b);
+            if (ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(ec);
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
+        .dispose_scope => {
+            const op = code[ip];
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            const env = frame.closure_env orelse return error.UnsupportedOpcode;
+            const kind_val = try getRegister(frame_regs, op.b);
+            const has_throw: u8 = if (kind_val.isNumber() and kind_val.asNumber() == 1.0) 1 else 0;
+            const thrown_val = if (has_throw != 0) try getRegister(frame_regs, op.a) else JSValue.UNDEFINED;
+            var out_thrown: abi_rt.JsBits = JSValue.UNDEFINED.bits;
+            const ec = abi_rt.zrt_dispose_scope(it, env, has_throw, thrown_val.bits, &out_thrown);
+            if (ec == @backingInt(abi_rt.ErrCode.js_throw)) {
+                try setRegTracked(frame, frame_regs, op.a, .{ .bits = out_thrown });
+                try setRegister(frame_regs, op.b, JSValue.fromNumberFast(1.0));
+            } else if (ec != @backingInt(abi_rt.ErrCode.ok)) {
+                return errFromRtCode(ec);
+            }
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
         .setup_catch => {
             try setupCatchOp(catch_stack, &catch_top, frame_count, reg_top, frame.block, code[ip]);
             ip += 1;

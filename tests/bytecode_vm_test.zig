@@ -1243,3 +1243,82 @@ test "phase 3C-2 parity: async/await, async arrow, async function*, for await..o
         try testing.expectEqual(@as(f64, 1), r2.asNumber());
     }
 }
+
+test "phase 3C-3 parity: using (LIFO, null/undef, return, SuppressedError, TypeError) and await using" {
+    const setup =
+        \\var code = 0;
+        \\(async function() {
+        \\  // 721: using LIFO order
+        \\  var log = "";
+        \\  function mk(tag) { return { [Symbol.dispose]() { log += tag; } }; }
+        \\  {
+        \\    using a = mk("A");
+        \\    using b = mk("B");
+        \\    log += "X";
+        \\  }
+        \\  if (log !== "XBA") { code = 721; return; }
+        \\
+        \\  // 722: null / undefined ignored
+        \\  {
+        \\    using n = null;
+        \\    using u = undefined;
+        \\  }
+        \\
+        \\  // 723: abrupt return still disposes
+        \\  var rlog = "";
+        \\  function withReturn() {
+        \\    {
+        \\      using r = { [Symbol.dispose]() { rlog += "D"; } };
+        \\      return 42;
+        \\    }
+        \\  }
+        \\  if (withReturn() !== 42 || rlog !== "D") { code = 723; return; }
+        \\
+        \\  // 724: SuppressedError when body and [Symbol.dispose] both throw
+        \\  var supOk = false;
+        \\  try {
+        \\    {
+        \\      using bad = { [Symbol.dispose]() { throw new Error("disp"); } };
+        \\      throw new Error("body");
+        \\    }
+        \\  } catch (e) {
+        \\    supOk = (e instanceof SuppressedError) && e.error.message === "disp" && e.suppressed.message === "body";
+        \\  }
+        \\  if (!supOk) { code = 724; return; }
+        \\
+        \\  // 725: non-disposable resource throws TypeError
+        \\  var typeErr = false;
+        \\  try {
+        \\    { using x = {}; }
+        \\  } catch (e) {
+        \\    typeErr = e instanceof TypeError;
+        \\  }
+        \\  if (!typeErr) { code = 725; return; }
+        \\
+        \\  // 726: await using with Symbol.asyncDispose + fallback to Symbol.dispose
+        \\  var alog = "";
+        \\  {
+        \\    await using s1 = { [Symbol.dispose]() { alog += "S"; } };
+        \\    await using a1 = { [Symbol.asyncDispose]() { alog += "A"; return Promise.resolve(); } };
+        \\    alog += "B";
+        \\  }
+        \\  if (alog !== "BAS") { code = 726; return; }
+        \\
+        \\  code = 1;
+        \\})();
+    ;
+    for ([_]bool{ false, true }) |use_vm| {
+        var out = std.Io.Writer.Allocating.init(testing.allocator);
+        defer out.deinit();
+        var interp = try zinterpreter.Interpreter.init(testing.allocator, &out.writer);
+        defer interp.deinit();
+        interp.compile_options.use_bytecode_vm = use_vm;
+        const r1 = try interp.run(setup);
+        defer r1.deinit();
+        try interp.runEventLoop();
+        const r2 = try interp.run("code;");
+        defer r2.deinit();
+        try testing.expect(r2.isNumber());
+        try testing.expectEqual(@as(f64, 1), r2.asNumber());
+    }
+}

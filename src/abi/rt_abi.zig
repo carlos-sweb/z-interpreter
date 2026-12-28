@@ -291,6 +291,9 @@ pub extern fn zrt_define_class(rt: *RtHandle, env: *EnvHandle, class_node_ptr: *
 pub extern fn zrt_vm_gen_new(rt: *RtHandle, reg_count: usize, env: ?*EnvHandle, this_val: JsBits, code_block_ptr: ?*anyopaque, is_async: u8) callconv(.c) CallResult;
 pub extern fn zrt_vm_gen_save(gen_obj: JsBits, pc: u32, state: u8, pending_val: JsBits, regs_ptr: ?[*]const JsBits, regs_len: usize) callconv(.c) u32;
 pub extern fn zrt_vm_gen_load(gen_obj: JsBits, out_pc: *u32, out_state: *u8, out_pending_val: *JsBits, regs_ptr: ?[*]JsBits, regs_len: usize) callconv(.c) u32;
+// Corte 3C-3: Explicit Resource Management (`using` / `await using`, opcodes 151..152)
+pub extern fn zrt_add_disposable(rt: *RtHandle, env: *EnvHandle, val: JsBits, is_async: u8) callconv(.c) u32;
+pub extern fn zrt_dispose_scope(rt: *RtHandle, env: *EnvHandle, has_throw: u8, thrown_val: JsBits, out_thrown: *JsBits) callconv(.c) u32;
 pub const ZrtFastFnInfo = extern struct {
     func: NativeFastFn,
     user_ctx: ?*anyopaque = null,
