@@ -328,6 +328,7 @@ pub export fn zrt_alloc_captured_env(
     if (has_this != 0) {
         const tv: JSValue = .{ .bits = this_val_bits };
         child_env.this_value = tv.retain();
+        child_env.new_target = (itp.construct_new_target orelse JSValue.UNDEFINED).retain();
     }
     if (count > 0 and names_ptr != null) {
         const names = names_ptr.?[0..count];
@@ -382,6 +383,22 @@ pub export fn zrt_make_closure(
         return .{ .err_code = @backingInt(zrtErrCode(err)) };
     };
     return .{ .val = closure.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
+pub export fn zrt_set_fn_name(
+    rt: *abi_rt.RtHandle,
+    val_bits: abi_rt.JsBits,
+    name_ptr: [*]const u8,
+    name_len: usize,
+) callconv(.c) void {
+    const interpreter_class = @import("interpreter_class.zig");
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const v: JSValue = .{ .bits = val_bits };
+    if (!v.isFunction() or v.asFunction().value.name.len != 0) return;
+    if (v.asFunction().value.statics) |bag| {
+        if (bag.asObject().value.hasOwnProperty("name")) return;
+    }
+    interpreter_class.setFunctionName(it, v, name_ptr[0..name_len], null) catch {};
 }
 
 pub export fn zrt_get_strict_mode(rt: *const abi_rt.RtHandle) callconv(.c) u8 {
@@ -810,9 +827,21 @@ fn copyDataPropsInner(it: *Interpreter, target: JSValue, source: JSValue, exclud
         const exc_slice = excluded_val.asArray().value.toSlice();
         var excluded: std.ArrayListUnmanaged([]const u8) = .empty;
         defer excluded.deinit(it.gc_allocator);
+        var owned_keys: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer {
+            for (owned_keys.items) |k| it.gc_allocator.free(k);
+            owned_keys.deinit(it.gc_allocator);
+        }
         for (exc_slice) |ev| {
             if (ev.isString()) {
                 try excluded.append(it.gc_allocator, ev.asString().value.data);
+            } else if (ev.isSymbol()) {
+                const enc = try it.encodeKey(ev);
+                owned_keys.append(it.gc_allocator, enc) catch |err| {
+                    it.gc_allocator.free(enc);
+                    return err;
+                };
+                try excluded.append(it.gc_allocator, enc);
             }
         }
         try binding.copyDataProperties(it, it.gc_allocator, target, source, excluded.items);
@@ -944,9 +973,25 @@ pub export fn zrt_iter_next(rt: *abi_rt.RtHandle, iterator_bits: abi_rt.JsBits, 
 pub export fn zrt_iter_close(rt: *abi_rt.RtHandle, iterator_bits: abi_rt.JsBits) callconv(.c) u32 {
     const it: *Interpreter = @ptrCast(@alignCast(rt));
     const binding = @import("interpreter_binding.zig");
-    binding.closeIterator(it, .{ .bits = iterator_bits }) catch |err| {
+    const iterator: JSValue = .{ .bits = iterator_bits };
+    binding.closeIterator(it, iterator) catch |err| {
         return @backingInt(zrtErrCode(err));
     };
+    // Release any GC-tracked ArrayIterCtx backing source immediately once the
+    // iterator is closed (e.g. array destructuring) instead of holding it until GC.
+    if (iterator.isObject()) {
+        if (it.iter_slots.get(@intFromPtr(iterator.asObject()))) |ic| {
+            ic.exhausted = true;
+            const old_src = ic.source;
+            ic.source = JSValue.UNDEFINED;
+            old_src.deinit();
+            if (ic.items.len > 0) {
+                for (ic.items) |v| v.deinit();
+                it.gc_allocator.free(ic.items);
+                ic.items = &.{};
+            }
+        }
+    }
     return @backingInt(abi_rt.ErrCode.ok);
 }
 
@@ -1099,6 +1144,11 @@ pub export fn zrt_make_arguments(rt: *abi_rt.RtHandle, args_ptr: ?[*]const abi_r
 pub export fn zrt_get_construct_new_target(rt: *const abi_rt.RtHandle) callconv(.c) abi_rt.JsBits {
     const it: *const Interpreter = @ptrCast(@alignCast(rt));
     return if (it.construct_new_target) |nt| nt.bits else JSValue.UNDEFINED.bits;
+}
+
+pub export fn zrt_env_resolve_new_target(env_h: *abi_rt.EnvHandle) callconv(.c) abi_rt.JsBits {
+    const env: *Environment = @ptrCast(@alignCast(env_h));
+    return env.resolveNewTarget().bits;
 }
 
 pub export fn zrt_with_check(rt: *abi_rt.RtHandle, obj_bits: abi_rt.JsBits, is_empty: u8) callconv(.c) u32 {

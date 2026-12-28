@@ -1412,6 +1412,17 @@ noinline fn makeClosureOp(frame: *CallFrame, frame_regs: []JSValue, op: codebloc
     };
     const cr = abi_rt.zrt_make_closure(vm_interp, env, fnode);
     if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+    if (op.c > 0) {
+        const name_idx: usize = op.c - 1;
+        if (name_idx < frame.block.constants.len) {
+            const name_slice: ?[]const u8 = switch (frame.block.constants[name_idx]) {
+                .property_key => |k| k,
+                .string => |s| s,
+                else => null,
+            };
+            if (name_slice) |n| abi_rt.zrt_set_fn_name(vm_interp, cr.val, n.ptr, n.len);
+        }
+    }
     try setRegTracked(frame, frame_regs, op.a, .{ .bits = cr.val });
 }
 
@@ -4652,7 +4663,12 @@ noinline fn vmExecLoop(
         },
         .load_new_target => {
             const op = code[ip];
-            try setRegTracked(frame, frame_regs, op.a, frame.new_target.retain());
+            if (frame.block.flags.is_arrow and frame.closure_env != null) {
+                const nt: JSValue = .{ .bits = abi_rt.zrt_env_resolve_new_target(frame.closure_env.?) };
+                try setRegTracked(frame, frame_regs, op.a, nt);
+            } else {
+                try setRegTracked(frame, frame_regs, op.a, frame.new_target.retain());
+            }
             ip += 1;
             if (ip >= code.len) return error.MissingReturn;
             continue :dispatch code[ip].opcode;

@@ -81,6 +81,7 @@ const _test_stubs = if (builtin.is_test) struct {
     export fn zrt_make_closure(_: *abi_rt.RtHandle, _: *abi_rt.EnvHandle, _: *anyopaque) callconv(.c) abi_rt.CallResult {
         return .{ .err_code = 7 };
     }
+    export fn zrt_set_fn_name(_: *abi_rt.RtHandle, _: abi_rt.JsBits, _: [*]const u8, _: usize) callconv(.c) void {}
     export fn zrt_get_strict_mode(_: *const abi_rt.RtHandle) callconv(.c) u8 {
         return 0;
     }
@@ -226,6 +227,9 @@ const _test_stubs = if (builtin.is_test) struct {
         return .{};
     }
     export fn zrt_get_construct_new_target(_: *const abi_rt.RtHandle) callconv(.c) abi_rt.JsBits {
+        return 0x7ff8_0000_0000_0000;
+    }
+    export fn zrt_env_resolve_new_target(_: *abi_rt.EnvHandle) callconv(.c) abi_rt.JsBits {
         return 0x7ff8_0000_0000_0000;
     }
     export fn zrt_with_check(_: *abi_rt.RtHandle, _: abi_rt.JsBits, _: u8) callconv(.c) u32 {

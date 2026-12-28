@@ -195,7 +195,7 @@ fn fillIrBlock(allocator: Allocator, compiled: *CompiledCodeBlock, out: *abi_ir.
 
 fn statusForError(err: anyerror) abi_ir.IrCompileStatus {
     return switch (err) {
-        error.UnsupportedSyntax => .unsupported_syntax,
+        error.UnsupportedSyntax, error.TooManyConstants, error.TooManyInstructions => .unsupported_syntax,
         error.UnknownLocal => .unknown_local,
         error.OutOfMemory => .out_of_memory,
         error.TooManyRegisters => .too_many_registers,
@@ -479,6 +479,9 @@ pub const BytecodeEmitter = struct {
             .next_register = scope.local_count,
             .max_register = scope.local_count,
         };
+        // Top-level scripts execute directly inside `script_env`; avoid
+        // wrapping it in a throwaway child env via `vmCallDispatch.needs_env`.
+        self.scope.flags.has_nested_fn = false;
         defer self.scope.deinit(allocator);
         defer self.free_registers.deinit(allocator);
         defer self.call_sites.deinit(allocator);
@@ -509,7 +512,12 @@ pub const BytecodeEmitter = struct {
 
         var last_register: ?u8 = null;
         for (statements, 0..) |statement, idx| {
-            if (last_register) |prev| self.freeRegister(prev);
+            if (last_register) |prev| {
+                if (prev >= self.scope.local_count) {
+                    try self.emitOp(.{ .opcode = .load_undefined, .a = prev });
+                }
+                self.freeRegister(prev);
+            }
             switch (statement.data) {
                 .function_declaration => {
                     last_register = null;
@@ -1078,19 +1086,82 @@ pub const BytecodeEmitter = struct {
         }
     }
 
-    fn emitDefaultIfUndefined(self: *BytecodeEmitter, val_reg: u8, default_expr: *const zparser.Node) anyerror!void {
+    fn emitDefaultIfUndefinedNamed(self: *BytecodeEmitter, val_reg: u8, default_expr: *const zparser.Node, inferred_name: ?[]const u8) anyerror!void {
         const undef_reg = try self.emitSimple(.load_undefined);
         const cmp_reg = try self.allocRegister();
         try self.emitOp(.{ .opcode = .eq, .a = cmp_reg, .b = val_reg, .c = undef_reg });
         self.freeRegister(undef_reg);
         const skip_jump = try self.emitJump(.jump_if_false, cmp_reg);
         self.freeRegister(cmp_reg);
-        const def_reg = try self.emitExpression(default_expr);
+        const def_reg = if (inferred_name) |n|
+            try self.emitNamedExpression(default_expr, n)
+        else
+            try self.emitExpression(default_expr);
         if (def_reg != val_reg) {
             try self.emitOp(.{ .opcode = .move, .a = val_reg, .b = def_reg });
+            if (def_reg >= self.scope.local_count) {
+                try self.emitOp(.{ .opcode = .load_undefined, .a = def_reg });
+            }
         }
         self.freeRegister(def_reg);
         try self.patchJump(skip_jump, self.ops.items.len);
+    }
+
+    fn emitDefaultIfUndefined(self: *BytecodeEmitter, val_reg: u8, default_expr: *const zparser.Node) anyerror!void {
+        return self.emitDefaultIfUndefinedNamed(val_reg, default_expr, null);
+    }
+
+    fn emitIterDestrStep(self: *BytecodeEmitter, iter_reg: u8, done_reg: u8, val_reg: u8) anyerror!void {
+        try self.emitOp(.{ .opcode = .load_undefined, .a = val_reg });
+        const already_done = try self.emitJump(.jump_if_true, done_reg);
+        // Mark done before iter_next so a throw inside next() skips IteratorClose.
+        try self.emitOp(.{ .opcode = .load_true, .a = done_reg });
+        try self.emitOp(.{ .opcode = .iter_next, .a = val_reg, .b = done_reg, .c = iter_reg });
+        const not_done = try self.emitJump(.jump_if_false, done_reg);
+        try self.emitOp(.{ .opcode = .load_undefined, .a = val_reg });
+        try self.patchJump(not_done, self.ops.items.len);
+        try self.patchJump(already_done, self.ops.items.len);
+    }
+
+    fn emitIterDestrRest(self: *BytecodeEmitter, iter_reg: u8, done_reg: u8, rest_reg: u8) anyerror!void {
+        try self.emitOp(.{ .opcode = .new_array, .a = rest_reg, .b = 0 });
+        const rest_val = try self.allocRegister();
+        const rest_loop = self.ops.items.len;
+        const rest_done = try self.emitJump(.jump_if_true, done_reg);
+        try self.emitOp(.{ .opcode = .load_true, .a = done_reg });
+        try self.emitOp(.{ .opcode = .iter_next, .a = rest_val, .b = done_reg, .c = iter_reg });
+        const rest_break = try self.emitJump(.jump_if_true, done_reg);
+        try self.emitOp(.{ .opcode = .array_push, .a = rest_reg, .b = rest_val });
+        const back = try self.emitJump(.jump, 0);
+        try self.patchJump(back, rest_loop);
+        const rest_end = self.ops.items.len;
+        try self.patchJump(rest_done, rest_end);
+        try self.patchJump(rest_break, rest_end);
+        self.freeRegister(rest_val);
+    }
+
+    fn emitIterDestrClose(self: *BytecodeEmitter, iter_reg: u8, done_reg: u8, err_val_reg: u8, try_start: u32, try_end: u32) anyerror!void {
+        // Normal completion: close iterator if not exhausted.
+        const skip_close = try self.emitJump(.jump_if_true, done_reg);
+        try self.emitOp(.{ .opcode = .iter_close, .a = iter_reg });
+        try self.patchJump(skip_close, self.ops.items.len);
+        const end_jump = try self.emitJump(.jump, 0);
+
+        // Abrupt throw during default/binding/assignment/rest: close if not done, then rethrow.
+        const handler_pc: u32 = @intCast(self.ops.items.len);
+        try self.exception_ranges.append(self.allocator, .{
+            .start_pc = try_start,
+            .end_pc = try_end,
+            .handler_pc = handler_pc,
+            .target_reg = err_val_reg,
+            .kind = .finally_block,
+        });
+        const skip_close_err = try self.emitJump(.jump_if_true, done_reg);
+        try self.emitOp(.{ .opcode = .iter_close, .a = iter_reg });
+        try self.patchJump(skip_close_err, self.ops.items.len);
+        try self.emitOp(.{ .opcode = .throw_value, .a = err_val_reg });
+
+        try self.patchJump(end_jump, self.ops.items.len);
     }
 
     fn emitBindPattern(self: *BytecodeEmitter, pattern: *const zstatements.BindingPattern, src_reg: u8, var_kind: zstatements.VariableKind) anyerror!void {
@@ -1106,30 +1177,55 @@ pub const BytecodeEmitter = struct {
                 try self.emitBindIdentifierSlot(ident.name, slot, src_reg, var_kind);
             },
             .array => |arr| {
-                const tmp_arr = try self.allocRegister();
-                try self.emitOp(.{ .opcode = .new_array, .a = tmp_arr, .b = 0 });
-                try self.emitOp(.{ .opcode = .array_push_spread, .a = tmp_arr, .b = src_reg });
-                for (arr.elements, 0..) |maybe_el, idx| {
-                    const el = maybe_el orelse continue;
-                    const idx_const = try self.addConstant(.{ .number = @floatFromInt(idx) });
+                const iter_reg = try self.allocRegister();
+                try self.emitOp(.{ .opcode = .iter_init, .a = iter_reg, .b = src_reg });
+                const done_reg = try self.allocRegister();
+                try self.emitOp(.{ .opcode = .load_false, .a = done_reg });
+                const err_val_reg = try self.allocRegister();
+                const try_start: u32 = @intCast(self.ops.items.len);
+
+                for (arr.elements) |maybe_el| {
                     const val_reg = try self.allocRegister();
-                    try self.emitOp(.{ .opcode = .get_elem_const, .a = val_reg, .b = tmp_arr, .c = idx_const });
-                    if (el.default) |def_expr| {
-                        try self.emitDefaultIfUndefined(val_reg, def_expr);
+                    try self.emitIterDestrStep(iter_reg, done_reg, val_reg);
+                    if (maybe_el) |el| {
+                        if (el.default) |def_expr| {
+                            try self.emitDefaultIfUndefined(val_reg, def_expr);
+                        }
+                        try self.emitBindPattern(el.pattern, val_reg, var_kind);
                     }
-                    try self.emitBindPattern(el.pattern, val_reg, var_kind);
+                    try self.emitOp(.{ .opcode = .load_undefined, .a = val_reg });
                     self.freeRegister(val_reg);
                 }
                 if (arr.rest) |rest| {
-                    const start_const = try self.addConstant(.{ .number = @floatFromInt(arr.elements.len) });
                     const rest_reg = try self.allocRegister();
-                    try self.emitOp(.{ .opcode = .array_slice, .a = rest_reg, .b = tmp_arr, .c = start_const });
+                    try self.emitIterDestrRest(iter_reg, done_reg, rest_reg);
                     try self.emitBindPattern(rest, rest_reg, var_kind);
+                    try self.emitOp(.{ .opcode = .load_undefined, .a = rest_reg });
                     self.freeRegister(rest_reg);
                 }
-                self.freeRegister(tmp_arr);
+
+                const try_end: u32 = @intCast(self.ops.items.len);
+                try self.emitIterDestrClose(iter_reg, done_reg, err_val_reg, try_start, try_end);
+                try self.emitOp(.{ .opcode = .load_undefined, .a = err_val_reg });
+                try self.emitOp(.{ .opcode = .load_undefined, .a = iter_reg });
+                self.freeRegister(err_val_reg);
+                self.freeRegister(done_reg);
+                self.freeRegister(iter_reg);
             },
             .object => |obj| {
+                // ECMA-262: RequireObjectCoercible(src) must run before computed keys.
+                var has_computed = false;
+                for (obj.properties) |prop| {
+                    if (prop.computed_key != null) {
+                        has_computed = true;
+                        break;
+                    }
+                }
+                if (has_computed) {
+                    const check_reg = try self.emitConstant(.{ .string = "" });
+                    try self.emitOp(.{ .opcode = .to_prop_key, .a = check_reg, .b = src_reg });
+                    self.freeRegister(check_reg);
+                }
                 const excl_reg: ?u8 = if (obj.rest != null) blk: {
                     const er = try self.allocRegister();
                     try self.emitOp(.{ .opcode = .new_array, .a = er, .b = 0 });
@@ -1155,7 +1251,8 @@ pub const BytecodeEmitter = struct {
                         try self.emitOp(.{ .opcode = .get_prop, .a = val_reg, .b = src_reg, .c = key_const });
                     }
                     if (prop.default) |def_expr| {
-                        try self.emitDefaultIfUndefined(val_reg, def_expr);
+                        const def_name: ?[]const u8 = if (prop.value.* == .identifier) prop.value.identifier.name else null;
+                        try self.emitDefaultIfUndefinedNamed(val_reg, def_expr, def_name);
                     }
                     try self.emitBindPattern(prop.value, val_reg, var_kind);
                     self.freeRegister(val_reg);
@@ -1183,6 +1280,9 @@ pub const BytecodeEmitter = struct {
                 const val_reg = try self.emitExpression(init);
                 if (is_using) try self.emitOp(.{ .opcode = .add_disposable, .a = val_reg, .b = is_async_using });
                 try self.emitBindPattern(declarator.pattern, val_reg, variable.kind);
+                if (val_reg >= self.scope.local_count) {
+                    try self.emitOp(.{ .opcode = .load_undefined, .a = val_reg });
+                }
                 self.freeRegister(val_reg);
                 continue;
             }
@@ -1207,8 +1307,9 @@ pub const BytecodeEmitter = struct {
                 if (!self.scope.capturesLocal(name)) {
                     const local_slot = try small(slot);
                     try self.emitExprInto(init, local_slot, name);
+                    if (self.findBindingIndexBySlot(slot)) |b_idx| self.bindings.items[b_idx].assigned = true;
                 } else {
-                    const val_reg = try self.emitExpression(init);
+                    const val_reg = try self.emitNamedExpression(init, name);
                     const constant = try self.addConstant(.{ .property_key = name });
                     try self.emitOp(.{ .opcode = .store_global, .a = constant, .b = val_reg, .c = 0 });
                     self.freeRegister(val_reg);
@@ -1226,13 +1327,15 @@ pub const BytecodeEmitter = struct {
                 }
                 if (is_using) try self.emitOp(.{ .opcode = .add_disposable, .a = local_slot, .b = is_async_using });
                 self.bindings.items[b_idx].initialized = true;
+                self.bindings.items[b_idx].assigned = true;
             } else if (self.scope_depth > 0) {
                 const val_reg = if (declarator.init) |init|
-                    try self.emitExpression(init)
+                    try self.emitNamedExpression(init, name)
                 else
                     try self.emitSimple(.load_undefined);
                 if (is_using) try self.emitOp(.{ .opcode = .add_disposable, .a = val_reg, .b = is_async_using });
                 self.bindings.items[b_idx].initialized = true;
+                self.bindings.items[b_idx].assigned = true;
                 const is_const_flag: u8 = if (variable.kind == .@"const" or is_using) 1 else 0;
                 const constant = try self.addConstant(.{ .property_key = name });
                 try self.emitOp(.{ .opcode = .push_env_var, .a = constant, .b = is_const_flag, .c = val_reg });
@@ -1240,11 +1343,12 @@ pub const BytecodeEmitter = struct {
                 self.freeRegister(val_reg);
             } else {
                 const val_reg = if (declarator.init) |init|
-                    try self.emitExpression(init)
+                    try self.emitNamedExpression(init, name)
                 else
                     try self.emitSimple(.load_undefined);
                 if (is_using) try self.emitOp(.{ .opcode = .add_disposable, .a = val_reg, .b = is_async_using });
                 self.bindings.items[b_idx].initialized = true;
+                self.bindings.items[b_idx].assigned = true;
                 const init_mode: u8 = if (variable.kind == .@"const" or is_using) 2 else 1;
                 const constant = try self.addConstant(.{ .property_key = name });
                 try self.emitOp(.{ .opcode = .store_global, .a = constant, .b = val_reg, .c = init_mode });
@@ -1264,7 +1368,7 @@ pub const BytecodeEmitter = struct {
             if (self.findBindingIndexBySlot(target_slot)) |b_idx| self.bindings.items[b_idx].assigned = true;
             return;
         }
-        const val_reg = try self.emitExpression(cur);
+        const val_reg = try self.emitNamedExpression(cur, target_name);
         if (self.findBindingIndexBySlot(target_slot)) |b_idx| self.bindings.items[b_idx].assigned = true;
         if (val_reg == target_slot) return;
         if (isSingleDefExpr(cur) and val_reg >= self.scope.local_count and self.ops.items.len > 0 and self.ops.items[self.ops.items.len - 1].a == val_reg and isRegisterDefOpcode(self.ops.items[self.ops.items.len - 1].opcode)) {
@@ -1722,11 +1826,13 @@ pub const BytecodeEmitter = struct {
                     self.bindings.items[b_idx].assigned = true;
                 } else if (self.scope_depth > 0) {
                     self.bindings.items[b_idx].initialized = true;
+                    self.bindings.items[b_idx].assigned = true;
                     const constant = try self.addConstant(.{ .property_key = name });
                     try self.emitOp(.{ .opcode = .push_env_var, .a = constant, .b = 0, .c = cls_reg });
                     self.block_env_depth += 1;
                 } else {
                     self.bindings.items[b_idx].initialized = true;
+                    self.bindings.items[b_idx].assigned = true;
                     const constant = try self.addConstant(.{ .property_key = name });
                     try self.emitOp(.{ .opcode = .store_global, .a = constant, .b = cls_reg, .c = 1 });
                 }
@@ -1745,12 +1851,36 @@ pub const BytecodeEmitter = struct {
         return cls_reg;
     }
 
-    fn emitFunctionLike(self: *BytecodeEmitter, ptr: anytype) anyerror!u8 {
+    fn emitFunctionLikeNamed(self: *BytecodeEmitter, ptr: anytype, inferred_name: ?[]const u8) anyerror!u8 {
         const function = zfunctions.asFunctionNode(ptr);
         const const_idx = try self.addConstant(.{ .function_node = function });
         const fn_reg = try self.allocRegister();
-        try self.emitOp(.{ .opcode = .make_closure, .a = fn_reg, .b = const_idx });
+        var name_enc: u8 = 0;
+        if (inferred_name) |n| {
+            const is_anon = switch (function.kind) {
+                .function_expr => |e| e.name == null,
+                .arrow => true,
+                else => false,
+            };
+            if (is_anon and n.len > 0) {
+                const name_const = try self.addConstant(.{ .property_key = n });
+                if (name_const < 255) name_enc = name_const + 1;
+            }
+        }
+        try self.emitOp(.{ .opcode = .make_closure, .a = fn_reg, .b = const_idx, .c = name_enc });
         return fn_reg;
+    }
+
+    fn emitNamedExpression(self: *BytecodeEmitter, expression: *const zparser.Node, name: []const u8) anyerror!u8 {
+        const cur = unwrapParen(expression);
+        if (cur.data == .function_like) {
+            return self.emitFunctionLikeNamed(cur.data.function_like, name);
+        }
+        return self.emitExpression(cur);
+    }
+
+    fn emitFunctionLike(self: *BytecodeEmitter, ptr: anytype) anyerror!u8 {
+        return self.emitFunctionLikeNamed(ptr, null);
     }
 
     fn emitLoadSmallInt(self: *BytecodeEmitter, reg: u8, value: f64) !void {
@@ -3521,34 +3651,47 @@ pub const BytecodeEmitter = struct {
                 if (src_reg != tmp) try self.emitOp(.{ .opcode = .move, .a = tmp, .b = src_reg });
                 try self.emitDefaultIfUndefined(tmp, a.value);
                 try self.emitAssignTarget(a.target, tmp);
+                try self.emitOp(.{ .opcode = .load_undefined, .a = tmp });
                 self.freeRegister(tmp);
             },
             .array_literal => |items| {
-                const tmp_arr = try self.allocRegister();
-                try self.emitOp(.{ .opcode = .new_array, .a = tmp_arr, .b = 0 });
-                try self.emitOp(.{ .opcode = .array_push_spread, .a = tmp_arr, .b = src_reg });
-                var elem_count: usize = 0;
+                const iter_reg = try self.allocRegister();
+                try self.emitOp(.{ .opcode = .iter_init, .a = iter_reg, .b = src_reg });
+                const done_reg = try self.allocRegister();
+                try self.emitOp(.{ .opcode = .load_false, .a = done_reg });
+                const err_val_reg = try self.allocRegister();
+                const try_start: u32 = @intCast(self.ops.items.len);
+
                 for (items) |maybe_el| {
                     const el = maybe_el orelse {
-                        elem_count += 1;
+                        const skip_reg = try self.allocRegister();
+                        try self.emitIterDestrStep(iter_reg, done_reg, skip_reg);
+                        try self.emitOp(.{ .opcode = .load_undefined, .a = skip_reg });
+                        self.freeRegister(skip_reg);
                         continue;
                     };
                     if (el.data == .spread) {
-                        const start_const = try self.addConstant(.{ .number = @floatFromInt(elem_count) });
                         const rest_reg = try self.allocRegister();
-                        try self.emitOp(.{ .opcode = .array_slice, .a = rest_reg, .b = tmp_arr, .c = start_const });
+                        try self.emitIterDestrRest(iter_reg, done_reg, rest_reg);
                         try self.emitAssignTarget(el.data.spread, rest_reg);
+                        try self.emitOp(.{ .opcode = .load_undefined, .a = rest_reg });
                         self.freeRegister(rest_reg);
                         break;
                     }
-                    const idx_const = try self.addConstant(.{ .number = @floatFromInt(elem_count) });
                     const val_reg = try self.allocRegister();
-                    try self.emitOp(.{ .opcode = .get_elem_const, .a = val_reg, .b = tmp_arr, .c = idx_const });
+                    try self.emitIterDestrStep(iter_reg, done_reg, val_reg);
                     try self.emitAssignTarget(el, val_reg);
+                    try self.emitOp(.{ .opcode = .load_undefined, .a = val_reg });
                     self.freeRegister(val_reg);
-                    elem_count += 1;
                 }
-                self.freeRegister(tmp_arr);
+
+                const try_end: u32 = @intCast(self.ops.items.len);
+                try self.emitIterDestrClose(iter_reg, done_reg, err_val_reg, try_start, try_end);
+                try self.emitOp(.{ .opcode = .load_undefined, .a = err_val_reg });
+                try self.emitOp(.{ .opcode = .load_undefined, .a = iter_reg });
+                self.freeRegister(err_val_reg);
+                self.freeRegister(done_reg);
+                self.freeRegister(iter_reg);
             },
             .object_literal => |items| {
                 var has_rest = false;

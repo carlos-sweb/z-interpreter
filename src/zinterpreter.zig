@@ -32,6 +32,7 @@ comptime {
     _ = rt.zrt_alloc_captured_env;
     _ = rt.zrt_inspect_closure;
     _ = rt.zrt_make_closure;
+    _ = rt.zrt_set_fn_name;
     _ = rt.zrt_get_strict_mode;
     _ = rt.zrt_set_strict_mode;
     _ = rt.zrt_is_any_global_object;
@@ -81,6 +82,7 @@ comptime {
     _ = rt.zrt_for_in_keys;
     _ = rt.zrt_make_arguments;
     _ = rt.zrt_get_construct_new_target;
+    _ = rt.zrt_env_resolve_new_target;
     _ = rt.zrt_with_check;
     _ = rt.zrt_direct_eval;
     _ = rt.zrt_new_upvalue;

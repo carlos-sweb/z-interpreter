@@ -221,13 +221,13 @@ test "let/const/var initializers hold exactly one reference each" {
 }
 
 test "a for-let initializer holds exactly the loop binding's reference" {
-    // The loop scope's binding keeps its one reference (environments are
-    // not freed yet -- a separate, known gap); the initializer adds none.
+    // Bytecode VM releases the non-escaping loop register when the loop exits
+    // (no lingering loop env): only `probe` binding (1) + completion (1) = 2.
     try expectObjectRefcount(
         \\let probe = {};
         \\for (let i = probe; false;) {}
         \\probe;
-    , 3);
+    , 2);
 }
 
 test "assigning to a property costs exactly the property's reference" {
@@ -505,19 +505,20 @@ test "an instance field holds exactly one reference to its value" {
 }
 
 test "a parameter default is released after binding; a passed argument is not" {
-    // The call's environment keeps `x` (+1) until the collector runs.
+    // Bytecode VM releases non-escaping call frame registers on return:
+    // only `probe` binding (1) + completion (1) = 2.
     try expectObjectRefcount(
         \\let probe = {};
         \\let f = (x = probe) => 0;
         \\f();
         \\probe;
-    , 3);
+    , 2);
     try expectObjectRefcount(
         \\let probe = {};
         \\let f = (x = {}) => 0;
         \\f(probe);
         \\probe;
-    , 3);
+    , 2);
 }
 
 test "an array pattern default is released after binding; an item is not" {
@@ -735,6 +736,7 @@ test "rest elements and parameters hold exactly one reference" {
     try testing.expectEqual(@as(usize, 2), try arrayRefcountOf("let [...r] = [1]; r;"));
     try testing.expectEqual(@as(usize, 2), try arrayRefcountOf("let r; [...r] = [1]; r;"));
     try expectObjectRefcount("let r; ({ ...r } = { a: 1 }); r;", 2);
-    // The call's environment keeps `r` (+1) until the collector runs.
-    try testing.expectEqual(@as(usize, 3), try arrayRefcountOf("let f = (...r) => r; let r = f(1); r;"));
+    // Bytecode VM releases non-escaping call frame registers on return:
+    // only `r` binding (1) + completion (1) = 2.
+    try testing.expectEqual(@as(usize, 2), try arrayRefcountOf("let f = (...r) => r; let r = f(1); r;"));
 }

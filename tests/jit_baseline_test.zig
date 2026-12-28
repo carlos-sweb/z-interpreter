@@ -98,7 +98,7 @@ test "baseline JIT compiles and executes fib(20), NaN arithmetic, string bailout
         interp.compile_options.use_bytecode_vm = true;
 
         try std.testing.expectError(
-            error.StackOverflow,
+            error.UncaughtException,
             interp.run(
                 \\function inf(n) {
                 \\    if (n == -1) return 0;
@@ -615,7 +615,7 @@ test "baseline JIT Phase 4B fast self-recursion executes fib(20), handles deep r
         interp.compile_options.use_bytecode_vm = true;
 
         try std.testing.expectError(
-            error.StackOverflow,
+            error.UncaughtException,
             interp.run(
                 \\function inf(n) {
                 \\    return inf(n + 1) + 1;

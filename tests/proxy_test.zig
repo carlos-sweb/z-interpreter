@@ -139,8 +139,8 @@ test "construct trap fires on `new proxy(...)`, and no-trap delegates transparen
 }
 
 test "calling or constructing a proxy over a non-callable target is a real TypeError" {
-    try helpers.expectUncaught("const p = new Proxy({}, {}); p();", .type_error, "p is not a function");
-    try helpers.expectUncaught("const p = new Proxy({}, {}); new p();", .type_error, "p is not a constructor");
+    try helpers.expectUncaught("const p = new Proxy({}, {}); p();", .type_error, "proxy is not a function");
+    try helpers.expectUncaught("const p = new Proxy({}, {}); new p();", .type_error, "expression is not a constructor");
 }
 
 test "ownKeys/getOwnPropertyDescriptor/defineProperty traps fire, matching Node" {

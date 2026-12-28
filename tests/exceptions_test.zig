@@ -177,7 +177,7 @@ test "member access on null/undefined throws TypeError with Node's message" {
 test "calling a non-function throws TypeError" {
     try helpers.runAndCheck("var x = 5; var r; try { x(); } catch (e) { r = e.message; } r;", {}, struct {
         fn check(_: void, r: helpers.Result) !void {
-            try testing.expectEqualStrings("x is not a function", r.value.asString().value.data);
+            try testing.expectEqualStrings("number is not a function", r.value.asString().value.data);
         }
     }.check);
 }

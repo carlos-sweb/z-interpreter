@@ -220,6 +220,7 @@ pub extern fn zrt_alloc_captured_env(rt: *RtHandle, parent: *EnvHandle, has_this
 // Closure helpers (Corte 1A-4b)
 pub extern fn zrt_inspect_closure(callee: JsBits, out: *ZrtClosureInfo) callconv(.c) u8;
 pub extern fn zrt_make_closure(rt: *RtHandle, env: *EnvHandle, fn_node: *anyopaque) callconv(.c) CallResult;
+pub extern fn zrt_set_fn_name(rt: *RtHandle, val: JsBits, name_ptr: [*]const u8, name_len: usize) callconv(.c) void;
 
 // Interpreter / runtime queries & slow-paths (Corte 1A-4b)
 pub extern fn zrt_get_strict_mode(rt: *const RtHandle) callconv(.c) u8;
@@ -274,6 +275,7 @@ pub extern fn zrt_iter_close(rt: *RtHandle, iterator: JsBits) callconv(.c) u32;
 pub extern fn zrt_for_in_keys(rt: *RtHandle, obj: JsBits) callconv(.c) CallResult;
 pub extern fn zrt_make_arguments(rt: *RtHandle, args_ptr: ?[*]const JsBits, args_len: usize) callconv(.c) CallResult;
 pub extern fn zrt_get_construct_new_target(rt: *const RtHandle) callconv(.c) JsBits;
+pub extern fn zrt_env_resolve_new_target(env: *EnvHandle) callconv(.c) JsBits;
 // Corte 3A-1: dynamic scopes (with, direct_eval)
 pub extern fn zrt_with_check(rt: *RtHandle, obj: JsBits, is_empty: u8) callconv(.c) u32;
 pub extern fn zrt_direct_eval(rt: *RtHandle, env: ?*EnvHandle, callee: JsBits, args_ptr: ?[*]const JsBits, args_len: usize) callconv(.c) CallResult;

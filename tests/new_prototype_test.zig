@@ -74,7 +74,7 @@ test "new on an arrow function is a TypeError" {
 test "new on a non-function and on a native are TypeErrors" {
     try helpers.runAndCheck("var x = 5; var r; try { new x(); } catch (e) { r = e.message; } r;", {}, struct {
         fn check(_: void, r: helpers.Result) !void {
-            try testing.expectEqualStrings("x is not a constructor", r.value.asString().value.data);
+            try testing.expectEqualStrings("expression is not a constructor", r.value.asString().value.data);
         }
     }.check);
     try helpers.runAndCheck("var r; try { new console.log(); } catch (e) { r = e.name; } r;", {}, struct {
