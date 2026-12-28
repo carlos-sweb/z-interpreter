@@ -1166,3 +1166,80 @@ test "phase 3C-1: VmGeneratorFrame GC save/load/cycle-break and sync generator p
     try testing.expectEqual(@as(f64, 1), try runNumber(script, false));
     try testing.expectEqual(@as(f64, 1), try runNumber(script, true));
 }
+
+test "phase 3C-2 parity: async/await, async arrow, async function*, for await..of" {
+    const setup =
+        \\var code = 0;
+        \\(async function() {
+        \\  // 711: async function + await + try/catch/finally with rejected promise
+        \\  var finRan = false;
+        \\  var caught = "";
+        \\  async function compute() {
+        \\    const a = await Promise.resolve(20);
+        \\    const b = await 22;
+        \\    return a + b;
+        \\  }
+        \\  const sum = await compute();
+        \\  try {
+        \\    await Promise.reject("boom");
+        \\  } catch (e) {
+        \\    caught = e;
+        \\  } finally {
+        \\    finRan = true;
+        \\  }
+        \\  if (!(sum === 42 && caught === "boom" && finRan)) { code = 711; return; }
+        \\
+        \\  // 712: async arrow preserving `this` and captured variable
+        \\  var outer = 10;
+        \\  var holder = {
+        \\    base: 5,
+        \\    run() {
+        \\      const arrow = async () => (await Promise.resolve(outer)) + this.base;
+        \\      return arrow();
+        \\    }
+        \\  };
+        \\  if ((await holder.run()) !== 15) { code = 712; return; }
+        \\
+        \\  // 713: async function* with yield and await
+        \\  async function* genAsync() {
+        \\    yield await Promise.resolve(1);
+        \\    yield await Promise.resolve(2);
+        \\    yield 3;
+        \\  }
+        \\  const ag = genAsync();
+        \\  const a1 = (await ag.next()).value;
+        \\  const a2 = (await ag.next()).value;
+        \\  const a3 = (await ag.next()).value;
+        \\  const a4 = (await ag.next()).done;
+        \\  if (!(a1 === 1 && a2 === 2 && a3 === 3 && a4 === true)) { code = 713; return; }
+        \\
+        \\  // 714: for await..of over sync iterable and async generator (normal + break)
+        \\  var syncSum = 0;
+        \\  for await (const v of [Promise.resolve(10), 20, Promise.resolve(12)]) {
+        \\    syncSum += v;
+        \\  }
+        \\  var asyncSum = 0;
+        \\  for await (const x of genAsync()) {
+        \\    asyncSum += x;
+        \\    if (x === 2) break;
+        \\  }
+        \\  if (!(syncSum === 42 && asyncSum === 3)) { code = 714; return; }
+        \\
+        \\  code = 1;
+        \\})();
+    ;
+    for ([_]bool{ false, true }) |use_vm| {
+        var out = std.Io.Writer.Allocating.init(testing.allocator);
+        defer out.deinit();
+        var interp = try zinterpreter.Interpreter.init(testing.allocator, &out.writer);
+        defer interp.deinit();
+        interp.compile_options.use_bytecode_vm = use_vm;
+        const r1 = try interp.run(setup);
+        defer r1.deinit();
+        try interp.runEventLoop();
+        const r2 = try interp.run("code;");
+        defer r2.deinit();
+        try testing.expect(r2.isNumber());
+        try testing.expectEqual(@as(f64, 1), r2.asNumber());
+    }
+}

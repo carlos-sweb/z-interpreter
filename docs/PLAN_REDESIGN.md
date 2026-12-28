@@ -181,7 +181,8 @@ Para cargas con 100k–1M objetos/strings JS (SQLite, DOM/HTML, JSON/Pug):
 - [x] **3B-1 (Clases Parte 1):** `class` decl/expr, `constructor` (explícito y default), restricción sin `new` (`TypeError`), métodos + `static` + `get`/`set` + computed, `extends` + `super()`/`super.prop`/`super[k]`, `instanceof` y `new.target` (vía `define_class = 153` + `zrt_define_class` + `in_class_eval`).
 - [x] **3B-2 (Clases Parte 2):** campos públicos/estáticos con inicializadores, `#private` (brand checks + `#x in obj`), `static { ... }` blocks y decorators Stage 3. *(Fase 3B 100% cerrada.)*
 - [x] **3C-1 (Suspensión y generadores síncronos):** `VmGeneratorFrame` trazado por GC (con ruptura de ciclos y `zrt_vm_gen_*`), `yield_value = 167` y soporte de `function*` / `yield` / `yield*` (`.next`/`.return`/`.throw`/`for..of`/spread).
-- [ ] **3C-2 / 3C-3 (Async y recursos):** `async`/`await`, `async function*`, `for await..of`; `using`/`await using` con `add_disposable` y `dispose_scope`.
+- [x] **3C-2 (Async):** `async function`, `async () =>`, `await`, `async function*` y `for await..of` (vía `make_closure` → `FiberState`/microtasks/`Symbol.asyncIterator`).
+- [ ] **3C-3 (Recursos — cierre 3C):** `using`/`await using` con `add_disposable` (`151`), `dispose_scope` (`152`) y `SuppressedError`.
 - [ ] **3D (Entrada unificada, ESM nativo y multi-realm):** migrar `runScriptFile`, `runPreload`, `evalLegacyScriptModule`, `evaluateModule` (live bindings sobre `UpvalueCell` + TLA en `VmGeneratorFrame`), `evalSource*` y multi-realm (`realm` en `CallFrame`) a `ast_compiler.o` → `bytecode.o`; añadir **Synthetic Native Modules** (`register_native_module`) en `ZIntHostApi` / `interpreter_module.zig`.
 - [ ] **Criterio de cierre:** contador instrumentado de entradas al Tree-Walker = **0** en toda la suite de unit tests (Debug + ReleaseFast, 0 leaks, incluyendo ciclos de closures recursivos y módulos nativos sintéticos) y Test262 completo.
 

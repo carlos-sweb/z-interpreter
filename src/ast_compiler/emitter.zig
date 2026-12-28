@@ -1403,7 +1403,6 @@ pub const BytecodeEmitter = struct {
 
     fn emitFunctionDeclaration(self: *BytecodeEmitter, ptr: anytype) anyerror!void {
         const function = zfunctions.asFunctionNode(ptr);
-        if (function.is_async) return error.UnsupportedSyntax;
         const name = switch (function.kind) {
             .function_decl => |d| d.name,
             else => return error.UnsupportedSyntax,
@@ -1454,7 +1453,6 @@ pub const BytecodeEmitter = struct {
 
     fn emitFunctionLike(self: *BytecodeEmitter, ptr: anytype) anyerror!u8 {
         const function = zfunctions.asFunctionNode(ptr);
-        if (function.is_async) return error.UnsupportedSyntax;
         const const_idx = try self.addConstant(.{ .function_node = function });
         const fn_reg = try self.allocRegister();
         try self.emitOp(.{ .opcode = .make_closure, .a = fn_reg, .b = const_idx });
