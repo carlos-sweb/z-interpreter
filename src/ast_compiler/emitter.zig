@@ -230,6 +230,20 @@ pub export fn zint_compile_script_ast(
     return .ok;
 }
 
+pub export fn zint_compile_module_ast(
+    alloc_za: *const abi_value.ZIntAlloc,
+    stmts_ptr: [*]const u8,
+    stmts_len: usize,
+    out: *abi_ir.IrCompiledBlock,
+) callconv(.c) abi_ir.IrCompileStatus {
+    const allocator = allocatorFromZInt(alloc_za);
+    const stmts: []const *const zstatements.Statement = @as([*]const *const zstatements.Statement, @ptrCast(@alignCast(stmts_ptr)))[0..stmts_len];
+    var compiled = BytecodeEmitter.emitModule(allocator, stmts) catch |err| return statusForError(err);
+    defer compiled.deinit(allocator);
+    fillIrBlock(allocator, &compiled, out) catch |err| return statusForError(err);
+    return .ok;
+}
+
 pub export fn zint_free_chunk(
     alloc_za: *const abi_value.ZIntAlloc,
     chunk: *abi_ir.IrCompiledBlock,
@@ -306,6 +320,7 @@ pub const BytecodeEmitter = struct {
     try_depth: u16 = 0,
     current_loop: ?*LoopCtx = null,
     pending_label: ?[]const u8 = null,
+    is_module: bool = false,
 
     pub fn emit(allocator: Allocator, function: *const zfunctions.FunctionNode) !CompiledCodeBlock {
         if (function.is_generator or function.is_async) return error.UnsupportedSyntax;
@@ -526,6 +541,120 @@ pub const BytecodeEmitter = struct {
             .param_count = 0,
             .capture_count = 0,
             .flags = scope.flags,
+            .name = null,
+        } };
+    }
+
+    fn isHoistableDefaultFn(expr: *const zparser.Node) bool {
+        if (expr.data != .function_like) return false;
+        const fnode = zfunctions.asFunctionNode(expr.data.function_like);
+        return fnode.kind == .function_expr or fnode.kind == .function_decl;
+    }
+
+    fn moduleDefaultLocalName(expr: *const zparser.Node) []const u8 {
+        switch (expr.data) {
+            .function_like => |ptr| {
+                const fnode = zfunctions.asFunctionNode(ptr);
+                return switch (fnode.kind) {
+                    .function_decl => |d| d.name,
+                    .function_expr => |e| e.name orelse "*default*",
+                    else => "*default*",
+                };
+            },
+            .class_like => |ptr| {
+                const cnode = zfunctions.asClassNode(ptr);
+                return cnode.name orelse "*default*";
+            },
+            else => return "*default*",
+        }
+    }
+
+    /// Compiles a synchronous ES Module top-level body directly against its
+    /// linked `ModuleEnvironment` (`env`), preserving live bindings across
+    /// imports/exports (`load_global` / `store_global` on depth-0 bindings).
+    pub fn emitModule(allocator: Allocator, statements: anytype) !CompiledCodeBlock {
+        const scope = try codeblock.ScopeAnalyzer.analyzeStatements(allocator, statements);
+        if (scope.flags.has_super) {
+            var mut_scope = scope;
+            mut_scope.deinit(allocator);
+            return error.UnsupportedSyntax;
+        }
+        var self = BytecodeEmitter{
+            .allocator = allocator,
+            .scope = scope,
+            .next_register = scope.local_count,
+            .max_register = scope.local_count,
+            .is_module = true,
+        };
+        self.scope.flags.is_strict = true;
+        // Execute directly inside the linked `ModuleEnvironment` instead of
+        // wrapping it in a throwaway child env via `vmCallDispatch.needs_env`.
+        self.scope.flags.has_nested_fn = false;
+        defer self.scope.deinit(allocator);
+        defer self.free_registers.deinit(allocator);
+        defer self.call_sites.deinit(allocator);
+        defer self.bindings.deinit(allocator);
+        defer {
+            for (self.finally_stack.items) |*fc| fc.jumps.deinit(allocator);
+            self.finally_stack.deinit(allocator);
+        }
+        errdefer self.ops.deinit(allocator);
+        errdefer {
+            for (self.constants.items) |c| {
+                if (c == .template_obj) allocator.free(c.template_obj.packed_data);
+            }
+            self.constants.deinit(allocator);
+        }
+        errdefer self.exception_ranges.deinit(allocator);
+
+        // Do NOT bind depth-0 module variables to local registers: every read/write
+        // at module top-level must go directly through `ModuleEnvironment` so
+        // cross-module live bindings work with 100% ECMA-262 parity.
+        for (statements) |statement| {
+            switch (statement.data) {
+                .import_decl => {},
+                .function_declaration => {}, // hoisted in linkModuleGraph
+                .export_decl => |e| switch (e) {
+                    .declaration => |inner| {
+                        if (inner.data == .function_declaration) continue;
+                        try self.emitStatement(inner);
+                    },
+                    .default => |expr| {
+                        if (isHoistableDefaultFn(expr)) continue;
+                        const local_name = moduleDefaultLocalName(expr);
+                        const val_reg = try self.emitExpression(expr);
+                        const constant = try self.addConstant(.{ .property_key = local_name });
+                        // init_mode = 3 defines the default binding directly in ModuleEnvironment.
+                        try self.emitOp(.{ .opcode = .store_global, .a = constant, .b = val_reg, .c = 3 });
+                        self.freeRegister(val_reg);
+                    },
+                    .named, .all => {},
+                },
+                else => try self.emitStatement(statement),
+            }
+        }
+        try self.emitOp(.{ .opcode = .return_undefined });
+
+        try self.fuseCmpJumps();
+        const ops = try self.ops.toOwnedSlice(allocator);
+        errdefer allocator.free(ops);
+        const constants = try self.constants.toOwnedSlice(allocator);
+        errdefer allocator.free(constants);
+        const exception_ranges = try self.exception_ranges.toOwnedSlice(allocator);
+        errdefer allocator.free(exception_ranges);
+        const call_target_cache = try self.call_sites.toOwnedSlice(allocator);
+        errdefer allocator.free(call_target_cache);
+        return .{ .block = .{
+            .ops = ops,
+            .constants = constants,
+            .exception_ranges = exception_ranges,
+            .call_target_cache = call_target_cache,
+            .captured_names = &.{},
+            .local_count = scope.local_count,
+            .register_count = self.max_register,
+            .param_count = 0,
+            .capture_count = 0,
+            .flags = self.scope.flags,
             .name = null,
         } };
     }
@@ -811,7 +940,11 @@ pub const BytecodeEmitter = struct {
             .while_stmt => |item| try self.emitWhile(item),
             .do_while => |item| try self.emitDoWhile(item),
             .for_stmt => |item| try self.emitFor(item.head, item.body),
-            .function_declaration => |ptr| try self.emitFunctionDeclaration(ptr),
+            .function_declaration => |ptr| {
+                if (!(self.is_module and self.scope_depth == 0)) {
+                    try self.emitFunctionDeclaration(ptr);
+                }
+            },
             .class_declaration => |ptr| try self.emitClassDeclaration(ptr),
             .try_stmt => |item| try self.emitTry(item),
             .throw_stmt => |arg| try self.emitThrow(arg),
@@ -928,6 +1061,12 @@ pub const BytecodeEmitter = struct {
     fn emitBindPattern(self: *BytecodeEmitter, pattern: *const zstatements.BindingPattern, src_reg: u8, var_kind: zstatements.VariableKind) anyerror!void {
         switch (pattern.*) {
             .identifier => |ident| {
+                if (self.is_module and self.scope_depth == 0) {
+                    const init_mode: u8 = if (var_kind == .@"const" or var_kind == .using or var_kind == .await_using) 2 else if (var_kind == .let) 1 else 0;
+                    const constant = try self.addConstant(.{ .property_key = ident.name });
+                    try self.emitOp(.{ .opcode = .store_global, .a = constant, .b = src_reg, .c = init_mode });
+                    return;
+                }
                 const slot = self.scope.patternSlot(pattern) orelse return error.UnsupportedSyntax;
                 try self.emitBindIdentifierSlot(ident.name, slot, src_reg, var_kind);
             },
@@ -1013,6 +1152,19 @@ pub const BytecodeEmitter = struct {
                 continue;
             }
             const name = declarator.pattern.identifier.name;
+            if (self.is_module and self.scope_depth == 0) {
+                if (variable.kind == .@"var" and declarator.init == null) continue;
+                const val_reg = if (declarator.init) |init|
+                    try self.emitExpression(init)
+                else
+                    try self.emitSimple(.load_undefined);
+                if (is_using) try self.emitOp(.{ .opcode = .add_disposable, .a = val_reg, .b = is_async_using });
+                const init_mode: u8 = if (variable.kind == .@"const" or is_using) 2 else if (variable.kind == .let) 1 else 0;
+                const constant = try self.addConstant(.{ .property_key = name });
+                try self.emitOp(.{ .opcode = .store_global, .a = constant, .b = val_reg, .c = init_mode });
+                self.freeRegister(val_reg);
+                continue;
+            }
             const slot = self.scope.patternSlot(declarator.pattern) orelse return error.UnsupportedSyntax;
             if (variable.kind == .@"var") {
                 if (declarator.init == null) continue;
@@ -1523,7 +1675,10 @@ pub const BytecodeEmitter = struct {
         const cls_reg = try self.allocRegister();
         try self.emitOp(.{ .opcode = .define_class, .a = cls_reg, .b = const_idx });
         if (cnode.name) |name| {
-            if (self.resolveBinding(name)) |b| {
+            if (self.is_module and self.scope_depth == 0) {
+                const constant = try self.addConstant(.{ .property_key = name });
+                try self.emitOp(.{ .opcode = .store_global, .a = constant, .b = cls_reg, .c = 1 });
+            } else if (self.resolveBinding(name)) |b| {
                 const b_idx = self.findBindingIndexBySlot(b.slot) orelse return error.UnsupportedSyntax;
                 if (!b.captured) {
                     const local_slot = try small(b.slot);

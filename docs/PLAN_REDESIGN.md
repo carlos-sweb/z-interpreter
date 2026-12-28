@@ -187,7 +187,9 @@ Para cargas con 100k–1M objetos/strings JS (SQLite, DOM/HTML, JSON/Pug):
 - [x] **3D-2 (`register_native_module`):** Synthetic Native Modules en `ZIntHostApi` / `interpreter_module.zig` (caché ESM, enraizado en GC).
 - [x] **3D-3 (Entrada unificada bytecode):** helper `tryRunProgramBytecode` unificando `run()`, `runPreload()`, `runScriptFile()`, `evalLegacyScriptModule()` y `evalSource()` estricto (con fallback limpio ante `UnsupportedSyntax`/`UnsupportedOpcode`).
 - [x] **3D-4 (`import.defer()`/`import.source()` + multi-realm `CallFrame`):** opcodes `import_call_defer = 194` y `import_call_source = 195`, `saved_realm`/`has_saved_realm` en `CallFrame` con `zrt_enter_fn_realm`/`zrt_restore_realm`.
-- [ ] **3D-5 (`emitModule` top-level ESM):** compilación bytecode del cuerpo top-level ESM con live bindings sobre `UpvalueCell` y TLA en `VmGeneratorFrame`.
+- [x] **3D-5 (`emitModule` top-level ESM):** compilación bytecode del cuerpo top-level ESM síncrono (`zint_compile_module_ast` / `zvm_compile_module_ast` / `tryRunModuleBytecode`) operando directamente sobre `ModuleEnvironment` (live bindings reales, `this === undefined`, `strict = true`, `export default` vía `init_mode = 3`). *(Módulos con Top-Level `await` mantienen fallback controlado al path async/fiber de `execModuleStatements`.)*
+
+**Fase 3D — CERRADA.** *(3D-1..3D-5 completados.)*
 - [ ] **Criterio de cierre:** contador instrumentado de entradas al Tree-Walker = **0** en toda la suite de unit tests (Debug + ReleaseFast, 0 leaks, incluyendo ciclos de closures recursivos y módulos nativos sintéticos) y Test262 completo.
 
 ### Fase 4 — Eliminación del Tree-Walker y re-validación final

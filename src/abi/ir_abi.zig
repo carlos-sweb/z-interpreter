@@ -323,6 +323,12 @@ pub extern fn zint_compile_script_ast(
     stmts_len: usize,
     out: *IrCompiledBlock,
 ) callconv(.c) IrCompileStatus;
+pub extern fn zint_compile_module_ast(
+    alloc: *const value_abi.ZIntAlloc,
+    stmts_ptr: [*]const u8,
+    stmts_len: usize,
+    out: *IrCompiledBlock,
+) callconv(.c) IrCompileStatus;
 pub extern fn zint_free_chunk(
     alloc: *const value_abi.ZIntAlloc,
     chunk: *IrCompiledBlock,

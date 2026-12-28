@@ -696,6 +696,13 @@ fn runModuleImpl(self: *Interpreter, specifier: []const u8, force_module: bool) 
 /// Loads, links, and evaluates a module graph rooted at `specifier`
 /// (used by `ShadowRealm.prototype.importValue` and unit tests).
 pub fn loadModule(self: *Interpreter, specifier: []const u8, referrer: ?[]const u8) anyerror!*ModuleRecord {
+    if (self.stack_limit == 0) {
+        self.stack_limit = @frameAddress() -| Interpreter.main_stack_budget;
+    }
+    if (!self.globals_ready) {
+        try builtins.setupGlobals(self);
+        self.globals_ready = true;
+    }
     const prev_strict = self.strict_mode;
     defer self.strict_mode = prev_strict;
     const root = parseModuleGraph(self, specifier, referrer, true) catch |err| {
@@ -2127,7 +2134,14 @@ fn execModuleStatements(self: *Interpreter, rec: *ModuleRecord) anyerror!void {
     }
 
     var eval_err: ?anyerror = null;
-    for (rec.stmts) |stmt| {
+    const ran_bytecode: bool = if (!rec.has_tla and self.compile_options.use_bytecode_vm)
+        @import("interpreter_runtime.zig").tryRunModuleBytecode(self, env, rec.stmts) catch |err| blk: {
+            eval_err = err;
+            break :blk true;
+        }
+    else
+        false;
+    if (!ran_bytecode) for (rec.stmts) |stmt| {
         switch (stmt.data) {
             .import_decl => {},
             .function_declaration => {}, // hoisted in Link
@@ -2172,7 +2186,7 @@ fn execModuleStatements(self: *Interpreter, rec: *ModuleRecord) anyerror!void {
                 c.value.deinit();
             },
         }
-    }
+    };
 
     if (env.disposables.items.len > 0) {
         if (eval_err) |err0| {

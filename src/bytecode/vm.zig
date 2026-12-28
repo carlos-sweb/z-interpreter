@@ -2766,6 +2766,23 @@ pub export fn zvm_compile_script_ast(
     return .ok;
 }
 
+pub export fn zvm_compile_module_ast(
+    alloc_za: *const @import("abi_value").ZIntAlloc,
+    stmts_ptr: [*]const u8,
+    stmts_len: usize,
+    out_block: *?*abi_rt.VmBlockHandle,
+) callconv(.c) abi_rt.ZvmCompileStatus {
+    const abi_ir = @import("abi_ir");
+    out_block.* = null;
+    var ir_chunk: abi_ir.IrCompiledBlock = .{};
+    const status = abi_ir.zint_compile_module_ast(alloc_za, stmts_ptr, stmts_len, &ir_chunk);
+    if (status != .ok) return compileStatusFromIr(status);
+    defer abi_ir.zint_free_chunk(alloc_za, &ir_chunk);
+    const cb = zvm_block_from_ir(alloc_za, &ir_chunk) orelse return .out_of_memory;
+    out_block.* = cb;
+    return .ok;
+}
+
 pub export fn zvm_block_from_ir(
     alloc_za: *const @import("abi_value").ZIntAlloc,
     ir_block_ptr: *const anyopaque,

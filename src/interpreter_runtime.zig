@@ -241,18 +241,33 @@ pub export fn zrt_env_store(
     const alloc: Allocator = if (it_opt) |it| it.gc_allocator else return @backingInt(abi_rt.ErrCode.unsupported);
     const name = name_ptr[0..name_len];
     const val: JSValue = .{ .bits = val_bits };
+    if (init_mode == 3) {
+        // Grab the stable key BEFORE `define` removes it from `tdz` (`name` may
+        // live inside a temporary bytecode CodeBlock freed right after `zvm_call`).
+        const key = if (env.tdz.getKey(name)) |k| k else if (it_opt) |it| (it.arena_state.allocator().dupe(u8, name) catch |err| return @backingInt(zrtErrCode(err))) else name;
+        env.define(alloc, key, val.retain()) catch |err| return @backingInt(zrtErrCode(err));
+        const idx = env.bindingIndex(key).?;
+        environment_mod.env_struct_version +%= 1;
+        out_slot.* = .{
+            .value_ptr = @ptrCast(&env.bindings.items[idx].value.bits),
+            .struct_version = environment_mod.env_struct_version,
+            .is_mutable = @intFromBool(!env.consts.contains(key)),
+        };
+        return @backingInt(abi_rt.ErrCode.ok);
+    }
     var cur: ?*Environment = env;
     while (cur) |e| : (cur = e.parent) {
         if (e.tdz.contains(name)) {
             if (init_mode != 0 and e.bindingIndex(name) == null) {
-                e.define(alloc, name, val.retain()) catch |err| return @backingInt(zrtErrCode(err));
-                if (init_mode == 2) e.markConst(alloc, name) catch |err| return @backingInt(zrtErrCode(err));
-                const idx = e.bindingIndex(name).?;
+                const key = e.tdz.getKey(name) orelse name;
+                e.define(alloc, key, val.retain()) catch |err| return @backingInt(zrtErrCode(err));
+                if (init_mode == 2) e.markConst(alloc, key) catch |err| return @backingInt(zrtErrCode(err));
+                const idx = e.bindingIndex(key).?;
                 environment_mod.env_struct_version +%= 1;
                 out_slot.* = .{
                     .value_ptr = @ptrCast(&e.bindings.items[idx].value.bits),
                     .struct_version = environment_mod.env_struct_version,
-                    .is_mutable = @intFromBool(!e.consts.contains(name)),
+                    .is_mutable = @intFromBool(!e.consts.contains(key)),
                 };
                 return @backingInt(abi_rt.ErrCode.ok);
             }
@@ -1882,6 +1897,59 @@ pub fn tryRunProgramBytecode(
     };
     const err = self.throwIfGap(err0);
     if (err == error.UnsupportedOpcode) return null;
+    return err;
+}
+
+/// Compiles and executes a synchronous ES Module top-level body directly
+/// against its linked `ModuleEnvironment` (`env`) when `use_bytecode_vm` is
+/// enabled. Returns `true` if executed in bytecode, `false` to fall back to
+/// the tree-walker statement loop.
+pub fn tryRunModuleBytecode(
+    self: *Interpreter,
+    env: *Environment,
+    program: []const *zstatements.Statement,
+) anyerror!bool {
+    if (!self.compile_options.use_bytecode_vm) return false;
+    const za = self.gcZIntAlloc();
+    var compiled: ?*abi_rt.VmBlockHandle = null;
+    const status = abi_rt.zvm_compile_module_ast(za, @ptrCast(program.ptr), program.len, &compiled);
+    switch (status) {
+        .ok => {},
+        .unsupported_syntax, .unknown_local => return false,
+        .out_of_memory => return error.OutOfMemory,
+        .too_many_registers => return error.TooManyRegisters,
+        .other_error => return false,
+    }
+    const block = compiled orelse return false;
+    abi_rt.zvm_block_set_strict(block, 1);
+    defer abi_rt.zvm_block_deinit(za, block);
+
+    if (self.compile_options.disasm) {
+        var sv: abi_rt.SliceView = .{};
+        if (abi_rt.zvm_block_disassemble(za, block, &sv) == @backingInt(abi_rt.ErrCode.ok)) {
+            if (sv.ptr) |p| {
+                const t = p[0..sv.len];
+                defer self.gc_allocator.free(t);
+                _ = self.console_error_writer.writeAll(t) catch {};
+            }
+        }
+    }
+
+    const cr = abi_rt.zvm_call(za, block, @ptrCast(env), JSValue.UNDEFINED.bits, null, 0, @ptrCast(self));
+    if (cr.err_code == @backingInt(abi_rt.ErrCode.ok)) {
+        const val: JSValue = .{ .bits = cr.val };
+        val.deinit();
+        return true;
+    }
+    const err0: anyerror = switch (@as(abi_rt.ErrCode, @fromBackingInt(cr.err_code))) {
+        .js_throw => error.JsThrow,
+        .out_of_memory => error.OutOfMemory,
+        .not_implemented => error.NotImplemented,
+        .stack_overflow => error.StackOverflow,
+        else => error.UnsupportedOpcode,
+    };
+    const err = self.throwIfGap(err0);
+    if (err == error.UnsupportedOpcode) return false;
     return err;
 }
 

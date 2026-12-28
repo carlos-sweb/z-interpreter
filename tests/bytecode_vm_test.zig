@@ -1561,3 +1561,63 @@ test "phase 3D-4 parity: import.defer(), import.source(), and multi-realm CallFr
         interp.collectGarbage();
     }
 }
+
+test "phase 3D-5 parity: ESM module top-level body in bytecode with live bindings" {
+    const MemLoader = struct {
+        fn load(_: *anyopaque, arena: std.mem.Allocator, specifier: []const u8, _: ?[]const u8) anyerror!?zinterpreter.LoadedModule {
+            if (std.mem.eql(u8, specifier, "esm:counter")) {
+                return .{
+                    .path = try arena.dupe(u8, "esm:counter"),
+                    .source = try arena.dupe(u8,
+                        \\export let count = 1;
+                        \\count = count + 4;
+                        \\export function bump(n) { count = count + n; return count; }
+                        \\export default 100;
+                    ),
+                };
+            }
+            if (std.mem.eql(u8, specifier, "esm:entry")) {
+                return .{
+                    .path = try arena.dupe(u8, "esm:entry"),
+                    .source = try arena.dupe(u8,
+                        \\import def, { count, bump } from "esm:counter";
+                        \\export { count, bump } from "esm:counter";
+                        \\export const isThisUndef = (this === undefined);
+                        \\export const hasMeta = (typeof import.meta === "object" && import.meta !== null);
+                        \\export const before = count;
+                        \\export const bumped = bump(10);
+                        \\export const after = count;
+                        \\export const defVal = def;
+                    ),
+                };
+            }
+            return null;
+        }
+    };
+
+    for ([_]bool{ false, true }) |use_vm| {
+        var out = std.Io.Writer.Allocating.init(testing.allocator);
+        defer out.deinit();
+        var interp = try zinterpreter.Interpreter.init(testing.allocator, &out.writer);
+        defer interp.deinit();
+        interp.compile_options.use_bytecode_vm = use_vm;
+        var dummy_ctx: u8 = 0;
+        interp.module_loader = .{ .ctx = &dummy_ctx, .load = MemLoader.load };
+
+        const rec = try interp.loadModule("esm:entry", null);
+        const env = rec.env.?;
+        // 841: this === undefined at module top-level
+        try testing.expect(env.get("isThisUndef").?.asBool());
+        // 842: import.meta in module top-level
+        try testing.expect(env.get("hasMeta").?.asBool());
+        // 843: non-hoistable export default expression
+        try testing.expectEqual(@as(f64, 100), env.get("defVal").?.asNumber());
+        // 844: export let live binding mutated at top-level (1 -> 5) and via exported fn (5 -> 15)
+        try testing.expectEqual(@as(f64, 5), env.get("before").?.asNumber());
+        try testing.expectEqual(@as(f64, 15), env.get("bumped").?.asNumber());
+        try testing.expectEqual(@as(f64, 15), env.get("after").?.asNumber());
+
+        // 845: GC safety with 0 leaks / 0 write-after-free
+        interp.collectGarbage();
+    }
+}

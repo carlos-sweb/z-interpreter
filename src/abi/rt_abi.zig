@@ -366,6 +366,12 @@ pub extern fn zvm_compile_script_ast(
     stmts_len: usize,
     out_block: *?*VmBlockHandle,
 ) callconv(.c) ZvmCompileStatus;
+pub extern fn zvm_compile_module_ast(
+    alloc: *const value_abi.ZIntAlloc,
+    stmts_ptr: [*]const u8,
+    stmts_len: usize,
+    out_block: *?*VmBlockHandle,
+) callconv(.c) ZvmCompileStatus;
 pub extern fn zvm_block_from_ir(alloc: *const value_abi.ZIntAlloc, ir_block: *const anyopaque) callconv(.c) ?*VmBlockHandle;
 pub extern fn zvm_block_deinit(alloc: *const value_abi.ZIntAlloc, block: *VmBlockHandle) callconv(.c) void;
 pub extern fn zvm_block_set_strict(block: *VmBlockHandle, is_strict: u8) callconv(.c) void;
