@@ -713,9 +713,55 @@ fn moduleCacheKey(self: *Interpreter, ast_arena: Allocator, path: []const u8) ![
     return path;
 }
 
+fn loadSyntheticNativeModule(self: *Interpreter, specifier: []const u8, ns_obj: JSValue) anyerror!*ModuleRecord {
+    const ast_arena = self.arena_state.allocator();
+    const gc = self.gc_allocator;
+    const base_key = try moduleCacheKey(self, ast_arena, specifier);
+    const cache_key = try std.fmt.allocPrint(ast_arena, "{s}\x00native", .{base_key});
+    if (self.modules.get(cache_key)) |existing| {
+        return existing;
+    }
+
+    const owned_path = try ast_arena.dupe(u8, specifier);
+    const rec = try gc.create(ModuleRecord);
+    rec.* = .{
+        .path = owned_path,
+        .is_synthetic = true,
+        .is_module = true,
+        .state = .evaluated,
+        .namespace = ns_obj.retain(),
+    };
+    const parent_env = self.global_var_env orelse self.script_env orelse self.global_env;
+    const env = try self.gcChildEnv(parent_env);
+    env.this_value = JSValue.UNDEFINED;
+    env.module_record = rec;
+    rec.env = env;
+
+    const keys = try builtins.ownEnumerableKeys(self, gc, ns_obj);
+    defer builtins.freeOwnedKeys(gc, keys);
+    var names_list: std.ArrayListUnmanaged([]const u8) = .empty;
+    errdefer names_list.deinit(gc);
+
+    for (keys) |k| {
+        if (Interpreter.isSymbolKey(k)) continue;
+        const val = try self.getProperty(ns_obj, k);
+        errdefer val.deinit();
+        const key_dup = try ast_arena.dupe(u8, k);
+        try env.define(gc, key_dup, val);
+        try rec.exports_map.put(gc, key_dup, .{ .binding = .{ .module = rec, .local_name = key_dup } });
+        try names_list.append(gc, key_dup);
+    }
+    rec.ordered_export_names = try names_list.toOwnedSlice(gc);
+    try self.modules.put(gc, cache_key, rec);
+    return rec;
+}
+
 /// Phase 1: recursively load and parse the module graph without evaluating.
 /// Cycles terminate immediately via `self.modules`.
 fn parseModuleGraph(self: *Interpreter, specifier: []const u8, referrer: ?[]const u8, force_module: bool) anyerror!*ModuleRecord {
+    if (self.native_modules.get(specifier)) |ns_obj| {
+        return loadSyntheticNativeModule(self, specifier, ns_obj);
+    }
     const ast_arena = self.arena_state.allocator();
     const gc = self.gc_allocator;
     const loader = self.module_loader orelse

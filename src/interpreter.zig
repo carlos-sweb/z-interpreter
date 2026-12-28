@@ -1068,6 +1068,10 @@ pub const Interpreter = struct {
     /// Module cache keyed by the loader-resolved path: each module
     /// parses and evaluates exactly once.
     modules: std.StringHashMapUnmanaged(*ModuleRecord) = .empty,
+    /// Host-registered synthetic native modules (specifier -> namespace JSObject),
+    /// populated via `ZIntHostApi.register_native_module`. Keys are duped with
+    /// `gc_allocator` and values are retained `JSValue`s traced as GC roots.
+    native_modules: std.StringHashMapUnmanaged(JSValue) = .empty,
     /// Monotonically increasing [[ModuleAsyncEvaluationCount]] per agent (ECMA-262 16.2.1.5.2).
     module_async_eval_count: u64 = 0,
     current_module_path: ?[]const u8 = null,

@@ -1363,3 +1363,65 @@ test "phase 3D-1 parity: dynamic import() promise rejection and sync specifier t
         try testing.expectEqual(@as(f64, 1), r2.asNumber());
     }
 }
+
+test "phase 3D-2 parity: register_native_module synthetic modules and GC safety" {
+    const abi_rt = @import("abi_rt");
+    const JSValue = @import("zvalue").JSValue;
+    const setup =
+        \\var code = 0;
+        \\(async function() {
+        \\  // 811: dynamic import() resolves registered native module namespace
+        \\  var m1 = await import("z:test");
+        \\  if (m1.answer !== 42) { code = 811; return; }
+        \\
+        \\  // 812: default export is accessible
+        \\  if (m1.default !== "hello-native") { code = 812; return; }
+        \\
+        \\  // 813: repeated dynamic import() returns exact cached namespace object
+        \\  var m2 = await import("z:test");
+        \\  if (m1 !== m2) { code = 813; return; }
+        \\
+        \\  // 814: missing module still rejects cleanly
+        \\  var rejected = false;
+        \\  try { await import("z:missing"); } catch (e) { rejected = true; }
+        \\  if (!rejected) { code = 814; return; }
+        \\
+        \\  code = 1;
+        \\})();
+    ;
+    for ([_]bool{ false, true }) |use_vm| {
+        var out = std.Io.Writer.Allocating.init(testing.allocator);
+        defer out.deinit();
+        var interp = try zinterpreter.Interpreter.init(testing.allocator, &out.writer);
+        defer interp.deinit();
+        interp.compile_options.use_bytecode_vm = use_vm;
+
+        const api = abi_rt.zrt_host_api();
+        const rt: *abi_rt.RtHandle = @ptrCast(&interp);
+        {
+            const ns = try interp.gcNewObject();
+            defer ns.deinit();
+            const ans_val = JSValue.fromNumber(42);
+            const def_val = try interp.gcNewString("hello-native");
+            defer def_val.deinit();
+            try testing.expectEqual(@as(u32, 0), api.set_prop(rt, ns.bits, "answer", "answer".len, ans_val.bits));
+            try testing.expectEqual(@as(u32, 0), api.set_prop(rt, ns.bits, "default", "default".len, def_val.bits));
+            try testing.expectEqual(@as(u32, 0), api.register_native_module(rt, "z:test", "z:test".len, ns.bits));
+        }
+
+        // Verify GC keeps the registered native module alive even before import()
+        // and with zero local Zig references to `ns`/`def_val`.
+        interp.collectGarbage();
+
+        {
+            const r1 = try interp.run(setup);
+            defer r1.deinit();
+            try interp.runEventLoop();
+            const r2 = try interp.run("code;");
+            defer r2.deinit();
+            try testing.expect(r2.isNumber());
+            try testing.expectEqual(@as(f64, 1), r2.asNumber());
+        }
+        interp.collectGarbage();
+    }
+}

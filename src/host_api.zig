@@ -640,9 +640,26 @@ fn postLoopTask(rt: *abi_rt.RtHandle, task: abi_rt.LoopTaskFn, user_ctx: ?*anyop
     return @backingInt(abi_rt.ErrCode.ok);
 }
 
-/// TODO(Fase 3D): synthetic native module registration.
-fn registerNativeModule(_: *abi_rt.RtHandle, _: [*]const u8, _: usize, _: abi_rt.JsBits) callconv(.c) u32 {
-    return @backingInt(abi_rt.ErrCode.unsupported);
+/// Registers a synthetic native module namespace object under `spec_ptr[0..spec_len]`.
+fn registerNativeModule(rt: *abi_rt.RtHandle, spec_ptr: [*]const u8, spec_len: usize, ns_bits: abi_rt.JsBits) callconv(.c) u32 {
+    const it = interpFromRt(rt);
+    const ns_obj: JSValue = .{ .bits = ns_bits };
+    if (!ns_obj.isObject()) return @backingInt(abi_rt.ErrCode.invalid_argument);
+    const spec = spec_ptr[0..spec_len];
+    const gop = it.native_modules.getOrPut(it.gc_allocator, spec) catch |err| return errCode(err);
+    if (gop.found_existing) {
+        const old = gop.value_ptr.*;
+        gop.value_ptr.* = ns_obj.retain();
+        old.deinit();
+    } else {
+        const owned_key = it.gc_allocator.dupe(u8, spec) catch |err| {
+            _ = it.native_modules.remove(spec);
+            return errCode(err);
+        };
+        gop.key_ptr.* = owned_key;
+        gop.value_ptr.* = ns_obj.retain();
+    }
+    return @backingInt(abi_rt.ErrCode.ok);
 }
 
 const g_host_api: abi_rt.ZIntHostApi = .{

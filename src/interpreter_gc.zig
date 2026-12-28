@@ -413,6 +413,9 @@ pub fn deinit(self: *Interpreter) void {
     self.global_object_realms.deinit(self.gc_allocator);
     self.ctor_intrinsics.deinit(self.gc_allocator);
     self.template_objects.deinit(self.gc_allocator);
+    var nmit = self.native_modules.keyIterator();
+    while (nmit.next()) |k| self.gc_allocator.free(k.*);
+    self.native_modules.deinit(self.gc_allocator);
     self.iter_slots.deinit(self.gc_allocator);
 
     var skit = self.symbol_keys.keyIterator();
@@ -1103,6 +1106,8 @@ pub fn markRoots(self: *Interpreter, marker: *Marker) void {
     }
     var toit = self.template_objects.valueIterator();
     while (toit.next()) |v| marker.value(v.*);
+    var nmit = self.native_modules.valueIterator();
+    while (nmit.next()) |v| marker.value(v.*);
     var osi = self.object_slots.valueIterator();
     while (osi.next()) |slots| slots.eachValue(marker, markValue);
     var rsi = self.regexp_string_iters.valueIterator();
@@ -1554,6 +1559,8 @@ pub fn freeAllGcNodes(self: *Interpreter) void {
     while (pwit2.next()) |v| sweeper.value(v.*);
     var toit2 = self.template_objects.valueIterator();
     while (toit2.next()) |v| sweeper.value(v.*);
+    var nmit2 = self.native_modules.valueIterator();
+    while (nmit2.next()) |v| sweeper.value(v.*);
     if (self.pending_exception) |v| sweeper.value(v);
     if (self.pending_tail_call) |tc| {
         sweeper.value(tc.callee);
