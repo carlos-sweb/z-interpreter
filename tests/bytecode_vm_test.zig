@@ -1425,3 +1425,88 @@ test "phase 3D-2 parity: register_native_module synthetic modules and GC safety"
         interp.collectGarbage();
     }
 }
+
+test "phase 3D-3 parity: unified bytecode entrypoints and ESM native imports + live bindings" {
+    const abi_rt = @import("abi_rt");
+    const JSValue = @import("zvalue").JSValue;
+    const MemLoader = struct {
+        fn load(_: *anyopaque, arena: std.mem.Allocator, specifier: []const u8, _: ?[]const u8) anyerror!?zinterpreter.LoadedModule {
+            if (std.mem.eql(u8, specifier, "mem:counter")) {
+                return .{
+                    .path = try arena.dupe(u8, "mem:counter"),
+                    .source = try arena.dupe(u8,
+                        \\export let count = 10;
+                        \\export function inc() { count += 5; return count; }
+                    ),
+                };
+            }
+            if (std.mem.eql(u8, specifier, "mem:entry")) {
+                return .{
+                    .path = try arena.dupe(u8, "mem:entry"),
+                    .source = try arena.dupe(u8,
+                        \\import { answer } from "z:native";
+                        \\import * as ns from "z:native";
+                        \\import { count, inc } from "mem:counter";
+                        \\export { count, inc } from "mem:counter";
+                        \\export const sum = answer + ns.default + count + inc();
+                        \\export const hasMeta = typeof import.meta === "object" && import.meta !== null;
+                    ),
+                };
+            }
+            return null;
+        }
+    };
+
+    for ([_]bool{ false, true }) |use_vm| {
+        var out = std.Io.Writer.Allocating.init(testing.allocator);
+        defer out.deinit();
+        var interp = try zinterpreter.Interpreter.init(testing.allocator, &out.writer);
+        defer interp.deinit();
+        interp.compile_options.use_bytecode_vm = use_vm;
+        var dummy_ctx: u8 = 0;
+        interp.module_loader = .{ .ctx = &dummy_ctx, .load = MemLoader.load };
+
+        const api = abi_rt.zrt_host_api();
+        const rt: *abi_rt.RtHandle = @ptrCast(&interp);
+        {
+            const ns = try interp.gcNewObject();
+            defer ns.deinit();
+            try testing.expectEqual(@as(u32, 0), api.set_prop(rt, ns.bits, "answer", "answer".len, JSValue.fromNumber(40).bits));
+            try testing.expectEqual(@as(u32, 0), api.set_prop(rt, ns.bits, "default", "default".len, JSValue.fromNumber(2).bits));
+            try testing.expectEqual(@as(u32, 0), api.register_native_module(rt, "z:native", "z:native".len, ns.bits));
+        }
+
+        // 821: runPreload + runScriptFile via unified bytecode entrypoint
+        {
+            const p_val = try interp.runPreload("var preload_base = 7;");
+            defer p_val.deinit();
+            const s_val = try interp.runScriptFile("entry.js", "function addBase(x) { return x + preload_base; } addBase(3);");
+            defer s_val.deinit();
+            try testing.expect(s_val.isNumber());
+            try testing.expectEqual(@as(f64, 10), s_val.asNumber());
+        }
+
+        // 822: evalSource (strict) via unified bytecode entrypoint
+        {
+            const e_val = try interp.evalSource(interp.script_env.?, "const k = 12; k * 3;");
+            defer e_val.deinit();
+            try testing.expect(e_val.isNumber());
+            try testing.expectEqual(@as(f64, 36), e_val.asNumber());
+        }
+
+        // 823: ESM importing synthetic native module + re-exports + live bindings + import.meta
+        {
+            const rec = try interp.loadModule("mem:entry", null);
+            const sum_v = rec.env.?.get("sum").?;
+            try testing.expect(sum_v.isNumber());
+            // 40 (answer) + 2 (default) + 10 (initial count) + 15 (after inc()) = 67
+            try testing.expectEqual(@as(f64, 67), sum_v.asNumber());
+            const meta_v = rec.env.?.get("hasMeta").?;
+            try testing.expect(meta_v.isBool());
+            try testing.expect(meta_v.asBool());
+        }
+
+        // 824: GC safety with 0 leaks / 0 write-after-free
+        interp.collectGarbage();
+    }
+}

@@ -185,7 +185,8 @@ Para cargas con 100k–1M objetos/strings JS (SQLite, DOM/HTML, JSON/Pug):
 - [x] **3C-3 (Recursos — cierre 3C):** `using`/`await using` con `add_disposable` (`151`), `dispose_scope` (`152`), LIFO y `SuppressedError`. *(Fase 3C 100% cerrada.)*
 - [x] **3D-1 (`import.meta` + `import()`):** `load_import_meta = 192`, `import_call = 193`, `zrt_eval_import_meta`, `zrt_eval_import_call` y `evalImportCallValues` compartida.
 - [x] **3D-2 (`register_native_module`):** Synthetic Native Modules en `ZIntHostApi` / `interpreter_module.zig` (caché ESM, enraizado en GC).
-- [ ] **3D-3 (Entrada unificada + multi-realm):** migrar `runScriptFile`, `runPreload`, `evalLegacyScriptModule`, `evaluateModule` (live bindings sobre `UpvalueCell` + TLA en `VmGeneratorFrame`), `evalSource*`, `realm` en `CallFrame` e `import.defer()`/`import.source()`.
+- [x] **3D-3 (Entrada unificada bytecode):** helper `tryRunProgramBytecode` unificando `run()`, `runPreload()`, `runScriptFile()`, `evalLegacyScriptModule()` y `evalSource()` estricto (con fallback limpio ante `UnsupportedSyntax`/`UnsupportedOpcode`).
+- [ ] **3D-4 (ESM top-level en bytecode + multi-realm):** `emitModule` (live bindings sobre `UpvalueCell` + TLA en `VmGeneratorFrame`), `realm` en `CallFrame` y cierre de `import.defer()`/`import.source()` en bytecode.
 - [ ] **Criterio de cierre:** contador instrumentado de entradas al Tree-Walker = **0** en toda la suite de unit tests (Debug + ReleaseFast, 0 leaks, incluyendo ciclos de closures recursivos y módulos nativos sintéticos) y Test262 completo.
 
 ### Fase 4 — Eliminación del Tree-Walker y re-validación final

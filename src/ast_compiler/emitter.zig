@@ -287,6 +287,7 @@ pub const BytecodeEmitter = struct {
         depth: u16,
         captured: bool,
         initialized: bool,
+        assigned: bool = false,
     };
 
     allocator: Allocator,
@@ -486,6 +487,16 @@ pub const BytecodeEmitter = struct {
                     try self.emitStatement(statement);
                     last_register = null;
                 },
+            }
+        }
+        // Persist top-level bindings that were assigned in this script into the
+        // Realm/script Environment without penalizing loop registers or
+        // overwriting prior bindings on bare `var x;`.
+        for (self.bindings.items) |b| {
+            if (b.depth == 0 and !b.captured and b.assigned and b.slot <= 255) {
+                const name_const = try self.addConstant(.{ .property_key = b.name });
+                const init_mode: u8 = if (b.kind == .@"const") 2 else if (b.kind == .let or b.kind == .class) 1 else 0;
+                try self.emitOp(.{ .opcode = .store_global, .a = name_const, .b = @intCast(b.slot), .c = init_mode });
             }
         }
         if (last_register) |reg| {
@@ -854,6 +865,7 @@ pub const BytecodeEmitter = struct {
             if (!b.initialized) return error.UnsupportedSyntax;
             if (b.kind == .@"const") return self.emitConstAssignTypeError();
             if (!b.captured) {
+                if (self.findBindingIndexBySlot(b.slot)) |b_idx| self.bindings.items[b_idx].assigned = true;
                 return self.emitOp(.{ .opcode = .store_local, .a = try small(b.slot), .b = reg });
             }
         }
@@ -868,6 +880,7 @@ pub const BytecodeEmitter = struct {
                 if (val_reg != local_slot) {
                     try self.emitOp(.{ .opcode = .store_local, .a = local_slot, .b = val_reg });
                 }
+                if (self.findBindingIndexBySlot(slot)) |b_idx| self.bindings.items[b_idx].assigned = true;
             } else {
                 const constant = try self.addConstant(.{ .property_key = name });
                 try self.emitOp(.{ .opcode = .store_global, .a = constant, .b = val_reg, .c = 0 });
@@ -882,6 +895,7 @@ pub const BytecodeEmitter = struct {
                 try self.emitOp(.{ .opcode = .store_local, .a = local_slot, .b = val_reg });
             }
             self.bindings.items[b_idx].initialized = true;
+            self.bindings.items[b_idx].assigned = true;
         } else if (self.scope_depth > 0) {
             self.bindings.items[b_idx].initialized = true;
             const is_const_flag: u8 = if (var_kind == .@"const") 1 else 0;
@@ -1060,9 +1074,11 @@ pub const BytecodeEmitter = struct {
         }
         if (cur.data == .array_literal and !exprReferencesIdent(cur, target_name)) {
             try self.emitArrayLiteralInto(cur.data.array_literal, target_slot);
+            if (self.findBindingIndexBySlot(target_slot)) |b_idx| self.bindings.items[b_idx].assigned = true;
             return;
         }
         const val_reg = try self.emitExpression(cur);
+        if (self.findBindingIndexBySlot(target_slot)) |b_idx| self.bindings.items[b_idx].assigned = true;
         if (val_reg == target_slot) return;
         if (isSingleDefExpr(cur) and val_reg >= self.scope.local_count and self.ops.items.len > 0 and self.ops.items[self.ops.items.len - 1].a == val_reg and isRegisterDefOpcode(self.ops.items[self.ops.items.len - 1].opcode)) {
             self.ops.items[self.ops.items.len - 1].a = target_slot;
@@ -1513,6 +1529,7 @@ pub const BytecodeEmitter = struct {
                     const local_slot = try small(b.slot);
                     try self.emitOp(.{ .opcode = .store_local, .a = local_slot, .b = cls_reg });
                     self.bindings.items[b_idx].initialized = true;
+                    self.bindings.items[b_idx].assigned = true;
                 } else if (self.scope_depth > 0) {
                     self.bindings.items[b_idx].initialized = true;
                     const constant = try self.addConstant(.{ .property_key = name });

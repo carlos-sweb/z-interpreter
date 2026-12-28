@@ -1805,6 +1805,72 @@ fn awaitOnRejected(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, a
     return JSValue.UNDEFINED;
 }
 
+/// Compiles and executes a top-level statement list on `env` via the bytecode VM
+/// when `self.compile_options.use_bytecode_vm` is enabled.
+/// Returns `null` when bytecode is disabled or compilation/execution falls back
+/// to the tree-walker (`UnsupportedSyntax` / `UnsupportedOpcode`).
+/// Throws `error.JsThrow` (with `self.pending_exception` set) or fatal errors.
+pub fn tryRunProgramBytecode(
+    self: *Interpreter,
+    env: *Environment,
+    program: []const *zstatements.Statement,
+    this_val: JSValue,
+    validate_global_decls: bool,
+    hoist_env: bool,
+) anyerror!?JSValue {
+    if (!self.compile_options.use_bytecode_vm) return null;
+    const za = self.gcZIntAlloc();
+    var compiled: ?*abi_rt.VmBlockHandle = null;
+    const status = abi_rt.zvm_compile_script_ast(za, @ptrCast(program.ptr), program.len, &compiled);
+    switch (status) {
+        .ok => {},
+        .unsupported_syntax, .unknown_local => {
+            if (self.compile_options.disasm) {
+                _ = self.console_error_writer.writeAll("warning: bytecode compilation fallback to tree-walker (unsupported syntax)\n") catch {};
+            }
+            return null;
+        },
+        .out_of_memory => return error.OutOfMemory,
+        .too_many_registers => return error.TooManyRegisters,
+        .other_error => return error.UnsupportedSyntax,
+    }
+    const block = compiled orelse return null;
+    if (self.strict_mode) abi_rt.zvm_block_set_strict(block, 1);
+    defer abi_rt.zvm_block_deinit(za, block);
+
+    if (validate_global_decls) {
+        try globalValidateScriptDecls(self, env, program);
+    }
+    if (hoist_env) {
+        try self.hoistVarScope(env, program);
+        try self.hoistLexical(env, program);
+    }
+    if (self.compile_options.disasm) {
+        var sv: abi_rt.SliceView = .{};
+        if (abi_rt.zvm_block_disassemble(za, block, &sv) == @backingInt(abi_rt.ErrCode.ok)) {
+            if (sv.ptr) |p| {
+                const t = p[0..sv.len];
+                defer self.gc_allocator.free(t);
+                _ = self.console_error_writer.writeAll(t) catch {};
+            }
+        }
+    }
+    const cr = abi_rt.zvm_call(za, block, @ptrCast(env), this_val.bits, null, 0, @ptrCast(self));
+    if (cr.err_code == @backingInt(abi_rt.ErrCode.ok)) {
+        return .{ .bits = cr.val };
+    }
+    const err0: anyerror = switch (@as(abi_rt.ErrCode, @fromBackingInt(cr.err_code))) {
+        .js_throw => error.JsThrow,
+        .out_of_memory => error.OutOfMemory,
+        .not_implemented => error.NotImplemented,
+        .stack_overflow => error.StackOverflow,
+        else => error.UnsupportedOpcode,
+    };
+    const err = self.throwIfGap(err0);
+    if (err == error.UnsupportedOpcode) return null;
+    return err;
+}
+
 /// Parses + evaluates a whole script; returns the completion value of
 /// the last top-level statement (UNDEFINED if the program is empty or
 /// ends on a non-value-producing statement). An uncaught JS exception
@@ -1849,72 +1915,15 @@ pub fn run(self: *Interpreter, source: []const u8) anyerror!JSValue {
         },
         else => return err,
     };
-    if (self.compile_options.use_bytecode_vm) {
-        const za = self.gcZIntAlloc();
-        var compiled: ?*abi_rt.VmBlockHandle = null;
-        const status = abi_rt.zvm_compile_script_ast(za, @ptrCast(program.ptr), program.len, &compiled);
-        switch (status) {
-            .ok => {},
-            .unsupported_syntax, .unknown_local => {
-                if (self.compile_options.disasm) {
-                    _ = self.console_error_writer.writeAll("warning: bytecode compilation fallback to tree-walker (unsupported syntax)\n") catch {};
-                }
-                compiled = null;
-            },
-            .out_of_memory => return error.OutOfMemory,
-            .too_many_registers => return error.TooManyRegisters,
-            .other_error => return error.UnsupportedSyntax,
-        }
-        if (compiled) |block| {
-            if (self.strict_mode) abi_rt.zvm_block_set_strict(block, 1);
-            defer abi_rt.zvm_block_deinit(za, block);
-            globalValidateScriptDecls(self, self.script_env.?, program) catch |err0| {
-                const err = self.throwIfGap(err0);
-                if (err == error.JsThrow) return error.UncaughtException;
-                return err;
-            };
-            self.hoistVarScope(self.script_env.?, program) catch |err0| {
-                const err = self.throwIfGap(err0);
-                if (err == error.JsThrow) return error.UncaughtException;
-                return err;
-            };
-            self.hoistLexical(self.script_env.?, program) catch |err0| {
-                const err = self.throwIfGap(err0);
-                if (err == error.JsThrow) return error.UncaughtException;
-                return err;
-            };
-            if (self.compile_options.disasm) {
-                var sv: abi_rt.SliceView = .{};
-                if (abi_rt.zvm_block_disassemble(za, block, &sv) == @backingInt(abi_rt.ErrCode.ok)) {
-                    if (sv.ptr) |p| {
-                        const t = p[0..sv.len];
-                        defer self.gc_allocator.free(t);
-                        _ = self.console_error_writer.writeAll(t) catch {};
-                    }
-                }
-            }
-            const this_val = if (self.global_object) |go| go else JSValue.UNDEFINED;
-            const cr = abi_rt.zvm_call(za, block, @ptrCast(self.script_env), this_val.bits, null, 0, @ptrCast(self));
-            const vm_result: ?JSValue = if (cr.err_code == @backingInt(abi_rt.ErrCode.ok))
-                .{ .bits = cr.val }
-            else blk: {
-                const err0: anyerror = switch (@as(abi_rt.ErrCode, @fromBackingInt(cr.err_code))) {
-                    .js_throw => error.JsThrow,
-                    .out_of_memory => error.OutOfMemory,
-                    .not_implemented => error.NotImplemented,
-                    .stack_overflow => error.StackOverflow,
-                    else => error.UnsupportedOpcode,
-                };
-                const err = self.throwIfGap(err0);
-                if (err == error.UnsupportedOpcode) break :blk null;
-                if (err == error.JsThrow) return error.UncaughtException;
-                return err;
-            };
-            if (vm_result) |value| {
-                try self.runEventLoop();
-                return value;
-            }
-        }
+    const this_val = if (self.global_object) |go| go else JSValue.UNDEFINED;
+    const maybe_vm_result = tryRunProgramBytecode(self, self.script_env.?, program, this_val, true, true) catch |err0| {
+        const err = self.throwIfGap(err0);
+        if (err == error.JsThrow) return error.UncaughtException;
+        return err;
+    };
+    if (maybe_vm_result) |value| {
+        try self.runEventLoop();
+        return value;
     }
     globalValidateScriptDecls(self, self.script_env.?, program) catch |err0| {
         const err = self.throwIfGap(err0);
@@ -2246,6 +2255,10 @@ fn evalIndirectParsed(self: *Interpreter, scope: *Environment, program: []const 
         return last;
     }
     const eval_scope = try self.gcChildEnv(var_env);
+    const this_val = if (self.global_object) |go| go else JSValue.UNDEFINED;
+    if (try tryRunProgramBytecode(self, eval_scope, program, this_val, false, true)) |val| {
+        return val;
+    }
     const c = try self.evalBody(eval_scope, program);
     return c.value;
 }

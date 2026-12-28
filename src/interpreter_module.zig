@@ -583,22 +583,31 @@ fn runScriptBody(self: *Interpreter, path_opt: ?[]const u8, source: []const u8) 
     };
 
     self.strict_mode = true;
-    @import("interpreter_runtime.zig").globalValidateScriptDecls(self, self.script_env.?, program) catch |err0| {
+    const this_val = if (self.global_object) |go| go else JSValue.UNDEFINED;
+    const maybe_vm_val = @import("interpreter_runtime.zig").tryRunProgramBytecode(self, self.script_env.?, program, this_val, true, true) catch |err0| {
         const err = self.throwIfGap(err0);
         if (err != error.JsThrow) return err;
         return error.UncaughtException;
     };
-    const c = self.evalBody(self.script_env.?, program) catch |err0| {
-        const err = self.throwIfGap(err0);
-        if (err != error.JsThrow) return err;
-        return error.UncaughtException;
+    const result_val = if (maybe_vm_val) |v| v else blk: {
+        @import("interpreter_runtime.zig").globalValidateScriptDecls(self, self.script_env.?, program) catch |err0| {
+            const err = self.throwIfGap(err0);
+            if (err != error.JsThrow) return err;
+            return error.UncaughtException;
+        };
+        const c = self.evalBody(self.script_env.?, program) catch |err0| {
+            const err = self.throwIfGap(err0);
+            if (err != error.JsThrow) return err;
+            return error.UncaughtException;
+        };
+        break :blk c.value;
     };
     self.runEventLoop() catch |err0| {
         const err = self.throwIfGap(err0);
         if (err != error.JsThrow) return err;
         return error.UncaughtException;
     };
-    return c.value;
+    return result_val;
 }
 
 /// Runs a preload script (e.g. test harness) on the Realm's `script_env`
@@ -963,7 +972,14 @@ fn evalLegacyScriptModule(self: *Interpreter, rec: *ModuleRecord) anyerror!void 
         self.global_var_env = module_env;
         if (self.global_object) |go| module_env.this_value = go.retain();
     }
-    if (self.global_var_env == module_env) {
+    const is_global_var_env = self.global_var_env == module_env;
+    const this_val = if (self.global_object) |go| go else JSValue.UNDEFINED;
+    if (try @import("interpreter_runtime.zig").tryRunProgramBytecode(self, module_env, rec.stmts, this_val, is_global_var_env, true)) |v| {
+        v.deinit();
+        rec.state = .evaluated;
+        return;
+    }
+    if (is_global_var_env) {
         try @import("interpreter_runtime.zig").globalValidateScriptDecls(self, module_env, rec.stmts);
     }
     _ = try self.evalBody(module_env, rec.stmts);
