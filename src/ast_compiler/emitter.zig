@@ -344,11 +344,6 @@ pub const BytecodeEmitter = struct {
             for (self.finally_stack.items) |*fc| fc.jumps.deinit(allocator);
             self.finally_stack.deinit(allocator);
         }
-        for (function.params.items) |param| {
-            if (param.pattern.* == .identifier and self.scope.capturesLocal(param.pattern.identifier.name)) {
-                return error.UnsupportedSyntax;
-            }
-        }
         errdefer self.ops.deinit(allocator);
         errdefer {
             for (self.constants.items) |c| {
@@ -409,6 +404,20 @@ pub const BytecodeEmitter = struct {
                 try self.emitOp(.{ .opcode = .load_rest_args, .a = rest_reg, .b = start_idx });
                 try self.emitBindPattern(rest_pat, rest_reg, .@"var");
                 self.freeRegister(rest_reg);
+            }
+        }
+
+        // Copy captured identifier parameters from their incoming register slot
+        // into the function's captured Environment so inner closures share the
+        // live binding with the outer function body.
+        for (function.params.items, 0..) |param, i| {
+            if (param.pattern.* == .identifier) {
+                const name = param.pattern.identifier.name;
+                if (self.scope.capturesLocal(name)) {
+                    const slot = try small(@intCast(i));
+                    const constant = try self.addConstant(.{ .property_key = name });
+                    try self.emitOp(.{ .opcode = .store_global, .a = constant, .b = slot, .c = 0 });
+                }
             }
         }
 

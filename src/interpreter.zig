@@ -886,6 +886,22 @@ pub const CompileOptions = struct {
     disasm: bool = false,
 };
 
+pub const TreeWalkerFallbackStats = struct {
+    unsupported_syntax: usize = 0,
+    unknown_local: usize = 0,
+    unsupported_opcode: usize = 0,
+    module_tla: usize = 0,
+    fn_class_context: usize = 0,
+
+    pub fn total(self: TreeWalkerFallbackStats) usize {
+        return self.unsupported_syntax + self.unknown_local + self.unsupported_opcode + self.module_tla + self.fn_class_context;
+    }
+
+    pub fn reset(self: *TreeWalkerFallbackStats) void {
+        self.* = .{};
+    }
+};
+
 pub const Interpreter = struct {
     pub const HostBoxDestroyFn = *const fn (ctx: *anyopaque, box_addr: usize) void;
 
@@ -899,6 +915,9 @@ pub const Interpreter = struct {
     /// `backing_allocator` passed to `init` -- not wrapped in an arena.
     gc_allocator: Allocator,
     compile_options: CompileOptions = .{},
+    /// Instrumented counter of fallbacks from `use_bytecode_vm = true` to the
+    /// AST Tree-Walker (Phase 3 closing criterion before Phase 4 removal).
+    tw_fallbacks: TreeWalkerFallbackStats = .{},
     /// The "all live GC objects" registry (phase 4) -- see `GcNode`/
     /// `GcRegistry`'s own doc comments.
     gc_registry: GcRegistry = .empty,

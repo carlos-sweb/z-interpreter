@@ -1621,3 +1621,86 @@ test "phase 3D-5 parity: ESM module top-level body in bytecode with live binding
         interp.collectGarbage();
     }
 }
+
+test "phase 3 close criterion: zero tree-walker fallbacks on core, closure, and ESM flows" {
+    const MemLoader = struct {
+        fn load(_: *anyopaque, arena: std.mem.Allocator, specifier: []const u8, _: ?[]const u8) anyerror!?zinterpreter.LoadedModule {
+            if (std.mem.eql(u8, specifier, "p3:dep")) {
+                return .{
+                    .path = try arena.dupe(u8, "p3:dep"),
+                    .source = try arena.dupe(u8,
+                        \\export let val = 10;
+                        \\export function add(n) { val += n; return val; }
+                        \\export default 5;
+                    ),
+                };
+            }
+            if (std.mem.eql(u8, specifier, "p3:entry")) {
+                return .{
+                    .path = try arena.dupe(u8, "p3:entry"),
+                    .source = try arena.dupe(u8,
+                        \\import d, { val, add } from "p3:dep";
+                        \\export const total = d + val + add(7);
+                    ),
+                };
+            }
+            return null;
+        }
+    };
+
+    var out = std.Io.Writer.Allocating.init(testing.allocator);
+    defer out.deinit();
+    var interp = try zinterpreter.Interpreter.init(testing.allocator, &out.writer);
+    defer interp.deinit();
+    interp.compile_options.use_bytecode_vm = true;
+    var dummy_ctx: u8 = 0;
+    interp.module_loader = .{ .ctx = &dummy_ctx, .load = MemLoader.load };
+
+    // 1. Preload + script file + evalSource
+    {
+        const p = try interp.runPreload("var base = 3;");
+        defer p.deinit();
+        try testing.expectEqual(@as(usize, 0), interp.tw_fallbacks.unsupported_syntax);
+        try testing.expectEqual(@as(usize, 0), interp.tw_fallbacks.unknown_local);
+        try testing.expectEqual(@as(usize, 0), interp.tw_fallbacks.unsupported_opcode);
+        try testing.expectEqual(@as(usize, 0), interp.tw_fallbacks.fn_class_context);
+
+        const s = try interp.runScriptFile("main.js",
+            \\function makeAdder(x) { return function(y) { return x + y + base; }; }
+            \\var f = makeAdder(4);
+            \\var sum = 0;
+            \\for (let i = 0; i < 5; i++) { sum += f(i); }
+            \\sum;
+        );
+        defer s.deinit();
+        try testing.expectEqual(@as(f64, 45), s.asNumber());
+        try testing.expectEqual(@as(usize, 0), interp.tw_fallbacks.unsupported_syntax);
+        try testing.expectEqual(@as(usize, 0), interp.tw_fallbacks.unknown_local);
+        try testing.expectEqual(@as(usize, 0), interp.tw_fallbacks.unsupported_opcode);
+        try testing.expectEqual(@as(usize, 0), interp.tw_fallbacks.fn_class_context);
+
+        const e = try interp.evalSource(interp.script_env.?, "const k = 6; k * 7;");
+        defer e.deinit();
+        try testing.expectEqual(@as(f64, 42), e.asNumber());
+        try testing.expectEqual(@as(usize, 0), interp.tw_fallbacks.unsupported_syntax);
+        try testing.expectEqual(@as(usize, 0), interp.tw_fallbacks.unknown_local);
+        try testing.expectEqual(@as(usize, 0), interp.tw_fallbacks.unsupported_opcode);
+        try testing.expectEqual(@as(usize, 0), interp.tw_fallbacks.fn_class_context);
+    }
+
+    // 2. Synchronous ESM module with live bindings + default export
+    {
+        const rec = try interp.loadModule("p3:entry", null);
+        // 5 (d) + 10 (initial val) + 17 (after add(7)) = 32
+        try testing.expectEqual(@as(f64, 32), rec.env.?.get("total").?.asNumber());
+        try testing.expectEqual(@as(usize, 0), interp.tw_fallbacks.unsupported_syntax);
+        try testing.expectEqual(@as(usize, 0), interp.tw_fallbacks.unknown_local);
+        try testing.expectEqual(@as(usize, 0), interp.tw_fallbacks.unsupported_opcode);
+        try testing.expectEqual(@as(usize, 0), interp.tw_fallbacks.module_tla);
+        try testing.expectEqual(@as(usize, 0), interp.tw_fallbacks.fn_class_context);
+    }
+
+    // 3. Zero fallbacks to the AST Tree-Walker across all executed flows
+    try testing.expectEqual(@as(usize, 0), interp.tw_fallbacks.total());
+    interp.collectGarbage();
+}

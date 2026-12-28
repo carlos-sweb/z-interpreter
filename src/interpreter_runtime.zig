@@ -1853,9 +1853,17 @@ pub fn tryRunProgramBytecode(
     const status = abi_rt.zvm_compile_script_ast(za, @ptrCast(program.ptr), program.len, &compiled);
     switch (status) {
         .ok => {},
-        .unsupported_syntax, .unknown_local => {
+        .unsupported_syntax => {
+            self.tw_fallbacks.unsupported_syntax += 1;
             if (self.compile_options.disasm) {
                 _ = self.console_error_writer.writeAll("warning: bytecode compilation fallback to tree-walker (unsupported syntax)\n") catch {};
+            }
+            return null;
+        },
+        .unknown_local => {
+            self.tw_fallbacks.unknown_local += 1;
+            if (self.compile_options.disasm) {
+                _ = self.console_error_writer.writeAll("warning: bytecode compilation fallback to tree-walker (unknown local)\n") catch {};
             }
             return null;
         },
@@ -1896,7 +1904,10 @@ pub fn tryRunProgramBytecode(
         else => error.UnsupportedOpcode,
     };
     const err = self.throwIfGap(err0);
-    if (err == error.UnsupportedOpcode) return null;
+    if (err == error.UnsupportedOpcode) {
+        self.tw_fallbacks.unsupported_opcode += 1;
+        return null;
+    }
     return err;
 }
 
@@ -1915,7 +1926,14 @@ pub fn tryRunModuleBytecode(
     const status = abi_rt.zvm_compile_module_ast(za, @ptrCast(program.ptr), program.len, &compiled);
     switch (status) {
         .ok => {},
-        .unsupported_syntax, .unknown_local => return false,
+        .unsupported_syntax => {
+            self.tw_fallbacks.unsupported_syntax += 1;
+            return false;
+        },
+        .unknown_local => {
+            self.tw_fallbacks.unknown_local += 1;
+            return false;
+        },
         .out_of_memory => return error.OutOfMemory,
         .too_many_registers => return error.TooManyRegisters,
         .other_error => return false,
@@ -1949,7 +1967,10 @@ pub fn tryRunModuleBytecode(
         else => error.UnsupportedOpcode,
     };
     const err = self.throwIfGap(err0);
-    if (err == error.UnsupportedOpcode) return false;
+    if (err == error.UnsupportedOpcode) {
+        self.tw_fallbacks.unsupported_opcode += 1;
+        return false;
+    }
     return err;
 }
 

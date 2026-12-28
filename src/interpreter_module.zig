@@ -2134,13 +2134,16 @@ fn execModuleStatements(self: *Interpreter, rec: *ModuleRecord) anyerror!void {
     }
 
     var eval_err: ?anyerror = null;
-    const ran_bytecode: bool = if (!rec.has_tla and self.compile_options.use_bytecode_vm)
-        @import("interpreter_runtime.zig").tryRunModuleBytecode(self, env, rec.stmts) catch |err| blk: {
-            eval_err = err;
-            break :blk true;
+    const ran_bytecode: bool = if (self.compile_options.use_bytecode_vm) blk_vm: {
+        if (rec.has_tla) {
+            self.tw_fallbacks.module_tla += 1;
+            break :blk_vm false;
         }
-    else
-        false;
+        break :blk_vm @import("interpreter_runtime.zig").tryRunModuleBytecode(self, env, rec.stmts) catch |err| {
+            eval_err = err;
+            break :blk_vm true;
+        };
+    } else false;
     if (!ran_bytecode) for (rec.stmts) |stmt| {
         switch (stmt.data) {
             .import_decl => {},

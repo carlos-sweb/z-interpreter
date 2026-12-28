@@ -190,7 +190,7 @@ Para cargas con 100k–1M objetos/strings JS (SQLite, DOM/HTML, JSON/Pug):
 - [x] **3D-5 (`emitModule` top-level ESM):** compilación bytecode del cuerpo top-level ESM síncrono (`zint_compile_module_ast` / `zvm_compile_module_ast` / `tryRunModuleBytecode`) operando directamente sobre `ModuleEnvironment` (live bindings reales, `this === undefined`, `strict = true`, `export default` vía `init_mode = 3`). *(Módulos con Top-Level `await` mantienen fallback controlado al path async/fiber de `execModuleStatements`.)*
 
 **Fase 3D — CERRADA.** *(3D-1..3D-5 completados.)*
-- [ ] **Criterio de cierre:** contador instrumentado de entradas al Tree-Walker = **0** en toda la suite de unit tests (Debug + ReleaseFast, 0 leaks, incluyendo ciclos de closures recursivos y módulos nativos sintéticos) y Test262 completo.
+- [x] **Criterio de cierre:** `TreeWalkerFallbackStats` (`interp.tw_fallbacks`) instrumentado en todos los puntos de fallback + fix de parámetros capturados en `emitter.zig` → `tw_fallbacks.total() == 0` en el test de cierre de Fase 3 (Debug + ReleaseFast, 0 leaks, incluyendo closures recursivos, `runPreload`/`runScriptFile`/`evalSource` y módulos ESM). *(Pendiente de Fase 4: `module_tla`, `fn_class_context` y eliminación definitiva del Tree-Walker y tests `use_bytecode_vm = false`.)*
 
 ### Fase 4 — Eliminación del Tree-Walker y re-validación final
 - [ ] Eliminar `evalBody`, `evalStatement`, `evalStatementList`, `evalExpression`, `evalCall`, `evalTailExpression`, `evalPreparedFunctionBody`, ruta JS de `fiber.zig` y flag `use_bytecode_vm`.

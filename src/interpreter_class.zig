@@ -1989,7 +1989,11 @@ pub fn getOrCompileBytecode(self: *Interpreter, fnode: *const zfunctions.Functio
     var compiled: ?*abi_rt.VmBlockHandle = null;
     const status = abi_rt.zvm_compile_fn_ast(za, fnode, &compiled);
     if (status != .ok) {
-        if (status == .unsupported_syntax or status == .unknown_local) {
+        if (status == .unsupported_syntax) {
+            self.tw_fallbacks.unsupported_syntax += 1;
+            self.compiled_bytecode.put(self.gc_allocator, fnode, null) catch {};
+        } else if (status == .unknown_local) {
+            self.tw_fallbacks.unknown_local += 1;
             self.compiled_bytecode.put(self.gc_allocator, fnode, null) catch {};
         }
         return null;
@@ -2203,10 +2207,11 @@ pub fn invokeFunctionNode(
     defer if (coerced_tc_this) |ct| ct.deinit();
 
     while (true) {
-        if (self.compile_options.use_bytecode_vm and cur_private_ctx == null and cur_super_proto == null and cur_super_ctor == null and cur_home_object == null and cur_closure_env.resolvePrivateCtx() == null) {
-            // Unsupported AST shapes have no CodeBlock and stay on the existing
-            // walker. The VM is selected only after a CodeBlock was emitted.
-            if (getOrCompileBytecode(self, cur_fnode)) |cb| {
+        if (self.compile_options.use_bytecode_vm) {
+            const has_class_ctx = cur_private_ctx != null or cur_super_proto != null or cur_super_ctor != null or cur_home_object != null or cur_closure_env.resolvePrivateCtx() != null;
+            if (has_class_ctx) {
+                self.tw_fallbacks.fn_class_context += 1;
+            } else if (getOrCompileBytecode(self, cur_fnode)) |cb| {
                 var resolved_this = false;
                 const actual_this = if (cur_this) |tv| tv else blk: {
                     resolved_this = true;
@@ -2229,7 +2234,10 @@ pub fn invokeFunctionNode(
                         .out_of_memory => error.OutOfMemory,
                         .not_implemented => error.NotImplemented,
                         .stack_overflow => error.StackOverflow,
-                        else => error.UnsupportedOpcode,
+                        else => blk_err: {
+                            self.tw_fallbacks.unsupported_opcode += 1;
+                            break :blk_err error.UnsupportedOpcode;
+                        },
                     };
                 }
                 return .{ .bits = cr.val };
