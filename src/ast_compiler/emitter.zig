@@ -405,21 +405,15 @@ pub const BytecodeEmitter = struct {
                 }
             }
         }
+        // Track whether any parameter default contains a function/closure so we
+        // can isolate `paramEnv` from body `var` bindings (ECMA-262 10.2.11).
+        var has_default_fn = false;
         if (has_complex_params) {
-            // Closures inside parameter defaults need ECMA-262's separate body varEnv
-            // only when they reference `eval` or a parameter (scope-paramsbody-var-open.js).
             for (function.params.items) |param| {
                 if (param.default) |def_expr| {
                     if (exprContainsFunction(def_expr)) {
-                        if (exprContainsFunctionCapturing(def_expr, &.{})) return error.UnsupportedSyntax;
-                        for (function.params.items) |p| {
-                            if (p.pattern.* == .identifier) {
-                                const pname = p.pattern.identifier.name;
-                                if (exprContainsFunctionCapturing(def_expr, &.{pname})) return error.UnsupportedSyntax;
-                            } else {
-                                return error.UnsupportedSyntax;
-                            }
-                        }
+                        has_default_fn = true;
+                        break;
                     }
                 }
             }
@@ -505,7 +499,28 @@ pub const BytecodeEmitter = struct {
             self.freeRegister(init_y);
         }
 
+        // If a parameter default contained a closure, push captured parameters
+        // into `paramEnv` so default closures keep observing the parameter binding
+        // even if the body re-declares a `var` with the same name (ECMA-262 10.2.11).
+        var param_env_pushed: usize = 0;
+        if (has_default_fn) {
+            for (function.params.items, 0..) |param, i| {
+                if (param.pattern.* == .identifier) {
+                    const name = param.pattern.identifier.name;
+                    if (self.scope.capturesLocal(name)) {
+                        const slot = try small(@intCast(i));
+                        const constant = try self.addConstant(.{ .property_key = name });
+                        try self.emitOp(.{ .opcode = .push_env_var, .a = constant, .b = 0, .c = slot });
+                        self.block_env_depth += 1;
+                        param_env_pushed += 1;
+                    }
+                }
+            }
+        }
         try self.emitBody(function.body);
+        while (param_env_pushed > 0) : (param_env_pushed -= 1) {
+            self.block_env_depth -= 1;
+        }
         try self.fuseCmpJumps();
         const ops = try self.ops.toOwnedSlice(allocator);
         errdefer allocator.free(ops);
@@ -1828,33 +1843,6 @@ pub const BytecodeEmitter = struct {
                             b.captured = false;
                         }
                     }
-                    // Closures inside for-let header (init/test/update) need full
-                    // ECMA-262 CreatePerIterationEnvironment semantics only if they
-                    // capture a header variable or reference `eval`.
-                    if (cap_vars.items.len > 0) {
-                        var cap_names_buf: [32][]const u8 = undefined;
-                        if (cap_vars.items.len > cap_names_buf.len) {
-                            if (c_style.init) |init| switch (init) {
-                                .decl => |v| for (v.declarators) |d| {
-                                    if (d.init) |e| if (exprContainsFunction(e)) return error.UnsupportedSyntax;
-                                },
-                                .expr => |e| if (exprContainsFunction(e)) return error.UnsupportedSyntax,
-                            };
-                            if (c_style.test_expr) |t| if (exprContainsFunction(t)) return error.UnsupportedSyntax;
-                            if (c_style.update) |u| if (exprContainsFunction(u)) return error.UnsupportedSyntax;
-                        } else {
-                            for (cap_vars.items, 0..) |cv, i| cap_names_buf[i] = cv.name;
-                            const cap_names = cap_names_buf[0..cap_vars.items.len];
-                            if (c_style.init) |init| switch (init) {
-                                .decl => |v| for (v.declarators) |d| {
-                                    if (d.init) |e| if (exprContainsFunctionCapturing(e, cap_names)) return error.UnsupportedSyntax;
-                                },
-                                .expr => |e| if (exprContainsFunctionCapturing(e, cap_names)) return error.UnsupportedSyntax,
-                            };
-                            if (c_style.test_expr) |t| if (exprContainsFunctionCapturing(t, cap_names)) return error.UnsupportedSyntax;
-                            if (c_style.update) |u| if (exprContainsFunctionCapturing(u, cap_names)) return error.UnsupportedSyntax;
-                        }
-                    }
                 }
                 if (c_style.init) |init| switch (init) {
                     .decl => |variable| {
@@ -1890,17 +1878,21 @@ pub const BytecodeEmitter = struct {
                     lctx.breaks.deinit(self.allocator);
                     lctx.continues.deinit(self.allocator);
                 }
+                // ECMA-262 14.7.4.3 CreatePerIterationEnvironment: push iteration-0
+                // env after `init`, so `test_expr` and `body` run in the iteration's
+                // own environment. Before `update`, clone current values into a fresh
+                // environment so `update` never mutates closures captured by `body`.
+                for (cap_vars.items) |cv| {
+                    try self.emitOp(.{ .opcode = .push_env_var, .a = cv.const_idx, .b = cv.is_const, .c = cv.slot });
+                    self.block_env_depth += 1;
+                    self.bindings.items[cv.b_idx].captured = true;
+                }
                 const start = self.ops.items.len;
                 var end_jump: ?usize = null;
                 if (c_style.test_expr) |test_expr| {
                     const condition = try self.emitExpression(test_expr);
                     end_jump = try self.emitJump(.jump_if_false, condition);
                     self.freeRegister(condition);
-                }
-                for (cap_vars.items) |cv| {
-                    try self.emitOp(.{ .opcode = .push_env_var, .a = cv.const_idx, .b = cv.is_const, .c = cv.slot });
-                    self.block_env_depth += 1;
-                    self.bindings.items[cv.b_idx].captured = true;
                 }
                 try self.emitStatement(body);
                 const update_pc = self.ops.items.len;
@@ -1911,17 +1903,25 @@ pub const BytecodeEmitter = struct {
                     const cv = cap_vars.items[ci];
                     try self.emitOp(.{ .opcode = .load_global, .a = cv.slot, .b = cv.const_idx });
                     try self.emitOp(.{ .opcode = .pop_env });
-                    self.block_env_depth -= 1;
-                    self.bindings.items[cv.b_idx].captured = false;
+                }
+                for (cap_vars.items) |cv| {
+                    try self.emitOp(.{ .opcode = .push_env_var, .a = cv.const_idx, .b = cv.is_const, .c = cv.slot });
                 }
                 if (c_style.update) |update| {
                     try self.emitEffectExpression(update);
                 }
                 const back = try self.emitJump(.jump, 0);
                 try self.patchJump(back, start);
-                const after = self.ops.items.len;
-                if (end_jump) |jump| try self.patchJump(jump, after);
-                for (lctx.breaks.items) |bj| try self.patchJump(bj, after);
+                const exit_pop_pc = self.ops.items.len;
+                if (end_jump) |jump| try self.patchJump(jump, exit_pop_pc);
+                for (lctx.breaks.items) |bj| try self.patchJump(bj, exit_pop_pc);
+                var ep = cap_vars.items.len;
+                while (ep > 0) {
+                    ep -= 1;
+                    try self.emitOp(.{ .opcode = .pop_env });
+                    self.block_env_depth -= 1;
+                    self.bindings.items[cap_vars.items[ep].b_idx].captured = false;
+                }
             },
             .for_of => |item| try self.emitForOf(item, body),
             .for_in => |item| try self.emitForIn(item, body),
@@ -1956,9 +1956,6 @@ pub const BytecodeEmitter = struct {
             try self.prebindPatternLexical(d.pattern, lkind);
         }
 
-        if (item.binding == .declared and item.binding.declared.kind != .@"var") {
-            if (exprContainsFunctionCapturingBindings(item.object, self.bindings.items[mark..])) return error.UnsupportedSyntax;
-        }
         const obj_reg = try self.emitExpression(item.object);
         const keys_reg = try self.allocRegister();
         try self.emitOp(.{ .opcode = .for_in_keys, .a = keys_reg, .b = obj_reg });
@@ -2056,9 +2053,6 @@ pub const BytecodeEmitter = struct {
             try self.prebindPatternLexical(d.pattern, lkind);
         }
 
-        if (item.binding == .declared and item.binding.declared.kind != .@"var") {
-            if (exprContainsFunctionCapturingBindings(item.iterable, self.bindings.items[mark..])) return error.UnsupportedSyntax;
-        }
         const iterable_reg = try self.emitExpression(item.iterable);
         const iter_reg = try self.allocRegister();
         try self.emitOp(.{ .opcode = .iter_init, .a = iter_reg, .b = iterable_reg });
@@ -2307,10 +2301,6 @@ pub const BytecodeEmitter = struct {
             const lkind: codeblock.LocalKind = if (d.kind == .@"const" or d.kind == .using or d.kind == .await_using) .@"const" else .let;
             try self.prebindPatternLexical(d.pattern, lkind);
         }
-        if (item.binding == .declared and item.binding.declared.kind != .@"var") {
-            if (exprContainsFunctionCapturingBindings(item.iterable, self.bindings.items[mark..])) return error.UnsupportedSyntax;
-        }
-
         const iterable_reg = try self.emitExpression(item.iterable);
         const iter_reg = try self.allocRegister();
         try self.emitOp(.{ .opcode = .iter_init, .a = iter_reg, .b = iterable_reg, .c = 1 });
@@ -3655,64 +3645,6 @@ pub const BytecodeEmitter = struct {
             .expression => |e| exprReferencesIdent(e, target),
             .block => |b| stmtContainsIdent(b, target),
         };
-    }
-
-    fn exprContainsFunctionCapturing(node: *const zparser.Node, names: []const []const u8) bool {
-        return switch (node.data) {
-            .function_like => |fl| blk: {
-                const fnode = zfunctions.asFunctionNode(fl);
-                if (functionContainsIdent(fnode, "eval")) break :blk true;
-                for (names) |name| {
-                    if (functionContainsIdent(fnode, name)) break :blk true;
-                }
-                break :blk false;
-            },
-            .class_like => true,
-            .paren, .spread, .await_expr => |inner| exprContainsFunctionCapturing(inner, names),
-            .unary => |u| exprContainsFunctionCapturing(u.operand, names),
-            .binary => |b| exprContainsFunctionCapturing(b.left, names) or exprContainsFunctionCapturing(b.right, names),
-            .logical => |l| exprContainsFunctionCapturing(l.left, names) or exprContainsFunctionCapturing(l.right, names),
-            .assignment => |a| exprContainsFunctionCapturing(a.target, names) or exprContainsFunctionCapturing(a.value, names),
-            .conditional => |c| exprContainsFunctionCapturing(c.test_expr, names) or exprContainsFunctionCapturing(c.consequent, names) or exprContainsFunctionCapturing(c.alternate, names),
-            .sequence => |items| blk: {
-                for (items) |it| if (exprContainsFunctionCapturing(it, names)) break :blk true;
-                break :blk false;
-            },
-            .call => |c| blk: {
-                if (exprContainsFunctionCapturing(c.callee, names)) break :blk true;
-                for (c.args) |a| if (exprContainsFunctionCapturing(a, names)) break :blk true;
-                break :blk false;
-            },
-            .new_expr => |ne| blk: {
-                if (exprContainsFunctionCapturing(ne.callee, names)) break :blk true;
-                if (ne.args) |args| for (args) |a| if (exprContainsFunctionCapturing(a, names)) break :blk true;
-                break :blk false;
-            },
-            .member => |m| exprContainsFunctionCapturing(m.object, names) or (m.computed and exprContainsFunctionCapturing(m.property, names)),
-            .array_literal => |items| blk: {
-                for (items) |maybe_it| if (maybe_it) |it| if (exprContainsFunctionCapturing(it, names)) break :blk true;
-                break :blk false;
-            },
-            .object_literal => |items| blk: {
-                for (items) |it| switch (it) {
-                    .spread => |s| if (exprContainsFunctionCapturing(s, names)) break :blk true,
-                    .property => |p| {
-                        if (p.computed and exprContainsFunctionCapturing(p.key, names)) break :blk true;
-                        if (exprContainsFunctionCapturing(p.value, names)) break :blk true;
-                    },
-                };
-                break :blk false;
-            },
-            else => false,
-        };
-    }
-
-    fn exprContainsFunctionCapturingBindings(node: *const zparser.Node, bindings: []const EmitterBinding) bool {
-        if (bindings.len == 0) return exprContainsFunctionCapturing(node, &.{});
-        var buf: [32][]const u8 = undefined;
-        if (bindings.len > buf.len) return exprContainsFunction(node);
-        for (bindings, 0..) |b, i| buf[i] = b.name;
-        return exprContainsFunctionCapturing(node, buf[0..bindings.len]);
     }
 
     fn exprContainsFunction(node: *const zparser.Node) bool {
