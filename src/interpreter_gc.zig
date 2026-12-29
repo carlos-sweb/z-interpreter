@@ -465,6 +465,7 @@ pub fn deinit(self: *Interpreter) void {
     self.temporal_protos.deinit(self.gc_allocator);
     self.function_needs_arguments.deinit(self.gc_allocator);
     self.primitive_wrapper_data.deinit(self.gc_allocator);
+    self.iter_next_cache.deinit(self.gc_allocator);
     self.deleted_fn_props.deinit(self.gc_allocator);
     self.generator_fibers.deinit(self.gc_allocator);
     self.raw_json_objects.deinit(self.gc_allocator);
@@ -530,6 +531,9 @@ pub fn gcOnBoxDestroyed(ctx: *anyopaque, box: *anyopaque) void {
         if (!self.tearing_down) kv.value.deinit();
     }
     if (self.primitive_wrapper_data.fetchRemove(@intFromPtr(box))) |kv| {
+        if (!self.tearing_down) kv.value.deinit();
+    }
+    if (self.iter_next_cache.fetchRemove(@intFromPtr(box))) |kv| {
         if (!self.tearing_down) kv.value.deinit();
     }
     _ = self.deleted_fn_props.remove(@intFromPtr(box));
@@ -980,6 +984,7 @@ pub fn traceValueChildren(self: *Interpreter, v: JSValue, visitor: anytype) void
             if (self.proto_refs.get(@intFromPtr(box))) |p| visitor.value(p);
             // A wrapper object's boxed primitive (`new String("x")`).
             if (self.primitive_wrapper_data.get(@intFromPtr(box))) |prim| visitor.value(prim);
+            if (self.iter_next_cache.get(@intFromPtr(box))) |nf| visitor.value(nf);
             if (self.iter_slots.get(@intFromPtr(box))) |ic| {
                 if (@hasDecl(@TypeOf(visitor.*), "context")) visitor.context(ic);
             }
@@ -1180,6 +1185,7 @@ pub fn freeGarbageNode(self: *Interpreter, node: GcNode, sweeper: *Sweeper) void
             // the hook doesn't release it a second time.
             if (self.proto_refs.fetchRemove(@intFromPtr(box))) |kv| sweeper.value(kv.value);
             if (self.primitive_wrapper_data.fetchRemove(@intFromPtr(box))) |kv| sweeper.value(kv.value);
+            if (self.iter_next_cache.fetchRemove(@intFromPtr(box))) |kv| sweeper.value(kv.value);
             _ = self.global_object_realms.remove(@intFromPtr(box));
             box.value.deinit();
             box.destroy();

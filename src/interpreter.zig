@@ -931,6 +931,7 @@ pub const Interpreter = struct {
     host_box_destroy_fn: ?HostBoxDestroyFn = null,
     global_env: *Environment,
     strict_mode: bool = false,
+    pending_script_env: bool = false,
     in_sloppy_eval: bool = false,
     /// Injected, not hardcoded to real stdout -- lets tests point this at
     /// an in-memory buffer instead of touching the process's actual
@@ -1265,6 +1266,9 @@ pub const Interpreter = struct {
     /// wrapper object for the collector, dropped when the wrapper dies.
     /// See /home/sweb/.plans/primitive-wrapper-objects.md.
     primitive_wrapper_data: std.AutoHashMapUnmanaged(usize, JSValue) = .empty,
+    /// Cached `iterator.next` method fetched once in `GetIterator` (`zrt_iter_init`)
+    /// so `for-of` / array destructuring never re-reads `iterator.next` per step.
+    iter_next_cache: std.AutoHashMapUnmanaged(usize, JSValue) = .empty,
     /// `delete f.name`/`delete f.length` tracking: those aren't real
     /// ZObject bag entries (getProperty/hasOwnProperty/
     /// getOwnPropertyDescriptor read them straight off the Callable

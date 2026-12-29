@@ -98,6 +98,9 @@ const _test_stubs = if (builtin.is_test) struct {
     export fn zrt_has_proto_refs(_: *const abi_rt.RtHandle, _: usize) callconv(.c) u8 {
         return 0;
     }
+    export fn zrt_has_host_box_destroy(_: *const abi_rt.RtHandle) callconv(.c) u8 {
+        return 0;
+    }
     export fn zrt_string_proto_obj(_: *const abi_rt.RtHandle) callconv(.c) abi_rt.JsBits {
         return 0;
     }
@@ -116,7 +119,7 @@ const _test_stubs = if (builtin.is_test) struct {
     export fn zrt_intern_prop_key(_: *abi_rt.RtHandle, _: [*]const u8, _: usize, _: *abi_rt.SliceView) callconv(.c) u32 {
         return 7;
     }
-    export fn zrt_global_object_get_own(_: *const abi_rt.RtHandle, _: [*]const u8, _: usize, _: *abi_rt.JsBits) callconv(.c) u8 {
+    export fn zrt_global_object_get_own(_: *abi_rt.RtHandle, _: [*]const u8, _: usize, _: *abi_rt.JsBits) callconv(.c) u8 {
         return 0;
     }
     export fn zrt_global_object_box_ptr(_: *const abi_rt.RtHandle) callconv(.c) usize {
@@ -255,7 +258,7 @@ const _test_stubs = if (builtin.is_test) struct {
     export fn zrt_pop_env(env: *abi_rt.EnvHandle) callconv(.c) ?*abi_rt.EnvHandle {
         return env;
     }
-    export fn zrt_define_class(_: *abi_rt.RtHandle, _: *abi_rt.EnvHandle, _: *anyopaque) callconv(.c) abi_rt.CallResult {
+    export fn zrt_define_class(_: *abi_rt.RtHandle, _: *abi_rt.EnvHandle, _: *anyopaque, _: ?[*]const u8, _: usize) callconv(.c) abi_rt.CallResult {
         return .{};
     }
     export fn zrt_vm_gen_new(_: *abi_rt.RtHandle, _: usize, _: ?*abi_rt.EnvHandle, _: abi_rt.JsBits, _: ?*anyopaque, _: u8) callconv(.c) abi_rt.CallResult {

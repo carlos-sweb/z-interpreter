@@ -565,9 +565,24 @@ fn defineGetter(self: *Interpreter, target: JSValue, key: []const u8, name: []co
 }
 
 /// A well-known symbol (`Symbol.match`, ...) as a property key.
+/// Uses the intrinsic `self.well_known_symbols` cache (matching
+/// `symbol_builtins.install`) so user code overwriting or deleting
+/// `globalThis.Symbol` never crashes or alters intrinsic lookups.
 pub fn wellKnownKey(self: *Interpreter, comptime name: []const u8) ![]const u8 {
-    const symbol_ctor = self.global_env.get("Symbol").?;
-    const sym = (try self.functionStatics(symbol_ctor)).asObject().value.get(name).?;
+    const names = [_][]const u8{
+        "iterator",           "asyncIterator", "hasInstance",
+        "toPrimitive",        "toStringTag",   "species",
+        "isConcatSpreadable", "match",         "matchAll",
+        "replace",            "search",        "split",
+        "unscopables",        "dispose",       "asyncDispose",
+    };
+    const idx = comptime blk: {
+        for (names, 0..) |wk, i| {
+            if (std.mem.eql(u8, wk, name)) break :blk i;
+        }
+        @compileError("unknown well-known symbol: " ++ name);
+    };
+    const sym = self.well_known_symbols[idx] orelse return error.MissingWellKnownSymbol;
     return self.encodeKey(sym);
 }
 
@@ -578,7 +593,7 @@ pub fn wellKnownKey(self: *Interpreter, comptime name: []const u8) ![]const u8 {
 pub fn installProtoExtras(self: *Interpreter) !void {
     const proto = self.protos.regex;
     inline for (.{
-        .{ "hasIndices", "has_indices" }, .{ "global", "global" },  .{ "ignoreCase", "ignore_case" },     .{ "multiline", "multiline" },
+        .{ "hasIndices", "has_indices" }, .{ "global", "global" },   .{ "ignoreCase", "ignore_case" },   .{ "multiline", "multiline" },
         .{ "dotAll", "dot_all" },         .{ "unicode", "unicode" }, .{ "unicodeSets", "unicode_sets" }, .{ "sticky", "sticky" },
     }) |e| try defineGetter(self, proto, e[0], "get " ++ e[0], flagGetter(e[1], e[0]));
     try defineGetter(self, proto, "flags", "get flags", flagsGetter);

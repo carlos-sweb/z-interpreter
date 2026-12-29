@@ -229,13 +229,14 @@ pub extern fn zrt_is_any_global_object(rt: *const RtHandle, obj: JsBits) callcon
 pub extern fn zrt_is_function_prototype(rt: *const RtHandle, val: JsBits) callconv(.c) u8;
 pub extern fn zrt_has_array_props(rt: *const RtHandle, box_addr: usize) callconv(.c) u8;
 pub extern fn zrt_has_proto_refs(rt: *const RtHandle, box_addr: usize) callconv(.c) u8;
+pub extern fn zrt_has_host_box_destroy(rt: *const RtHandle) callconv(.c) u8;
 pub extern fn zrt_string_proto_obj(rt: *const RtHandle) callconv(.c) JsBits;
 pub extern fn zrt_array_proto_obj(rt: *const RtHandle) callconv(.c) JsBits;
 pub extern fn zrt_object_proto_obj(rt: *const RtHandle) callconv(.c) JsBits;
 pub extern fn zrt_ordinary_object(rt: *RtHandle) callconv(.c) CallResult;
 pub extern fn zrt_gc_new_array(rt: *RtHandle) callconv(.c) CallResult;
 pub extern fn zrt_intern_prop_key(rt: *RtHandle, key_ptr: [*]const u8, key_len: usize, out_view: *SliceView) callconv(.c) u32;
-pub extern fn zrt_global_object_get_own(rt: *const RtHandle, name_ptr: [*]const u8, name_len: usize, out: *JsBits) callconv(.c) u8;
+pub extern fn zrt_global_object_get_own(rt: *RtHandle, name_ptr: [*]const u8, name_len: usize, out: *JsBits) callconv(.c) u8;
 pub extern fn zrt_gc_track(rt: *RtHandle, val: JsBits) callconv(.c) u32;
 pub extern fn zrt_gc_new_bigint_negate(rt: *RtHandle, val: JsBits) callconv(.c) CallResult;
 pub extern fn zrt_to_numeric(rt: *RtHandle, val: JsBits) callconv(.c) CallResult;
@@ -288,7 +289,7 @@ pub extern fn zrt_clone_upvalue(rt: *RtHandle, cell_obj: JsBits) callconv(.c) Ca
 pub extern fn zrt_push_env_var(rt: *RtHandle, parent: *EnvHandle, name_ptr: [*]const u8, name_len: usize, init_val: JsBits, is_const: u8, out_env: *?*EnvHandle) callconv(.c) u32;
 pub extern fn zrt_pop_env(env: *EnvHandle) callconv(.c) ?*EnvHandle;
 // Corte 3B-1: core classes, inheritance, super (opcode 153)
-pub extern fn zrt_define_class(rt: *RtHandle, env: *EnvHandle, class_node_ptr: *anyopaque) callconv(.c) CallResult;
+pub extern fn zrt_define_class(rt: *RtHandle, env: *EnvHandle, class_node_ptr: *anyopaque, name_ptr: ?[*]const u8, name_len: usize) callconv(.c) CallResult;
 // Corte 3C-1: VmGeneratorFrame GC-tracked suspension ABI (opcode 167)
 pub extern fn zrt_vm_gen_new(rt: *RtHandle, reg_count: usize, env: ?*EnvHandle, this_val: JsBits, code_block_ptr: ?*anyopaque, is_async: u8) callconv(.c) CallResult;
 pub extern fn zrt_vm_gen_save(gen_obj: JsBits, pc: u32, state: u8, pending_val: JsBits, regs_ptr: ?[*]const JsBits, regs_len: usize) callconv(.c) u32;

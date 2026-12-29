@@ -2327,6 +2327,8 @@ pub fn closureCall(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, a
         break :blk_this this_value;
     } else null;
     const prev_nt = closure_ctx.interp.pending_call_new_target;
+    const prev_pse = closure_ctx.interp.pending_script_env;
+    closure_ctx.interp.pending_script_env = false;
     if (fnode.kind != .arrow) {
         if (closure_ctx.interp.construct_target == ctx) {
             closure_ctx.interp.construct_target = null;
@@ -2335,7 +2337,10 @@ pub fn closureCall(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, a
             closure_ctx.interp.pending_call_new_target = JSValue.UNDEFINED;
         }
     }
-    defer closure_ctx.interp.pending_call_new_target = prev_nt;
+    defer {
+        closure_ctx.interp.pending_call_new_target = prev_nt;
+        closure_ctx.interp.pending_script_env = prev_pse;
+    }
     if (fnode.is_generator and fnode.is_async) {
         const gen_fn: ?JSValue = if (closure_ctx.fn_box) |b| JSValue.fromFunction(@ptrCast(@alignCast(b))) else null;
         return closure_ctx.interp.makeAsyncGeneratorObject(fnode, closure_ctx.closure_env, this, closure_ctx.super_proto, closure_ctx.private_ctx, args, closure_ctx.home_object, gen_fn);

@@ -594,6 +594,12 @@ pub fn setObjectProperty(self: *Interpreter, obj: JSValue, key: []const u8, valu
         const Box = @TypeOf(obj.asObject().*);
         const last_box: *const Box = @fieldParentPtr("value", last_obj);
         if (self.proto_refs.get(@intFromPtr(last_box))) |ext_proto| {
+            if (ext_proto.isProxy()) {
+                if (!try self.setPropertyWithReceiver(ext_proto, key, value, obj)) {
+                    return self.throwError(.type_error, "Cannot set property '{s}' of object", .{property_desc.displayKey(key)});
+                }
+                return;
+            }
             if (ext_proto.isTypedArray()) {
                 switch (canonicalNumericIndex(self.gc_allocator, key, ext_proto.asTypedArray().value.length())) {
                     .invalid_index => return,

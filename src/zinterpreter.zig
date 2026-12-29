@@ -39,6 +39,7 @@ comptime {
     _ = rt.zrt_is_function_prototype;
     _ = rt.zrt_has_array_props;
     _ = rt.zrt_has_proto_refs;
+    _ = rt.zrt_has_host_box_destroy;
     _ = rt.zrt_string_proto_obj;
     _ = rt.zrt_array_proto_obj;
     _ = rt.zrt_object_proto_obj;

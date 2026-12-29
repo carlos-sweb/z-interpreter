@@ -482,10 +482,31 @@ fn stringToWellFormed(ctx: *anyopaque, allocator: Allocator, this_value: JSValue
     _ = args;
     const data = try requireString(ctx, allocator, this_value, "toWellFormed");
     defer allocator.free(data);
-    const zstr = zstring.ZString{ .data = data };
-    const out = try zstr.toWellFormed(allocator);
-    defer allocator.free(out);
-    return interp(ctx).gcNewString(out);
+    // Preserve valid WTF-8 surrogate pairs verbatim (matching string concat)
+    // and replace only unpaired surrogates with U+FFFD.
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    defer out.deinit(allocator);
+    var changed = false;
+    var i: usize = 0;
+    while (i < data.len) {
+        const b0 = data[i];
+        if (b0 == 0xED and i + 2 < data.len and data[i + 1] >= 0xA0 and data[i + 1] <= 0xBF and data[i + 2] >= 0x80 and data[i + 2] <= 0xBF) {
+            const is_high = data[i + 1] <= 0xAF;
+            if (is_high and i + 5 < data.len and data[i + 3] == 0xED and data[i + 4] >= 0xB0 and data[i + 4] <= 0xBF and data[i + 5] >= 0x80 and data[i + 5] <= 0xBF) {
+                try out.appendSlice(allocator, data[i .. i + 6]);
+                i += 6;
+                continue;
+            }
+            changed = true;
+            try out.appendSlice(allocator, "\xEF\xBF\xBD");
+            i += 3;
+            continue;
+        }
+        try out.append(allocator, b0);
+        i += 1;
+    }
+    if (!changed) return interp(ctx).gcNewString(data);
+    return interp(ctx).gcNewString(out.items);
 }
 
 fn stringNormalize(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {

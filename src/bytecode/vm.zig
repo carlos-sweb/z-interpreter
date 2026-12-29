@@ -479,7 +479,7 @@ fn isPrimitiveTag(v: JSValue) bool {
 }
 
 pub const MAX_FRAMES = 1024;
-pub const MAX_REGISTERS = 8192;
+pub const MAX_REGISTERS = 16384;
 
 pub const MAX_CATCH_HANDLERS = 64;
 
@@ -495,6 +495,8 @@ const ArrayBox = zvalue.Rc(zvalue.ZArray(JSValue));
 
 threadlocal var obj_pool: [32]*ObjectBox = undefined;
 threadlocal var obj_pool_len: usize = 0;
+threadlocal var tl_has_host_destroy_hook: bool = false;
+threadlocal var tl_object_proto_ptr: ?*const anyopaque = null;
 threadlocal var arr_pool: [32]*ArrayBox = undefined;
 threadlocal var arr_pool_len: usize = 0;
 
@@ -620,7 +622,7 @@ noinline fn deinitSlotSlow(v: *JSValue) void {
     if (!v.needsDeinit()) return;
     if (v.isObject()) {
         const box = v.asObject();
-        if (box._count == 1 and obj_pool_len < 32 and !box.value.is_frozen and box.value.is_extensible and box.value.properties.capacity() <= 16) {
+        if (!tl_has_host_destroy_hook and box._count == 1 and obj_pool_len < 32 and !box.value.is_frozen and box.value.is_extensible and box.value.properties.capacity() <= 16 and box.value.native_external == null and @as(?*const anyopaque, box.value.getPrototype()) == tl_object_proto_ptr) {
             const props = box.value.properties.entries.items(.value);
             var can_preserve = box.value.cached_len == 0 and props.len > 0 and props.len <= 8;
             var has_accessor = false;
@@ -848,6 +850,9 @@ fn setProp(frame: *CallFrame, allocator: Allocator, obj: JSValue, key: []const u
                 return error.UnsupportedOpcode;
             }
         } else {
+            if (box.value.getPrototype() == null) {
+                if (frame.interp) |it| return setPropRt(it, obj, key, val);
+            }
             var current = box.value.getPrototype();
             while (current) |p| : (current = p.getPrototype()) {
                 if (p.getOwnRecord(key)) |rec| {
@@ -989,6 +994,7 @@ noinline fn setElem(frame: *CallFrame, allocator: Allocator, obj: JSValue, key_v
         const frozen = if (@hasField(@TypeOf(arr.*), "is_frozen")) arr.is_frozen else false;
         const is_strict = if (frame.interp) |it| abi_rt.zrt_get_strict_mode(it) != 0 else false;
         const has_props = if (frame.interp) |it| abi_rt.zrt_has_array_props(it, @intFromPtr(obj.asArray())) != 0 else false;
+        const has_proto = if (frame.interp) |it| abi_rt.zrt_has_proto_refs(it, @intFromPtr(obj.asArray())) != 0 else false;
         if (is_strict and frozen) {
             if (frame.interp) |it| {
                 var buf: [32]u8 = undefined;
@@ -996,7 +1002,7 @@ noinline fn setElem(frame: *CallFrame, allocator: Allocator, obj: JSValue, key_v
                 return setPropRt(it, obj, key, val);
             }
         }
-        if (!frozen and !has_props) {
+        if (!frozen and !has_props and !has_proto) {
             const n = key_val.asNumber();
             if (n >= 0 and !std.math.isNan(n) and !std.math.isInf(n) and n <= 4294967294.0) {
                 const idx: usize = @intFromFloat(n);
@@ -1161,8 +1167,11 @@ noinline fn setPropSlow(allocator: Allocator, frame: *CallFrame, op: codeblock.O
         if (box.value.cached_len > 0) box.value.syncPartialRecycle();
         if (frame.interp) |itp| {
             const oproto_val: JSValue = .{ .bits = abi_rt.zrt_object_proto_obj(itp) };
-            const proto_is_obj_proto = if (box.value.prototype) |p| (oproto_val.isObject() and p == &oproto_val.asObject().value) else true;
+            const proto_is_obj_proto = if (box.value.prototype) |p| (oproto_val.isObject() and p == &oproto_val.asObject().value) else false;
             if (box.value.properties.getIndex(key) == null) {
+                if (box.value.prototype == null) {
+                    return setPropRt(itp, obj, key, val);
+                }
                 var has_proto_setter_or_non_writable = false;
                 if (!proto_is_obj_proto) {
                     var current = box.value.getPrototype();
@@ -1376,8 +1385,6 @@ noinline fn callNativeFallback(allocator: Allocator, frame: *CallFrame, frame_re
         if (call_any == bp.str_char_code_at or
             call_any == bp.str_code_point_at or
             call_any == bp.str_from_char_code or
-            call_any == bp.global_decode_uri or
-            call_any == bp.global_decode_uri_component or
             call_any == bp.global_encode_uri or
             call_any == bp.global_encode_uri_component or
             call_any == bp.math_sqrt)
@@ -1719,7 +1726,7 @@ noinline fn vmCallCleanup(registers: []JSValue, reg_top: usize, prev_obj_pool_le
     }
 }
 
-noinline fn allocCapturedEnv(allocator: Allocator, interp_opt: ?*abi_rt.RtHandle, parent_opt: ?*abi_rt.EnvHandle, this_val_opt: ?JSValue, block: *const codeblock.CodeBlock) !?*abi_rt.EnvHandle {
+noinline fn allocCapturedEnv(allocator: Allocator, interp_opt: ?*abi_rt.RtHandle, parent_opt: ?*abi_rt.EnvHandle, this_val_opt: ?JSValue, block: *const codeblock.CodeBlock, is_call_frame: bool) !?*abi_rt.EnvHandle {
     @branchHint(.cold);
     const itp = interp_opt orelse return parent_opt;
     const parent = parent_opt orelse return parent_opt;
@@ -1736,10 +1743,11 @@ noinline fn allocCapturedEnv(allocator: Allocator, interp_opt: ?*abi_rt.RtHandle
     defer if (lex_heap) allocator.free(lex);
     for (block.captured_is_lexical, 0..) |b, i| lex[i] = @intFromBool(b);
     var out_env: ?*abi_rt.EnvHandle = null;
+    const has_this_flag: u8 = if (this_val_opt == null or block.flags.is_arrow) 0 else if (is_call_frame) 2 else 1;
     const ec = abi_rt.zrt_alloc_captured_env(
         itp,
         parent,
-        @intFromBool(this_val_opt != null),
+        has_this_flag,
         if (this_val_opt) |tv| tv.bits else JSValue.UNDEFINED.bits,
         if (views.len > 0) views.ptr else null,
         if (lex.len > 0) lex.ptr else null,
@@ -3041,6 +3049,18 @@ noinline fn vmCallDispatch(
     }
     @memset(registers[parameter_count..reg_top], JSValue.UNDEFINED);
 
+    const prev_has_host_destroy = tl_has_host_destroy_hook;
+    const prev_obj_proto_ptr = tl_object_proto_ptr;
+    tl_has_host_destroy_hook = if (interp) |it| abi_rt.zrt_has_host_box_destroy(it) != 0 else false;
+    tl_object_proto_ptr = if (interp) |it| blk: {
+        const oproto_val: JSValue = .{ .bits = abi_rt.zrt_object_proto_obj(it) };
+        break :blk if (oproto_val.isObject()) @ptrCast(&oproto_val.asObject().value) else null;
+    } else null;
+    defer {
+        tl_has_host_destroy_hook = prev_has_host_destroy;
+        tl_object_proto_ptr = prev_obj_proto_ptr;
+    }
+
     const prev_strict = if (interp) |it| abi_rt.zrt_get_strict_mode(it) != 0 else false;
     if (block.flags.is_strict) {
         if (interp) |it| abi_rt.zrt_set_strict_mode(it, 1);
@@ -3050,7 +3070,7 @@ noinline fn vmCallDispatch(
     }
 
     const needs_env = block.capture_count > 0 or block.flags.has_dynamic_scope or (!block.flags.is_arrow and (block.flags.has_nested_fn or block.flags.needs_arguments));
-    const initial_cenv = if (needs_env) try allocCapturedEnv(allocator, interp, closure_env, initial_this, block) else closure_env;
+    const initial_cenv = if (needs_env) try allocCapturedEnv(allocator, interp, closure_env, if (block.flags.is_arrow) null else initial_this, block, false) else closure_env;
 
     frames[0] = CallFrame{
         .block = block,
@@ -3339,12 +3359,10 @@ noinline fn vmExecLoop(
                             } else {
                                 try setRegValue(frame, frame_regs, op.a, elem.retain());
                             }
-                        } else {
-                            try setRegPrimitive(frame_regs, op.a, JSValue.UNDEFINED);
+                            ip += 1;
+                            if (ip >= code.len) return error.MissingReturn;
+                            continue :dispatch code[ip].opcode;
                         }
-                        ip += 1;
-                        if (ip >= code.len) return error.MissingReturn;
-                        continue :dispatch code[ip].opcode;
                     }
                 }
             }
@@ -3946,7 +3964,7 @@ noinline fn vmExecLoop(
                     .new_target = JSValue.UNDEFINED,
                     .args_ptr = if (arg_count > 0) frame_regs.ptr + start else null,
                     .args_count = arg_count,
-                    .closure_env = if (needs_env) try allocCapturedEnv(allocator, frame.interp, base_cenv, callee_this, callee_block) else base_cenv,
+                    .closure_env = if (needs_env) try allocCapturedEnv(allocator, frame.interp, base_cenv, callee_this, callee_block, true) else base_cenv,
                     .has_rc = callee_has_rc,
                     .return_reg = op.a,
                     .interp = if (cache.interp) |itp| @ptrCast(@alignCast(itp)) else null,
@@ -4058,7 +4076,7 @@ noinline fn vmExecLoop(
                     .new_target = JSValue.UNDEFINED,
                     .args_ptr = if (arg_count > 0) frame_regs.ptr + start else null,
                     .args_count = arg_count,
-                    .closure_env = if (needs_env) try allocCapturedEnv(allocator, frame.interp, base_cenv, callee_this, callee_block) else base_cenv,
+                    .closure_env = if (needs_env) try allocCapturedEnv(allocator, frame.interp, base_cenv, callee_this, callee_block, true) else base_cenv,
                     .has_rc = callee_has_rc,
                     .return_reg = op.a,
                     .interp = if (cache.interp) |itp| @ptrCast(@alignCast(itp)) else null,
@@ -4170,7 +4188,7 @@ noinline fn vmExecLoop(
                     .pc = 0,
                     .reg_base = @intCast(callee_reg_base),
                     .this_value = callee_this,
-                    .closure_env = if (needs_env) try allocCapturedEnv(allocator, next_interp, base_cenv, callee_this, callee_block) else base_cenv,
+                    .closure_env = if (needs_env) try allocCapturedEnv(allocator, next_interp, base_cenv, callee_this, callee_block, true) else base_cenv,
                     .has_rc = callee_has_rc,
                     .return_reg = saved_return_reg,
                     .interp = next_interp,
@@ -4299,7 +4317,7 @@ noinline fn vmExecLoop(
                     .pc = 0,
                     .reg_base = @intCast(callee_reg_base),
                     .this_value = callee_this,
-                    .closure_env = if (needs_env) try allocCapturedEnv(allocator, next_interp, base_cenv, callee_this, callee_block) else base_cenv,
+                    .closure_env = if (needs_env) try allocCapturedEnv(allocator, next_interp, base_cenv, callee_this, callee_block, true) else base_cenv,
                     .has_rc = callee_has_rc,
                     .return_reg = saved_return_reg,
                     .interp = next_interp,
@@ -4644,8 +4662,20 @@ noinline fn vmExecLoop(
             const op = code[ip];
             if (frame.interp) |it| {
                 const iter_val = try getRegister(frame_regs, op.a);
+                const is_abrupt = (op.b == 1) or (op.b == 2 and op.c < frame_regs.len and frame_regs[op.c].isNumber() and frame_regs[op.c].asNumber() == 1.0);
                 const ec = abi_rt.zrt_iter_close(it, iter_val.bits);
-                if (ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(ec);
+                if (ec != @backingInt(abi_rt.ErrCode.ok)) {
+                    if (is_abrupt) {
+                        // ECMA-262 7.4.6 IteratorClose: abrupt completion always wins over return() errors.
+                        var discarded: abi_rt.JsBits = 0;
+                        if (abi_rt.zrt_take_pending_exception(it, &discarded) != 0) {
+                            var dv: JSValue = .{ .bits = discarded };
+                            deinitSlot(&dv);
+                        }
+                    } else {
+                        return errFromRtCode(ec);
+                    }
+                }
             }
             ip += 1;
             if (ip >= code.len) return error.MissingReturn;
@@ -4802,8 +4832,26 @@ noinline fn vmExecLoop(
                 .function_node => |p| p orelse return error.InvalidConstant,
                 else => return error.InvalidConstant,
             };
-            const cr = abi_rt.zrt_define_class(it, env, cnode_ptr);
+            var name_slice: ?[]const u8 = null;
+            if (op.c > 0) {
+                const name_idx: usize = op.c - 1;
+                if (name_idx < frame.block.constants.len) {
+                    name_slice = switch (frame.block.constants[name_idx]) {
+                        .property_key => |k| k,
+                        .string => |s| s,
+                        else => null,
+                    };
+                }
+            }
+            const cr = abi_rt.zrt_define_class(
+                it,
+                env,
+                cnode_ptr,
+                if (name_slice) |n| n.ptr else null,
+                if (name_slice) |n| n.len else 0,
+            );
             if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+            if (name_slice) |n| abi_rt.zrt_set_fn_name(it, cr.val, n.ptr, n.len);
             try setRegTracked(frame, frame_regs, op.a, .{ .bits = cr.val });
             ip += 1;
             if (ip >= code.len) return error.MissingReturn;
@@ -5107,10 +5155,24 @@ noinline fn notBitsOp(frame: *CallFrame, frame_regs: []JSValue, op: codeblock.Op
         }
         return error.UnsupportedOpcode;
     } else if (frame.interp) |it| {
-        var i: i32 = 0;
-        const ec = abi_rt.zrt_to_int32(it, src.bits, &i);
-        if (ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(ec);
-        try setRegPrimitive(frame_regs, op.a, JSValue.fromNumber(@floatFromInt(~i)));
+        const nr = abi_rt.zrt_to_numeric(it, src.bits);
+        if (nr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(nr.err_code);
+        const n: JSValue = .{ .bits = nr.val };
+        defer n.deinit();
+        if (n.isBigInt()) {
+            const one_cr = abi_rt.zrt_new_bigint(it, "1", 1);
+            if (one_cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(one_cr.err_code);
+            const one_val: JSValue = .{ .bits = one_cr.val };
+            defer one_val.deinit();
+            const neg_one_cr = abi_rt.zrt_gc_new_bigint_negate(it, one_val.bits);
+            if (neg_one_cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(neg_one_cr.err_code);
+            const neg_one: JSValue = .{ .bits = neg_one_cr.val };
+            defer neg_one.deinit();
+            const res = try evalBinaryOpRt(it, .bit_xor, n, neg_one);
+            try setRegTracked(frame, frame_regs, op.a, res);
+            return;
+        }
+        try setRegPrimitive(frame_regs, op.a, JSValue.fromNumber(@floatFromInt(~numberToInt32(n.asNumber()))));
     } else return error.UnsupportedOpcode;
 }
 

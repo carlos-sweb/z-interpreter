@@ -649,26 +649,36 @@ pub const ScopeAnalyzer = struct {
                         if (head.update) |update| try self.scanNode(update);
                     },
                     .for_in => |head| {
-                        if (head.binding == .declared) {
-                            if (head.binding.declared.kind == .@"var") {
-                                try self.checkVarPatternNoLexicalShadow(head.binding.declared.pattern);
-                            } else {
-                                self.current_depth += 1;
-                                pushed_scope = true;
-                                try self.predeclLexicalPattern(head.binding.declared.pattern, try kindFor(head.binding.declared.kind));
-                            }
+                        switch (head.binding) {
+                            .declared => |d| {
+                                if (d.kind == .@"var") {
+                                    try self.checkVarPatternNoLexicalShadow(d.pattern);
+                                } else {
+                                    self.current_depth += 1;
+                                    pushed_scope = true;
+                                    try self.predeclLexicalPattern(d.pattern, try kindFor(d.kind));
+                                }
+                                try self.scanPatternDefaults(d.pattern);
+                            },
+                            .existing => |ident| try self.addFree(ident.name),
+                            .existing_pattern => |pat| try self.scanNode(pat),
                         }
                         try self.scanNode(head.object);
                     },
                     .for_of => |head| {
-                        if (head.binding == .declared) {
-                            if (head.binding.declared.kind == .@"var") {
-                                try self.checkVarPatternNoLexicalShadow(head.binding.declared.pattern);
-                            } else {
-                                self.current_depth += 1;
-                                pushed_scope = true;
-                                try self.predeclLexicalPattern(head.binding.declared.pattern, try kindFor(head.binding.declared.kind));
-                            }
+                        switch (head.binding) {
+                            .declared => |d| {
+                                if (d.kind == .@"var") {
+                                    try self.checkVarPatternNoLexicalShadow(d.pattern);
+                                } else {
+                                    self.current_depth += 1;
+                                    pushed_scope = true;
+                                    try self.predeclLexicalPattern(d.pattern, try kindFor(d.kind));
+                                }
+                                try self.scanPatternDefaults(d.pattern);
+                            },
+                            .existing => |ident| try self.addFree(ident.name),
+                            .existing_pattern => |pat| try self.scanNode(pat),
                         }
                         try self.scanNode(head.iterable);
                     },
@@ -761,6 +771,7 @@ pub const ScopeAnalyzer = struct {
         var analysis = try ScopeAnalyzer.analyze(self.allocator, nested);
         defer analysis.deinit(self.allocator);
         if (analysis.flags.has_super) self.has_super = true;
+        if (analysis.flags.has_dynamic_scope) self.has_dynamic_scope = true;
         if (analysis.flags.is_arrow and analysis.flags.needs_arguments) {
             self.needs_arguments = true;
         }
@@ -806,6 +817,9 @@ pub const ScopeAnalyzer = struct {
                 if (std.mem.eql(u8, name, "arguments") and self.resolveActive("arguments") == null) {
                     self.needs_arguments = true;
                 }
+                if (std.mem.eql(u8, name, "eval") or std.mem.eql(u8, name, "Function")) {
+                    self.has_dynamic_scope = true;
+                }
                 try self.addFree(name);
             },
             .template_literal => |template| for (template.expressions) |expression| try self.scanNode(expression),
@@ -842,7 +856,7 @@ pub const ScopeAnalyzer = struct {
             },
             .sequence => |items| for (items) |item| try self.scanNode(item),
             .call => |call| {
-                if (!call.optional and call.callee.data == .identifier and std.mem.eql(u8, call.callee.data.identifier, "eval")) {
+                if (call.callee.data == .identifier and std.mem.eql(u8, call.callee.data.identifier, "eval")) {
                     self.has_dynamic_scope = true;
                 }
                 try self.scanNode(call.callee);

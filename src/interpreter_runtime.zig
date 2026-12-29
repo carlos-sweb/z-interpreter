@@ -169,6 +169,7 @@ pub export fn zrt_env_resolve_binding(
     var cur: ?*Environment = env;
     while (cur) |e| : (cur = e.parent) {
         if (e.tdz.contains(name)) return 1;
+        if (e.indirect_bindings.count() > 0 and e.indirect_bindings.contains(name)) return 1;
         if (e.bindingIndex(name)) |idx| {
             out.* = .{
                 .value_ptr = @ptrCast(&e.bindings.items[idx].value.bits),
@@ -305,6 +306,25 @@ pub export fn zrt_env_store(
         }
     }
     if (it_opt) |it| {
+        if (init_mode == 0) {
+            if (!it.strict_mode) {
+                const stable_key = it.arena_state.allocator().dupe(u8, name) catch |err| return @backingInt(zrtErrCode(err));
+                it.global_env.define(alloc, stable_key, val.retain()) catch |err| return @backingInt(zrtErrCode(err));
+                return @backingInt(abi_rt.ErrCode.ok);
+            }
+            if (it.global_object) |go| {
+                if (go.isObject()) {
+                    var gcur: ?*const @TypeOf(go.asObject().value) = &go.asObject().value;
+                    while (gcur) |gobj| : (gcur = gobj.getPrototype()) {
+                        if (gobj.getOwnRecord(name) != null) {
+                            const stable_key = it.arena_state.allocator().dupe(u8, name) catch |err| return @backingInt(zrtErrCode(err));
+                            it.setPropertyOnValue(go, stable_key, val) catch |err| return @backingInt(zrtErrCode(err));
+                            return @backingInt(abi_rt.ErrCode.ok);
+                        }
+                    }
+                }
+            }
+        }
         const err = it.throwError(.reference_error, "{s} is not defined", .{name});
         return @backingInt(zrtErrCode(err));
     }
@@ -325,10 +345,14 @@ pub export fn zrt_alloc_captured_env(
     const itp: *Interpreter = @ptrCast(@alignCast(rt));
     const parent: *Environment = @ptrCast(@alignCast(parent_h));
     const child_env = itp.gcChildEnv(parent) catch |err| return @backingInt(zrtErrCode(err));
+    const is_script_env = has_this == 1 and itp.pending_script_env and itp.construct_new_target == null;
     if (has_this != 0) {
+        if (has_this == 1) itp.pending_script_env = false;
         const tv: JSValue = .{ .bits = this_val_bits };
         child_env.this_value = tv.retain();
-        child_env.new_target = (itp.construct_new_target orelse JSValue.UNDEFINED).retain();
+        if (!is_script_env) {
+            child_env.new_target = (itp.construct_new_target orelse JSValue.UNDEFINED).retain();
+        }
     }
     if (count > 0 and names_ptr != null) {
         const names = names_ptr.?[0..count];
@@ -361,6 +385,9 @@ pub export fn zrt_inspect_closure(
     if (cc.private_ctx != null or cc.super_proto != null or cc.home_object != null or cc.closure_env.resolvePrivateCtx() != null) return 0;
     if (!cc.interp.compile_options.use_bytecode_vm) return 0;
     if (cc.interp.realms.items.len > 1) return 0;
+    // Sloppy closures (e.g. `Function("return this;")`) called from strict/module
+    // code must route through `closureCall` for ECMA-262 `this` coercion to `global_object`.
+    if (!cc.is_strict and cc.interp.strict_mode) return 0;
     const cb = interpreter_class.getOrCompileBytecode(cc.interp, cc.function_node) orelse return 0;
     abi_rt.zvm_block_set_jit_interp(cb, @ptrCast(cc.interp));
     out.* = .{
@@ -431,6 +458,11 @@ pub export fn zrt_has_proto_refs(rt: *const abi_rt.RtHandle, box_addr: usize) ca
     return @intFromBool(it.proto_refs.get(box_addr) != null);
 }
 
+pub export fn zrt_has_host_box_destroy(rt: *const abi_rt.RtHandle) callconv(.c) u8 {
+    const it: *const Interpreter = @ptrCast(@alignCast(rt));
+    return @intFromBool(it.host_box_destroy_fn != null);
+}
+
 pub export fn zrt_string_proto_obj(rt: *const abi_rt.RtHandle) callconv(.c) abi_rt.JsBits {
     const it: *const Interpreter = @ptrCast(@alignCast(rt));
     return it.protos.string.bits;
@@ -471,17 +503,30 @@ pub export fn zrt_intern_prop_key(
 }
 
 pub export fn zrt_global_object_get_own(
-    rt: *const abi_rt.RtHandle,
+    rt: *abi_rt.RtHandle,
     name_ptr: [*]const u8,
     name_len: usize,
     out: *abi_rt.JsBits,
 ) callconv(.c) u8 {
-    const it: *const Interpreter = @ptrCast(@alignCast(rt));
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const name = name_ptr[0..name_len];
     if (it.global_object) |go| {
         if (go.isObject()) {
-            if (go.asObject().value.getOwn(name_ptr[0..name_len])) |v| {
-                out.* = v.bits;
-                return 1;
+            var cur: ?*const @TypeOf(go.asObject().value) = &go.asObject().value;
+            while (cur) |obj| : (cur = obj.getPrototype()) {
+                if (obj.getOwnRecord(name)) |rec| {
+                    if (rec.isAccessor()) {
+                        const getter = rec.getter orelse {
+                            out.* = JSValue.UNDEFINED.bits;
+                            return 1;
+                        };
+                        const res = it.invokeFunction(getter, go, &.{}) catch return 0;
+                        out.* = res.bits;
+                        return 1;
+                    }
+                    out.* = rec.value.bits;
+                    return 1;
+                }
             }
         }
     }
@@ -835,7 +880,7 @@ fn copyDataPropsInner(it: *Interpreter, target: JSValue, source: JSValue, exclud
         for (exc_slice) |ev| {
             if (ev.isString()) {
                 try excluded.append(it.gc_allocator, ev.asString().value.data);
-            } else if (ev.isSymbol()) {
+            } else {
                 const enc = try it.encodeKey(ev);
                 owned_keys.append(it.gc_allocator, enc) catch |err| {
                     it.gc_allocator.free(enc);
@@ -920,7 +965,7 @@ fn defineDataPropInner(it: *Interpreter, obj: JSValue, key_val: JSValue, val: JS
     if (!obj.isObject()) return error.InvalidArgument;
     const pk = try it.encodeKey(key_val);
     defer it.gc_allocator.free(pk);
-    if (val.isFunction() and val.asFunction().value.name.len == 0) {
+    if (key_val.isSymbol() and val.isFunction() and val.asFunction().value.name.len == 0) {
         if (val.asFunction().value.statics == null or !val.asFunction().value.statics.?.asObject().value.hasOwnProperty("name")) {
             @import("interpreter_class.zig").setFunctionName(it, val, pk, null) catch {};
         }
@@ -938,7 +983,16 @@ pub export fn zrt_define_data_prop(rt: *abi_rt.RtHandle, obj_bits: abi_rt.JsBits
 
 fn iterInitInner(it: *Interpreter, iterable: JSValue) !JSValue {
     const binding = @import("interpreter_binding.zig");
-    return binding.resolveIterator(it, iterable);
+    const res = try binding.resolveIterator(it, iterable);
+    errdefer res.deinit();
+    if (res.isObject()) {
+        const next_fn = try it.getProperty(res, "next");
+        errdefer next_fn.deinit();
+        if (try it.iter_next_cache.fetchPut(it.gc_allocator, @intFromPtr(res.asObject()), next_fn)) |old| {
+            old.value.deinit();
+        }
+    }
+    return res;
 }
 
 pub export fn zrt_iter_init(rt: *abi_rt.RtHandle, iterable_bits: abi_rt.JsBits) callconv(.c) abi_rt.CallResult {
@@ -950,11 +1004,17 @@ pub export fn zrt_iter_init(rt: *abi_rt.RtHandle, iterable_bits: abi_rt.JsBits) 
 }
 
 fn iterNextInner(it: *Interpreter, iterator: JSValue, out_done: *u8) !JSValue {
-    const next_fn = try it.getProperty(iterator, "next");
+    const next_fn = if (iterator.isObject())
+        (if (it.iter_next_cache.get(@intFromPtr(iterator.asObject()))) |cached|
+            cached.retain()
+        else
+            try it.getProperty(iterator, "next"))
+    else
+        try it.getProperty(iterator, "next");
     defer next_fn.deinit();
     const step_res = try it.callValue(next_fn, iterator, &.{}, "iterator.next");
     defer step_res.deinit();
-    if (!step_res.isObject()) {
+    if (!@import("builtin_helpers.zig").isObjectLike(step_res)) {
         return it.throwError(.type_error, "Iterator result is not an object", .{});
     }
     const done_val = try it.getProperty(step_res, "done");
@@ -979,6 +1039,11 @@ pub export fn zrt_iter_close(rt: *abi_rt.RtHandle, iterator_bits: abi_rt.JsBits)
     const it: *Interpreter = @ptrCast(@alignCast(rt));
     const binding = @import("interpreter_binding.zig");
     const iterator: JSValue = .{ .bits = iterator_bits };
+    defer if (iterator.isObject()) {
+        if (it.iter_next_cache.fetchRemove(@intFromPtr(iterator.asObject()))) |kv| {
+            kv.value.deinit();
+        }
+    };
     binding.closeIterator(it, iterator) catch |err| {
         return @backingInt(zrtErrCode(err));
     };
@@ -1010,11 +1075,22 @@ fn forInKeysInner(it: *Interpreter, target: JSValue) !JSValue {
     defer seen.deinit(arena);
 
     if (target.isArray()) {
-        const len = target.asArray().value.length();
+        const object_builtins = @import("object_builtins.zig");
+        const arr_val = &target.asArray().value;
+        const len = arr_val.length();
+        const check_desc = if (arr_val.holey) |h| h.has_element_descriptors else false;
         var buf: [32]u8 = undefined;
         for (0..len) |i| {
-            if (target.asArray().value.isHole(i)) continue;
+            if (arr_val.isHole(i)) continue;
             const k = try std.fmt.bufPrint(&buf, "{d}", .{i});
+            if (check_desc) {
+                if (try object_builtins.ownPropertyEnumerable(it, target, k)) |en| {
+                    if (!en) {
+                        try seen.put(arena, try arena.dupe(u8, k), {});
+                        continue;
+                    }
+                }
+            }
             const owned = try it.gcNewString(k);
             _ = out.asArray().value.push(owned) catch |err| {
                 owned.deinit();
@@ -1086,6 +1162,27 @@ fn forInKeysInner(it: *Interpreter, target: JSValue) !JSValue {
                 };
             }
         }
+        const object_builtins = @import("object_builtins.zig");
+        var proto = try object_builtins.objectGetPrototypeOf(it, arena, JSValue.UNDEFINED, &.{target});
+        defer proto.deinit();
+        if (proto.isObject()) {
+            var cur: ?*zvalue.ZObject(JSValue) = &proto.asObject().value;
+            while (cur) |obj| : (cur = obj.getPrototype()) {
+                var iter = obj.properties.iterator();
+                while (iter.next()) |entry| {
+                    const k = entry.key_ptr.*;
+                    if (@import("builtin_helpers.zig").isSymbolKey(k)) continue;
+                    if (seen.contains(k)) continue;
+                    try seen.put(arena, k, {});
+                    if (!entry.value_ptr.descriptor.enumerable) continue;
+                    const ks = try it.gcNewString(k);
+                    _ = out.asArray().value.push(ks) catch |err| {
+                        ks.deinit();
+                        return err;
+                    };
+                }
+            }
+        }
         return out;
     }
 
@@ -1103,7 +1200,7 @@ fn forInKeysInner(it: *Interpreter, target: JSValue) !JSValue {
         return out;
     }
 
-    if (target.isProxy()) {
+    if (target.isProxy() or @import("module_namespace.zig").record(it, target) != null) {
         const object_builtins = @import("object_builtins.zig");
         const property_desc = @import("property_desc.zig");
         const keys = try object_builtins.ownPropertyKeyList(it, arena, target);
@@ -1134,7 +1231,103 @@ fn forInKeysInner(it: *Interpreter, target: JSValue) !JSValue {
     if (target.isObject()) {
         var cur: ?*zvalue.ZObject(JSValue) = &target.asObject().value;
         while (cur) |obj| : (cur = obj.getPrototype()) {
+            const IdxKey = struct { idx: u32, key: []const u8 };
+            var idx_keys: std.ArrayListUnmanaged(IdxKey) = .empty;
+            defer idx_keys.deinit(arena);
+            var str_keys: std.ArrayListUnmanaged([]const u8) = .empty;
+            defer str_keys.deinit(arena);
             var iter = obj.properties.iterator();
+            while (iter.next()) |entry| {
+                const k = entry.key_ptr.*;
+                if (@import("builtin_helpers.zig").isSymbolKey(k)) continue;
+                if (seen.contains(k)) continue;
+                try seen.put(arena, k, {});
+                if (!entry.value_ptr.descriptor.enumerable) continue;
+                if (k.len > 0 and (k.len == 1 or k[0] != '0') and k[0] >= '0' and k[0] <= '9') {
+                    if (std.fmt.parseInt(u32, k, 10)) |idx| {
+                        if (idx < std.math.maxInt(u32)) {
+                            try idx_keys.append(arena, .{ .idx = idx, .key = k });
+                            continue;
+                        }
+                    } else |_| {}
+                }
+                try str_keys.append(arena, k);
+            }
+            if (idx_keys.items.len > 1) {
+                std.mem.sort(IdxKey, idx_keys.items, {}, struct {
+                    fn lessThan(_: void, a: IdxKey, b: IdxKey) bool {
+                        return a.idx < b.idx;
+                    }
+                }.lessThan);
+            }
+            for (idx_keys.items) |ik| {
+                const ks = try it.gcNewString(ik.key);
+                _ = out.asArray().value.push(ks) catch |err| {
+                    ks.deinit();
+                    return err;
+                };
+            }
+            for (str_keys.items) |k| {
+                const ks = try it.gcNewString(k);
+                _ = out.asArray().value.push(ks) catch |err| {
+                    ks.deinit();
+                    return err;
+                };
+            }
+            const maybe_gr: ?*interpreter_mod.Realm = blk: {
+                if (obj == &target.asObject().value) break :blk it.realmOfGlobalObject(target);
+                if (it.global_object) |go| {
+                    if (obj == &go.asObject().value) {
+                        it.syncCurrentRealm();
+                        break :blk it.current_realm;
+                    }
+                }
+                break :blk null;
+            };
+            if (maybe_gr) |gr| {
+                const v_env = gr.global_var_env orelse gr.global_env;
+                var gv_it = gr.global_var_names.iterator();
+                while (gv_it.next()) |entry| {
+                    const k = entry.key_ptr.*;
+                    if (seen.contains(k)) continue;
+                    if (v_env.getLocalBinding(k) == null) continue;
+                    try seen.put(arena, k, {});
+                    const ks = try it.gcNewString(k);
+                    _ = out.asArray().value.push(ks) catch |err| {
+                        ks.deinit();
+                        return err;
+                    };
+                }
+                var ev_it = gr.eval_var_names.iterator();
+                while (ev_it.next()) |entry| {
+                    const k = entry.key_ptr.*;
+                    if (seen.contains(k)) continue;
+                    if (v_env.getLocalBinding(k) == null) continue;
+                    try seen.put(arena, k, {});
+                    const ks = try it.gcNewString(k);
+                    _ = out.asArray().value.push(ks) catch |err| {
+                        ks.deinit();
+                        return err;
+                    };
+                }
+                for (gr.global_env.bindings.items) |b| {
+                    const k = b.name;
+                    if (seen.contains(k)) continue;
+                    if (gr.global_builtin_names.contains(k)) continue;
+                    if (std.mem.eql(u8, k, "undefined") or std.mem.eql(u8, k, "NaN") or std.mem.eql(u8, k, "Infinity")) continue;
+                    try seen.put(arena, k, {});
+                    const ks = try it.gcNewString(k);
+                    _ = out.asArray().value.push(ks) catch |err| {
+                        ks.deinit();
+                        return err;
+                    };
+                }
+            }
+        }
+    } else {
+        // Walk prototype chain for RegExp, Date, Error, Map, Set, Promise, etc.
+        if (it.extraProps(target)) |bag| {
+            var iter = bag.asObject().value.properties.iterator();
             while (iter.next()) |entry| {
                 const k = entry.key_ptr.*;
                 if (@import("builtin_helpers.zig").isSymbolKey(k)) continue;
@@ -1146,6 +1339,27 @@ fn forInKeysInner(it: *Interpreter, target: JSValue) !JSValue {
                     ks.deinit();
                     return err;
                 };
+            }
+        }
+        const object_builtins = @import("object_builtins.zig");
+        var proto = try object_builtins.objectGetPrototypeOf(it, arena, JSValue.UNDEFINED, &.{target});
+        defer proto.deinit();
+        if (proto.isObject()) {
+            var cur: ?*zvalue.ZObject(JSValue) = &proto.asObject().value;
+            while (cur) |obj| : (cur = obj.getPrototype()) {
+                var iter = obj.properties.iterator();
+                while (iter.next()) |entry| {
+                    const k = entry.key_ptr.*;
+                    if (@import("builtin_helpers.zig").isSymbolKey(k)) continue;
+                    if (seen.contains(k)) continue;
+                    try seen.put(arena, k, {});
+                    if (!entry.value_ptr.descriptor.enumerable) continue;
+                    const ks = try it.gcNewString(k);
+                    _ = out.asArray().value.push(ks) catch |err| {
+                        ks.deinit();
+                        return err;
+                    };
+                }
             }
         }
     }
@@ -1358,10 +1572,15 @@ pub export fn zrt_pop_env(env_h: *abi_rt.EnvHandle) callconv(.c) ?*abi_rt.EnvHan
     return if (env.parent) |p| @ptrCast(p) else null;
 }
 
-pub export fn zrt_define_class(rt: *abi_rt.RtHandle, env_h: *abi_rt.EnvHandle, class_node_ptr: *anyopaque) callconv(.c) abi_rt.CallResult {
+pub export fn zrt_define_class(rt: *abi_rt.RtHandle, env_h: *abi_rt.EnvHandle, class_node_ptr: *anyopaque, name_ptr: ?[*]const u8, name_len: usize) callconv(.c) abi_rt.CallResult {
     const it: *Interpreter = @ptrCast(@alignCast(rt));
     const env: *Environment = @ptrCast(@alignCast(env_h));
     const cnode = zfunctions.asClassNode(class_node_ptr);
+    const prev_pending = it.pending_class_name;
+    if (name_ptr) |np| {
+        if (name_len > 0) it.pending_class_name = np[0..name_len];
+    }
+    defer it.pending_class_name = prev_pending;
     const res = @import("interpreter_class.zig").evalClass(it, env, cnode) catch |err| {
         return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
     };
@@ -2099,6 +2318,9 @@ pub fn tryRunProgramBytecode(
             }
         }
     }
+    const prev_pse = self.pending_script_env;
+    self.pending_script_env = true;
+    defer self.pending_script_env = prev_pse;
     const cr = abi_rt.zvm_call(za, block, @ptrCast(env), this_val.bits, null, 0, @ptrCast(self));
     if (cr.err_code == @backingInt(abi_rt.ErrCode.ok)) {
         return .{ .bits = cr.val };
@@ -2256,12 +2478,14 @@ const EvalValidFlags = struct {
     allow_arguments: bool,
     allow_super_call: bool,
     allow_super_property: bool,
+    allow_new_target: bool = true,
 };
 
 const EvalValidError = error{
     InvalidArguments,
     InvalidSuperCall,
     InvalidSuperProperty,
+    InvalidNewTarget,
 };
 
 fn validateEvalPattern(pattern: *const zstatements.BindingPattern, flags: EvalValidFlags) EvalValidError!void {
@@ -2486,7 +2710,8 @@ fn validateEvalNode(node: *const zparser.Node, flags: EvalValidFlags) EvalValidE
             try validateEvalNode(ic.specifier, flags);
             if (ic.options) |o| try validateEvalNode(o, flags);
         },
-        .number_literal, .bigint_literal, .string_literal, .boolean_literal, .null_literal, .regex_literal, .this_expr, .new_target, .import_meta => {},
+        .new_target => if (!flags.allow_new_target) return error.InvalidNewTarget,
+        .number_literal, .bigint_literal, .string_literal, .boolean_literal, .null_literal, .regex_literal, .this_expr, .import_meta => {},
     }
 }
 
@@ -2628,12 +2853,14 @@ pub fn evalShadowRealmSource(
         .allow_arguments = true,
         .allow_super_call = false,
         .allow_super_property = false,
+        .allow_new_target = false,
     };
     for (program) |stmt| {
         validateEvalStatement(stmt, flags) catch |err| switch (err) {
             error.InvalidArguments => return self.throwError(.syntax_error, "'arguments' is not allowed here", .{}),
             error.InvalidSuperCall => return self.throwError(.syntax_error, "'super' call unexpected here", .{}),
             error.InvalidSuperProperty => return self.throwError(.syntax_error, "'super' keyword unexpected here", .{}),
+            error.InvalidNewTarget => return self.throwError(.syntax_error, "'new.target' expression is not allowed here", .{}),
         };
     }
 
@@ -2704,18 +2931,20 @@ fn evalSourceImpl(self: *Interpreter, scope: *Environment, src: []const u8, is_d
         .allow_arguments = !is_direct or !scope.isInFieldInitializer(),
         .allow_super_call = is_direct and scope.allowsSuperCall(),
         .allow_super_property = is_direct and scope.allowsSuperProperty(),
+        .allow_new_target = is_direct and scope.allowsNewTarget(),
     };
     for (program) |stmt| {
         validateTopLevelFlow(stmt, false, false) catch {
             return self.throwError(.syntax_error, "Illegal return, break, or continue statement in eval", .{});
         };
     }
-    if (!flags.allow_arguments or !flags.allow_super_call or !flags.allow_super_property) {
+    if (!flags.allow_arguments or !flags.allow_super_call or !flags.allow_super_property or !flags.allow_new_target) {
         for (program) |stmt| {
             validateEvalStatement(stmt, flags) catch |err| switch (err) {
                 error.InvalidArguments => return self.throwError(.syntax_error, "'arguments' is not allowed in class field initializer", .{}),
                 error.InvalidSuperCall => return self.throwError(.syntax_error, "'super' call unexpected here", .{}),
                 error.InvalidSuperProperty => return self.throwError(.syntax_error, "'super' keyword unexpected here", .{}),
+                error.InvalidNewTarget => return self.throwError(.syntax_error, "'new.target' expression is not allowed here", .{}),
             };
         }
     }
