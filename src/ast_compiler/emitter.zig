@@ -3961,7 +3961,11 @@ pub const BytecodeEmitter = struct {
                 }
                 break :blk try self.emitExpression(call.callee);
             }
-            if (std.mem.eql(u8, name, "arguments")) return error.UnsupportedSyntax;
+            if (std.mem.eql(u8, name, "arguments")) {
+                const dst = try self.allocTopRegister();
+                try self.emitOp(.{ .opcode = .load_arguments, .a = dst });
+                break :blk dst;
+            }
             global_call_name = name;
             break :blk try self.allocTopRegister();
         } else try self.emitExpression(call.callee);
@@ -4565,10 +4569,17 @@ pub const BytecodeEmitter = struct {
     }
 
     fn emitConstant(self: *BytecodeEmitter, constant: codeblock.Constant) !u8 {
-        const index = try self.addConstant(constant);
+        const index = try self.addConstantWide(constant);
         const destination = try self.allocRegister();
-        try self.emitOp(.{ .opcode = .load_const, .a = destination, .b = index });
+        try self.emitOpWide(.load_const, destination, index, 0);
         return destination;
+    }
+
+    fn addConstantWide(self: *BytecodeEmitter, constant: codeblock.Constant) !u16 {
+        if (self.constants.items.len > std.math.maxInt(u16)) return error.TooManyConstants;
+        const index: u16 = @intCast(self.constants.items.len);
+        try self.constants.append(self.allocator, constant);
+        return index;
     }
 
     fn addConstant(self: *BytecodeEmitter, constant: codeblock.Constant) !u8 {
