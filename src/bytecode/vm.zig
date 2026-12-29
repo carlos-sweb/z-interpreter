@@ -507,9 +507,10 @@ pub const CallFrame = struct {
     this_value: JSValue,
     new_target: JSValue = JSValue.UNDEFINED,
     args_ptr: ?[*]const JSValue = null,
-    args_count: u32 = 0,
+    args_count: u16 = 0,
     pc: u32,
     reg_base: u32,
+    env_depth: u8 = 0,
     return_reg: u8,
     has_rc: bool = false,
     saved_strict: bool = false,
@@ -1551,6 +1552,13 @@ noinline fn handleJsThrow(
             if (reg_top.* > target_reg_top) {
                 for (registers[target_reg_top..reg_top.*]) |*r| deinitSlot(r);
                 reg_top.* = target_reg_top;
+            }
+            if (cur_frame.env_depth > range.env_depth) {
+                while (cur_frame.env_depth > range.env_depth) {
+                    if (cur_frame.closure_env) |ce| cur_frame.closure_env = abi_rt.zrt_pop_env(ce);
+                    cur_frame.env_depth -= 1;
+                }
+                clearGlobalCache();
             }
             cur_frame.pc = range.handler_pc;
             const hregs = registers[cur_frame.reg_base .. cur_frame.reg_base + cur_frame.block.register_count];
@@ -4811,6 +4819,7 @@ noinline fn vmExecLoop(
             const ec = abi_rt.zrt_push_env_var(it, parent, name.ptr, name.len, init_val.bits, op.b, &child_env);
             if (ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(ec);
             frame.closure_env = child_env;
+            frame.env_depth += 1;
             clearGlobalCache();
             ip += 1;
             if (ip >= code.len) return error.MissingReturn;
@@ -4819,6 +4828,7 @@ noinline fn vmExecLoop(
         .pop_env => {
             if (frame.closure_env) |env| {
                 frame.closure_env = abi_rt.zrt_pop_env(env);
+                if (frame.env_depth > 0) frame.env_depth -= 1;
                 clearGlobalCache();
             }
             ip += 1;

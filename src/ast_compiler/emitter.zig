@@ -959,6 +959,7 @@ pub const BytecodeEmitter = struct {
                         .handler_pc = throw_handler_pc,
                         .target_reg = err_val_reg,
                         .kind = .finally_block,
+                        .env_depth = std.math.cast(u8, env_mark) orelse return error.UnsupportedSyntax,
                     });
                     try self.emitLoadSmallInt(kind_reg, 1.0);
                     const finally_pc = self.ops.items.len;
@@ -1139,7 +1140,6 @@ pub const BytecodeEmitter = struct {
             self.bindings.items[b_idx].initialized = true;
             self.bindings.items[b_idx].assigned = true;
         } else if (self.scope_depth > 0) {
-            if (self.try_depth > 0) return error.UnsupportedSyntax;
             self.bindings.items[b_idx].initialized = true;
             const is_const_flag: u8 = if (var_kind == .@"const" or var_kind == .using or var_kind == .await_using) 1 else 0;
             const constant = try self.addConstant(.{ .property_key = name });
@@ -1222,6 +1222,7 @@ pub const BytecodeEmitter = struct {
             .handler_pc = handler_pc,
             .target_reg = err_val_reg,
             .kind = .finally_block,
+            .env_depth = std.math.cast(u8, self.block_env_depth) orelse return error.UnsupportedSyntax,
         });
         const skip_close_err = try self.emitJump(.jump_if_true, done_reg);
         try self.emitOp(.{ .opcode = .iter_close, .a = iter_reg, .b = 1 });
@@ -1402,7 +1403,6 @@ pub const BytecodeEmitter = struct {
                 self.bindings.items[b_idx].assigned = true;
                 const is_const_flag: u8 = if (variable.kind == .@"const" or is_using) 1 else 0;
                 const constant = try self.addConstant(.{ .property_key = name });
-                if (self.try_depth > 0) return error.UnsupportedSyntax;
                 try self.emitOp(.{ .opcode = .push_env_var, .a = constant, .b = is_const_flag, .c = val_reg });
                 self.block_env_depth += 1;
                 self.freeRegister(val_reg);
@@ -1844,6 +1844,7 @@ pub const BytecodeEmitter = struct {
             .handler_pc = throw_handler_pc,
             .target_reg = err_val_reg,
             .kind = .finally_block,
+            .env_depth = std.math.cast(u8, self.block_env_depth) orelse return error.UnsupportedSyntax,
         });
         try self.emitLoadSmallInt(kind_reg, 1.0);
 
@@ -1944,7 +1945,6 @@ pub const BytecodeEmitter = struct {
                     self.bindings.items[b_idx].initialized = true;
                     self.bindings.items[b_idx].assigned = true;
                 } else if (self.scope_depth > 0) {
-                    if (self.try_depth > 0) return error.UnsupportedSyntax;
                     self.bindings.items[b_idx].initialized = true;
                     self.bindings.items[b_idx].assigned = true;
                     const constant = try self.addConstant(.{ .property_key = name });
@@ -2229,6 +2229,7 @@ pub const BytecodeEmitter = struct {
                 .handler_pc = handler_pc,
                 .target_reg = err_reg,
                 .kind = .catch_block,
+                .env_depth = std.math.cast(u8, self.block_env_depth) orelse return error.UnsupportedSyntax,
             });
             try self.emitCatchBindingAndBody(h, err_reg, completion_reg);
             self.freeRegister(err_reg);
@@ -2274,6 +2275,7 @@ pub const BytecodeEmitter = struct {
                 .handler_pc = catch_pc,
                 .target_reg = err_reg,
                 .kind = .catch_block,
+                .env_depth = std.math.cast(u8, self.block_env_depth) orelse return error.UnsupportedSyntax,
             });
             try self.emitCatchBindingAndBody(h, err_reg, completion_reg);
             self.freeRegister(err_reg);
@@ -2301,6 +2303,7 @@ pub const BytecodeEmitter = struct {
             .handler_pc = throw_handler_pc,
             .target_reg = val_reg,
             .kind = .finally_block,
+            .env_depth = std.math.cast(u8, self.block_env_depth) orelse return error.UnsupportedSyntax,
         });
         try self.emitLoadSmallInt(kind_reg, 1);
 

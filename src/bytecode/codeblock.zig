@@ -384,7 +384,7 @@ pub const ExceptionRange = extern struct {
     handler_pc: u32,
     target_reg: u16,
     kind: ExceptionKind,
-    _pad: u8 = 0,
+    env_depth: u8 = 0,
 };
 
 comptime {
@@ -650,7 +650,7 @@ pub const CompiledCodeBlock = struct {
                     .handler_pc = er.handler_pc,
                     .target_reg = er.target_reg,
                     .kind = @fromBackingInt(@backingInt(er.kind)),
-                    ._pad = er._pad,
+                    .env_depth = er.env_depth,
                 };
             }
         }
