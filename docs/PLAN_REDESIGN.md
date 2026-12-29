@@ -207,7 +207,8 @@ Para cargas con 100k–1M objetos/strings JS (SQLite, DOM/HTML, JSON/Pug):
 - [x] **Fallbacks sync cerrados (`8c94f87`, `d83b7b1`, `a3a459b`):** `super(...spread)` vía centinela `op.c == 255` en `.super_call`, `using` síncrono en `switch` y bindings capturados con TDZ en `switch` (bit `2` en `zrt_push_env_var`).
 - [ ] **Fallbacks sync restantes (3):** `delete ident` sloppy, `eval` dentro de método (`home_object`/`super` en `direct_eval`) y `exprContainsFunction` en headers/defaults.
 - [x] **Fase 4C-1 (`f6b51b9`, `0ed0f7d`):** `async` / `await` en bytecode (`await_value = 168`, `zvm_resume_generator`, `AsyncVmCtx` trazado por GC, `runAsyncFunctionBytecode`, `zvm_clear_call_target_caches` en `collectGarbage()` y guarda `!is_async and !is_generator` en `invokeFunctionNode`). *(Fallbacks temporales aún activos: `home_object`/`super` y `arguments` en funciones `async`.)*
-- [ ] **Fase 4C-2 (siguiente hito):** generadores (`function*` / `yield` / `yield*` / `.next/.return/.throw`).
+- [x] **Fase 4C-2a (`9b51d20`):** generadores síncronos en bytecode (`yield_value = 167`, `executing` guard en `VmGeneratorFrame`, `vmGeneratorStep`, `makeGeneratorObjectBytecode` y dispatch en `Generator.prototype.{next,return,throw}`). *(Fallbacks temporales aún activos: `yield*`, `yield` dentro de `finally`/`using`/`IteratorClose`, parámetros no simples en generadores, `home_object`/`super` y `arguments`.)*
+- [ ] **Fase 4C-2b (siguiente paso):** `yield*` + `.return(v)` ejecutando `finally`/`using`/`IteratorClose`.
 - [ ] **Fase 4C-3/4C-4 (pendientes):** `async function*`, `for await..of`, `await using` y módulos con Top-Level `await` (`module_tla`).
 - [ ] Eliminar `evalBody`, `evalStatement`, `evalStatementList`, `evalExpression`, `evalCall`, `evalTailExpression`, `evalPreparedFunctionBody`, ruta JS de `fiber.zig` y flag `use_bytecode_vm`.
 - [ ] Quitar los imports temporales `zparser`, `zstatements` y `zfunctions` de `runtime.o`.
