@@ -2916,6 +2916,7 @@ pub export fn zvm_jit_offsets(out: *abi_rt.ZvmJitOffsets) callconv(.c) void {
 threadlocal var tl_active_gen_obj: abi_rt.JsBits = 0;
 threadlocal var tl_active_gen_suspended: bool = false;
 threadlocal var tl_active_gen_raw: bool = false;
+threadlocal var tl_active_gen_is_await: bool = false;
 
 pub export fn zvm_clear_call_target_caches(block_h: *abi_rt.VmBlockHandle) callconv(.c) void {
     const cb: *codeblock.CompiledCodeBlock = @ptrCast(@alignCast(block_h));
@@ -3125,13 +3126,16 @@ fn vmResumeGenerator(
     const prev_gen_obj = tl_active_gen_obj;
     const prev_gen_susp = tl_active_gen_suspended;
     const prev_gen_raw = tl_active_gen_raw;
+    const prev_gen_is_await = tl_active_gen_is_await;
     tl_active_gen_obj = gen_obj;
     tl_active_gen_suspended = false;
     tl_active_gen_raw = false;
+    tl_active_gen_is_await = false;
     defer {
         tl_active_gen_obj = prev_gen_obj;
         tl_active_gen_suspended = prev_gen_susp;
         tl_active_gen_raw = prev_gen_raw;
+        tl_active_gen_is_await = prev_gen_is_await;
     }
 
     // Ownership of `frames[0].this_value` transfers to `vmExecLoop` when it
@@ -3189,7 +3193,7 @@ fn vmResumeGenerator(
             frames[0].this_value.deinit();
             frames[0].owns_this = false;
         }
-        out_status.* = if (tl_active_gen_raw) 3 else 1;
+        out_status.* = if (tl_active_gen_is_await) 4 else if (tl_active_gen_raw) 3 else 1;
     } else {
         _ = abi_rt.zrt_vm_gen_save(gen_obj, 0, 3, JSValue.UNDEFINED.bits, null, 0, 0, null, 0);
         out_status.* = 0;
@@ -5288,6 +5292,7 @@ noinline fn vmExecLoop(
             if (ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(ec);
             tl_active_gen_suspended = true;
             tl_active_gen_raw = (op.c == 2);
+            tl_active_gen_is_await = false;
             return if (needsDeinit(yielded)) yielded.retain() else yielded;
         },
         .await_value => {
@@ -5308,6 +5313,8 @@ noinline fn vmExecLoop(
             );
             if (ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(ec);
             tl_active_gen_suspended = true;
+            tl_active_gen_raw = false;
+            tl_active_gen_is_await = true;
             return if (needsDeinit(awaited)) awaited.retain() else awaited;
         },
         .add_disposable => {

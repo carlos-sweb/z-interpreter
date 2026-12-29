@@ -2494,6 +2494,7 @@ test "await takes the resume value: the slot ends empty" {
     defer allocating.deinit();
     var interp = try gcTestInterp(&allocating);
     defer interp.deinit();
+    interp.compile_options.use_bytecode_vm = false;
     // An async generator, so the fiber is reachable through `it.next`.
     _ = try interp.run(
         \\var probe = {}; var seen = false;

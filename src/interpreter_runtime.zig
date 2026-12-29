@@ -2109,6 +2109,10 @@ fn stepAsyncVm(ctx: *@import("interpreter_gc.zig").AsyncVmCtx, resume_kind: u8, 
         try self.rejectPromiseValue(p, ex);
         return;
     }
+    if (out_status != 4) {
+        finishAsyncVmCtx(ctx);
+        return error.UnsupportedOpcode;
+    }
     // Suspended at `await`: PromiseResolve(res_val) and subscribe reactions.
     const is_native_promise = if (res_val.isPromise()) blk: {
         const ctor_prop = self.getProperty(res_val, "constructor") catch |err0| {
@@ -4521,6 +4525,14 @@ fn rejectIncompatibleAsyncGen(self: *Interpreter, comptime method: []const u8) a
 pub fn asyncGeneratorProtoNext(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (this_value.isObject()) {
+        if (unwrapVmGenFrame(this_value.bits)) |f| {
+            if (f.is_async) {
+                if (f.async_gen_ctx) |actx| {
+                    const v = if (args.len > 0) args[0] else JSValue.UNDEFINED;
+                    return asyncVmGenEnqueue(self, this_value, actx, 0, v);
+                }
+            }
+        }
         if (self.generator_fibers.get(@intFromPtr(this_value.asObject()))) |fs| {
             if (fs.is_async) return asyncGeneratorNext(fs, allocator, this_value, args);
         }
@@ -4531,6 +4543,14 @@ pub fn asyncGeneratorProtoNext(ctx: *anyopaque, allocator: Allocator, this_value
 pub fn asyncGeneratorProtoReturn(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (this_value.isObject()) {
+        if (unwrapVmGenFrame(this_value.bits)) |f| {
+            if (f.is_async) {
+                if (f.async_gen_ctx) |actx| {
+                    const v = if (args.len > 0) args[0] else JSValue.UNDEFINED;
+                    return asyncVmGenEnqueue(self, this_value, actx, 2, v);
+                }
+            }
+        }
         if (self.generator_fibers.get(@intFromPtr(this_value.asObject()))) |fs| {
             if (fs.is_async) return asyncGeneratorReturn(fs, allocator, this_value, args);
         }
@@ -4541,11 +4561,347 @@ pub fn asyncGeneratorProtoReturn(ctx: *anyopaque, allocator: Allocator, this_val
 pub fn asyncGeneratorProtoThrow(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (this_value.isObject()) {
+        if (unwrapVmGenFrame(this_value.bits)) |f| {
+            if (f.is_async) {
+                if (f.async_gen_ctx) |actx| {
+                    const v = if (args.len > 0) args[0] else JSValue.UNDEFINED;
+                    return asyncVmGenEnqueue(self, this_value, actx, 1, v);
+                }
+            }
+        }
         if (self.generator_fibers.get(@intFromPtr(this_value.asObject()))) |fs| {
             if (fs.is_async) return asyncGeneratorThrow(fs, allocator, this_value, args);
         }
     }
     return rejectIncompatibleAsyncGen(self, "throw");
+}
+
+fn asyncVmGenFinishHead(ctx: *@import("interpreter_gc.zig").AsyncVmGenCtx, is_reject: bool, value: JSValue) anyerror!void {
+    if (ctx.queue.items.len == 0) return;
+    const req = ctx.queue.orderedRemove(0);
+    defer req.val.deinit();
+    defer req.promise.deinit();
+    if (ctx.queue.items.len == 0 and !ctx.gen_obj.isUndefined()) {
+        const old_g = ctx.gen_obj;
+        ctx.gen_obj = JSValue.UNDEFINED;
+        old_g.deinit();
+    }
+    if (is_reject) {
+        try ctx.interp.rejectPromiseValue(req.promise, value);
+    } else {
+        try ctx.interp.resolvePromise(req.promise, value);
+    }
+}
+
+fn asyncVmGenAwaitFulfilled(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, args: []const JSValue) anyerror!JSValue {
+    const ctx: *@import("interpreter_gc.zig").AsyncVmGenCtx = @ptrCast(@alignCast(ctx_ptr));
+    const v = if (args.len > 0) args[0] else JSValue.UNDEFINED;
+    try asyncVmGenRunVm(ctx, 0, v);
+    return JSValue.UNDEFINED;
+}
+
+fn asyncVmGenAwaitRejected(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, args: []const JSValue) anyerror!JSValue {
+    const ctx: *@import("interpreter_gc.zig").AsyncVmGenCtx = @ptrCast(@alignCast(ctx_ptr));
+    const reason = if (args.len > 0) args[0] else JSValue.UNDEFINED;
+    try asyncVmGenRunVm(ctx, 1, reason);
+    return JSValue.UNDEFINED;
+}
+
+fn asyncVmGenYieldReturnFulfilled(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, args: []const JSValue) anyerror!JSValue {
+    const ctx: *@import("interpreter_gc.zig").AsyncVmGenCtx = @ptrCast(@alignCast(ctx_ptr));
+    const v = if (args.len > 0) args[0] else JSValue.UNDEFINED;
+    try asyncVmGenRunVm(ctx, 2, v);
+    return JSValue.UNDEFINED;
+}
+
+fn asyncVmGenYieldReturnRejected(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, args: []const JSValue) anyerror!JSValue {
+    const ctx: *@import("interpreter_gc.zig").AsyncVmGenCtx = @ptrCast(@alignCast(ctx_ptr));
+    const reason = if (args.len > 0) args[0] else JSValue.UNDEFINED;
+    try asyncVmGenRunVm(ctx, 1, reason);
+    return JSValue.UNDEFINED;
+}
+
+fn asyncVmGenReturnFulfilled(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, args: []const JSValue) anyerror!JSValue {
+    const ctx: *@import("interpreter_gc.zig").AsyncVmGenCtx = @ptrCast(@alignCast(ctx_ptr));
+    const self = ctx.interp;
+    const v = if (args.len > 0) args[0] else JSValue.UNDEFINED;
+    ctx.state = .completed;
+    const iter_res = try iterResult(self, v, true);
+    defer iter_res.deinit();
+    try asyncVmGenFinishHead(ctx, false, iter_res);
+    try asyncVmGenResumeNext(ctx);
+    return JSValue.UNDEFINED;
+}
+
+fn asyncVmGenReturnRejected(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, args: []const JSValue) anyerror!JSValue {
+    const ctx: *@import("interpreter_gc.zig").AsyncVmGenCtx = @ptrCast(@alignCast(ctx_ptr));
+    const reason = if (args.len > 0) args[0] else JSValue.UNDEFINED;
+    ctx.state = .completed;
+    try asyncVmGenFinishHead(ctx, true, reason);
+    try asyncVmGenResumeNext(ctx);
+    return JSValue.UNDEFINED;
+}
+
+fn asyncVmGenPromiseResolve(
+    ctx: *@import("interpreter_gc.zig").AsyncVmGenCtx,
+    val: JSValue,
+    on_f_fn: *const fn (*anyopaque, Allocator, JSValue, []const JSValue) anyerror!JSValue,
+    on_r_fn: *const fn (*anyopaque, Allocator, JSValue, []const JSValue) anyerror!JSValue,
+    on_sync_throw: *const fn (*@import("interpreter_gc.zig").AsyncVmGenCtx, JSValue) anyerror!void,
+) anyerror!void {
+    const self = ctx.interp;
+    const is_native_promise = if (val.isPromise()) blk: {
+        const ctor_prop = self.getProperty(val, "constructor") catch |err0| {
+            const err = self.throwIfGap(err0);
+            if (err == error.JsThrow) {
+                const ex = self.pending_exception orelse JSValue.UNDEFINED;
+                self.pending_exception = null;
+                defer ex.deinit();
+                try on_sync_throw(ctx, ex);
+                return;
+            }
+            return err;
+        };
+        defer ctor_prop.deinit();
+        break :blk builtins.isPromiseConstructor(ctor_prop);
+    } else false;
+    const awaited_p = if (is_native_promise)
+        val.retain()
+    else blk: {
+        const fresh = try self.gcNewPromise();
+        self.resolvePromise(fresh, val) catch |err0| {
+            fresh.deinit();
+            const err = self.throwIfGap(err0);
+            if (err == error.JsThrow) {
+                const ex = self.pending_exception orelse JSValue.UNDEFINED;
+                self.pending_exception = null;
+                defer ex.deinit();
+                try on_sync_throw(ctx, ex);
+                return;
+            }
+            return err;
+        };
+        break :blk fresh;
+    };
+    defer awaited_p.deinit();
+    const on_f = try self.gcNewFunction(.{ .ctx = ctx, .name = "", .call = on_f_fn });
+    defer on_f.deinit();
+    const on_r = try self.gcNewFunction(.{ .ctx = ctx, .name = "", .call = on_r_fn });
+    defer on_r.deinit();
+    try self.subscribePromise(awaited_p, on_f, on_r, null);
+}
+
+fn asyncVmGenSyncThrowAwait(ctx: *@import("interpreter_gc.zig").AsyncVmGenCtx, ex: JSValue) anyerror!void {
+    try asyncVmGenRunVm(ctx, 1, ex);
+}
+
+fn asyncVmGenSyncThrowReturn(ctx: *@import("interpreter_gc.zig").AsyncVmGenCtx, ex: JSValue) anyerror!void {
+    ctx.state = .completed;
+    try asyncVmGenFinishHead(ctx, true, ex);
+    try asyncVmGenResumeNext(ctx);
+}
+
+fn asyncVmGenAwaitReturn(ctx: *@import("interpreter_gc.zig").AsyncVmGenCtx, val: JSValue) anyerror!void {
+    ctx.state = .awaiting_return;
+    try asyncVmGenPromiseResolve(ctx, val, asyncVmGenReturnFulfilled, asyncVmGenReturnRejected, asyncVmGenSyncThrowReturn);
+}
+
+fn asyncVmGenRunVm(ctx: *@import("interpreter_gc.zig").AsyncVmGenCtx, resume_kind: u8, sent_val: JSValue) anyerror!void {
+    const self = ctx.interp;
+    ctx.state = .executing;
+    const za = self.gcZIntAlloc();
+    var out_status: u8 = 0;
+    const cr = abi_rt.zvm_resume_generator(za, ctx.gen_obj.bits, ctx.block, resume_kind, sent_val.bits, @ptrCast(self), &out_status);
+    if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) {
+        const err_code: abi_rt.ErrCode = @fromBackingInt(cr.err_code);
+        ctx.state = .completed;
+        if (err_code == .js_throw or out_status == 2) {
+            const ex = self.pending_exception orelse JSValue.UNDEFINED;
+            self.pending_exception = null;
+            defer ex.deinit();
+            try asyncVmGenFinishHead(ctx, true, ex);
+            try asyncVmGenResumeNext(ctx);
+            return;
+        }
+        return switch (err_code) {
+            .out_of_memory => error.OutOfMemory,
+            .not_implemented => error.NotImplemented,
+            .stack_overflow => error.StackOverflow,
+            else => error.UnsupportedOpcode,
+        };
+    }
+    const res_val: JSValue = .{ .bits = cr.val };
+    defer res_val.deinit();
+    if (out_status == 0) {
+        ctx.state = .completed;
+        const iter_res = try iterResult(self, res_val, true);
+        defer iter_res.deinit();
+        try asyncVmGenFinishHead(ctx, false, iter_res);
+        try asyncVmGenResumeNext(ctx);
+        return;
+    }
+    if (out_status == 2) {
+        ctx.state = .completed;
+        const ex = self.pending_exception orelse res_val;
+        self.pending_exception = null;
+        try asyncVmGenFinishHead(ctx, true, ex);
+        try asyncVmGenResumeNext(ctx);
+        return;
+    }
+    if (out_status == 1) {
+        ctx.state = .suspended_yield;
+        const iter_res = try iterResult(self, res_val, false);
+        defer iter_res.deinit();
+        try asyncVmGenFinishHead(ctx, false, iter_res);
+        try asyncVmGenResumeNext(ctx);
+        return;
+    }
+    if (out_status == 4) {
+        try asyncVmGenPromiseResolve(ctx, res_val, asyncVmGenAwaitFulfilled, asyncVmGenAwaitRejected, asyncVmGenSyncThrowAwait);
+        return;
+    }
+    ctx.state = .completed;
+    return error.UnsupportedOpcode;
+}
+
+fn asyncVmGenResumeNext(ctx: *@import("interpreter_gc.zig").AsyncVmGenCtx) anyerror!void {
+    const self = ctx.interp;
+    while (ctx.queue.items.len > 0) {
+        const head = ctx.queue.items[0];
+        switch (ctx.state) {
+            .executing, .awaiting_return => return,
+            .completed => switch (head.kind) {
+                0 => {
+                    const iter_res = try iterResult(self, JSValue.UNDEFINED, true);
+                    defer iter_res.deinit();
+                    try asyncVmGenFinishHead(ctx, false, iter_res);
+                },
+                1 => {
+                    const ex = head.val.retain();
+                    defer ex.deinit();
+                    try asyncVmGenFinishHead(ctx, true, ex);
+                },
+                else => {
+                    const rv = head.val.retain();
+                    defer rv.deinit();
+                    try asyncVmGenAwaitReturn(ctx, rv);
+                    return;
+                },
+            },
+            .suspended_start => switch (head.kind) {
+                1 => {
+                    ctx.state = .completed;
+                    const ex = head.val.retain();
+                    defer ex.deinit();
+                    try asyncVmGenFinishHead(ctx, true, ex);
+                },
+                2 => {
+                    ctx.state = .completed;
+                    const rv = head.val.retain();
+                    defer rv.deinit();
+                    try asyncVmGenAwaitReturn(ctx, rv);
+                    return;
+                },
+                else => {
+                    try asyncVmGenRunVm(ctx, 0, JSValue.UNDEFINED);
+                    return;
+                },
+            },
+            .suspended_yield => switch (head.kind) {
+                2 => {
+                    const rv = head.val.retain();
+                    defer rv.deinit();
+                    ctx.state = .awaiting_return;
+                    try asyncVmGenPromiseResolve(ctx, rv, asyncVmGenYieldReturnFulfilled, asyncVmGenYieldReturnRejected, asyncVmGenSyncThrowAwait);
+                    return;
+                },
+                else => {
+                    const sv = head.val.retain();
+                    defer sv.deinit();
+                    try asyncVmGenRunVm(ctx, head.kind, sv);
+                    return;
+                },
+            },
+        }
+    }
+}
+
+fn asyncVmGenEnqueue(
+    self: *Interpreter,
+    gen_obj: JSValue,
+    ctx: *@import("interpreter_gc.zig").AsyncVmGenCtx,
+    kind: u8,
+    val: JSValue,
+) anyerror!JSValue {
+    const p = try self.gcNewPromise();
+    errdefer p.deinit();
+    try ctx.queue.append(self.gc_allocator, .{
+        .kind = kind,
+        .val = val.retain(),
+        .promise = p.retain(),
+    });
+    if (ctx.queue.items.len == 1) {
+        ctx.gen_obj = gen_obj.retain();
+    }
+    if (ctx.state != .executing and ctx.state != .awaiting_return) {
+        try asyncVmGenResumeNext(ctx);
+    }
+    return p;
+}
+
+pub fn makeAsyncGeneratorObjectBytecode(
+    self: *Interpreter,
+    fnode: *zfunctions.FunctionNode,
+    closure_env: *Environment,
+    this_value: ?JSValue,
+    super_proto: ?JSValue,
+    private_ctx: ?*anyopaque,
+    args: []const JSValue,
+    home_object: ?JSValue,
+    generator_fn: ?JSValue,
+) anyerror!?JSValue {
+    if (!self.compile_options.use_bytecode_vm) return null;
+    if (!fnode.is_async or !fnode.is_generator) return null;
+    if (private_ctx != null or super_proto != null or home_object != null or closure_env.resolvePrivateCtx() != null) {
+        return null;
+    }
+    const iclass = @import("interpreter_class.zig");
+    const cb = iclass.getOrCompileBytecode(self, fnode) orelse return null;
+    var resolved_this = false;
+    const actual_this = if (this_value) |tv| tv else blk: {
+        resolved_this = true;
+        break :blk closure_env.resolveThis();
+    };
+    defer if (resolved_this) actual_this.deinit();
+    var instance_proto: ?JSValue = null;
+    defer if (instance_proto) |ip| ip.deinit();
+    if (generator_fn) |fn_val| {
+        instance_proto = try self.getProperty(fn_val, "prototype");
+    }
+    const reg_count: usize = abi_rt.zvm_block_register_count(cb);
+    var gen_obj = try newVmGenInner(self, reg_count, @ptrCast(closure_env), actual_this.bits, @ptrCast(@constCast(cb)), true);
+    errdefer gen_obj.deinit();
+    const init_n = @min(args.len, reg_count);
+    if (init_n > 0) {
+        const regs_bits: [*]const abi_rt.JsBits = @ptrCast(args.ptr);
+        const save_ec = zrt_vm_gen_save(gen_obj.bits, 0, 0, JSValue.UNDEFINED.bits, @ptrCast(closure_env), 0, 0, regs_bits, init_n);
+        if (save_ec != @backingInt(abi_rt.ErrCode.ok)) return error.OutOfMemory;
+    }
+    const gc = @import("interpreter_gc.zig");
+    const actx = try gc.gcNewAsyncVmGenCtx(self, cb);
+    if (unwrapVmGenFrame(gen_obj.bits)) |f| {
+        f.async_gen_ctx = actx;
+    }
+    if (instance_proto) |ip| {
+        if (builtins.isObjectLike(ip)) {
+            try self.setOwnedPrototype(gen_obj, ip);
+        } else if (self.protos.async_generator_proto.isObject()) {
+            try gen_obj.asObject().value.setPrototype(&self.protos.async_generator_proto.asObject().value);
+        }
+    } else if (self.protos.async_generator_proto.isObject()) {
+        try gen_obj.asObject().value.setPrototype(&self.protos.async_generator_proto.asObject().value);
+    }
+    return gen_obj;
 }
 
 /// Calling `function*` builds the generator object -- a plain object

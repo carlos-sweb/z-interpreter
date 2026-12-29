@@ -357,7 +357,6 @@ pub const BytecodeEmitter = struct {
     is_script: bool = false,
 
     pub fn emit(allocator: Allocator, function: *const zfunctions.FunctionNode) !CompiledCodeBlock {
-        if (function.is_generator and function.is_async) return error.UnsupportedSyntax;
         if (function.is_generator) {
             if (function.params.rest != null) return error.UnsupportedSyntax;
             for (function.params.items) |param| {
@@ -1038,11 +1037,14 @@ pub const BytecodeEmitter = struct {
                 }
             },
             .return_stmt => |value| {
+                const await_ret = self.scope.flags.is_async and self.scope.flags.is_generator;
                 if (self.finally_stack.items.len > 0) {
                     const ctx = &self.finally_stack.items[self.finally_stack.items.len - 1];
                     if (value) |expression| {
                         const register = try self.emitReadOperand(expression);
-                        if (register != ctx.val_reg) {
+                        if (await_ret) {
+                            try self.emitOp(.{ .opcode = .await_value, .a = ctx.val_reg, .b = register });
+                        } else if (register != ctx.val_reg) {
                             try self.emitOp(.{ .opcode = .move, .a = ctx.val_reg, .b = register });
                         }
                         self.freeRegister(register);
@@ -1054,7 +1056,14 @@ pub const BytecodeEmitter = struct {
                     const j = try self.emitJump(.jump, 0);
                     try ctx.jumps.append(self.allocator, j);
                 } else if (value) |expression| {
-                    if (self.try_depth == 0) {
+                    if (await_ret) {
+                        const register = try self.emitReadOperand(expression);
+                        const dst = try self.allocRegister();
+                        try self.emitOp(.{ .opcode = .await_value, .a = dst, .b = register });
+                        self.freeRegister(register);
+                        try self.emitOp(.{ .opcode = .return_value, .a = dst });
+                        self.freeRegister(dst);
+                    } else if (self.try_depth == 0) {
                         try self.emitTailReturn(expression);
                     } else {
                         const register = try self.emitReadOperand(expression);
@@ -3741,6 +3750,7 @@ pub const BytecodeEmitter = struct {
                     return error.UnsupportedSyntax;
                 }
                 if (y.delegate) {
+                    if (self.scope.flags.is_async) return error.UnsupportedSyntax;
                     const arg = y.argument orelse return error.UnsupportedSyntax;
                     return try self.emitYieldStar(arg);
                 }
@@ -3748,6 +3758,9 @@ pub const BytecodeEmitter = struct {
                     try self.emitExpression(arg)
                 else
                     try self.emitSimple(.load_undefined);
+                if (self.scope.flags.is_async) {
+                    try self.emitOp(.{ .opcode = .await_value, .a = val_reg, .b = val_reg });
+                }
                 if (self.finally_stack.items.len == 0 and self.iter_close_stack.items.len == 0) {
                     const dst = try self.allocRegister();
                     try self.emitOp(.{ .opcode = .yield_value, .a = dst, .b = val_reg, .c = 0 });

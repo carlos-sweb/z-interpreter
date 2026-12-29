@@ -78,6 +78,7 @@ pub const VmGeneratorFrame = struct {
     state: VmGenState = .suspended_start,
     is_async: bool = false,
     executing: bool = false,
+    async_gen_ctx: ?*AsyncVmGenCtx = null,
 };
 
 pub const AsyncVmCtx = struct {
@@ -103,6 +104,28 @@ pub const AsyncFromSyncCtx = struct {
     interp: *Interpreter,
     iter: JSValue = JSValue.UNDEFINED,
     next_fn: JSValue = JSValue.UNDEFINED,
+};
+
+pub const AsyncVmGenReq = struct {
+    kind: u8, // 0 = next, 1 = throw, 2 = return
+    val: JSValue = JSValue.UNDEFINED,
+    promise: JSValue = JSValue.UNDEFINED,
+};
+
+pub const AsyncVmGenState = enum(u8) {
+    suspended_start,
+    executing,
+    suspended_yield,
+    awaiting_return,
+    completed,
+};
+
+pub const AsyncVmGenCtx = struct {
+    interp: *Interpreter,
+    gen_obj: JSValue = JSValue.UNDEFINED,
+    block: *const @import("abi_rt").VmBlockHandle,
+    state: AsyncVmGenState = .suspended_start,
+    queue: std.ArrayListUnmanaged(AsyncVmGenReq) = .empty,
 };
 
 const GcNode = union(enum) {
@@ -176,6 +199,7 @@ const GcNode = union(enum) {
     async_vm_ctx: *AsyncVmCtx,
     async_dispose_ctx: *AsyncDisposeCtx,
     async_from_sync_ctx: *AsyncFromSyncCtx,
+    async_vm_gen_ctx: *AsyncVmGenCtx,
     array_iter_ctx: *builtins.ArrayIterCtx,
     wrapped_fn_ctx: *interpreter_mod.WrappedFnCtx,
 
@@ -328,6 +352,13 @@ const Marker = struct {
             .async_from_sync_ctx => |c| {
                 self.value(c.iter);
                 self.value(c.next_fn);
+            },
+            .async_vm_gen_ctx => |c| {
+                self.value(c.gen_obj);
+                for (c.queue.items) |req| {
+                    self.value(req.val);
+                    self.value(req.promise);
+                }
             },
             .array_iter_ctx => |c| {
                 self.value(c.source);
@@ -820,6 +851,19 @@ pub fn gcNewAsyncFromSyncCtx(
         c.next_fn.deinit();
     }
     try self.gcTrackNode(.{ .async_from_sync_ctx = c });
+    return c;
+}
+pub fn gcNewAsyncVmGenCtx(
+    self: *Interpreter,
+    block: *const @import("abi_rt").VmBlockHandle,
+) !*AsyncVmGenCtx {
+    const c = try self.gc_allocator.create(AsyncVmGenCtx);
+    errdefer self.gc_allocator.destroy(c);
+    c.* = .{
+        .interp = self,
+        .block = block,
+    };
+    try self.gcTrackNode(.{ .async_vm_gen_ctx = c });
     return c;
 }
 pub fn gcTrackArrayIterCtx(self: *Interpreter, c: *builtins.ArrayIterCtx) !void {
@@ -1583,6 +1627,17 @@ pub fn freeGarbageNode(self: *Interpreter, node: GcNode, sweeper: *Sweeper) void
             c.next_fn = JSValue.UNDEFINED;
             sweeper.value(old_i);
             sweeper.value(old_n);
+            self.gc_allocator.destroy(c);
+        },
+        .async_vm_gen_ctx => |c| {
+            const old_g = c.gen_obj;
+            c.gen_obj = JSValue.UNDEFINED;
+            sweeper.value(old_g);
+            for (c.queue.items) |req| {
+                sweeper.value(req.val);
+                sweeper.value(req.promise);
+            }
+            c.queue.deinit(self.gc_allocator);
             self.gc_allocator.destroy(c);
         },
         .array_iter_ctx => |c| {
