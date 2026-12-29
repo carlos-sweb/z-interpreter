@@ -420,10 +420,20 @@ pub const BytecodeEmitter = struct {
         }
         if (has_complex_params) {
             // Closures inside parameter defaults need ECMA-262's separate body varEnv
-            // (scope-paramsbody-var-open.js).
+            // only when they reference `eval` or a parameter (scope-paramsbody-var-open.js).
             for (function.params.items) |param| {
                 if (param.default) |def_expr| {
-                    if (exprContainsFunction(def_expr)) return error.UnsupportedSyntax;
+                    if (exprContainsFunction(def_expr)) {
+                        if (exprContainsFunctionCapturing(def_expr, &.{})) return error.UnsupportedSyntax;
+                        for (function.params.items) |p| {
+                            if (p.pattern.* == .identifier) {
+                                const pname = p.pattern.identifier.name;
+                                if (exprContainsFunctionCapturing(def_expr, &.{pname})) return error.UnsupportedSyntax;
+                            } else {
+                                return error.UnsupportedSyntax;
+                            }
+                        }
+                    }
                 }
             }
             var has_pattern = false;
@@ -1596,16 +1606,31 @@ pub const BytecodeEmitter = struct {
                         }
                     }
                     // Closures inside for-let header (init/test/update) need full
-                    // ECMA-262 CreatePerIterationEnvironment semantics.
+                    // ECMA-262 CreatePerIterationEnvironment semantics only if they
+                    // capture a header variable or reference `eval`.
                     if (cap_vars.items.len > 0) {
-                        if (c_style.init) |init| switch (init) {
-                            .decl => |v| for (v.declarators) |d| {
-                                if (d.init) |e| if (exprContainsFunction(e)) return error.UnsupportedSyntax;
-                            },
-                            .expr => |e| if (exprContainsFunction(e)) return error.UnsupportedSyntax,
-                        };
-                        if (c_style.test_expr) |t| if (exprContainsFunction(t)) return error.UnsupportedSyntax;
-                        if (c_style.update) |u| if (exprContainsFunction(u)) return error.UnsupportedSyntax;
+                        var cap_names_buf: [32][]const u8 = undefined;
+                        if (cap_vars.items.len > cap_names_buf.len) {
+                            if (c_style.init) |init| switch (init) {
+                                .decl => |v| for (v.declarators) |d| {
+                                    if (d.init) |e| if (exprContainsFunction(e)) return error.UnsupportedSyntax;
+                                },
+                                .expr => |e| if (exprContainsFunction(e)) return error.UnsupportedSyntax,
+                            };
+                            if (c_style.test_expr) |t| if (exprContainsFunction(t)) return error.UnsupportedSyntax;
+                            if (c_style.update) |u| if (exprContainsFunction(u)) return error.UnsupportedSyntax;
+                        } else {
+                            for (cap_vars.items, 0..) |cv, i| cap_names_buf[i] = cv.name;
+                            const cap_names = cap_names_buf[0..cap_vars.items.len];
+                            if (c_style.init) |init| switch (init) {
+                                .decl => |v| for (v.declarators) |d| {
+                                    if (d.init) |e| if (exprContainsFunctionCapturing(e, cap_names)) return error.UnsupportedSyntax;
+                                },
+                                .expr => |e| if (exprContainsFunctionCapturing(e, cap_names)) return error.UnsupportedSyntax,
+                            };
+                            if (c_style.test_expr) |t| if (exprContainsFunctionCapturing(t, cap_names)) return error.UnsupportedSyntax;
+                            if (c_style.update) |u| if (exprContainsFunctionCapturing(u, cap_names)) return error.UnsupportedSyntax;
+                        }
                     }
                 }
                 if (c_style.init) |init| switch (init) {
@@ -1709,7 +1734,7 @@ pub const BytecodeEmitter = struct {
         }
 
         if (item.binding == .declared and item.binding.declared.kind != .@"var") {
-            if (exprContainsFunction(item.object)) return error.UnsupportedSyntax;
+            if (exprContainsFunctionCapturingBindings(item.object, self.bindings.items[mark..])) return error.UnsupportedSyntax;
         }
         const obj_reg = try self.emitExpression(item.object);
         const keys_reg = try self.allocRegister();
@@ -1792,9 +1817,6 @@ pub const BytecodeEmitter = struct {
     fn emitForOf(self: *BytecodeEmitter, item: anytype, body: *const zstatements.Statement) anyerror!void {
         if (item.is_await) {
             if (!self.scope.flags.is_async) return error.UnsupportedSyntax;
-            if (item.binding == .declared and (item.binding.declared.kind == .using or item.binding.declared.kind == .await_using)) {
-                return error.UnsupportedSyntax;
-            }
             return self.emitForAwaitOf(item, body);
         }
 
@@ -1812,7 +1834,7 @@ pub const BytecodeEmitter = struct {
         }
 
         if (item.binding == .declared and item.binding.declared.kind != .@"var") {
-            if (exprContainsFunction(item.iterable)) return error.UnsupportedSyntax;
+            if (exprContainsFunctionCapturingBindings(item.iterable, self.bindings.items[mark..])) return error.UnsupportedSyntax;
         }
         const iterable_reg = try self.emitExpression(item.iterable);
         const iter_reg = try self.allocRegister();
@@ -1861,16 +1883,108 @@ pub const BytecodeEmitter = struct {
         const done_jump = try self.emitJump(.jump_if_true, done_reg);
 
         const iter_env_mark = self.block_env_depth;
-        try self.emitForBindingValue(item.binding, val_reg);
-        self.freeRegister(val_reg);
+        const is_using_hdr = item.binding == .declared and (item.binding.declared.kind == .using or item.binding.declared.kind == .await_using);
+        const is_await_using_hdr = is_using_hdr and item.binding.declared.kind == .await_using;
+        if (is_using_hdr) {
+            if (is_await_using_hdr and !self.scope.flags.is_async) return error.UnsupportedSyntax;
+            const u_kind_reg = try self.allocRegister();
+            const u_err_reg = try self.allocRegister();
+            const u_ctx_idx = self.finally_stack.items.len;
+            try self.finally_stack.append(self.allocator, .{
+                .kind_reg = u_kind_reg,
+                .val_reg = u_err_reg,
+            });
+            errdefer {
+                if (self.finally_stack.items.len > u_ctx_idx) {
+                    var fc = self.finally_stack.pop().?;
+                    fc.deinit(self.allocator);
+                }
+            }
+            const u_try_start: u32 = @intCast(self.ops.items.len);
+            try self.emitOp(.{ .opcode = .add_disposable, .a = val_reg, .b = @intFromBool(is_await_using_hdr) });
+            try self.emitForBindingValue(item.binding, val_reg);
+            self.freeRegister(val_reg);
+            try self.emitStatement(body);
 
-        try self.emitStatement(body);
+            const cont_pc = self.ops.items.len;
+            for (lctx.continues.items) |cj| try self.patchJump(cj, cont_pc);
+            const u_try_end: u32 = @intCast(self.ops.items.len);
+            try self.emitLoadSmallInt(u_kind_reg, 0.0);
+            const u_normal_to_fin = try self.emitJump(.jump, 0);
 
-        const cont_pc = self.ops.items.len;
-        for (lctx.continues.items) |cj| try self.patchJump(cj, cont_pc);
-        while (self.block_env_depth > iter_env_mark) {
-            try self.emitOp(.{ .opcode = .pop_env });
-            self.block_env_depth -= 1;
+            const u_throw_pc: u32 = @intCast(self.ops.items.len);
+            try self.exception_ranges.append(self.allocator, .{
+                .start_pc = u_try_start,
+                .end_pc = u_try_end,
+                .handler_pc = u_throw_pc,
+                .target_reg = u_err_reg,
+                .kind = .finally_block,
+                .env_depth = std.math.cast(u8, iter_env_mark) orelse return error.UnsupportedSyntax,
+            });
+            try self.emitLoadSmallInt(u_kind_reg, 1.0);
+
+            const u_fin_pc = self.ops.items.len;
+            try self.patchJump(u_normal_to_fin, u_fin_pc);
+            var u_ctx = self.finally_stack.pop().?;
+            defer u_ctx.deinit(self.allocator);
+            for (u_ctx.jumps.items) |j| try self.patchJump(j, u_fin_pc);
+            while (self.block_env_depth > iter_env_mark) {
+                try self.emitOp(.{ .opcode = .pop_env });
+                self.block_env_depth -= 1;
+            }
+            if (is_await_using_hdr) {
+                const saved_val = try self.allocRegister();
+                try self.emitOp(.{ .opcode = .move, .a = saved_val, .b = u_err_reg });
+                try self.emitOp(.{ .opcode = .dispose_scope, .a = u_err_reg, .b = u_kind_reg, .c = 1 });
+                try self.emitOp(.{ .opcode = .await_value, .a = u_err_reg, .b = u_err_reg });
+                try self.emitOp(.{ .opcode = .move, .a = u_err_reg, .b = saved_val });
+                try self.emitOp(.{ .opcode = .load_undefined, .a = saved_val });
+                self.freeRegister(saved_val);
+            } else {
+                try self.emitOp(.{ .opcode = .dispose_scope, .a = u_err_reg, .b = u_kind_reg });
+            }
+            const u_cmp = try self.allocRegister();
+            const u_code = try self.allocRegister();
+            try self.emitLoadSmallInt(u_code, 0.0);
+            try self.emitOp(.{ .opcode = .eq, .a = u_cmp, .b = u_kind_reg, .c = u_code });
+            const u_normal_exit = try self.emitJump(.jump_if_true, u_cmp);
+            try self.emitLoadSmallInt(u_code, 1.0);
+            try self.emitOp(.{ .opcode = .eq, .a = u_cmp, .b = u_kind_reg, .c = u_code });
+            const u_not_throw = try self.emitJump(.jump_if_false, u_cmp);
+            try self.emitOp(.{ .opcode = .throw_value, .a = u_err_reg });
+            try self.patchJump(u_not_throw, self.ops.items.len);
+            if (u_ctx.has_return) {
+                try self.emitLoadSmallInt(u_code, 2.0);
+                try self.emitOp(.{ .opcode = .eq, .a = u_cmp, .b = u_kind_reg, .c = u_code });
+                const u_not_ret = try self.emitJump(.jump_if_false, u_cmp);
+                const outer = &self.finally_stack.items[self.finally_stack.items.len - 1];
+                if (u_err_reg != outer.val_reg) {
+                    try self.emitOp(.{ .opcode = .move, .a = outer.val_reg, .b = u_err_reg });
+                }
+                try self.emitLoadSmallInt(outer.kind_reg, 2.0);
+                outer.has_return = true;
+                const j = try self.emitJump(.jump, 0);
+                try outer.jumps.append(self.allocator, j);
+                try self.patchJump(u_not_ret, self.ops.items.len);
+            }
+            try self.emitFinallyPendingTargets(&u_ctx, u_kind_reg, u_cmp, u_code);
+            self.freeRegister(u_code);
+            self.freeRegister(u_cmp);
+            try self.patchJump(u_normal_exit, self.ops.items.len);
+            self.freeRegister(u_err_reg);
+            self.freeRegister(u_kind_reg);
+        } else {
+            try self.emitForBindingValue(item.binding, val_reg);
+            self.freeRegister(val_reg);
+
+            try self.emitStatement(body);
+
+            const cont_pc = self.ops.items.len;
+            for (lctx.continues.items) |cj| try self.patchJump(cj, cont_pc);
+            while (self.block_env_depth > iter_env_mark) {
+                try self.emitOp(.{ .opcode = .pop_env });
+                self.block_env_depth -= 1;
+            }
         }
         const back_jump = try self.emitJump(.jump, 0);
         try self.patchJump(back_jump, loop_start);
@@ -1973,11 +2087,11 @@ pub const BytecodeEmitter = struct {
         };
         if (has_lex) {
             const d = item.binding.declared;
-            const lkind: codeblock.LocalKind = if (d.kind == .@"const") .@"const" else .let;
+            const lkind: codeblock.LocalKind = if (d.kind == .@"const" or d.kind == .using or d.kind == .await_using) .@"const" else .let;
             try self.prebindPatternLexical(d.pattern, lkind);
         }
         if (item.binding == .declared and item.binding.declared.kind != .@"var") {
-            if (exprContainsFunction(item.iterable)) return error.UnsupportedSyntax;
+            if (exprContainsFunctionCapturingBindings(item.iterable, self.bindings.items[mark..])) return error.UnsupportedSyntax;
         }
 
         const iterable_reg = try self.emitExpression(item.iterable);
@@ -2044,16 +2158,108 @@ pub const BytecodeEmitter = struct {
         try self.emitOp(.{ .opcode = .load_false, .a = done_reg });
 
         const iter_env_mark = self.block_env_depth;
-        try self.emitForBindingValue(item.binding, val_reg);
-        self.freeRegister(val_reg);
+        const is_using_hdr = item.binding == .declared and (item.binding.declared.kind == .using or item.binding.declared.kind == .await_using);
+        const is_await_using_hdr = is_using_hdr and item.binding.declared.kind == .await_using;
+        if (is_using_hdr) {
+            if (is_await_using_hdr and !self.scope.flags.is_async) return error.UnsupportedSyntax;
+            const u_kind_reg = try self.allocRegister();
+            const u_err_reg = try self.allocRegister();
+            const u_ctx_idx = self.finally_stack.items.len;
+            try self.finally_stack.append(self.allocator, .{
+                .kind_reg = u_kind_reg,
+                .val_reg = u_err_reg,
+            });
+            errdefer {
+                if (self.finally_stack.items.len > u_ctx_idx) {
+                    var fc = self.finally_stack.pop().?;
+                    fc.deinit(self.allocator);
+                }
+            }
+            const u_try_start: u32 = @intCast(self.ops.items.len);
+            try self.emitOp(.{ .opcode = .add_disposable, .a = val_reg, .b = @intFromBool(is_await_using_hdr) });
+            try self.emitForBindingValue(item.binding, val_reg);
+            self.freeRegister(val_reg);
+            try self.emitStatement(body);
 
-        try self.emitStatement(body);
+            const cont_pc = self.ops.items.len;
+            for (lctx.continues.items) |cj| try self.patchJump(cj, cont_pc);
+            const u_try_end: u32 = @intCast(self.ops.items.len);
+            try self.emitLoadSmallInt(u_kind_reg, 0.0);
+            const u_normal_to_fin = try self.emitJump(.jump, 0);
 
-        const cont_pc = self.ops.items.len;
-        for (lctx.continues.items) |cj| try self.patchJump(cj, cont_pc);
-        while (self.block_env_depth > iter_env_mark) {
-            try self.emitOp(.{ .opcode = .pop_env });
-            self.block_env_depth -= 1;
+            const u_throw_pc: u32 = @intCast(self.ops.items.len);
+            try self.exception_ranges.append(self.allocator, .{
+                .start_pc = u_try_start,
+                .end_pc = u_try_end,
+                .handler_pc = u_throw_pc,
+                .target_reg = u_err_reg,
+                .kind = .finally_block,
+                .env_depth = std.math.cast(u8, iter_env_mark) orelse return error.UnsupportedSyntax,
+            });
+            try self.emitLoadSmallInt(u_kind_reg, 1.0);
+
+            const u_fin_pc = self.ops.items.len;
+            try self.patchJump(u_normal_to_fin, u_fin_pc);
+            var u_ctx = self.finally_stack.pop().?;
+            defer u_ctx.deinit(self.allocator);
+            for (u_ctx.jumps.items) |j| try self.patchJump(j, u_fin_pc);
+            while (self.block_env_depth > iter_env_mark) {
+                try self.emitOp(.{ .opcode = .pop_env });
+                self.block_env_depth -= 1;
+            }
+            if (is_await_using_hdr) {
+                const saved_val = try self.allocRegister();
+                try self.emitOp(.{ .opcode = .move, .a = saved_val, .b = u_err_reg });
+                try self.emitOp(.{ .opcode = .dispose_scope, .a = u_err_reg, .b = u_kind_reg, .c = 1 });
+                try self.emitOp(.{ .opcode = .await_value, .a = u_err_reg, .b = u_err_reg });
+                try self.emitOp(.{ .opcode = .move, .a = u_err_reg, .b = saved_val });
+                try self.emitOp(.{ .opcode = .load_undefined, .a = saved_val });
+                self.freeRegister(saved_val);
+            } else {
+                try self.emitOp(.{ .opcode = .dispose_scope, .a = u_err_reg, .b = u_kind_reg });
+            }
+            const u_cmp = try self.allocRegister();
+            const u_code = try self.allocRegister();
+            try self.emitLoadSmallInt(u_code, 0.0);
+            try self.emitOp(.{ .opcode = .eq, .a = u_cmp, .b = u_kind_reg, .c = u_code });
+            const u_normal_exit = try self.emitJump(.jump_if_true, u_cmp);
+            try self.emitLoadSmallInt(u_code, 1.0);
+            try self.emitOp(.{ .opcode = .eq, .a = u_cmp, .b = u_kind_reg, .c = u_code });
+            const u_not_throw = try self.emitJump(.jump_if_false, u_cmp);
+            try self.emitOp(.{ .opcode = .throw_value, .a = u_err_reg });
+            try self.patchJump(u_not_throw, self.ops.items.len);
+            if (u_ctx.has_return) {
+                try self.emitLoadSmallInt(u_code, 2.0);
+                try self.emitOp(.{ .opcode = .eq, .a = u_cmp, .b = u_kind_reg, .c = u_code });
+                const u_not_ret = try self.emitJump(.jump_if_false, u_cmp);
+                const outer = &self.finally_stack.items[self.finally_stack.items.len - 1];
+                if (u_err_reg != outer.val_reg) {
+                    try self.emitOp(.{ .opcode = .move, .a = outer.val_reg, .b = u_err_reg });
+                }
+                try self.emitLoadSmallInt(outer.kind_reg, 2.0);
+                outer.has_return = true;
+                const j = try self.emitJump(.jump, 0);
+                try outer.jumps.append(self.allocator, j);
+                try self.patchJump(u_not_ret, self.ops.items.len);
+            }
+            try self.emitFinallyPendingTargets(&u_ctx, u_kind_reg, u_cmp, u_code);
+            self.freeRegister(u_code);
+            self.freeRegister(u_cmp);
+            try self.patchJump(u_normal_exit, self.ops.items.len);
+            self.freeRegister(u_err_reg);
+            self.freeRegister(u_kind_reg);
+        } else {
+            try self.emitForBindingValue(item.binding, val_reg);
+            self.freeRegister(val_reg);
+
+            try self.emitStatement(body);
+
+            const cont_pc = self.ops.items.len;
+            for (lctx.continues.items) |cj| try self.patchJump(cj, cont_pc);
+            while (self.block_env_depth > iter_env_mark) {
+                try self.emitOp(.{ .opcode = .pop_env });
+                self.block_env_depth -= 1;
+            }
         }
         const back_jump = try self.emitJump(.jump, 0);
         try self.patchJump(back_jump, loop_start);
@@ -3160,6 +3366,64 @@ pub const BytecodeEmitter = struct {
             .expression => |e| exprReferencesIdent(e, target),
             .block => |b| stmtContainsIdent(b, target),
         };
+    }
+
+    fn exprContainsFunctionCapturing(node: *const zparser.Node, names: []const []const u8) bool {
+        return switch (node.data) {
+            .function_like => |fl| blk: {
+                const fnode = zfunctions.asFunctionNode(fl);
+                if (functionContainsIdent(fnode, "eval")) break :blk true;
+                for (names) |name| {
+                    if (functionContainsIdent(fnode, name)) break :blk true;
+                }
+                break :blk false;
+            },
+            .class_like => true,
+            .paren, .spread, .await_expr => |inner| exprContainsFunctionCapturing(inner, names),
+            .unary => |u| exprContainsFunctionCapturing(u.operand, names),
+            .binary => |b| exprContainsFunctionCapturing(b.left, names) or exprContainsFunctionCapturing(b.right, names),
+            .logical => |l| exprContainsFunctionCapturing(l.left, names) or exprContainsFunctionCapturing(l.right, names),
+            .assignment => |a| exprContainsFunctionCapturing(a.target, names) or exprContainsFunctionCapturing(a.value, names),
+            .conditional => |c| exprContainsFunctionCapturing(c.test_expr, names) or exprContainsFunctionCapturing(c.consequent, names) or exprContainsFunctionCapturing(c.alternate, names),
+            .sequence => |items| blk: {
+                for (items) |it| if (exprContainsFunctionCapturing(it, names)) break :blk true;
+                break :blk false;
+            },
+            .call => |c| blk: {
+                if (exprContainsFunctionCapturing(c.callee, names)) break :blk true;
+                for (c.args) |a| if (exprContainsFunctionCapturing(a, names)) break :blk true;
+                break :blk false;
+            },
+            .new_expr => |ne| blk: {
+                if (exprContainsFunctionCapturing(ne.callee, names)) break :blk true;
+                if (ne.args) |args| for (args) |a| if (exprContainsFunctionCapturing(a, names)) break :blk true;
+                break :blk false;
+            },
+            .member => |m| exprContainsFunctionCapturing(m.object, names) or (m.computed and exprContainsFunctionCapturing(m.property, names)),
+            .array_literal => |items| blk: {
+                for (items) |maybe_it| if (maybe_it) |it| if (exprContainsFunctionCapturing(it, names)) break :blk true;
+                break :blk false;
+            },
+            .object_literal => |items| blk: {
+                for (items) |it| switch (it) {
+                    .spread => |s| if (exprContainsFunctionCapturing(s, names)) break :blk true,
+                    .property => |p| {
+                        if (p.computed and exprContainsFunctionCapturing(p.key, names)) break :blk true;
+                        if (exprContainsFunctionCapturing(p.value, names)) break :blk true;
+                    },
+                };
+                break :blk false;
+            },
+            else => false,
+        };
+    }
+
+    fn exprContainsFunctionCapturingBindings(node: *const zparser.Node, bindings: []const EmitterBinding) bool {
+        if (bindings.len == 0) return exprContainsFunctionCapturing(node, &.{});
+        var buf: [32][]const u8 = undefined;
+        if (bindings.len > buf.len) return exprContainsFunction(node);
+        for (bindings, 0..) |b, i| buf[i] = b.name;
+        return exprContainsFunctionCapturing(node, buf[0..bindings.len]);
     }
 
     fn exprContainsFunction(node: *const zparser.Node) bool {
