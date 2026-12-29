@@ -2095,6 +2095,7 @@ pub const BytecodeEmitter = struct {
 
     fn emitCatchBindingAndBody(self: *BytecodeEmitter, handler: anytype, err_reg: u8, completion_reg: ?u8) anyerror!void {
         const catch_mark = self.bindings.items.len;
+        const catch_env_mark = self.block_env_depth;
         self.scope_depth += 1;
         defer {
             self.bindings.items.len = catch_mark;
@@ -2118,24 +2119,6 @@ pub const BytecodeEmitter = struct {
                 try self.emitBindPattern(param, err_reg, .let);
             }
         }
-        if (handler.body.data == .block) {
-            for (handler.body.data.block) |stmt_item| {
-                switch (stmt_item.data) {
-                    .variable => |v| if (v.kind != .@"var") {
-                        for (v.declarators) |d| {
-                            if (self.patternHasShadowedCaptured(d.pattern, catch_mark)) return error.UnsupportedSyntax;
-                        }
-                    },
-                    .class_declaration => |ptr| {
-                        const cnode = zfunctions.asClassNode(ptr);
-                        if (cnode.name) |name| {
-                            if (self.isShadowedCaptured(name, catch_mark)) return error.UnsupportedSyntax;
-                        }
-                    },
-                    else => {},
-                }
-            }
-        }
         if (completion_reg) |res_reg| {
             try self.emitCompletionBlock(handler.body, res_reg);
         } else if (handler.body.data == .block) {
@@ -2144,32 +2127,10 @@ pub const BytecodeEmitter = struct {
         } else {
             try self.emitStatement(handler.body);
         }
-    }
-
-    fn isShadowedCaptured(self: *const BytecodeEmitter, name: []const u8, outer_len: usize) bool {
-        if (!self.scope.capturesLocal(name)) return false;
-        for (self.bindings.items[0..outer_len]) |outer| {
-            if (std.mem.eql(u8, outer.name, name)) return true;
+        while (self.block_env_depth > catch_env_mark) {
+            try self.emitOp(.{ .opcode = .pop_env });
+            self.block_env_depth -= 1;
         }
-        return false;
-    }
-
-    fn patternHasShadowedCaptured(self: *const BytecodeEmitter, pat: *const zstatements.BindingPattern, outer_len: usize) bool {
-        return switch (pat.*) {
-            .identifier => |id| self.isShadowedCaptured(id.name, outer_len),
-            .array => |arr| blk: {
-                for (arr.elements) |maybe_el| {
-                    if (maybe_el) |el| if (self.patternHasShadowedCaptured(el.pattern, outer_len)) break :blk true;
-                }
-                if (arr.rest) |r| if (self.patternHasShadowedCaptured(r, outer_len)) break :blk true;
-                break :blk false;
-            },
-            .object => |obj| blk: {
-                for (obj.properties) |p| if (self.patternHasShadowedCaptured(p.value, outer_len)) break :blk true;
-                if (obj.rest) |r| if (self.isShadowedCaptured(r.name, outer_len)) break :blk true;
-                break :blk false;
-            },
-        };
     }
 
     fn emitFlushScriptTopLevelVars(self: *BytecodeEmitter) !void {
