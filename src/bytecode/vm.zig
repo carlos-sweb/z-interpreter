@@ -5226,10 +5226,23 @@ noinline fn vmExecLoop(
         },
         .yield_value => {
             const op = code[ip];
-            // Placeholder dispatch for upcoming direct VmGeneratorFrame bytecode lowering (Corte 3C-2).
-            const v = try getRegister(frame_regs, op.b);
-            try setRegTracked(frame, frame_regs, op.a, v.retain());
-            return error.UnsupportedOpcode;
+            if (tl_active_gen_obj == 0 or frame_count != 1) return error.UnsupportedOpcode;
+            const yielded = try getRegister(frame_regs, op.b);
+            const regs_bits: ?[*]const abi_rt.JsBits = if (frame_regs.len > 0) @ptrCast(frame_regs.ptr) else null;
+            const ec = abi_rt.zrt_vm_gen_save(
+                tl_active_gen_obj,
+                @intCast(ip + 1),
+                1,
+                yielded.bits,
+                frame.closure_env,
+                op.a,
+                frame.env_depth,
+                regs_bits,
+                frame_regs.len,
+            );
+            if (ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(ec);
+            tl_active_gen_suspended = true;
+            return if (needsDeinit(yielded)) yielded.retain() else yielded;
         },
         .await_value => {
             const op = code[ip];

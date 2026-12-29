@@ -2474,6 +2474,7 @@ test "yield takes the resume value: the slot ends empty and the value has one ow
     defer allocating.deinit();
     var interp = try gcTestInterp(&allocating);
     defer interp.deinit();
+    interp.compile_options.use_bytecode_vm = false;
     _ = try interp.run("var probe = {}; function* g() { var x = yield; } var it = g(); it.next();");
     const it = try interp.run("it;");
     defer it.deinit();
@@ -2520,6 +2521,7 @@ test "a throw delivered at yield or yield* takes the resume value" {
         defer allocating.deinit();
         var interp = try gcTestInterp(&allocating);
         defer interp.deinit();
+        interp.compile_options.use_bytecode_vm = false;
         _ = try interp.run("var probe = {};");
         _ = try interp.run(src);
         const it = try interp.run("it;");

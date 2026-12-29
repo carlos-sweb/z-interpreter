@@ -2419,6 +2419,9 @@ pub fn closureCall(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, a
     }
     if (fnode.is_generator) {
         const gen_fn: ?JSValue = if (closure_ctx.fn_box) |b| JSValue.fromFunction(@ptrCast(@alignCast(b))) else null;
+        if (try @import("interpreter_runtime.zig").makeGeneratorObjectBytecode(closure_ctx.interp, fnode, closure_ctx.closure_env, this, closure_ctx.super_proto, closure_ctx.private_ctx, args, closure_ctx.home_object, gen_fn)) |g| {
+            return g;
+        }
         return closure_ctx.interp.makeGeneratorObject(fnode, closure_ctx.closure_env, this, closure_ctx.super_proto, closure_ctx.private_ctx, args, closure_ctx.home_object, gen_fn);
     }
     if (fnode.is_async) {

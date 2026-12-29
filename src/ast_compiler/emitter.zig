@@ -345,15 +345,24 @@ pub const BytecodeEmitter = struct {
     scope_depth: u16 = 0,
     block_env_depth: u16 = 0,
     try_depth: u16 = 0,
+    iter_close_depth: u16 = 0,
     current_loop: ?*LoopCtx = null,
     pending_label: ?[]const u8 = null,
     is_module: bool = false,
     is_script: bool = false,
 
     pub fn emit(allocator: Allocator, function: *const zfunctions.FunctionNode) !CompiledCodeBlock {
-        if (function.is_generator) return error.UnsupportedSyntax;
+        if (function.is_generator and function.is_async) return error.UnsupportedSyntax;
+        if (function.is_generator) {
+            if (function.params.rest != null) return error.UnsupportedSyntax;
+            for (function.params.items) |param| {
+                if (param.default != null or param.pattern.* != .identifier) {
+                    return error.UnsupportedSyntax;
+                }
+            }
+        }
         const scope = try codeblock.ScopeAnalyzer.analyze(allocator, function);
-        if (scope.flags.has_super or (function.is_async and scope.flags.needs_arguments)) {
+        if (scope.flags.has_super or ((function.is_async or function.is_generator) and scope.flags.needs_arguments)) {
             var mut_scope = scope;
             mut_scope.deinit(allocator);
             return error.UnsupportedSyntax;
@@ -1252,26 +1261,30 @@ pub const BytecodeEmitter = struct {
                 try self.emitOp(.{ .opcode = .load_false, .a = done_reg });
                 const err_val_reg = try self.allocRegister();
                 const try_start: u32 = @intCast(self.ops.items.len);
+                {
+                    self.iter_close_depth += 1;
+                    defer self.iter_close_depth -= 1;
 
-                for (arr.elements) |maybe_el| {
-                    const val_reg = try self.allocRegister();
-                    try self.emitIterDestrStep(iter_reg, done_reg, val_reg);
-                    if (maybe_el) |el| {
-                        if (el.default) |def_expr| {
-                            const def_name: ?[]const u8 = if (el.pattern.* == .identifier) el.pattern.identifier.name else null;
-                            try self.emitDefaultIfUndefinedNamed(val_reg, def_expr, def_name);
+                    for (arr.elements) |maybe_el| {
+                        const val_reg = try self.allocRegister();
+                        try self.emitIterDestrStep(iter_reg, done_reg, val_reg);
+                        if (maybe_el) |el| {
+                            if (el.default) |def_expr| {
+                                const def_name: ?[]const u8 = if (el.pattern.* == .identifier) el.pattern.identifier.name else null;
+                                try self.emitDefaultIfUndefinedNamed(val_reg, def_expr, def_name);
+                            }
+                            try self.emitBindPattern(el.pattern, val_reg, var_kind);
                         }
-                        try self.emitBindPattern(el.pattern, val_reg, var_kind);
+                        try self.emitOp(.{ .opcode = .load_undefined, .a = val_reg });
+                        self.freeRegister(val_reg);
                     }
-                    try self.emitOp(.{ .opcode = .load_undefined, .a = val_reg });
-                    self.freeRegister(val_reg);
-                }
-                if (arr.rest) |rest| {
-                    const rest_reg = try self.allocRegister();
-                    try self.emitIterDestrRest(iter_reg, done_reg, rest_reg);
-                    try self.emitBindPattern(rest, rest_reg, var_kind);
-                    try self.emitOp(.{ .opcode = .load_undefined, .a = rest_reg });
-                    self.freeRegister(rest_reg);
+                    if (arr.rest) |rest| {
+                        const rest_reg = try self.allocRegister();
+                        try self.emitIterDestrRest(iter_reg, done_reg, rest_reg);
+                        try self.emitBindPattern(rest, rest_reg, var_kind);
+                        try self.emitOp(.{ .opcode = .load_undefined, .a = rest_reg });
+                        self.freeRegister(rest_reg);
+                    }
                 }
 
                 const try_end: u32 = @intCast(self.ops.items.len);
@@ -3457,7 +3470,19 @@ pub const BytecodeEmitter = struct {
             },
             .function_like => |ptr| return self.emitFunctionLike(ptr),
             .class_like => |ptr| return self.emitClassLike(ptr),
-            .yield_expr => return error.UnsupportedSyntax,
+            .yield_expr => |y| {
+                if (y.delegate or self.finally_stack.items.len > 0 or self.iter_close_depth > 0 or !self.scope.flags.is_generator) {
+                    return error.UnsupportedSyntax;
+                }
+                const val_reg = if (y.argument) |arg|
+                    try self.emitExpression(arg)
+                else
+                    try self.emitSimple(.load_undefined);
+                const dst = try self.allocRegister();
+                try self.emitOp(.{ .opcode = .yield_value, .a = dst, .b = val_reg });
+                self.freeRegister(val_reg);
+                return dst;
+            },
             .await_expr => |inner| {
                 if (!self.scope.flags.is_async) return error.UnsupportedSyntax;
                 const val_reg = try self.emitExpression(inner);
@@ -4317,67 +4342,52 @@ pub const BytecodeEmitter = struct {
                 try self.emitOp(.{ .opcode = .load_false, .a = done_reg });
                 const err_val_reg = try self.allocRegister();
                 const try_start: u32 = @intCast(self.ops.items.len);
+                {
+                    self.iter_close_depth += 1;
+                    defer self.iter_close_depth -= 1;
 
-                for (items) |maybe_el| {
-                    const el = maybe_el orelse {
-                        const skip_reg = try self.allocRegister();
-                        try self.emitIterDestrStep(iter_reg, done_reg, skip_reg);
-                        try self.emitOp(.{ .opcode = .load_undefined, .a = skip_reg });
-                        self.freeRegister(skip_reg);
-                        continue;
-                    };
-                    if (el.data == .spread) {
-                        const st = unwrapParen(el.data.spread);
-                        if (st.data == .member and st.data.member.computed and !st.data.member.optional and st.data.member.object.data != .super_expr) {
-                            const m = st.data.member;
-                            const obj_reg = try self.emitExpression(m.object);
-                            const key_reg = try self.emitExpression(m.property);
-                            try self.emitOp(.{ .opcode = .to_prop_key, .a = key_reg, .b = obj_reg });
-                            const rest_reg = try self.allocRegister();
-                            try self.emitIterDestrRest(iter_reg, done_reg, rest_reg);
-                            try self.emitOp(.{ .opcode = .set_elem, .a = obj_reg, .b = key_reg, .c = rest_reg });
-                            try self.emitOp(.{ .opcode = .load_undefined, .a = rest_reg });
-                            try self.emitOp(.{ .opcode = .load_undefined, .a = key_reg });
-                            try self.emitOp(.{ .opcode = .load_undefined, .a = obj_reg });
-                            self.freeRegister(rest_reg);
-                            self.freeRegister(key_reg);
-                            self.freeRegister(obj_reg);
-                        } else {
-                            const rest_reg = try self.allocRegister();
-                            try self.emitIterDestrRest(iter_reg, done_reg, rest_reg);
-                            try self.emitAssignTarget(el.data.spread, rest_reg);
-                            try self.emitOp(.{ .opcode = .load_undefined, .a = rest_reg });
-                            self.freeRegister(rest_reg);
+                    for (items) |maybe_el| {
+                        const el = maybe_el orelse {
+                            const skip_reg = try self.allocRegister();
+                            try self.emitIterDestrStep(iter_reg, done_reg, skip_reg);
+                            try self.emitOp(.{ .opcode = .load_undefined, .a = skip_reg });
+                            self.freeRegister(skip_reg);
+                            continue;
+                        };
+                        if (el.data == .spread) {
+                            const st = unwrapParen(el.data.spread);
+                            if (st.data == .member and st.data.member.computed and !st.data.member.optional and st.data.member.object.data != .super_expr) {
+                                const m = st.data.member;
+                                const obj_reg = try self.emitExpression(m.object);
+                                const key_reg = try self.emitExpression(m.property);
+                                try self.emitOp(.{ .opcode = .to_prop_key, .a = key_reg, .b = obj_reg });
+                                const rest_reg = try self.allocRegister();
+                                try self.emitIterDestrRest(iter_reg, done_reg, rest_reg);
+                                try self.emitOp(.{ .opcode = .set_elem, .a = obj_reg, .b = key_reg, .c = rest_reg });
+                                try self.emitOp(.{ .opcode = .load_undefined, .a = rest_reg });
+                                try self.emitOp(.{ .opcode = .load_undefined, .a = key_reg });
+                                try self.emitOp(.{ .opcode = .load_undefined, .a = obj_reg });
+                                self.freeRegister(rest_reg);
+                                self.freeRegister(key_reg);
+                                self.freeRegister(obj_reg);
+                            } else {
+                                const rest_reg = try self.allocRegister();
+                                try self.emitIterDestrRest(iter_reg, done_reg, rest_reg);
+                                try self.emitAssignTarget(el.data.spread, rest_reg);
+                                try self.emitOp(.{ .opcode = .load_undefined, .a = rest_reg });
+                                self.freeRegister(rest_reg);
+                            }
+                            break;
                         }
-                        break;
-                    }
-                    const t = unwrapParen(el);
-                    if (t.data == .member and t.data.member.computed and !t.data.member.optional and t.data.member.object.data != .super_expr) {
-                        // ECMA-262: evaluate computed member LHS reference before calling iter.next().
-                        const m = t.data.member;
-                        const obj_reg = try self.emitExpression(m.object);
-                        const key_reg = try self.emitExpression(m.property);
-                        try self.emitOp(.{ .opcode = .to_prop_key, .a = key_reg, .b = obj_reg });
-                        const val_reg = try self.allocRegister();
-                        try self.emitIterDestrStep(iter_reg, done_reg, val_reg);
-                        try self.emitOp(.{ .opcode = .set_elem, .a = obj_reg, .b = key_reg, .c = val_reg });
-                        try self.emitOp(.{ .opcode = .load_undefined, .a = val_reg });
-                        try self.emitOp(.{ .opcode = .load_undefined, .a = key_reg });
-                        try self.emitOp(.{ .opcode = .load_undefined, .a = obj_reg });
-                        self.freeRegister(val_reg);
-                        self.freeRegister(key_reg);
-                        self.freeRegister(obj_reg);
-                    } else if (t.data == .assignment and t.data.assignment.op == .assign) {
-                        const a = t.data.assignment;
-                        const at = unwrapParen(a.target);
-                        if (at.data == .member and at.data.member.computed and !at.data.member.optional and at.data.member.object.data != .super_expr) {
-                            const m = at.data.member;
+                        const t = unwrapParen(el);
+                        if (t.data == .member and t.data.member.computed and !t.data.member.optional and t.data.member.object.data != .super_expr) {
+                            // ECMA-262: evaluate computed member LHS reference before calling iter.next().
+                            const m = t.data.member;
                             const obj_reg = try self.emitExpression(m.object);
                             const key_reg = try self.emitExpression(m.property);
                             try self.emitOp(.{ .opcode = .to_prop_key, .a = key_reg, .b = obj_reg });
                             const val_reg = try self.allocRegister();
                             try self.emitIterDestrStep(iter_reg, done_reg, val_reg);
-                            try self.emitDefaultIfUndefinedNamed(val_reg, a.value, null);
                             try self.emitOp(.{ .opcode = .set_elem, .a = obj_reg, .b = key_reg, .c = val_reg });
                             try self.emitOp(.{ .opcode = .load_undefined, .a = val_reg });
                             try self.emitOp(.{ .opcode = .load_undefined, .a = key_reg });
@@ -4385,6 +4395,31 @@ pub const BytecodeEmitter = struct {
                             self.freeRegister(val_reg);
                             self.freeRegister(key_reg);
                             self.freeRegister(obj_reg);
+                        } else if (t.data == .assignment and t.data.assignment.op == .assign) {
+                            const a = t.data.assignment;
+                            const at = unwrapParen(a.target);
+                            if (at.data == .member and at.data.member.computed and !at.data.member.optional and at.data.member.object.data != .super_expr) {
+                                const m = at.data.member;
+                                const obj_reg = try self.emitExpression(m.object);
+                                const key_reg = try self.emitExpression(m.property);
+                                try self.emitOp(.{ .opcode = .to_prop_key, .a = key_reg, .b = obj_reg });
+                                const val_reg = try self.allocRegister();
+                                try self.emitIterDestrStep(iter_reg, done_reg, val_reg);
+                                try self.emitDefaultIfUndefinedNamed(val_reg, a.value, null);
+                                try self.emitOp(.{ .opcode = .set_elem, .a = obj_reg, .b = key_reg, .c = val_reg });
+                                try self.emitOp(.{ .opcode = .load_undefined, .a = val_reg });
+                                try self.emitOp(.{ .opcode = .load_undefined, .a = key_reg });
+                                try self.emitOp(.{ .opcode = .load_undefined, .a = obj_reg });
+                                self.freeRegister(val_reg);
+                                self.freeRegister(key_reg);
+                                self.freeRegister(obj_reg);
+                            } else {
+                                const val_reg = try self.allocRegister();
+                                try self.emitIterDestrStep(iter_reg, done_reg, val_reg);
+                                try self.emitAssignTarget(el, val_reg);
+                                try self.emitOp(.{ .opcode = .load_undefined, .a = val_reg });
+                                self.freeRegister(val_reg);
+                            }
                         } else {
                             const val_reg = try self.allocRegister();
                             try self.emitIterDestrStep(iter_reg, done_reg, val_reg);
@@ -4392,12 +4427,6 @@ pub const BytecodeEmitter = struct {
                             try self.emitOp(.{ .opcode = .load_undefined, .a = val_reg });
                             self.freeRegister(val_reg);
                         }
-                    } else {
-                        const val_reg = try self.allocRegister();
-                        try self.emitIterDestrStep(iter_reg, done_reg, val_reg);
-                        try self.emitAssignTarget(el, val_reg);
-                        try self.emitOp(.{ .opcode = .load_undefined, .a = val_reg });
-                        self.freeRegister(val_reg);
                     }
                 }
 

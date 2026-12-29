@@ -77,6 +77,7 @@ pub const VmGeneratorFrame = struct {
     env_depth: u8 = 0,
     state: VmGenState = .suspended_start,
     is_async: bool = false,
+    executing: bool = false,
 };
 
 pub const AsyncVmCtx = struct {

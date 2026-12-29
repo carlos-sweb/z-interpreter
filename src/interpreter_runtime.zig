@@ -4059,20 +4059,90 @@ fn requireSyncGenFiber(self: *Interpreter, this_value: JSValue, comptime method:
     return self.throwError(.type_error, "Method Generator.prototype.{s} called on incompatible receiver", .{method});
 }
 
+fn vmGeneratorStep(self: *Interpreter, gen_obj: JSValue, f: *@import("interpreter_gc.zig").VmGeneratorFrame, resume_kind: u8, val: JSValue) anyerror!JSValue {
+    if (f.executing) return self.throwError(.type_error, "Generator is already running", .{});
+    if (f.state == .suspended_start) {
+        if (resume_kind == 2) {
+            f.state = .completed;
+            return iterResult(self, val, true);
+        }
+        if (resume_kind == 1) {
+            f.state = .completed;
+            return self.throwValue(val.retain());
+        }
+    }
+    if (f.state == .completed) {
+        if (resume_kind == 2) return iterResult(self, val, true);
+        if (resume_kind == 1) return self.throwValue(val.retain());
+        return iterResult(self, JSValue.UNDEFINED, true);
+    }
+    const cb: *const abi_rt.VmBlockHandle = @ptrCast(@alignCast(f.code_block_ptr orelse return error.UnsupportedOpcode));
+    f.executing = true;
+    defer f.executing = false;
+    var out_status: u8 = 0;
+    const cr = abi_rt.zvm_resume_generator(self.gcZIntAlloc(), gen_obj.bits, cb, resume_kind, val.bits, @ptrCast(self), &out_status);
+    if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) {
+        f.state = .completed;
+        const err_code: abi_rt.ErrCode = @fromBackingInt(cr.err_code);
+        return switch (err_code) {
+            .js_throw => error.JsThrow,
+            .out_of_memory => error.OutOfMemory,
+            .not_implemented => error.NotImplemented,
+            .stack_overflow => error.StackOverflow,
+            else => error.UnsupportedOpcode,
+        };
+    }
+    const res_val: JSValue = .{ .bits = cr.val };
+    defer res_val.deinit();
+    if (out_status == 1) {
+        return iterResult(self, res_val, false);
+    }
+    if (out_status == 2) {
+        f.state = .completed;
+        return self.throwValue(res_val.retain());
+    }
+    f.state = .completed;
+    return iterResult(self, res_val, true);
+}
+
 pub fn generatorProtoNext(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    if (this_value.isObject()) {
+        if (unwrapVmGenFrame(this_value.bits)) |f| {
+            if (!f.is_async) {
+                const v = if (args.len > 0) args[0] else JSValue.UNDEFINED;
+                return vmGeneratorStep(self, this_value, f, 0, v);
+            }
+        }
+    }
     const fs = try requireSyncGenFiber(self, this_value, "next");
     return generatorNext(fs, allocator, this_value, args);
 }
 
 pub fn generatorProtoReturn(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    if (this_value.isObject()) {
+        if (unwrapVmGenFrame(this_value.bits)) |f| {
+            if (!f.is_async) {
+                const v = if (args.len > 0) args[0] else JSValue.UNDEFINED;
+                return vmGeneratorStep(self, this_value, f, 2, v);
+            }
+        }
+    }
     const fs = try requireSyncGenFiber(self, this_value, "return");
     return generatorReturn(fs, allocator, this_value, args);
 }
 
 pub fn generatorProtoThrow(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    if (this_value.isObject()) {
+        if (unwrapVmGenFrame(this_value.bits)) |f| {
+            if (!f.is_async) {
+                const v = if (args.len > 0) args[0] else JSValue.UNDEFINED;
+                return vmGeneratorStep(self, this_value, f, 1, v);
+            }
+        }
+    }
     const fs = try requireSyncGenFiber(self, this_value, "throw");
     return generatorThrow(fs, allocator, this_value, args);
 }
@@ -4120,6 +4190,58 @@ pub fn asyncGeneratorProtoThrow(ctx: *anyopaque, allocator: Allocator, this_valu
 /// whose `next` native drives the (not-yet-started) fiber. Parameter
 /// binding runs synchronously at call time (ECMA-262 GeneratorStart);
 /// the body runs nothing until the first next().
+pub fn makeGeneratorObjectBytecode(
+    self: *Interpreter,
+    fnode: *zfunctions.FunctionNode,
+    closure_env: *Environment,
+    this_value: ?JSValue,
+    super_proto: ?JSValue,
+    private_ctx: ?*anyopaque,
+    args: []const JSValue,
+    home_object: ?JSValue,
+    generator_fn: ?JSValue,
+) anyerror!?JSValue {
+    if (!self.compile_options.use_bytecode_vm) return null;
+    if (fnode.is_async) return null;
+    if (private_ctx != null or super_proto != null or home_object != null or closure_env.resolvePrivateCtx() != null) {
+        return null;
+    }
+    const iclass = @import("interpreter_class.zig");
+    const cb = iclass.getOrCompileBytecode(self, fnode) orelse return null;
+    var resolved_this = false;
+    const actual_this = if (this_value) |tv| tv else blk: {
+        resolved_this = true;
+        break :blk closure_env.resolveThis();
+    };
+    defer if (resolved_this) actual_this.deinit();
+    var instance_proto: ?JSValue = null;
+    defer if (instance_proto) |ip| ip.deinit();
+    if (generator_fn) |fn_val| {
+        instance_proto = try self.getProperty(fn_val, "prototype");
+    }
+    const reg_count: usize = abi_rt.zvm_block_register_count(cb);
+    var gen_obj = try newVmGenInner(self, reg_count, @ptrCast(closure_env), actual_this.bits, @ptrCast(@constCast(cb)), false);
+    errdefer gen_obj.deinit();
+    const init_n = @min(args.len, reg_count);
+    if (init_n > 0) {
+        const regs_bits: [*]const abi_rt.JsBits = @ptrCast(args.ptr);
+        const save_ec = zrt_vm_gen_save(gen_obj.bits, 0, 0, JSValue.UNDEFINED.bits, @ptrCast(closure_env), 0, 0, regs_bits, init_n);
+        if (save_ec != @backingInt(abi_rt.ErrCode.ok)) return error.OutOfMemory;
+    }
+    if (instance_proto) |ip| {
+        if (builtins.isObjectLike(ip)) {
+            try self.setOwnedPrototype(gen_obj, ip);
+        } else if (self.protos.generator_proto.isObject()) {
+            try gen_obj.asObject().value.setPrototype(&self.protos.generator_proto.asObject().value);
+        }
+    } else if (self.protos.generator_proto.isObject()) {
+        try gen_obj.asObject().value.setPrototype(&self.protos.generator_proto.asObject().value);
+    } else if (self.iterator_prototype) |p| {
+        try gen_obj.asObject().value.setPrototype(&p.asObject().value);
+    }
+    return gen_obj;
+}
+
 pub fn makeGeneratorObject(
     self: *Interpreter,
     fnode: *zfunctions.FunctionNode,
