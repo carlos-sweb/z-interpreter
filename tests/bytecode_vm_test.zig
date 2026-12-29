@@ -1092,15 +1092,22 @@ test "phase 3C-1: VmGeneratorFrame GC save/load/cycle-break and sync generator p
         const g: JSValue = .{ .bits = g_cr.val };
 
         const regs_in = [_]abi_rt.JsBits{ JSValue.fromNumber(11).bits, JSValue.fromNumber(22).bits };
-        try testing.expectEqual(@backingInt(abi_rt.ErrCode.ok), abi_rt.zrt_vm_gen_save(g.bits, 7, 1, JSValue.fromNumber(99).bits, &regs_in, regs_in.len));
+        const fake_env: ?*abi_rt.EnvHandle = null;
+        try testing.expectEqual(@backingInt(abi_rt.ErrCode.ok), abi_rt.zrt_vm_gen_save(g.bits, 7, 1, JSValue.fromNumber(99).bits, fake_env, 3, 2, &regs_in, regs_in.len));
 
         var out_pc: u32 = 0;
         var out_state: u8 = 0;
         var out_pending: abi_rt.JsBits = 0;
+        var out_env: ?*abi_rt.EnvHandle = @ptrFromInt(0x10);
+        var out_dst_reg: u16 = 0;
+        var out_env_depth: u8 = 0;
         var regs_out = [_]abi_rt.JsBits{ 0, 0 };
-        try testing.expectEqual(@backingInt(abi_rt.ErrCode.ok), abi_rt.zrt_vm_gen_load(g.bits, &out_pc, &out_state, &out_pending, &regs_out, regs_out.len));
+        try testing.expectEqual(@backingInt(abi_rt.ErrCode.ok), abi_rt.zrt_vm_gen_load(g.bits, &out_pc, &out_state, &out_pending, &out_env, &out_dst_reg, &out_env_depth, &regs_out, regs_out.len));
         try testing.expectEqual(@as(u32, 7), out_pc);
         try testing.expectEqual(@as(u8, 1), out_state);
+        try testing.expectEqual(fake_env, out_env);
+        try testing.expectEqual(@as(u16, 3), out_dst_reg);
+        try testing.expectEqual(@as(u8, 2), out_env_depth);
         try testing.expectEqual(@as(f64, 99), (JSValue{ .bits = out_pending }).asNumber());
         try testing.expectEqual(@as(f64, 11), (JSValue{ .bits = regs_out[0] }).asNumber());
         try testing.expectEqual(@as(f64, 22), (JSValue{ .bits = regs_out[1] }).asNumber());
@@ -1109,7 +1116,7 @@ test "phase 3C-1: VmGeneratorFrame GC save/load/cycle-break and sync generator p
         (JSValue{ .bits = regs_out[1] }).deinit();
 
         // Self-cycle in pending_val must be collected cleanly with 0 leaks
-        try testing.expectEqual(@backingInt(abi_rt.ErrCode.ok), abi_rt.zrt_vm_gen_save(g.bits, 8, 1, g.bits, null, 0));
+        try testing.expectEqual(@backingInt(abi_rt.ErrCode.ok), abi_rt.zrt_vm_gen_save(g.bits, 8, 1, g.bits, null, 0, 0, null, 0));
         g.deinit();
         interp.collectGarbage();
     }

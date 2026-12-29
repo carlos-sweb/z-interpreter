@@ -282,10 +282,10 @@ const _test_stubs = if (builtin.is_test) struct {
     export fn zrt_vm_gen_new(_: *abi_rt.RtHandle, _: usize, _: ?*abi_rt.EnvHandle, _: abi_rt.JsBits, _: ?*anyopaque, _: u8) callconv(.c) abi_rt.CallResult {
         return .{};
     }
-    export fn zrt_vm_gen_save(_: abi_rt.JsBits, _: u32, _: u8, _: abi_rt.JsBits, _: ?[*]const abi_rt.JsBits, _: usize) callconv(.c) u32 {
+    export fn zrt_vm_gen_save(_: abi_rt.JsBits, _: u32, _: u8, _: abi_rt.JsBits, _: ?*abi_rt.EnvHandle, _: u16, _: u8, _: ?[*]const abi_rt.JsBits, _: usize) callconv(.c) u32 {
         return 0;
     }
-    export fn zrt_vm_gen_load(_: abi_rt.JsBits, _: *u32, _: *u8, _: *abi_rt.JsBits, _: ?[*]abi_rt.JsBits, _: usize) callconv(.c) u32 {
+    export fn zrt_vm_gen_load(_: abi_rt.JsBits, _: *u32, _: *u8, _: *abi_rt.JsBits, _: *?*abi_rt.EnvHandle, _: *u16, _: *u8, _: ?[*]abi_rt.JsBits, _: usize) callconv(.c) u32 {
         return 0;
     }
     export fn zrt_add_disposable(_: *abi_rt.RtHandle, _: *abi_rt.EnvHandle, _: abi_rt.JsBits, _: u8) callconv(.c) u32 {

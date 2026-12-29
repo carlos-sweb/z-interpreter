@@ -2910,6 +2910,167 @@ pub export fn zvm_jit_offsets(out: *abi_rt.ZvmJitOffsets) callconv(.c) void {
     };
 }
 
+threadlocal var tl_active_gen_obj: abi_rt.JsBits = 0;
+threadlocal var tl_active_gen_suspended: bool = false;
+
+pub export fn zvm_resume_generator(
+    alloc_za: *const @import("abi_value").ZIntAlloc,
+    gen_obj: abi_rt.JsBits,
+    block_h: *const abi_rt.VmBlockHandle,
+    resume_kind: u8,
+    sent_val_bits: abi_rt.JsBits,
+    rt: ?*abi_rt.RtHandle,
+    out_status: *u8,
+) callconv(.c) abi_rt.CallResult {
+    const allocator = allocatorFromZInt(alloc_za);
+    const cb: *const codeblock.CompiledCodeBlock = @ptrCast(@alignCast(block_h));
+    const res = vmResumeGenerator(allocator, gen_obj, &cb.block, resume_kind, .{ .bits = sent_val_bits }, rt, out_status) catch |err| {
+        const ec: abi_rt.ErrCode = switch (err) {
+            error.JsThrow => .js_throw,
+            error.OutOfMemory => .out_of_memory,
+            error.NotImplemented => .not_implemented,
+            error.StackOverflow => .stack_overflow,
+            else => .unsupported,
+        };
+        return .{ .err_code = @backingInt(ec) };
+    };
+    return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
+fn vmResumeGenerator(
+    allocator: Allocator,
+    gen_obj: abi_rt.JsBits,
+    block: *const codeblock.CodeBlock,
+    resume_kind: u8,
+    sent_val: JSValue,
+    interp: ?*abi_rt.RtHandle,
+    out_status: *u8,
+) !JSValue {
+    const use_tl = !vm_buf_in_use;
+    if (use_tl) vm_buf_in_use = true;
+    defer if (use_tl) {
+        vm_buf_in_use = false;
+    };
+
+    const frames: []CallFrame = if (use_tl) &tl_frames else try allocator.alloc(CallFrame, MAX_FRAMES);
+    defer if (!use_tl) allocator.free(frames);
+
+    const saved_realms: []SavedRealm = if (use_tl) &tl_saved_realms else try allocator.alloc(SavedRealm, MAX_FRAMES);
+    defer if (!use_tl) allocator.free(saved_realms);
+
+    const registers: []JSValue = if (use_tl) &tl_registers else try allocator.alloc(JSValue, MAX_REGISTERS);
+    defer if (!use_tl) allocator.free(registers);
+
+    var reg_top: usize = 0;
+    const prev_obj_pool_len = obj_pool_len;
+    const prev_arr_pool_len = arr_pool_len;
+    defer vmCallCleanup(registers, reg_top, prev_obj_pool_len, prev_arr_pool_len);
+
+    const reg_count: usize = block.register_count;
+    if (reg_count > registers.len) return error.TooManyRegisters;
+
+    var saved_pc: u32 = 0;
+    var saved_state: u8 = 0;
+    var saved_pending_bits: abi_rt.JsBits = JSValue.UNDEFINED.bits;
+    var saved_env: ?*abi_rt.EnvHandle = null;
+    var saved_dst_reg: u16 = 0;
+    var saved_env_depth: u8 = 0;
+    const reg_bits_ptr: ?[*]abi_rt.JsBits = if (reg_count > 0) @ptrCast(registers.ptr) else null;
+    const load_ec = abi_rt.zrt_vm_gen_load(
+        gen_obj,
+        &saved_pc,
+        &saved_state,
+        &saved_pending_bits,
+        &saved_env,
+        &saved_dst_reg,
+        &saved_env_depth,
+        reg_bits_ptr,
+        reg_count,
+    );
+    if (load_ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(load_ec);
+    (JSValue{ .bits = saved_pending_bits }).deinit();
+    reg_top = reg_count;
+
+    if (saved_state == 3) {
+        out_status.* = 0;
+        return JSValue.UNDEFINED;
+    }
+
+    var catch_stack: [MAX_CATCH_HANDLERS]CatchHandler = undefined;
+    var catch_top: usize = 0;
+    const prop_ic: *[256]PropIC = &tl_prop_ic;
+    var frame_count: usize = 1;
+
+    frames[0] = .{
+        .block = block,
+        .closure_env = saved_env,
+        .interp = interp,
+        .this_value = JSValue.UNDEFINED,
+        .pc = saved_pc,
+        .reg_base = 0,
+        .env_depth = saved_env_depth,
+        .return_reg = 0,
+        .has_rc = true,
+        .saved_strict = block.flags.is_strict,
+    };
+    saved_realms[0] = .{};
+
+    if (saved_state == 1) {
+        if (resume_kind == 2) {
+            _ = abi_rt.zrt_vm_gen_save(gen_obj, saved_pc, 3, JSValue.UNDEFINED.bits, saved_env, saved_dst_reg, saved_env_depth, null, 0);
+            out_status.* = 0;
+            return if (needsDeinit(sent_val)) sent_val.retain() else sent_val;
+        } else if (resume_kind == 1) {
+            const thrown = if (needsDeinit(sent_val)) sent_val.retain() else sent_val;
+            _ = handleJsThrow(frames, saved_realms, &frame_count, registers, &reg_top, &catch_stack, &catch_top, thrown) catch |err| {
+                _ = abi_rt.zrt_vm_gen_save(gen_obj, saved_pc, 3, JSValue.UNDEFINED.bits, null, 0, 0, null, 0);
+                out_status.* = 2;
+                return err;
+            };
+        } else {
+            if (saved_dst_reg < reg_count) {
+                try setRegTracked(&frames[0], registers[0..reg_count], @intCast(saved_dst_reg), if (needsDeinit(sent_val)) sent_val.retain() else sent_val);
+            }
+        }
+    }
+
+    const prev_gen_obj = tl_active_gen_obj;
+    const prev_gen_susp = tl_active_gen_suspended;
+    tl_active_gen_obj = gen_obj;
+    tl_active_gen_suspended = false;
+    defer {
+        tl_active_gen_obj = prev_gen_obj;
+        tl_active_gen_suspended = prev_gen_susp;
+    }
+
+    var max_reg_water_mark: usize = reg_top;
+    const res = vmExecLoop(
+        allocator,
+        frames,
+        saved_realms,
+        &frame_count,
+        registers,
+        &reg_top,
+        &reg_top,
+        &max_reg_water_mark,
+        &catch_stack,
+        &catch_top,
+        prop_ic,
+    ) catch |err| {
+        _ = abi_rt.zrt_vm_gen_save(gen_obj, frames[0].pc, 3, JSValue.UNDEFINED.bits, null, 0, 0, null, 0);
+        out_status.* = 2;
+        return err;
+    };
+
+    if (tl_active_gen_suspended) {
+        out_status.* = 1;
+    } else {
+        _ = abi_rt.zrt_vm_gen_save(gen_obj, 0, 3, JSValue.UNDEFINED.bits, null, 0, 0, null, 0);
+        out_status.* = 0;
+    }
+    return res;
+}
+
 pub export fn zvm_call(
     alloc_za: *const @import("abi_value").ZIntAlloc,
     block_h: *const abi_rt.VmBlockHandle,
@@ -4981,6 +5142,26 @@ noinline fn vmExecLoop(
             const v = try getRegister(frame_regs, op.b);
             try setRegTracked(frame, frame_regs, op.a, v.retain());
             return error.UnsupportedOpcode;
+        },
+        .await_value => {
+            const op = code[ip];
+            if (tl_active_gen_obj == 0 or frame_count != 1) return error.UnsupportedOpcode;
+            const awaited = try getRegister(frame_regs, op.b);
+            const regs_bits: ?[*]const abi_rt.JsBits = if (frame_regs.len > 0) @ptrCast(frame_regs.ptr) else null;
+            const ec = abi_rt.zrt_vm_gen_save(
+                tl_active_gen_obj,
+                @intCast(ip + 1),
+                1,
+                awaited.bits,
+                frame.closure_env,
+                op.a,
+                frame.env_depth,
+                regs_bits,
+                frame_regs.len,
+            );
+            if (ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(ec);
+            tl_active_gen_suspended = true;
+            return if (needsDeinit(awaited)) awaited.retain() else awaited;
         },
         .add_disposable => {
             const op = code[ip];

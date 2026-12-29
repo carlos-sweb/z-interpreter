@@ -1807,9 +1807,22 @@ pub export fn zrt_vm_gen_new(rt: *abi_rt.RtHandle, reg_count: usize, env_h: ?*ab
     return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
 }
 
-pub export fn zrt_vm_gen_save(gen_obj_bits: abi_rt.JsBits, pc: u32, state: u8, pending_bits: abi_rt.JsBits, regs_ptr: ?[*]const abi_rt.JsBits, regs_len: usize) callconv(.c) u32 {
+pub export fn zrt_vm_gen_save(
+    gen_obj_bits: abi_rt.JsBits,
+    pc: u32,
+    state: u8,
+    pending_bits: abi_rt.JsBits,
+    env_h: ?*abi_rt.EnvHandle,
+    dst_reg: u16,
+    env_depth: u8,
+    regs_ptr: ?[*]const abi_rt.JsBits,
+    regs_len: usize,
+) callconv(.c) u32 {
     const f = unwrapVmGenFrame(gen_obj_bits) orelse return @backingInt(abi_rt.ErrCode.invalid_argument);
     f.pc = pc;
+    f.dst_reg = dst_reg;
+    f.env_depth = env_depth;
+    f.env = if (env_h) |eh| @ptrCast(@alignCast(eh)) else null;
     f.state = @fromBackingInt(state);
     const old_pending = f.pending_val;
     f.pending_val = (JSValue{ .bits = pending_bits }).retain();
@@ -1826,11 +1839,24 @@ pub export fn zrt_vm_gen_save(gen_obj_bits: abi_rt.JsBits, pc: u32, state: u8, p
     return @backingInt(abi_rt.ErrCode.ok);
 }
 
-pub export fn zrt_vm_gen_load(gen_obj_bits: abi_rt.JsBits, out_pc: *u32, out_state: *u8, out_pending_bits: *abi_rt.JsBits, regs_ptr: ?[*]abi_rt.JsBits, regs_len: usize) callconv(.c) u32 {
+pub export fn zrt_vm_gen_load(
+    gen_obj_bits: abi_rt.JsBits,
+    out_pc: *u32,
+    out_state: *u8,
+    out_pending_bits: *abi_rt.JsBits,
+    out_env: *?*abi_rt.EnvHandle,
+    out_dst_reg: *u16,
+    out_env_depth: *u8,
+    regs_ptr: ?[*]abi_rt.JsBits,
+    regs_len: usize,
+) callconv(.c) u32 {
     const f = unwrapVmGenFrame(gen_obj_bits) orelse return @backingInt(abi_rt.ErrCode.invalid_argument);
     out_pc.* = f.pc;
     out_state.* = @backingInt(f.state);
     out_pending_bits.* = f.pending_val.retain().bits;
+    out_env.* = if (f.env) |e| @ptrCast(e) else null;
+    out_dst_reg.* = f.dst_reg;
+    out_env_depth.* = f.env_depth;
     if (regs_len > 0 and regs_ptr != null) {
         const count = @min(regs_len, f.regs.len);
         const dst = regs_ptr.?[0..count];

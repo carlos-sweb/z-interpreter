@@ -73,6 +73,8 @@ pub const VmGeneratorFrame = struct {
     pending_val: JSValue = JSValue.UNDEFINED,
     regs: []JSValue = &.{},
     pc: u32 = 0,
+    dst_reg: u16 = 0,
+    env_depth: u8 = 0,
     state: VmGenState = .suspended_start,
     is_async: bool = false,
 };

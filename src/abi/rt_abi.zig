@@ -299,8 +299,28 @@ pub extern fn zrt_set_private(rt: *RtHandle, env: *EnvHandle, obj_bits: JsBits, 
 pub extern fn zrt_in_private(rt: *RtHandle, env: *EnvHandle, obj_bits: JsBits, name_ptr: [*]const u8, name_len: usize) callconv(.c) CallResult;
 // Corte 3C-1: VmGeneratorFrame GC-tracked suspension ABI (opcode 167)
 pub extern fn zrt_vm_gen_new(rt: *RtHandle, reg_count: usize, env: ?*EnvHandle, this_val: JsBits, code_block_ptr: ?*anyopaque, is_async: u8) callconv(.c) CallResult;
-pub extern fn zrt_vm_gen_save(gen_obj: JsBits, pc: u32, state: u8, pending_val: JsBits, regs_ptr: ?[*]const JsBits, regs_len: usize) callconv(.c) u32;
-pub extern fn zrt_vm_gen_load(gen_obj: JsBits, out_pc: *u32, out_state: *u8, out_pending_val: *JsBits, regs_ptr: ?[*]JsBits, regs_len: usize) callconv(.c) u32;
+pub extern fn zrt_vm_gen_save(
+    gen_obj: JsBits,
+    pc: u32,
+    state: u8,
+    pending_val: JsBits,
+    env: ?*EnvHandle,
+    dst_reg: u16,
+    env_depth: u8,
+    regs_ptr: ?[*]const JsBits,
+    regs_len: usize,
+) callconv(.c) u32;
+pub extern fn zrt_vm_gen_load(
+    gen_obj: JsBits,
+    out_pc: *u32,
+    out_state: *u8,
+    out_pending_val: *JsBits,
+    out_env: *?*EnvHandle,
+    out_dst_reg: *u16,
+    out_env_depth: *u8,
+    regs_ptr: ?[*]JsBits,
+    regs_len: usize,
+) callconv(.c) u32;
 // Corte 3C-3: Explicit Resource Management (`using` / `await using`, opcodes 151..152)
 pub extern fn zrt_add_disposable(rt: *RtHandle, env: *EnvHandle, val: JsBits, is_async: u8) callconv(.c) u32;
 pub extern fn zrt_dispose_scope(rt: *RtHandle, env: *EnvHandle, has_throw: u8, thrown_val: JsBits, out_thrown: *JsBits) callconv(.c) u32;
@@ -417,6 +437,18 @@ pub extern fn zvm_call(
     args_ptr: ?[*]const JsBits,
     argc: usize,
     rt: ?*RtHandle,
+) callconv(.c) CallResult;
+/// Resumes a suspended `VmGeneratorFrame` backed by `gen_obj`.
+/// `resume_kind`: 0 = next/resolve, 1 = throw/reject, 2 = return.
+/// `out_status`: 0 = returned, 1 = suspended, 2 = thrown.
+pub extern fn zvm_resume_generator(
+    alloc: *const value_abi.ZIntAlloc,
+    gen_obj: JsBits,
+    block: *const VmBlockHandle,
+    resume_kind: u8,
+    sent_val: JsBits,
+    rt: ?*RtHandle,
+    out_status: *u8,
 ) callconv(.c) CallResult;
 pub extern fn zvm_clear_global_cache() callconv(.c) void;
 pub extern fn zvm_clear_prop_ic() callconv(.c) void;
