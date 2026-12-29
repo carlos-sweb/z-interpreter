@@ -3725,10 +3725,20 @@ fn evalIndirectParsed(self: *Interpreter, scope: *Environment, program: []const 
                 else => {},
             }
         }
+        const this_val = if (self.global_object) |go| go else JSValue.UNDEFINED;
         var last: JSValue = JSValue.UNDEFINED;
         errdefer last.deinit();
         for (program) |stmt| {
             if (stmt.data == .function_declaration) continue;
+            if (try tryRunProgramBytecode(self, lex_scope, &.{stmt}, this_val, false, false)) |val| {
+                if (stmt.data != .variable and stmt.data != .empty and stmt.data != .class_declaration) {
+                    last.deinit();
+                    last = val;
+                } else {
+                    val.deinit();
+                }
+                continue;
+            }
             const c = try self.evalStatement(lex_scope, stmt);
             if (c.type != .normal) {
                 last.deinit();
@@ -3906,6 +3916,11 @@ fn evalSourceImpl(self: *Interpreter, scope: *Environment, src: []const u8, is_d
         return evalIndirectParsed(self, scope, program, hasUseStrict(program));
     }
     const eval_scope = try self.gcChildEnv(scope);
+    const this_val = eval_scope.resolveThis();
+    defer this_val.deinit();
+    if (try tryRunProgramBytecode(self, eval_scope, program, this_val, false, true)) |val| {
+        return val;
+    }
     const c = try self.evalBody(eval_scope, program);
     return c.value;
 }
@@ -4239,6 +4254,10 @@ pub fn evalScriptSource(self: *Interpreter, src: []const u8) anyerror!JSValue {
         error.InvalidFlow => return self.throwError(.syntax_error, "Illegal return, break, or continue statement in script", .{}),
         else => return err,
     };
+    const this_val = if (self.global_object) |go| go else JSValue.UNDEFINED;
+    if (try tryRunProgramBytecode(self, var_env, program, this_val, true, true)) |val| {
+        return val;
+    }
     const c = try self.evalBody(var_env, program);
     return c.value;
 }
