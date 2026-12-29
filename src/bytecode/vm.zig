@@ -3089,13 +3089,17 @@ fn vmResumeGenerator(
     defer if (interp) |it| abi_rt.zrt_vm_roots_pop(it, &active_roots);
 
     if (saved_state == 1) {
-        if (resume_kind == 2) {
+        const yield_c: u8 = if (saved_pc > 0 and saved_pc - 1 < block.ops.len and block.ops[saved_pc - 1].opcode == .yield_value)
+            block.ops[saved_pc - 1].c
+        else
+            0;
+        if (resume_kind == 2 and yield_c == 0) {
             _ = abi_rt.zrt_vm_gen_save(gen_obj, saved_pc, 3, JSValue.UNDEFINED.bits, saved_env, saved_dst_reg, saved_env_depth, null, 0);
             out_status.* = 0;
             return if (needsDeinit(sent_val)) sent_val.retain() else sent_val;
         } else if (resume_kind == 1) {
-            // saved_pc points to the instruction AFTER `.await_value`. Rewind by 1
-            // so `findExceptionRange` matches try blocks ending right at `await`.
+            // saved_pc points to the instruction AFTER `.await_value`/`.yield_value`. Rewind by 1
+            // so `findExceptionRange` matches try blocks ending right at `await`/`yield`.
             frames[0].pc = saved_pc -| 1;
             const thrown = if (needsDeinit(sent_val)) sent_val.retain() else sent_val;
             _ = handleJsThrow(frames, saved_realms, &frame_count, registers, &reg_top, &catch_stack, &catch_top, thrown) catch |err| {
@@ -3106,6 +3110,10 @@ fn vmResumeGenerator(
         } else {
             if (saved_dst_reg < reg_count) {
                 try setRegTracked(&frames[0], registers[0..reg_count], @intCast(saved_dst_reg), if (needsDeinit(sent_val)) sent_val.retain() else sent_val);
+            }
+            if (yield_c == 1 and saved_dst_reg + 1 < reg_count) {
+                const k_val = if (resume_kind == 2) JSValue.fromNumberFast(2.0) else JSValue.fromNumberFast(0.0);
+                try setRegTracked(&frames[0], registers[0..reg_count], @intCast(saved_dst_reg + 1), k_val);
             }
         }
     }

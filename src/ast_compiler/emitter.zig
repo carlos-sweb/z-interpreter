@@ -319,6 +319,11 @@ pub const BytecodeEmitter = struct {
         }
     };
 
+    const IterCloseCtx = struct {
+        iter_reg: u8,
+        done_reg: u8,
+    };
+
     const EmitterBinding = struct {
         name: []const u8,
         slot: u16,
@@ -345,7 +350,7 @@ pub const BytecodeEmitter = struct {
     scope_depth: u16 = 0,
     block_env_depth: u16 = 0,
     try_depth: u16 = 0,
-    iter_close_depth: u16 = 0,
+    iter_close_stack: std.ArrayListUnmanaged(IterCloseCtx) = .empty,
     current_loop: ?*LoopCtx = null,
     pending_label: ?[]const u8 = null,
     is_module: bool = false,
@@ -380,6 +385,7 @@ pub const BytecodeEmitter = struct {
         defer {
             for (self.finally_stack.items) |*fc| fc.deinit(allocator);
             self.finally_stack.deinit(allocator);
+            self.iter_close_stack.deinit(allocator);
         }
         errdefer self.ops.deinit(allocator);
         errdefer {
@@ -556,6 +562,7 @@ pub const BytecodeEmitter = struct {
         defer {
             for (self.finally_stack.items) |*fc| fc.deinit(allocator);
             self.finally_stack.deinit(allocator);
+            self.iter_close_stack.deinit(allocator);
         }
         errdefer self.ops.deinit(allocator);
         errdefer {
@@ -707,6 +714,7 @@ pub const BytecodeEmitter = struct {
         defer {
             for (self.finally_stack.items) |*fc| fc.deinit(allocator);
             self.finally_stack.deinit(allocator);
+            self.iter_close_stack.deinit(allocator);
         }
         errdefer self.ops.deinit(allocator);
         errdefer {
@@ -1262,8 +1270,8 @@ pub const BytecodeEmitter = struct {
                 const err_val_reg = try self.allocRegister();
                 const try_start: u32 = @intCast(self.ops.items.len);
                 {
-                    self.iter_close_depth += 1;
-                    defer self.iter_close_depth -= 1;
+                    try self.iter_close_stack.append(self.allocator, .{ .iter_reg = iter_reg, .done_reg = done_reg });
+                    defer _ = self.iter_close_stack.pop();
 
                     for (arr.elements) |maybe_el| {
                         const val_reg = try self.allocRegister();
@@ -3471,16 +3479,59 @@ pub const BytecodeEmitter = struct {
             .function_like => |ptr| return self.emitFunctionLike(ptr),
             .class_like => |ptr| return self.emitClassLike(ptr),
             .yield_expr => |y| {
-                if (y.delegate or self.finally_stack.items.len > 0 or self.iter_close_depth > 0 or !self.scope.flags.is_generator) {
+                if (y.delegate or !self.scope.flags.is_generator) {
                     return error.UnsupportedSyntax;
                 }
                 const val_reg = if (y.argument) |arg|
                     try self.emitExpression(arg)
                 else
                     try self.emitSimple(.load_undefined);
-                const dst = try self.allocRegister();
-                try self.emitOp(.{ .opcode = .yield_value, .a = dst, .b = val_reg });
+                if (self.finally_stack.items.len == 0 and self.iter_close_stack.items.len == 0) {
+                    const dst = try self.allocRegister();
+                    try self.emitOp(.{ .opcode = .yield_value, .a = dst, .b = val_reg, .c = 0 });
+                    self.freeRegister(val_reg);
+                    return dst;
+                }
+                // Return-intercept mode (op.c == 1): allocate consecutive (dst, kind)
+                // so `gen.return(v)` delivers (v, 2) instead of bypassing cleanup.
+                const dst = try self.allocTopRegister();
+                const kind_reg = try self.allocTopRegister();
+                try self.emitOp(.{ .opcode = .yield_value, .a = dst, .b = val_reg, .c = 1 });
                 self.freeRegister(val_reg);
+
+                const code_reg = try self.allocRegister();
+                const cmp_reg = try self.allocRegister();
+                try self.emitLoadSmallInt(code_reg, 0.0);
+                try self.emitOp(.{ .opcode = .eq, .a = cmp_reg, .b = kind_reg, .c = code_reg });
+                const normal_jump = try self.emitJump(.jump_if_true, cmp_reg);
+                self.freeRegister(cmp_reg);
+                self.freeRegister(code_reg);
+
+                // `resume_kind == 2` (`gen.return(v)`): close active iterators LIFO first.
+                var ic_idx = self.iter_close_stack.items.len;
+                while (ic_idx > 0) {
+                    ic_idx -= 1;
+                    const ic = self.iter_close_stack.items[ic_idx];
+                    const skip_close = try self.emitJump(.jump_if_true, ic.done_reg);
+                    try self.emitOp(.{ .opcode = .load_true, .a = ic.done_reg });
+                    try self.emitOp(.{ .opcode = .iter_close, .a = ic.iter_reg, .b = 0 });
+                    try self.patchJump(skip_close, self.ops.items.len);
+                }
+
+                if (self.finally_stack.items.len > 0) {
+                    const outer = &self.finally_stack.items[self.finally_stack.items.len - 1];
+                    if (dst != outer.val_reg) {
+                        try self.emitOp(.{ .opcode = .move, .a = outer.val_reg, .b = dst });
+                    }
+                    try self.emitLoadSmallInt(outer.kind_reg, 2.0);
+                    outer.has_return = true;
+                    const j = try self.emitJump(.jump, 0);
+                    try outer.jumps.append(self.allocator, j);
+                } else {
+                    try self.emitOp(.{ .opcode = .return_value, .a = dst });
+                }
+                try self.patchJump(normal_jump, self.ops.items.len);
+                self.freeRegister(kind_reg);
                 return dst;
             },
             .await_expr => |inner| {
@@ -4343,8 +4394,8 @@ pub const BytecodeEmitter = struct {
                 const err_val_reg = try self.allocRegister();
                 const try_start: u32 = @intCast(self.ops.items.len);
                 {
-                    self.iter_close_depth += 1;
-                    defer self.iter_close_depth -= 1;
+                    try self.iter_close_stack.append(self.allocator, .{ .iter_reg = iter_reg, .done_reg = done_reg });
+                    defer _ = self.iter_close_stack.pop();
 
                     for (items) |maybe_el| {
                         const el = maybe_el orelse {
