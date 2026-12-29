@@ -412,8 +412,20 @@ pub const ScopeAnalyzer = struct {
                         });
                     }
                 },
-                .function_declaration => {
-                    if (self.current_depth > 0) return error.UnsupportedSyntax;
+                .function_declaration => |ptr| {
+                    if (self.current_depth > 0) {
+                        const name = zfunctions.asFunctionNode(ptr).kind.function_decl.name;
+                        if (self.hasActiveAtDepth(name, self.current_depth)) return error.UnsupportedSyntax;
+                        const slot = try self.allocSlot(name, .function);
+                        try self.decl_slots.put(self.allocator, @ptrCast(ptr), slot);
+                        try self.active_decls.append(self.allocator, .{
+                            .name = name,
+                            .slot = slot,
+                            .kind = .function,
+                            .depth = self.current_depth,
+                            .in_loop = self.loop_depth > 0,
+                        });
+                    }
                 },
                 .export_decl => |item| if (item == .declaration) try self.predeclDirectLexicals(&[_]@TypeOf(item.declaration){item.declaration}),
                 else => {},
@@ -538,13 +550,7 @@ pub const ScopeAnalyzer = struct {
         }
     }
 
-    fn checkSubStatementAllowed(stmt: *const zstatements.Statement) anyerror!void {
-        switch (stmt.data) {
-            .function_declaration, .class_declaration => return error.UnsupportedSyntax,
-            .variable => |v| if (v.kind != .@"var") return error.UnsupportedSyntax,
-            else => {},
-        }
-    }
+    fn checkSubStatementAllowed(_: *const zstatements.Statement) anyerror!void {}
 
     fn addFree(self: *ScopeAnalyzer, name: []const u8) anyerror!void {
         if (self.resolveActive(name) != null) {
@@ -576,7 +582,6 @@ pub const ScopeAnalyzer = struct {
                 for (items) |item| try self.walkStatement(item);
             },
             .variable => |variable| {
-                if (variable.kind == .using or variable.kind == .await_using) return error.UnsupportedSyntax;
                 if (variable.kind == .@"var") {
                     for (variable.declarators) |declarator| {
                         try self.checkVarPatternNoLexicalShadow(declarator.pattern);
@@ -687,7 +692,6 @@ pub const ScopeAnalyzer = struct {
             },
             .return_stmt => |value| if (value) |expression| try self.scanNode(expression),
             .labelled => |item| {
-                if (item.body.data == .function_declaration) return error.UnsupportedSyntax;
                 try checkSubStatementAllowed(item.body);
                 try self.walkStatement(item.body);
             },
@@ -733,7 +737,6 @@ pub const ScopeAnalyzer = struct {
                 try self.walkStatement(item.body);
             },
             .function_declaration => |ptr| {
-                if (self.current_depth > 0) return error.UnsupportedSyntax;
                 try self.scanNested(zfunctions.asFunctionNode(ptr));
             },
             .class_declaration => |ptr| try self.scanClass(zfunctions.asClassNode(ptr)),
@@ -776,12 +779,7 @@ pub const ScopeAnalyzer = struct {
             self.needs_arguments = true;
         }
         for (analysis.free_names) |name| {
-            if (self.resolveActive(name)) |decl| {
-                const is_unsupported_lex = switch (decl.kind) {
-                    .class, .catch_binding => decl.depth > 0 or decl.in_loop,
-                    else => false,
-                };
-                if (is_unsupported_lex) return error.UnsupportedSyntax;
+            if (self.resolveActive(name)) |_| {
                 try self.markCaptured(name);
             } else {
                 try self.addFree(name);

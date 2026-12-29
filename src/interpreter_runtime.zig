@@ -2546,6 +2546,10 @@ fn stepAsyncDispose(ctx: *@import("interpreter_gc.zig").AsyncDisposeCtx) anyerro
 }
 
 fn disposeScopeAsyncInner(it: *Interpreter, env: *Environment, has_throw: bool, thrown_val: JSValue) !JSValue {
+    if (env.disposables.items.len == 0) {
+        if (has_throw) return it.throwValue(thrown_val.retain());
+        return JSValue.UNDEFINED;
+    }
     const gc = @import("interpreter_gc.zig");
     const p = try it.gcNewPromise();
     errdefer p.deinit();

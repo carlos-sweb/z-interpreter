@@ -543,6 +543,17 @@ pub const BytecodeEmitter = struct {
         } };
     }
 
+    fn isEmptyCompletionBlock(items: []const *zstatements.Statement) bool {
+        for (items) |s| {
+            switch (s.data) {
+                .empty, .variable, .function_declaration, .class_declaration => {},
+                .block => |nested| if (!isEmptyCompletionBlock(nested)) return false,
+                else => return false,
+            }
+        }
+        return true;
+    }
+
     pub fn emitScript(allocator: Allocator, statements: anytype) !CompiledCodeBlock {
         const scope = try codeblock.ScopeAnalyzer.analyzeStatements(allocator, statements);
         if (scope.flags.has_super) {
@@ -591,15 +602,27 @@ pub const BytecodeEmitter = struct {
 
         var last_register: ?u8 = null;
         for (statements, 0..) |statement, idx| {
-            if (last_register) |prev| {
-                if (prev >= self.scope.local_count) {
-                    try self.emitOp(.{ .opcode = .load_undefined, .a = prev });
+            const keep_prev = switch (statement.data) {
+                .empty, .variable, .function_declaration, .class_declaration => true,
+                .block => |items| isEmptyCompletionBlock(items),
+                else => false,
+            };
+            if (!keep_prev) {
+                if (last_register) |prev| {
+                    if (prev >= self.scope.local_count) {
+                        try self.emitOp(.{ .opcode = .load_undefined, .a = prev });
+                    }
+                    self.freeRegister(prev);
                 }
-                self.freeRegister(prev);
+                last_register = null;
             }
             switch (statement.data) {
-                .function_declaration => {
-                    last_register = null;
+                .function_declaration => {},
+                .empty, .variable, .class_declaration => {
+                    try self.emitStatement(statement);
+                },
+                .block => {
+                    try self.emitStatement(statement);
                 },
                 .expr_stmt => |expr| {
                     last_register = try self.emitExpression(expr);
@@ -902,22 +925,121 @@ pub const BytecodeEmitter = struct {
         };
     }
 
+    fn emitAsyncDisposeScope(self: *BytecodeEmitter, err_val_reg: u8, kind_reg: u8) anyerror!void {
+        const saved_val = try self.allocRegister();
+        try self.emitOp(.{ .opcode = .move, .a = saved_val, .b = err_val_reg });
+        try self.emitOp(.{ .opcode = .dispose_scope, .a = err_val_reg, .b = kind_reg, .c = 1 });
+        const undef_reg = try self.emitSimple(.load_undefined);
+        const cmp_reg = try self.allocRegister();
+        try self.emitOp(.{ .opcode = .eq, .a = cmp_reg, .b = err_val_reg, .c = undef_reg });
+        self.freeRegister(undef_reg);
+        const skip_await = try self.emitJump(.jump_if_true, cmp_reg);
+        self.freeRegister(cmp_reg);
+        try self.emitOp(.{ .opcode = .await_value, .a = err_val_reg, .b = err_val_reg });
+        try self.patchJump(skip_await, self.ops.items.len);
+        try self.emitOp(.{ .opcode = .move, .a = err_val_reg, .b = saved_val });
+        try self.emitOp(.{ .opcode = .load_undefined, .a = saved_val });
+        self.freeRegister(saved_val);
+    }
+
     fn emitBody(self: *BytecodeEmitter, body: zfunctions.FunctionBody) !void {
         switch (body) {
             .expression => |expression| {
                 try self.emitTailReturn(expression);
             },
             .block => |block| {
-                for (block.data.block) |statement| {
+                const items = block.data.block;
+                var has_using = false;
+                var has_await_using = false;
+                for (items) |item| {
+                    if (item.data == .variable and (item.data.variable.kind == .using or item.data.variable.kind == .await_using)) {
+                        has_using = true;
+                        if (item.data.variable.kind == .await_using) has_await_using = true;
+                    }
+                }
+                for (items) |statement| {
                     if (statement.data == .function_declaration) {
                         try self.emitStatement(statement);
                     }
                 }
-                for (block.data.block) |statement| {
-                    if (statement.data == .function_declaration) continue;
-                    try self.emitStatement(statement);
+                if (!has_using) {
+                    for (items) |statement| {
+                        if (statement.data == .function_declaration) continue;
+                        try self.emitStatement(statement);
+                    }
+                    try self.emitOp(.{ .opcode = .return_undefined });
+                } else {
+                    const env_mark = self.block_env_depth;
+                    const kind_reg = try self.allocRegister();
+                    const err_val_reg = try self.allocRegister();
+                    const ctx_idx = self.finally_stack.items.len;
+                    try self.finally_stack.append(self.allocator, .{
+                        .kind_reg = kind_reg,
+                        .val_reg = err_val_reg,
+                    });
+                    errdefer {
+                        if (self.finally_stack.items.len > ctx_idx) {
+                            var fc = self.finally_stack.pop().?;
+                            fc.deinit(self.allocator);
+                        }
+                    }
+                    const try_start: u32 = @intCast(self.ops.items.len);
+                    for (items) |statement| {
+                        if (statement.data == .function_declaration) continue;
+                        try self.emitStatement(statement);
+                    }
+                    const try_end: u32 = @intCast(self.ops.items.len);
+                    try self.emitLoadSmallInt(kind_reg, 0.0);
+                    const normal_to_fin = try self.emitJump(.jump, 0);
+                    const throw_handler_pc: u32 = @intCast(self.ops.items.len);
+                    try self.exception_ranges.append(self.allocator, .{
+                        .start_pc = try_start,
+                        .end_pc = try_end,
+                        .handler_pc = throw_handler_pc,
+                        .target_reg = err_val_reg,
+                        .kind = .finally_block,
+                        .env_depth = std.math.cast(u8, env_mark) orelse return error.UnsupportedSyntax,
+                    });
+                    try self.emitLoadSmallInt(kind_reg, 1.0);
+                    const finally_pc = self.ops.items.len;
+                    try self.patchJump(normal_to_fin, finally_pc);
+                    var ctx = self.finally_stack.pop().?;
+                    defer ctx.deinit(self.allocator);
+                    for (ctx.jumps.items) |j| try self.patchJump(j, finally_pc);
+                    while (self.block_env_depth > env_mark) {
+                        try self.emitOp(.{ .opcode = .pop_env });
+                        self.block_env_depth -= 1;
+                    }
+                    if (has_await_using and self.scope.flags.is_async) {
+                        try self.emitAsyncDisposeScope(err_val_reg, kind_reg);
+                    } else {
+                        try self.emitOp(.{ .opcode = .dispose_scope, .a = err_val_reg, .b = kind_reg });
+                    }
+                    const cmp_reg = try self.allocRegister();
+                    const code_reg = try self.allocRegister();
+                    try self.emitLoadSmallInt(code_reg, 0.0);
+                    try self.emitOp(.{ .opcode = .eq, .a = cmp_reg, .b = kind_reg, .c = code_reg });
+                    const normal_exit = try self.emitJump(.jump_if_true, cmp_reg);
+                    try self.emitLoadSmallInt(code_reg, 1.0);
+                    try self.emitOp(.{ .opcode = .eq, .a = cmp_reg, .b = kind_reg, .c = code_reg });
+                    const not_throw = try self.emitJump(.jump_if_false, cmp_reg);
+                    try self.emitOp(.{ .opcode = .throw_value, .a = err_val_reg });
+                    try self.patchJump(not_throw, self.ops.items.len);
+                    if (ctx.has_return) {
+                        try self.emitLoadSmallInt(code_reg, 2.0);
+                        try self.emitOp(.{ .opcode = .eq, .a = cmp_reg, .b = kind_reg, .c = code_reg });
+                        const not_ret = try self.emitJump(.jump_if_false, cmp_reg);
+                        try self.emitOp(.{ .opcode = .return_value, .a = err_val_reg });
+                        try self.patchJump(not_ret, self.ops.items.len);
+                    }
+                    try self.emitFinallyPendingTargets(&ctx, kind_reg, cmp_reg, code_reg);
+                    self.freeRegister(code_reg);
+                    self.freeRegister(cmp_reg);
+                    try self.patchJump(normal_exit, self.ops.items.len);
+                    self.freeRegister(err_val_reg);
+                    self.freeRegister(kind_reg);
+                    try self.emitOp(.{ .opcode = .return_undefined });
                 }
-                try self.emitOp(.{ .opcode = .return_undefined });
             },
         }
     }
@@ -1107,13 +1229,7 @@ pub const BytecodeEmitter = struct {
                         self.block_env_depth -= 1;
                     }
                     if (has_await_using and self.scope.flags.is_async) {
-                        const saved_val = try self.allocRegister();
-                        try self.emitOp(.{ .opcode = .move, .a = saved_val, .b = err_val_reg });
-                        try self.emitOp(.{ .opcode = .dispose_scope, .a = err_val_reg, .b = kind_reg, .c = 1 });
-                        try self.emitOp(.{ .opcode = .await_value, .a = err_val_reg, .b = err_val_reg });
-                        try self.emitOp(.{ .opcode = .move, .a = err_val_reg, .b = saved_val });
-                        try self.emitOp(.{ .opcode = .load_undefined, .a = saved_val });
-                        self.freeRegister(saved_val);
+                        try self.emitAsyncDisposeScope(err_val_reg, kind_reg);
                     } else {
                         try self.emitOp(.{ .opcode = .dispose_scope, .a = err_val_reg, .b = kind_reg });
                     }
@@ -2040,13 +2156,7 @@ pub const BytecodeEmitter = struct {
                 self.block_env_depth -= 1;
             }
             if (is_await_using_hdr) {
-                const saved_val = try self.allocRegister();
-                try self.emitOp(.{ .opcode = .move, .a = saved_val, .b = u_err_reg });
-                try self.emitOp(.{ .opcode = .dispose_scope, .a = u_err_reg, .b = u_kind_reg, .c = 1 });
-                try self.emitOp(.{ .opcode = .await_value, .a = u_err_reg, .b = u_err_reg });
-                try self.emitOp(.{ .opcode = .move, .a = u_err_reg, .b = saved_val });
-                try self.emitOp(.{ .opcode = .load_undefined, .a = saved_val });
-                self.freeRegister(saved_val);
+                try self.emitAsyncDisposeScope(u_err_reg, u_kind_reg);
             } else {
                 try self.emitOp(.{ .opcode = .dispose_scope, .a = u_err_reg, .b = u_kind_reg });
             }
@@ -2315,13 +2425,7 @@ pub const BytecodeEmitter = struct {
                 self.block_env_depth -= 1;
             }
             if (is_await_using_hdr) {
-                const saved_val = try self.allocRegister();
-                try self.emitOp(.{ .opcode = .move, .a = saved_val, .b = u_err_reg });
-                try self.emitOp(.{ .opcode = .dispose_scope, .a = u_err_reg, .b = u_kind_reg, .c = 1 });
-                try self.emitOp(.{ .opcode = .await_value, .a = u_err_reg, .b = u_err_reg });
-                try self.emitOp(.{ .opcode = .move, .a = u_err_reg, .b = saved_val });
-                try self.emitOp(.{ .opcode = .load_undefined, .a = saved_val });
-                self.freeRegister(saved_val);
+                try self.emitAsyncDisposeScope(u_err_reg, u_kind_reg);
             } else {
                 try self.emitOp(.{ .opcode = .dispose_scope, .a = u_err_reg, .b = u_kind_reg });
             }
@@ -2510,6 +2614,26 @@ pub const BytecodeEmitter = struct {
         const const_idx = try self.addConstant(.{ .function_node = function });
         const fn_reg = try self.allocRegister();
         try self.emitOp(.{ .opcode = .make_closure, .a = fn_reg, .b = const_idx });
+        if (self.scope_depth > 0) {
+            if (self.resolveBinding(name)) |b| {
+                const b_idx = self.findBindingIndexBySlot(b.slot) orelse return error.UnsupportedSyntax;
+                self.bindings.items[b_idx].initialized = true;
+                self.bindings.items[b_idx].assigned = true;
+                if (!b.captured) {
+                    const local_slot = try small(b.slot);
+                    try self.emitOp(.{ .opcode = .store_local, .a = local_slot, .b = fn_reg });
+                } else if (!self.bindings.items[b_idx].prebound_tdz) {
+                    const constant = try self.addConstant(.{ .property_key = name });
+                    try self.emitOp(.{ .opcode = .push_env_var, .a = constant, .b = 0, .c = fn_reg });
+                    self.block_env_depth += 1;
+                } else {
+                    const constant = try self.addConstant(.{ .property_key = name });
+                    try self.emitOp(.{ .opcode = .store_global, .a = constant, .b = fn_reg, .c = 1 });
+                }
+                self.freeRegister(fn_reg);
+                return;
+            }
+        }
         try self.emitStore(name, fn_reg);
         self.freeRegister(fn_reg);
     }
@@ -3251,13 +3375,7 @@ pub const BytecodeEmitter = struct {
             }
             if (has_using) {
                 if (has_await_using and self.scope.flags.is_async) {
-                    const saved_val = try self.allocRegister();
-                    try self.emitOp(.{ .opcode = .move, .a = saved_val, .b = err_val_reg });
-                    try self.emitOp(.{ .opcode = .dispose_scope, .a = err_val_reg, .b = kind_reg, .c = 1 });
-                    try self.emitOp(.{ .opcode = .await_value, .a = err_val_reg, .b = err_val_reg });
-                    try self.emitOp(.{ .opcode = .move, .a = err_val_reg, .b = saved_val });
-                    try self.emitOp(.{ .opcode = .load_undefined, .a = saved_val });
-                    self.freeRegister(saved_val);
+                    try self.emitAsyncDisposeScope(err_val_reg, kind_reg);
                 } else {
                     try self.emitOp(.{ .opcode = .dispose_scope, .a = err_val_reg, .b = kind_reg });
                 }
