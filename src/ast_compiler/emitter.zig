@@ -2505,7 +2505,10 @@ pub const BytecodeEmitter = struct {
         }
         if (cur.data == .member) {
             const m = cur.data.member;
-            if (m.object.data == .super_expr) return error.UnsupportedSyntax;
+            if (m.object.data == .super_expr) {
+                try self.emitOp(.{ .opcode = .throw_value, .a = 0, .b = 2 });
+                return self.emitSimple(.load_undefined);
+            }
             if (!m.computed and m.property.data == .identifier) {
                 const prop_name = m.property.data.identifier;
                 if (prop_name.len > 0 and prop_name[0] == '#') return error.UnsupportedSyntax;
@@ -2847,28 +2850,54 @@ pub const BytecodeEmitter = struct {
                         try short_jumps.append(self.allocator, nil_jump);
                         try self.patchJump(ok_jump, self.ops.items.len);
                     }
-                    const argument_slots: u16 = std.math.cast(u16, c.args.len) orelse return error.TooManyRegisters;
-                    const arg_count = try small(argument_slots);
                     const callee_slot = try self.allocTopRegister();
                     if (val_reg != callee_slot) {
                         try self.emitOp(.{ .opcode = .move, .a = callee_slot, .b = val_reg });
                     }
-                    const arg_base = self.next_register;
-                    self.next_register = arg_base + argument_slots;
-                    self.max_register = @max(self.max_register, self.next_register);
-                    for (c.args, 0..) |arg, idx| {
-                        if (arg.data == .spread) return error.UnsupportedSyntax;
-                        const target_slot = try small(arg_base + @as(u16, @intCast(idx)));
-                        const v = try self.emitExpression(arg);
-                        if (v != target_slot) {
-                            try self.emitOp(.{ .opcode = .move, .a = target_slot, .b = v });
-                            self.freeRegister(v);
+                    var has_spread = false;
+                    for (c.args) |arg| {
+                        if (arg.data == .spread) {
+                            has_spread = true;
+                            break;
                         }
                     }
-                    for (0..argument_slots) |i| self.freeRegister(@intCast(arg_base + argument_slots - 1 - i));
-                    const slot = std.math.cast(u8, self.call_sites.items.len) orelse return error.UnsupportedSyntax;
-                    try self.call_sites.append(self.allocator, .{ .arg_count = arg_count, .this_reg = this_reg, .global_name = null });
-                    try self.emitOp(.{ .opcode = .call, .a = callee_slot, .b = callee_slot, .c = slot });
+                    if (has_spread) {
+                        const args_arr = try self.allocTopRegister();
+                        try self.emitOp(.{ .opcode = .new_array, .a = args_arr, .b = 0 });
+                        for (c.args) |arg| {
+                            if (arg.data == .spread) {
+                                const sp_reg = try self.emitExpression(arg.data.spread);
+                                try self.emitOp(.{ .opcode = .array_push_spread, .a = args_arr, .b = sp_reg });
+                                self.freeRegister(sp_reg);
+                            } else {
+                                const v_reg = try self.emitExpression(arg);
+                                try self.emitOp(.{ .opcode = .array_push, .a = args_arr, .b = v_reg });
+                                self.freeRegister(v_reg);
+                            }
+                        }
+                        const slot = std.math.cast(u8, self.call_sites.items.len) orelse return error.UnsupportedSyntax;
+                        try self.call_sites.append(self.allocator, .{ .arg_count = 0, .this_reg = this_reg, .global_name = null });
+                        try self.emitOp(.{ .opcode = .call_spread, .a = callee_slot, .b = callee_slot, .c = slot });
+                        self.freeRegister(args_arr);
+                    } else {
+                        const argument_slots: u16 = std.math.cast(u16, c.args.len) orelse return error.TooManyRegisters;
+                        const arg_count = try small(argument_slots);
+                        const arg_base = self.next_register;
+                        self.next_register = arg_base + argument_slots;
+                        self.max_register = @max(self.max_register, self.next_register);
+                        for (c.args, 0..) |arg, idx| {
+                            const target_slot = try small(arg_base + @as(u16, @intCast(idx)));
+                            const v = try self.emitExpression(arg);
+                            if (v != target_slot) {
+                                try self.emitOp(.{ .opcode = .move, .a = target_slot, .b = v });
+                                self.freeRegister(v);
+                            }
+                        }
+                        for (0..argument_slots) |i| self.freeRegister(@intCast(arg_base + argument_slots - 1 - i));
+                        const slot = std.math.cast(u8, self.call_sites.items.len) orelse return error.UnsupportedSyntax;
+                        try self.call_sites.append(self.allocator, .{ .arg_count = arg_count, .this_reg = this_reg, .global_name = null });
+                        try self.emitOp(.{ .opcode = .call, .a = callee_slot, .b = callee_slot, .c = slot });
+                    }
                     if (this_reg) |tr| {
                         self.freeRegister(tr);
                         this_reg = null;
@@ -3948,7 +3977,6 @@ pub const BytecodeEmitter = struct {
         self.next_register += argument_slots;
         self.max_register = @max(self.max_register, self.next_register);
         for (call.args, 0..) |argument, index| {
-            if (argument.data == .spread) return error.UnsupportedSyntax;
             const target_slot = try small(arg_base + @as(u16, @intCast(index)));
             const value = try self.emitExpression(argument);
             if (value == target_slot) {
@@ -4020,7 +4048,6 @@ pub const BytecodeEmitter = struct {
             try self.emitOp(.{ .opcode = .move, .a = callee_slot, .b = callee_val });
         }
         for (args_slice, 0..) |argument, index| {
-            if (argument.data == .spread) return error.UnsupportedSyntax;
             const target_slot = try small(base_slot + 1 + @as(u16, @intCast(index)));
             const value = try self.emitExpression(argument);
             if (value == target_slot) {
