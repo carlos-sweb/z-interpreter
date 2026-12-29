@@ -366,7 +366,7 @@ pub const BytecodeEmitter = struct {
             }
         }
         const scope = try codeblock.ScopeAnalyzer.analyze(allocator, function);
-        if (scope.flags.has_super or ((function.is_async or function.is_generator) and scope.flags.needs_arguments)) {
+        if ((function.is_async or function.is_generator) and scope.flags.needs_arguments) {
             var mut_scope = scope;
             mut_scope.deinit(allocator);
             return error.UnsupportedSyntax;
@@ -5425,8 +5425,6 @@ pub const BytecodeEmitter = struct {
                             }
                         },
                         .method => {
-                            const mfn = zfunctions.asFunctionNode(prop.value.data.function_like);
-                            if (functionContainsIdent(mfn, "eval")) return error.UnsupportedSyntax;
                             if (prop.computed) {
                                 const key_reg = try self.emitExpression(prop.key);
                                 try self.emitOp(.{ .opcode = .to_prop_key, .a = key_reg, .b = dst });

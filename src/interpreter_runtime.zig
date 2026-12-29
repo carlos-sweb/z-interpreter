@@ -2199,6 +2199,29 @@ fn stepAsyncVm(ctx: *@import("interpreter_gc.zig").AsyncVmCtx, resume_kind: u8, 
     try self.subscribePromise(awaited_p, on_f, on_r, null);
 }
 
+fn prepareBytecodeClassEnv(
+    self: *Interpreter,
+    closure_env: *Environment,
+    this_value: ?JSValue,
+    actual_this: JSValue,
+    super_proto: ?JSValue,
+    private_ctx: ?*anyopaque,
+    home_object: ?JSValue,
+) !*Environment {
+    const has_class_ctx = private_ctx != null or super_proto != null or home_object != null or closure_env.resolvePrivateCtx() != null;
+    if (!has_class_ctx) return closure_env;
+    const ce = try self.gcChildEnv(closure_env);
+    ce.escaping = true;
+    if (this_value != null) {
+        ce.this_value = actual_this.retain();
+        ce.new_target = (self.pending_call_new_target orelse JSValue.UNDEFINED).retain();
+    }
+    if (super_proto) |sp| ce.super_proto = sp.retain();
+    if (private_ctx) |pc| ce.private_ctx = pc;
+    if (home_object) |ho| ce.home_object = ho.retain();
+    return ce;
+}
+
 pub fn runAsyncFunctionBytecode(
     self: *Interpreter,
     fnode: *zfunctions.FunctionNode,
@@ -2211,9 +2234,6 @@ pub fn runAsyncFunctionBytecode(
 ) anyerror!?JSValue {
     if (!self.compile_options.use_bytecode_vm) return null;
     if (fnode.is_generator) return null;
-    if (private_ctx != null or super_proto != null or home_object != null or closure_env.resolvePrivateCtx() != null) {
-        return null;
-    }
     const iclass = @import("interpreter_class.zig");
     const cb = iclass.getOrCompileBytecode(self, fnode) orelse return null;
     var resolved_this = false;
@@ -2222,15 +2242,16 @@ pub fn runAsyncFunctionBytecode(
         break :blk closure_env.resolveThis();
     };
     defer if (resolved_this) actual_this.deinit();
+    const vm_env = try prepareBytecodeClassEnv(self, closure_env, this_value, actual_this, super_proto, private_ctx, home_object);
     const reg_count: usize = abi_rt.zvm_block_register_count(cb);
     const p = try self.gcNewPromise();
     errdefer p.deinit();
-    const gen_obj = try newVmGenInner(self, reg_count, @ptrCast(closure_env), actual_this.bits, @ptrCast(@constCast(cb)), true);
+    const gen_obj = try newVmGenInner(self, reg_count, @ptrCast(vm_env), actual_this.bits, @ptrCast(@constCast(cb)), true);
     defer gen_obj.deinit();
     const init_n = @min(args.len, reg_count);
     if (init_n > 0) {
         const regs_bits: [*]const abi_rt.JsBits = @ptrCast(args.ptr);
-        const save_ec = zrt_vm_gen_save(gen_obj.bits, 0, 0, JSValue.UNDEFINED.bits, @ptrCast(closure_env), 0, 0, regs_bits, init_n);
+        const save_ec = zrt_vm_gen_save(gen_obj.bits, 0, 0, JSValue.UNDEFINED.bits, @ptrCast(vm_env), 0, 0, regs_bits, init_n);
         if (save_ec != @backingInt(abi_rt.ErrCode.ok)) return error.OutOfMemory;
     }
     const gc = @import("interpreter_gc.zig");
@@ -4916,9 +4937,6 @@ pub fn makeAsyncGeneratorObjectBytecode(
 ) anyerror!?JSValue {
     if (!self.compile_options.use_bytecode_vm) return null;
     if (!fnode.is_async or !fnode.is_generator) return null;
-    if (private_ctx != null or super_proto != null or home_object != null or closure_env.resolvePrivateCtx() != null) {
-        return null;
-    }
     const iclass = @import("interpreter_class.zig");
     const cb = iclass.getOrCompileBytecode(self, fnode) orelse return null;
     var resolved_this = false;
@@ -4927,18 +4945,19 @@ pub fn makeAsyncGeneratorObjectBytecode(
         break :blk closure_env.resolveThis();
     };
     defer if (resolved_this) actual_this.deinit();
+    const vm_env = try prepareBytecodeClassEnv(self, closure_env, this_value, actual_this, super_proto, private_ctx, home_object);
     var instance_proto: ?JSValue = null;
     defer if (instance_proto) |ip| ip.deinit();
     if (generator_fn) |fn_val| {
         instance_proto = try self.getProperty(fn_val, "prototype");
     }
     const reg_count: usize = abi_rt.zvm_block_register_count(cb);
-    var gen_obj = try newVmGenInner(self, reg_count, @ptrCast(closure_env), actual_this.bits, @ptrCast(@constCast(cb)), true);
+    var gen_obj = try newVmGenInner(self, reg_count, @ptrCast(vm_env), actual_this.bits, @ptrCast(@constCast(cb)), true);
     errdefer gen_obj.deinit();
     const init_n = @min(args.len, reg_count);
     if (init_n > 0) {
         const regs_bits: [*]const abi_rt.JsBits = @ptrCast(args.ptr);
-        const save_ec = zrt_vm_gen_save(gen_obj.bits, 0, 0, JSValue.UNDEFINED.bits, @ptrCast(closure_env), 0, 0, regs_bits, init_n);
+        const save_ec = zrt_vm_gen_save(gen_obj.bits, 0, 0, JSValue.UNDEFINED.bits, @ptrCast(vm_env), 0, 0, regs_bits, init_n);
         if (save_ec != @backingInt(abi_rt.ErrCode.ok)) return error.OutOfMemory;
     }
     const gc = @import("interpreter_gc.zig");
@@ -4975,9 +4994,6 @@ pub fn makeGeneratorObjectBytecode(
 ) anyerror!?JSValue {
     if (!self.compile_options.use_bytecode_vm) return null;
     if (fnode.is_async) return null;
-    if (private_ctx != null or super_proto != null or home_object != null or closure_env.resolvePrivateCtx() != null) {
-        return null;
-    }
     const iclass = @import("interpreter_class.zig");
     const cb = iclass.getOrCompileBytecode(self, fnode) orelse return null;
     var resolved_this = false;
@@ -4986,18 +5002,19 @@ pub fn makeGeneratorObjectBytecode(
         break :blk closure_env.resolveThis();
     };
     defer if (resolved_this) actual_this.deinit();
+    const vm_env = try prepareBytecodeClassEnv(self, closure_env, this_value, actual_this, super_proto, private_ctx, home_object);
     var instance_proto: ?JSValue = null;
     defer if (instance_proto) |ip| ip.deinit();
     if (generator_fn) |fn_val| {
         instance_proto = try self.getProperty(fn_val, "prototype");
     }
     const reg_count: usize = abi_rt.zvm_block_register_count(cb);
-    var gen_obj = try newVmGenInner(self, reg_count, @ptrCast(closure_env), actual_this.bits, @ptrCast(@constCast(cb)), false);
+    var gen_obj = try newVmGenInner(self, reg_count, @ptrCast(vm_env), actual_this.bits, @ptrCast(@constCast(cb)), false);
     errdefer gen_obj.deinit();
     const init_n = @min(args.len, reg_count);
     if (init_n > 0) {
         const regs_bits: [*]const abi_rt.JsBits = @ptrCast(args.ptr);
-        const save_ec = zrt_vm_gen_save(gen_obj.bits, 0, 0, JSValue.UNDEFINED.bits, @ptrCast(closure_env), 0, 0, regs_bits, init_n);
+        const save_ec = zrt_vm_gen_save(gen_obj.bits, 0, 0, JSValue.UNDEFINED.bits, @ptrCast(vm_env), 0, 0, regs_bits, init_n);
         if (save_ec != @backingInt(abi_rt.ErrCode.ok)) return error.OutOfMemory;
     }
     if (instance_proto) |ip| {
