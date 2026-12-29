@@ -324,6 +324,11 @@ pub extern fn zrt_vm_gen_load(
     regs_ptr: ?[*]JsBits,
     regs_len: usize,
 ) callconv(.c) u32;
+pub extern fn zrt_vm_gen_args(
+    gen_obj: JsBits,
+    out_ptr: *?[*]const JsBits,
+    out_len: *usize,
+) callconv(.c) u32;
 // Corte 3C-3: Explicit Resource Management (`using` / `await using`, opcodes 151..152)
 pub extern fn zrt_add_disposable(rt: *RtHandle, env: *EnvHandle, val: JsBits, is_async: u8) callconv(.c) u32;
 pub extern fn zrt_dispose_scope(rt: *RtHandle, env: *EnvHandle, has_throw: u8, thrown_val: JsBits, out_thrown: *JsBits) callconv(.c) u32;

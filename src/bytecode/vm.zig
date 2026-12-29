@@ -3051,11 +3051,16 @@ fn vmResumeGenerator(
     const prop_ic: *[256]PropIC = &tl_prop_ic;
     var frame_count: usize = 1;
 
+    var gen_args_ptr: ?[*]const abi_rt.JsBits = null;
+    var gen_args_len: usize = 0;
+    _ = abi_rt.zrt_vm_gen_args(gen_obj, &gen_args_ptr, &gen_args_len);
     frames[0] = .{
         .block = block,
         .closure_env = saved_env,
         .interp = interp,
         .this_value = saved_this,
+        .args_ptr = if (gen_args_len > 0 and gen_args_ptr != null) @ptrCast(gen_args_ptr.?) else null,
+        .args_count = @intCast(@min(gen_args_len, std.math.maxInt(u16))),
         .pc = saved_pc,
         .reg_base = 0,
         .env_depth = saved_env_depth,

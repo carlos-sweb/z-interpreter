@@ -294,6 +294,11 @@ const _test_stubs = if (builtin.is_test) struct {
     export fn zrt_vm_gen_load(_: abi_rt.JsBits, _: *u32, _: *u8, _: *abi_rt.JsBits, _: *abi_rt.JsBits, _: *?*abi_rt.EnvHandle, _: *u16, _: *u8, _: ?[*]abi_rt.JsBits, _: usize) callconv(.c) u32 {
         return 0;
     }
+    export fn zrt_vm_gen_args(_: abi_rt.JsBits, out_ptr: *?[*]const abi_rt.JsBits, out_len: *usize) callconv(.c) u32 {
+        out_ptr.* = null;
+        out_len.* = 0;
+        return 0;
+    }
     export fn zrt_add_disposable(_: *abi_rt.RtHandle, _: *abi_rt.EnvHandle, _: abi_rt.JsBits, _: u8) callconv(.c) u32 {
         return 0;
     }

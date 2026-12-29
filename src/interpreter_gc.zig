@@ -72,6 +72,7 @@ pub const VmGeneratorFrame = struct {
     this_value: JSValue = JSValue.UNDEFINED,
     pending_val: JSValue = JSValue.UNDEFINED,
     regs: []JSValue = &.{},
+    args: []JSValue = &.{},
     pc: u32 = 0,
     dst_reg: u16 = 0,
     env_depth: u8 = 0,
@@ -336,6 +337,7 @@ const Marker = struct {
                 self.value(f.this_value);
                 self.value(f.pending_val);
                 for (f.regs) |r| self.value(r);
+                for (f.args) |a| self.value(a);
             },
             .async_vm_ctx => |c| {
                 self.value(c.gen_obj);
@@ -1595,6 +1597,12 @@ pub fn freeGarbageNode(self: *Interpreter, node: GcNode, sweeper: *Sweeper) void
                 sweeper.value(rv);
             }
             if (f.regs.len > 0) self.gc_allocator.free(f.regs);
+            for (f.args) |*a| {
+                const av = a.*;
+                a.* = JSValue.UNDEFINED;
+                sweeper.value(av);
+            }
+            if (f.args.len > 0) self.gc_allocator.free(f.args);
             self.gc_allocator.destroy(f);
         },
         .async_vm_ctx => |c| {

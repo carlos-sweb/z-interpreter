@@ -2199,6 +2199,68 @@ fn stepAsyncVm(ctx: *@import("interpreter_gc.zig").AsyncVmCtx, resume_kind: u8, 
     try self.subscribePromise(awaited_p, on_f, on_r, null);
 }
 
+pub export fn zrt_vm_gen_args(
+    gen_obj_bits: abi_rt.JsBits,
+    out_ptr: *?[*]const abi_rt.JsBits,
+    out_len: *usize,
+) callconv(.c) u32 {
+    const f = unwrapVmGenFrame(gen_obj_bits) orelse {
+        out_ptr.* = null;
+        out_len.* = 0;
+        return @backingInt(abi_rt.ErrCode.invalid_argument);
+    };
+    if (f.args.len > 0) {
+        out_ptr.* = @ptrCast(f.args.ptr);
+        out_len.* = f.args.len;
+    } else {
+        out_ptr.* = null;
+        out_len.* = 0;
+    }
+    return @backingInt(abi_rt.ErrCode.ok);
+}
+
+fn storeVmGenArgs(self: *Interpreter, gen_obj: JSValue, args: []const JSValue) !void {
+    if (args.len == 0) return;
+    const f = unwrapVmGenFrame(gen_obj.bits) orelse return;
+    const copy = try self.gc_allocator.alloc(JSValue, args.len);
+    for (args, 0..) |a, i| copy[i] = a.retain();
+    if (f.args.len > 0) {
+        for (f.args) |a| a.deinit();
+        self.gc_allocator.free(f.args);
+    }
+    f.args = copy;
+}
+
+fn genHasComplexParams(fnode: *zfunctions.FunctionNode) bool {
+    if (fnode.params.rest != null) return true;
+    for (fnode.params.items) |p| {
+        if (p.default != null or p.pattern.* != .identifier) return true;
+    }
+    return false;
+}
+
+fn runGeneratorPrologueBytecode(self: *Interpreter, gen_obj: JSValue, cb: *const abi_rt.VmBlockHandle) anyerror!void {
+    const za = self.gcZIntAlloc();
+    var out_status: u8 = 0;
+    const cr = abi_rt.zvm_resume_generator(za, gen_obj.bits, cb, 0, JSValue.UNDEFINED.bits, @ptrCast(self), &out_status);
+    if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) {
+        return switch (@as(abi_rt.ErrCode, @fromBackingInt(cr.err_code))) {
+            .js_throw => error.JsThrow,
+            .out_of_memory => error.OutOfMemory,
+            .not_implemented => error.NotImplemented,
+            .stack_overflow => error.StackOverflow,
+            else => error.UnsupportedOpcode,
+        };
+    }
+    const res_val: JSValue = .{ .bits = cr.val };
+    defer res_val.deinit();
+    if (unwrapVmGenFrame(gen_obj.bits)) |f| {
+        if (out_status == 1) {
+            f.state = .suspended_start;
+        }
+    }
+}
+
 fn prepareBytecodeClassEnv(
     self: *Interpreter,
     closure_env: *Environment,
@@ -2248,6 +2310,7 @@ pub fn runAsyncFunctionBytecode(
     errdefer p.deinit();
     const gen_obj = try newVmGenInner(self, reg_count, @ptrCast(vm_env), actual_this.bits, @ptrCast(@constCast(cb)), true);
     defer gen_obj.deinit();
+    try storeVmGenArgs(self, gen_obj, args);
     const init_n = @min(args.len, reg_count);
     if (init_n > 0) {
         const regs_bits: [*]const abi_rt.JsBits = @ptrCast(args.ptr);
@@ -4946,19 +5009,23 @@ pub fn makeAsyncGeneratorObjectBytecode(
     };
     defer if (resolved_this) actual_this.deinit();
     const vm_env = try prepareBytecodeClassEnv(self, closure_env, this_value, actual_this, super_proto, private_ctx, home_object);
-    var instance_proto: ?JSValue = null;
-    defer if (instance_proto) |ip| ip.deinit();
-    if (generator_fn) |fn_val| {
-        instance_proto = try self.getProperty(fn_val, "prototype");
-    }
     const reg_count: usize = abi_rt.zvm_block_register_count(cb);
     var gen_obj = try newVmGenInner(self, reg_count, @ptrCast(vm_env), actual_this.bits, @ptrCast(@constCast(cb)), true);
     errdefer gen_obj.deinit();
+    try storeVmGenArgs(self, gen_obj, args);
     const init_n = @min(args.len, reg_count);
     if (init_n > 0) {
         const regs_bits: [*]const abi_rt.JsBits = @ptrCast(args.ptr);
         const save_ec = zrt_vm_gen_save(gen_obj.bits, 0, 0, JSValue.UNDEFINED.bits, @ptrCast(vm_env), 0, 0, regs_bits, init_n);
         if (save_ec != @backingInt(abi_rt.ErrCode.ok)) return error.OutOfMemory;
+    }
+    if (genHasComplexParams(fnode)) {
+        try runGeneratorPrologueBytecode(self, gen_obj, cb);
+    }
+    var instance_proto: ?JSValue = null;
+    defer if (instance_proto) |ip| ip.deinit();
+    if (generator_fn) |fn_val| {
+        instance_proto = try self.getProperty(fn_val, "prototype");
     }
     const gc = @import("interpreter_gc.zig");
     const actx = try gc.gcNewAsyncVmGenCtx(self, cb);
@@ -5003,19 +5070,23 @@ pub fn makeGeneratorObjectBytecode(
     };
     defer if (resolved_this) actual_this.deinit();
     const vm_env = try prepareBytecodeClassEnv(self, closure_env, this_value, actual_this, super_proto, private_ctx, home_object);
-    var instance_proto: ?JSValue = null;
-    defer if (instance_proto) |ip| ip.deinit();
-    if (generator_fn) |fn_val| {
-        instance_proto = try self.getProperty(fn_val, "prototype");
-    }
     const reg_count: usize = abi_rt.zvm_block_register_count(cb);
     var gen_obj = try newVmGenInner(self, reg_count, @ptrCast(vm_env), actual_this.bits, @ptrCast(@constCast(cb)), false);
     errdefer gen_obj.deinit();
+    try storeVmGenArgs(self, gen_obj, args);
     const init_n = @min(args.len, reg_count);
     if (init_n > 0) {
         const regs_bits: [*]const abi_rt.JsBits = @ptrCast(args.ptr);
         const save_ec = zrt_vm_gen_save(gen_obj.bits, 0, 0, JSValue.UNDEFINED.bits, @ptrCast(vm_env), 0, 0, regs_bits, init_n);
         if (save_ec != @backingInt(abi_rt.ErrCode.ok)) return error.OutOfMemory;
+    }
+    if (genHasComplexParams(fnode)) {
+        try runGeneratorPrologueBytecode(self, gen_obj, cb);
+    }
+    var instance_proto: ?JSValue = null;
+    defer if (instance_proto) |ip| ip.deinit();
+    if (generator_fn) |fn_val| {
+        instance_proto = try self.getProperty(fn_val, "prototype");
     }
     if (instance_proto) |ip| {
         if (builtins.isObjectLike(ip)) {

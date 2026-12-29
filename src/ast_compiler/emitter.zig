@@ -357,20 +357,7 @@ pub const BytecodeEmitter = struct {
     is_script: bool = false,
 
     pub fn emit(allocator: Allocator, function: *const zfunctions.FunctionNode) !CompiledCodeBlock {
-        if (function.is_generator) {
-            if (function.params.rest != null) return error.UnsupportedSyntax;
-            for (function.params.items) |param| {
-                if (param.default != null or param.pattern.* != .identifier) {
-                    return error.UnsupportedSyntax;
-                }
-            }
-        }
         const scope = try codeblock.ScopeAnalyzer.analyze(allocator, function);
-        if ((function.is_async or function.is_generator) and scope.flags.needs_arguments) {
-            var mut_scope = scope;
-            mut_scope.deinit(allocator);
-            return error.UnsupportedSyntax;
-        }
         var self = BytecodeEmitter{
             .allocator = allocator,
             .scope = scope,
@@ -507,6 +494,15 @@ pub const BytecodeEmitter = struct {
                     try self.emitOp(.{ .opcode = .store_global, .a = constant, .b = slot, .c = 0 });
                 }
             }
+        }
+
+        // For generators with non-simple parameters (defaults/destructuring/rest),
+        // `make*GeneratorObjectBytecode` runs the prologue synchronously at call time
+        // and suspends at this initial `.yield_value` before entering the body.
+        if (function.is_generator and (has_complex_params or function.params.rest != null)) {
+            const init_y = try self.emitSimple(.load_undefined);
+            try self.emitOp(.{ .opcode = .yield_value, .a = init_y, .b = init_y, .c = 0 });
+            self.freeRegister(init_y);
         }
 
         try self.emitBody(function.body);
