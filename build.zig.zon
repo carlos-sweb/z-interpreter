@@ -58,7 +58,8 @@
             .hash = "zarray-0.1.0--NF-nWF8AgDOOlJG4-WFBcTJAF3boMsVfLoL2qNeE26Z",
         },
         .zobject = .{
-            .path = "../z-object",
+            .url = "https://github.com/carlos-sweb/z-object/archive/refs/tags/v0.2.4.tar.gz",
+            .hash = "zobject-0.1.0-dBSRhLlQAgCyjp0Qh5j07PSLP1_DDKVOPC8VpwPDbdSN",
         },
         .zmap = .{
             .url = "https://github.com/carlos-sweb/z-map/archive/refs/tags/0.1.0.tar.gz",
