@@ -1064,6 +1064,12 @@ fn asyncFromSyncWrapDoneTrue(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, args
     return iterResult(self, v, true);
 }
 
+fn asyncFromSyncWrapDoneFalse(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, args: []const JSValue) anyerror!JSValue {
+    const self: *Interpreter = @ptrCast(@alignCast(ctx_ptr));
+    const v = if (args.len > 0) args[0] else JSValue.UNDEFINED;
+    return iterResult(self, v, false);
+}
+
 fn asyncFromSyncReturnNative(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, args: []const JSValue) anyerror!JSValue {
     const ctx: *@import("interpreter_gc.zig").AsyncFromSyncCtx = @ptrCast(@alignCast(ctx_ptr));
     const self = ctx.interp;
@@ -1101,12 +1107,59 @@ fn asyncFromSyncReturnNative(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, args
         return err;
     };
     defer ret_res.deinit();
+    if (!@import("builtin_helpers.zig").isObjectLike(ret_res)) {
+        const msg = try std.fmt.allocPrint(self.gc_allocator, "Iterator result {s} is not an object", .{ret_res.typeOf()});
+        defer self.gc_allocator.free(msg);
+        const ex = try self.gcNewError(.type_error, msg);
+        defer ex.deinit();
+        const p = try self.gcNewPromise();
+        try self.rejectPromiseValue(p, ex);
+        return p;
+    }
+    const done_val = self.getProperty(ret_res, "done") catch |err0| {
+        const err = self.throwIfGap(err0);
+        if (err == error.JsThrow) {
+            const ex = self.pending_exception orelse JSValue.UNDEFINED;
+            self.pending_exception = null;
+            defer ex.deinit();
+            const p = try self.gcNewPromise();
+            try self.rejectPromiseValue(p, ex);
+            return p;
+        }
+        return err;
+    };
+    const done = @import("coercion.zig").isTruthy(done_val);
+    done_val.deinit();
+    const value = self.getProperty(ret_res, "value") catch |err0| {
+        const err = self.throwIfGap(err0);
+        if (err == error.JsThrow) {
+            const ex = self.pending_exception orelse JSValue.UNDEFINED;
+            self.pending_exception = null;
+            defer ex.deinit();
+            const p = try self.gcNewPromise();
+            try self.rejectPromiseValue(p, ex);
+            return p;
+        }
+        return err;
+    };
+    defer value.deinit();
     const inner_p = try self.gcNewPromise();
     defer inner_p.deinit();
-    try self.resolvePromise(inner_p, ret_res);
+    self.resolvePromise(inner_p, value) catch |err0| {
+        const err = self.throwIfGap(err0);
+        if (err == error.JsThrow) {
+            const ex = self.pending_exception orelse JSValue.UNDEFINED;
+            self.pending_exception = null;
+            defer ex.deinit();
+            const p = try self.gcNewPromise();
+            try self.rejectPromiseValue(p, ex);
+            return p;
+        }
+        return err;
+    };
     const out_p = try self.gcNewPromise();
     errdefer out_p.deinit();
-    const on_f = try self.gcNewFunction(.{ .ctx = self, .name = "", .call = asyncFromSyncWrapDoneTrue });
+    const on_f = try self.gcNewFunction(.{ .ctx = self, .name = "", .call = if (done) asyncFromSyncWrapDoneTrue else asyncFromSyncWrapDoneFalse });
     defer on_f.deinit();
     try self.subscribePromise(inner_p, on_f, null, out_p);
     return out_p;
@@ -4748,7 +4801,7 @@ fn asyncVmGenRunVm(ctx: *@import("interpreter_gc.zig").AsyncVmGenCtx, resume_kin
         try asyncVmGenResumeNext(ctx);
         return;
     }
-    if (out_status == 1) {
+    if (out_status == 1 or out_status == 3) {
         ctx.state = .suspended_yield;
         const iter_res = try iterResult(self, res_val, false);
         defer iter_res.deinit();

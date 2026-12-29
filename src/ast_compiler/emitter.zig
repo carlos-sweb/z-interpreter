@@ -3750,7 +3750,6 @@ pub const BytecodeEmitter = struct {
                     return error.UnsupportedSyntax;
                 }
                 if (y.delegate) {
-                    if (self.scope.flags.is_async) return error.UnsupportedSyntax;
                     const arg = y.argument orelse return error.UnsupportedSyntax;
                     return try self.emitYieldStar(arg);
                 }
@@ -3913,9 +3912,10 @@ pub const BytecodeEmitter = struct {
     }
 
     fn emitYieldStar(self: *BytecodeEmitter, arg_node: *const zparser.Node) anyerror!u8 {
+        const is_async = self.scope.flags.is_async;
         const iterable_reg = try self.emitExpression(arg_node);
         const iter_reg = try self.allocRegister();
-        try self.emitOp(.{ .opcode = .iter_init, .a = iter_reg, .b = iterable_reg });
+        try self.emitOp(.{ .opcode = .iter_init, .a = iter_reg, .b = iterable_reg, .c = @intFromBool(is_async) });
         self.freeRegister(iterable_reg);
 
         const next_const = try self.addConstant(.{ .property_key = "next" });
@@ -3937,6 +3937,7 @@ pub const BytecodeEmitter = struct {
 
         // Initial call: `innerResult = next.call(iter)`
         try self.emitYieldStarCall0(next_fn_reg, iter_reg, inner_res);
+        if (is_async) try self.emitOp(.{ .opcode = .await_value, .a = inner_res, .b = inner_res });
 
         const check_result_pc = self.ops.items.len;
         try self.emitIsObjectCheck(inner_res);
@@ -3945,8 +3946,16 @@ pub const BytecodeEmitter = struct {
         const done_jump = try self.emitJump(.jump_if_true, done_reg);
         self.freeRegister(done_reg);
 
-        // Not done: suspend raw yielding `inner_res` directly (out_status == 3).
-        try self.emitOp(.{ .opcode = .yield_value, .a = recv_reg, .b = inner_res, .c = 2 });
+        // Not done: sync yields `inner_res` raw; async yields `inner_res.value` without unwrapping.
+        if (is_async) {
+            const yval_reg = try self.allocRegister();
+            try self.emitOp(.{ .opcode = .get_prop, .a = yval_reg, .b = inner_res, .c = value_const });
+            try self.emitOp(.{ .opcode = .yield_value, .a = recv_reg, .b = yval_reg, .c = 2 });
+            try self.emitOp(.{ .opcode = .load_undefined, .a = yval_reg });
+            self.freeRegister(yval_reg);
+        } else {
+            try self.emitOp(.{ .opcode = .yield_value, .a = recv_reg, .b = inner_res, .c = 2 });
+        }
 
         // Dispatch resumed `(recv_reg, kind_reg)`: 0=next, 1=throw, 2=return.
         const cmp_reg = try self.allocRegister();
@@ -3956,6 +3965,7 @@ pub const BytecodeEmitter = struct {
         const not_next = try self.emitJump(.jump_if_false, cmp_reg);
         try self.emitLoadSmallInt(last_kind, 0.0);
         try self.emitYieldStarCall1(next_fn_reg, iter_reg, recv_reg, inner_res);
+        if (is_async) try self.emitOp(.{ .opcode = .await_value, .a = inner_res, .b = inner_res });
         const back_from_next = try self.emitJump(.jump, 0);
         try self.patchJump(back_from_next, check_result_pc);
         try self.patchJump(not_next, self.ops.items.len);
@@ -3972,10 +3982,27 @@ pub const BytecodeEmitter = struct {
         try self.emitOp(.{ .opcode = .get_prop, .a = throw_fn_reg, .b = iter_reg, .c = throw_const });
         const throw_skip_absent = try self.emitYieldStarMethodCheck(throw_fn_reg);
         // Absent `throw` method: close iterator then throw TypeError.
-        try self.emitOp(.{ .opcode = .iter_close, .a = iter_reg, .b = 0 });
+        if (is_async) {
+            const close_res = try self.allocRegister();
+            const close_cmp = try self.allocRegister();
+            try self.emitOp(.{ .opcode = .iter_close, .a = iter_reg, .b = 3, .c = close_res });
+            const undef_r = try self.emitSimple(.load_undefined);
+            try self.emitOp(.{ .opcode = .eq, .a = close_cmp, .b = close_res, .c = undef_r });
+            self.freeRegister(undef_r);
+            const skip_aw = try self.emitJump(.jump_if_true, close_cmp);
+            try self.emitOp(.{ .opcode = .await_value, .a = close_res, .b = close_res });
+            try self.emitIsObjectCheck(close_res);
+            try self.patchJump(skip_aw, self.ops.items.len);
+            try self.emitOp(.{ .opcode = .load_undefined, .a = close_res });
+            self.freeRegister(close_cmp);
+            self.freeRegister(close_res);
+        } else {
+            try self.emitOp(.{ .opcode = .iter_close, .a = iter_reg, .b = 0 });
+        }
         try self.emitOp(.{ .opcode = .throw_value, .a = 0, .b = 1 });
         try self.patchJump(throw_skip_absent, self.ops.items.len);
         try self.emitYieldStarCall1(throw_fn_reg, iter_reg, recv_reg, inner_res);
+        if (is_async) try self.emitOp(.{ .opcode = .await_value, .a = inner_res, .b = inner_res });
         self.freeRegister(throw_fn_reg);
         const back_from_throw = try self.emitJump(.jump, 0);
         try self.patchJump(back_from_throw, check_result_pc);
@@ -3987,9 +4014,11 @@ pub const BytecodeEmitter = struct {
         try self.emitOp(.{ .opcode = .get_prop, .a = ret_fn_reg, .b = iter_reg, .c = return_const });
         const ret_skip_absent = try self.emitYieldStarMethodCheck(ret_fn_reg);
         // Absent `return` method: propagate ReturnCompletion(recv_reg).
+        if (is_async) try self.emitOp(.{ .opcode = .await_value, .a = recv_reg, .b = recv_reg });
         try self.emitYieldReturnDispatch(recv_reg);
         try self.patchJump(ret_skip_absent, self.ops.items.len);
         try self.emitYieldStarCall1(ret_fn_reg, iter_reg, recv_reg, inner_res);
+        if (is_async) try self.emitOp(.{ .opcode = .await_value, .a = inner_res, .b = inner_res });
         self.freeRegister(ret_fn_reg);
         const back_from_ret = try self.emitJump(.jump, 0);
         try self.patchJump(back_from_ret, check_result_pc);
@@ -4005,6 +4034,7 @@ pub const BytecodeEmitter = struct {
         const normal_done = try self.emitJump(.jump_if_false, d_cmp);
         self.freeRegister(d_code);
         self.freeRegister(d_cmp);
+        if (is_async) try self.emitOp(.{ .opcode = .await_value, .a = out_reg, .b = out_reg });
         try self.emitYieldReturnDispatch(out_reg);
         try self.patchJump(normal_done, self.ops.items.len);
 
