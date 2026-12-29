@@ -680,6 +680,7 @@ pub export fn zrt_throw_err(
     const kind: zvalue.ErrorKind = switch (err_kind) {
         1 => .reference_error,
         2 => .range_error,
+        3 => .syntax_error,
         else => .type_error,
     };
     const err = it.throwError(kind, "{s}", .{msg});

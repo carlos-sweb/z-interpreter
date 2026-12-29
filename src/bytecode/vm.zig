@@ -1621,11 +1621,27 @@ noinline fn throwValueOp(
     op: codeblock.Op,
 ) !*CallFrame {
     @branchHint(.cold);
-    if (op.b == 1 or op.b == 2) {
+    if (op.b >= 1 and op.b <= 4) {
         if (frame_count.* > 0) {
             if (frames[frame_count.* - 1].interp) |it| {
-                const err_kind: u8 = if (op.b == 2) 1 else 0;
-                const msg = if (op.b == 2) "Cannot access parameter before initialization" else "Assignment to constant variable.";
+                const err_kind: u8 = switch (op.b) {
+                    2 => 1,
+                    3, 4 => 3,
+                    else => 0,
+                };
+                var msg_buf: [256]u8 = undefined;
+                const msg: []const u8 = switch (op.b) {
+                    2 => "Cannot access parameter before initialization",
+                    3 => "Delete of an unqualified identifier in strict mode.",
+                    4 => blk: {
+                        if (op.a < frame_regs.len and frame_regs[op.a].isString()) {
+                            const pname = frame_regs[op.a].asString().value.data;
+                            break :blk std.fmt.bufPrint(&msg_buf, "Private fields can not be deleted: {s}", .{pname}) catch "Private fields can not be deleted";
+                        }
+                        break :blk "Private fields can not be deleted";
+                    },
+                    else => "Assignment to constant variable.",
+                };
                 _ = abi_rt.zrt_throw_err(it, err_kind, msg.ptr, msg.len);
                 var thrown_bits: abi_rt.JsBits = 0;
                 if (abi_rt.zrt_take_pending_exception(it, &thrown_bits) != 0) {

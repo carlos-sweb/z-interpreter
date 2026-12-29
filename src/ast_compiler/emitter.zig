@@ -3148,7 +3148,8 @@ pub const BytecodeEmitter = struct {
         const cur = unwrapParen(operand);
         if (cur.data == .identifier) {
             // Unqualified identifier delete is a SyntaxError in strict mode (always-strict here).
-            return error.UnsupportedSyntax;
+            try self.emitOp(.{ .opcode = .throw_value, .a = 0, .b = 3 });
+            return self.emitSimple(.load_undefined);
         }
         if (cur.data == .member) {
             const m = cur.data.member;
@@ -3158,7 +3159,12 @@ pub const BytecodeEmitter = struct {
             }
             if (!m.computed and m.property.data == .identifier) {
                 const prop_name = m.property.data.identifier;
-                if (prop_name.len > 0 and prop_name[0] == '#') return error.UnsupportedSyntax;
+                if (prop_name.len > 0 and prop_name[0] == '#') {
+                    const name_reg = try self.emitConstant(.{ .string = prop_name });
+                    try self.emitOp(.{ .opcode = .throw_value, .a = name_reg, .b = 4 });
+                    self.freeRegister(name_reg);
+                    return self.emitSimple(.load_undefined);
+                }
                 const obj_reg = try self.emitReadOperand(m.object);
                 const key_const = try self.addConstant(.{ .property_key = prop_name });
                 const dst = try self.allocRegister();
