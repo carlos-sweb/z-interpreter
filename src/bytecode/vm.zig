@@ -5295,13 +5295,19 @@ noinline fn vmExecLoop(
             const kind_val = try getRegister(frame_regs, op.b);
             const has_throw: u8 = if (kind_val.isNumber() and kind_val.asNumber() == 1.0) 1 else 0;
             const thrown_val = if (has_throw != 0) try getRegister(frame_regs, op.a) else JSValue.UNDEFINED;
-            var out_thrown: abi_rt.JsBits = JSValue.UNDEFINED.bits;
-            const ec = abi_rt.zrt_dispose_scope(it, env, has_throw, thrown_val.bits, &out_thrown);
-            if (ec == @backingInt(abi_rt.ErrCode.js_throw)) {
-                try setRegTracked(frame, frame_regs, op.a, .{ .bits = out_thrown });
-                try setRegister(frame_regs, op.b, JSValue.fromNumberFast(1.0));
-            } else if (ec != @backingInt(abi_rt.ErrCode.ok)) {
-                return errFromRtCode(ec);
+            if (op.c == 1) {
+                const cr = abi_rt.zrt_dispose_scope_async(it, env, has_throw, thrown_val.bits);
+                if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+                try setRegTracked(frame, frame_regs, op.a, .{ .bits = cr.val });
+            } else {
+                var out_thrown: abi_rt.JsBits = JSValue.UNDEFINED.bits;
+                const ec = abi_rt.zrt_dispose_scope(it, env, has_throw, thrown_val.bits, &out_thrown);
+                if (ec == @backingInt(abi_rt.ErrCode.js_throw)) {
+                    try setRegTracked(frame, frame_regs, op.a, .{ .bits = out_thrown });
+                    try setRegister(frame_regs, op.b, JSValue.fromNumberFast(1.0));
+                } else if (ec != @backingInt(abi_rt.ErrCode.ok)) {
+                    return errFromRtCode(ec);
+                }
             }
             ip += 1;
             if (ip >= code.len) return error.MissingReturn;

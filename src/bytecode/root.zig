@@ -294,6 +294,9 @@ const _test_stubs = if (builtin.is_test) struct {
     export fn zrt_dispose_scope(_: *abi_rt.RtHandle, _: *abi_rt.EnvHandle, _: u8, _: abi_rt.JsBits, _: *abi_rt.JsBits) callconv(.c) u32 {
         return 0;
     }
+    export fn zrt_dispose_scope_async(_: *abi_rt.RtHandle, _: *abi_rt.EnvHandle, _: u8, _: abi_rt.JsBits) callconv(.c) abi_rt.CallResult {
+        return .{};
+    }
     export fn zrt_eval_import_meta(_: *abi_rt.RtHandle, _: *abi_rt.EnvHandle) callconv(.c) abi_rt.CallResult {
         return .{};
     }

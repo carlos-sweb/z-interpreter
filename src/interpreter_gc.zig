@@ -88,6 +88,17 @@ pub const AsyncVmCtx = struct {
     settled: bool = false,
 };
 
+pub const AsyncDisposeCtx = struct {
+    interp: *Interpreter,
+    promise: JSValue = JSValue.UNDEFINED,
+    has_err: bool = false,
+    err_val: JSValue = JSValue.UNDEFINED,
+    needs_await: bool = false,
+    has_awaited: bool = false,
+    settled: bool = false,
+    items: std.ArrayListUnmanaged(@import("environment.zig").DisposableResource) = .empty,
+};
+
 const GcNode = union(enum) {
     array: *zvalue.Rc(zarray.ZArray(JSValue)),
     object: *zvalue.Rc(zobject.ZObject(JSValue)),
@@ -157,6 +168,7 @@ const GcNode = union(enum) {
     upvalue_cell: *UpvalueCell,
     vm_gen_frame: *VmGeneratorFrame,
     async_vm_ctx: *AsyncVmCtx,
+    async_dispose_ctx: *AsyncDisposeCtx,
     array_iter_ctx: *builtins.ArrayIterCtx,
     wrapped_fn_ctx: *interpreter_mod.WrappedFnCtx,
 
@@ -297,6 +309,14 @@ const Marker = struct {
             .async_vm_ctx => |c| {
                 self.value(c.gen_obj);
                 self.value(c.promise);
+            },
+            .async_dispose_ctx => |c| {
+                self.value(c.promise);
+                self.value(c.err_val);
+                for (c.items.items) |entry| {
+                    self.value(entry.value);
+                    self.value(entry.method);
+                }
             },
             .array_iter_ctx => |c| {
                 self.value(c.source);
@@ -747,6 +767,29 @@ pub fn gcNewAsyncVmCtx(
         c.promise.deinit();
     }
     try self.gcTrackNode(.{ .async_vm_ctx = c });
+    return c;
+}
+pub fn gcNewAsyncDisposeCtx(
+    self: *Interpreter,
+    promise: JSValue,
+    has_err: bool,
+    err_val: JSValue,
+    items: std.ArrayListUnmanaged(@import("environment.zig").DisposableResource),
+) !*AsyncDisposeCtx {
+    const c = try self.gc_allocator.create(AsyncDisposeCtx);
+    errdefer self.gc_allocator.destroy(c);
+    c.* = .{
+        .interp = self,
+        .promise = promise.retain(),
+        .has_err = has_err,
+        .err_val = if (has_err) err_val.retain() else JSValue.UNDEFINED,
+        .items = items,
+    };
+    errdefer {
+        c.promise.deinit();
+        c.err_val.deinit();
+    }
+    try self.gcTrackNode(.{ .async_dispose_ctx = c });
     return c;
 }
 pub fn gcTrackArrayIterCtx(self: *Interpreter, c: *builtins.ArrayIterCtx) !void {
@@ -1487,6 +1530,20 @@ pub fn freeGarbageNode(self: *Interpreter, node: GcNode, sweeper: *Sweeper) void
             c.promise = JSValue.UNDEFINED;
             sweeper.value(old_gen);
             sweeper.value(old_p);
+            self.gc_allocator.destroy(c);
+        },
+        .async_dispose_ctx => |c| {
+            const old_p = c.promise;
+            const old_e = c.err_val;
+            c.promise = JSValue.UNDEFINED;
+            c.err_val = JSValue.UNDEFINED;
+            sweeper.value(old_p);
+            sweeper.value(old_e);
+            for (c.items.items) |entry| {
+                sweeper.value(entry.value);
+                sweeper.value(entry.method);
+            }
+            c.items.deinit(self.gc_allocator);
             self.gc_allocator.destroy(c);
         },
         .array_iter_ctx => |c| {

@@ -2045,6 +2045,193 @@ pub export fn zrt_dispose_scope(rt: *abi_rt.RtHandle, env_h: *abi_rt.EnvHandle, 
     return @backingInt(abi_rt.ErrCode.ok);
 }
 
+fn recordAsyncDisposeError(ctx: *@import("interpreter_gc.zig").AsyncDisposeCtx, caught: JSValue) anyerror!void {
+    const self = ctx.interp;
+    if (ctx.has_err) {
+        const error_builtins = @import("error_builtins.zig");
+        const prev = ctx.err_val;
+        const sup = error_builtins.newSuppressedError(self, caught, prev, "An error was suppressed during disposal") catch |alloc_err| {
+            caught.deinit();
+            return alloc_err;
+        };
+        caught.deinit();
+        prev.deinit();
+        ctx.err_val = sup;
+    } else {
+        ctx.has_err = true;
+        ctx.err_val = caught;
+    }
+}
+
+fn finishAsyncDisposeCtx(ctx: *@import("interpreter_gc.zig").AsyncDisposeCtx) void {
+    if (ctx.settled) return;
+    ctx.settled = true;
+    const old_p = ctx.promise;
+    const old_e = ctx.err_val;
+    ctx.promise = JSValue.UNDEFINED;
+    ctx.err_val = JSValue.UNDEFINED;
+    ctx.has_err = false;
+    for (ctx.items.items) |entry| {
+        entry.value.deinit();
+        entry.method.deinit();
+    }
+    ctx.items.clearRetainingCapacity();
+    old_p.deinit();
+    old_e.deinit();
+}
+
+fn asyncDisposeOnFulfilled(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, _: []const JSValue) anyerror!JSValue {
+    const ctx: *@import("interpreter_gc.zig").AsyncDisposeCtx = @ptrCast(@alignCast(ctx_ptr));
+    try stepAsyncDispose(ctx);
+    return JSValue.UNDEFINED;
+}
+
+fn asyncDisposeOnRejected(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, args: []const JSValue) anyerror!JSValue {
+    const ctx: *@import("interpreter_gc.zig").AsyncDisposeCtx = @ptrCast(@alignCast(ctx_ptr));
+    const reason = if (args.len > 0) args[0].retain() else JSValue.UNDEFINED;
+    try recordAsyncDisposeError(ctx, reason);
+    try stepAsyncDispose(ctx);
+    return JSValue.UNDEFINED;
+}
+
+fn subscribeAsyncDisposeValue(ctx: *@import("interpreter_gc.zig").AsyncDisposeCtx, val: JSValue) anyerror!void {
+    const self = ctx.interp;
+    const is_native_promise = if (val.isPromise()) blk: {
+        const ctor_prop = self.getProperty(val, "constructor") catch |err0| {
+            const err = self.throwIfGap(err0);
+            if (err == error.JsThrow) {
+                const caught = self.pending_exception orelse JSValue.UNDEFINED;
+                self.pending_exception = null;
+                try recordAsyncDisposeError(ctx, caught);
+                try stepAsyncDispose(ctx);
+                return;
+            }
+            return err;
+        };
+        defer ctor_prop.deinit();
+        break :blk builtins.isPromiseConstructor(ctor_prop);
+    } else false;
+    const awaited_p = if (is_native_promise)
+        val.retain()
+    else blk: {
+        const fresh = try self.gcNewPromise();
+        try self.resolvePromise(fresh, val);
+        break :blk fresh;
+    };
+    defer awaited_p.deinit();
+    const on_f = try self.gcNewFunction(.{ .ctx = ctx, .name = "", .call = asyncDisposeOnFulfilled });
+    defer on_f.deinit();
+    const on_r = try self.gcNewFunction(.{ .ctx = ctx, .name = "", .call = asyncDisposeOnRejected });
+    defer on_r.deinit();
+    try self.subscribePromise(awaited_p, on_f, on_r, null);
+}
+
+fn stepAsyncDispose(ctx: *@import("interpreter_gc.zig").AsyncDisposeCtx) anyerror!void {
+    if (ctx.settled) return;
+    const self = ctx.interp;
+    while (ctx.items.pop()) |entry| {
+        defer {
+            entry.value.deinit();
+            entry.method.deinit();
+        }
+        switch (entry.hint) {
+            .dummy => {
+                ctx.needs_await = true;
+            },
+            .sync => {
+                const call_res = self.callValue(entry.method, entry.value, &.{}, "dispose");
+                if (call_res) |r| {
+                    r.deinit();
+                } else |err0| {
+                    const err = self.throwIfGap(err0);
+                    if (err != error.JsThrow) {
+                        finishAsyncDisposeCtx(ctx);
+                        return err;
+                    }
+                    const caught = self.pending_exception orelse JSValue.UNDEFINED;
+                    self.pending_exception = null;
+                    try recordAsyncDisposeError(ctx, caught);
+                }
+            },
+            .sync_fallback => {
+                ctx.needs_await = true;
+                const call_res = self.callValue(entry.method, entry.value, &.{}, "dispose");
+                if (call_res) |r| {
+                    r.deinit();
+                    ctx.has_awaited = true;
+                    try subscribeAsyncDisposeValue(ctx, JSValue.UNDEFINED);
+                    return;
+                } else |err0| {
+                    const err = self.throwIfGap(err0);
+                    if (err != error.JsThrow) {
+                        finishAsyncDisposeCtx(ctx);
+                        return err;
+                    }
+                    const caught = self.pending_exception orelse JSValue.UNDEFINED;
+                    self.pending_exception = null;
+                    try recordAsyncDisposeError(ctx, caught);
+                }
+            },
+            .async_method => {
+                ctx.needs_await = true;
+                const call_res = self.callValue(entry.method, entry.value, &.{}, "asyncDispose");
+                if (call_res) |r| {
+                    defer r.deinit();
+                    ctx.has_awaited = true;
+                    try subscribeAsyncDisposeValue(ctx, r);
+                    return;
+                } else |err0| {
+                    const err = self.throwIfGap(err0);
+                    if (err != error.JsThrow) {
+                        finishAsyncDisposeCtx(ctx);
+                        return err;
+                    }
+                    const caught = self.pending_exception orelse JSValue.UNDEFINED;
+                    self.pending_exception = null;
+                    try recordAsyncDisposeError(ctx, caught);
+                }
+            },
+        }
+    }
+    if (ctx.needs_await and !ctx.has_awaited) {
+        ctx.has_awaited = true;
+        try subscribeAsyncDisposeValue(ctx, JSValue.UNDEFINED);
+        return;
+    }
+    const p = ctx.promise.retain();
+    defer p.deinit();
+    const had_err = ctx.has_err;
+    const final_err = if (had_err) ctx.err_val.retain() else JSValue.UNDEFINED;
+    defer if (had_err) final_err.deinit();
+    finishAsyncDisposeCtx(ctx);
+    if (had_err) {
+        try self.rejectPromiseValue(p, final_err);
+    } else {
+        try self.resolvePromise(p, JSValue.UNDEFINED);
+    }
+}
+
+fn disposeScopeAsyncInner(it: *Interpreter, env: *Environment, has_throw: bool, thrown_val: JSValue) !JSValue {
+    const gc = @import("interpreter_gc.zig");
+    const p = try it.gcNewPromise();
+    errdefer p.deinit();
+    // Detach disposables synchronously so the scope stack is empty immediately.
+    const items = env.disposables;
+    env.disposables = .empty;
+    const ctx = try gc.gcNewAsyncDisposeCtx(it, p, has_throw, thrown_val, items);
+    try stepAsyncDispose(ctx);
+    return p;
+}
+
+pub export fn zrt_dispose_scope_async(rt: *abi_rt.RtHandle, env_h: *abi_rt.EnvHandle, has_throw: u8, thrown_bits: abi_rt.JsBits) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const env: *Environment = @ptrCast(@alignCast(env_h));
+    const res = disposeScopeAsyncInner(it, env, has_throw != 0, .{ .bits = thrown_bits }) catch |err| {
+        return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
 pub export fn zrt_eval_import_meta(rt: *abi_rt.RtHandle, env_h: *abi_rt.EnvHandle) callconv(.c) abi_rt.CallResult {
     const it: *Interpreter = @ptrCast(@alignCast(rt));
     const env: *Environment = @ptrCast(@alignCast(env_h));

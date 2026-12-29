@@ -325,6 +325,7 @@ pub extern fn zrt_vm_gen_load(
 // Corte 3C-3: Explicit Resource Management (`using` / `await using`, opcodes 151..152)
 pub extern fn zrt_add_disposable(rt: *RtHandle, env: *EnvHandle, val: JsBits, is_async: u8) callconv(.c) u32;
 pub extern fn zrt_dispose_scope(rt: *RtHandle, env: *EnvHandle, has_throw: u8, thrown_val: JsBits, out_thrown: *JsBits) callconv(.c) u32;
+pub extern fn zrt_dispose_scope_async(rt: *RtHandle, env: *EnvHandle, has_throw: u8, thrown_val: JsBits) callconv(.c) CallResult;
 // Corte 3D-1: import.meta and dynamic import()
 pub extern fn zrt_eval_import_meta(rt: *RtHandle, env: *EnvHandle) callconv(.c) CallResult;
 pub extern fn zrt_eval_import_call(rt: *RtHandle, env: *EnvHandle, spec_val: JsBits, opts_val: JsBits, phase: u8) callconv(.c) CallResult;
