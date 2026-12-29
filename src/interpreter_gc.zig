@@ -99,6 +99,12 @@ pub const AsyncDisposeCtx = struct {
     items: std.ArrayListUnmanaged(@import("environment.zig").DisposableResource) = .empty,
 };
 
+pub const AsyncFromSyncCtx = struct {
+    interp: *Interpreter,
+    iter: JSValue = JSValue.UNDEFINED,
+    next_fn: JSValue = JSValue.UNDEFINED,
+};
+
 const GcNode = union(enum) {
     array: *zvalue.Rc(zarray.ZArray(JSValue)),
     object: *zvalue.Rc(zobject.ZObject(JSValue)),
@@ -169,6 +175,7 @@ const GcNode = union(enum) {
     vm_gen_frame: *VmGeneratorFrame,
     async_vm_ctx: *AsyncVmCtx,
     async_dispose_ctx: *AsyncDisposeCtx,
+    async_from_sync_ctx: *AsyncFromSyncCtx,
     array_iter_ctx: *builtins.ArrayIterCtx,
     wrapped_fn_ctx: *interpreter_mod.WrappedFnCtx,
 
@@ -317,6 +324,10 @@ const Marker = struct {
                     self.value(entry.value);
                     self.value(entry.method);
                 }
+            },
+            .async_from_sync_ctx => |c| {
+                self.value(c.iter);
+                self.value(c.next_fn);
             },
             .array_iter_ctx => |c| {
                 self.value(c.source);
@@ -790,6 +801,25 @@ pub fn gcNewAsyncDisposeCtx(
         c.err_val.deinit();
     }
     try self.gcTrackNode(.{ .async_dispose_ctx = c });
+    return c;
+}
+pub fn gcNewAsyncFromSyncCtx(
+    self: *Interpreter,
+    iter: JSValue,
+    next_fn: JSValue,
+) !*AsyncFromSyncCtx {
+    const c = try self.gc_allocator.create(AsyncFromSyncCtx);
+    errdefer self.gc_allocator.destroy(c);
+    c.* = .{
+        .interp = self,
+        .iter = iter.retain(),
+        .next_fn = next_fn.retain(),
+    };
+    errdefer {
+        c.iter.deinit();
+        c.next_fn.deinit();
+    }
+    try self.gcTrackNode(.{ .async_from_sync_ctx = c });
     return c;
 }
 pub fn gcTrackArrayIterCtx(self: *Interpreter, c: *builtins.ArrayIterCtx) !void {
@@ -1544,6 +1574,15 @@ pub fn freeGarbageNode(self: *Interpreter, node: GcNode, sweeper: *Sweeper) void
                 sweeper.value(entry.method);
             }
             c.items.deinit(self.gc_allocator);
+            self.gc_allocator.destroy(c);
+        },
+        .async_from_sync_ctx => |c| {
+            const old_i = c.iter;
+            const old_n = c.next_fn;
+            c.iter = JSValue.UNDEFINED;
+            c.next_fn = JSValue.UNDEFINED;
+            sweeper.value(old_i);
+            sweeper.value(old_n);
             self.gc_allocator.destroy(c);
         },
         .array_iter_ctx => |c| {

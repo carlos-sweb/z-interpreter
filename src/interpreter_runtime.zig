@@ -1035,6 +1035,177 @@ pub export fn zrt_iter_next(rt: *abi_rt.RtHandle, iterator_bits: abi_rt.JsBits, 
     return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
 }
 
+fn asyncFromSyncRejectClose(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, _: []const JSValue) anyerror!JSValue {
+    const ctx: *@import("interpreter_gc.zig").AsyncFromSyncCtx = @ptrCast(@alignCast(ctx_ptr));
+    const self = ctx.interp;
+    const binding = @import("interpreter_binding.zig");
+    binding.closeIterator(self, ctx.iter) catch {};
+    return JSValue.UNDEFINED;
+}
+
+fn asyncFromSyncNextNative(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, _: []const JSValue) anyerror!JSValue {
+    const ctx: *@import("interpreter_gc.zig").AsyncFromSyncCtx = @ptrCast(@alignCast(ctx_ptr));
+    const self = ctx.interp;
+    const binding = @import("interpreter_binding.zig");
+    var close_on_reject = false;
+    const step_p = try binding.asyncFromSyncNextPromise(self, ctx.iter, ctx.next_fn, &close_on_reject);
+    if (close_on_reject) {
+        errdefer step_p.deinit();
+        const on_r = try self.gcNewFunction(.{ .ctx = ctx, .name = "", .call = asyncFromSyncRejectClose });
+        defer on_r.deinit();
+        try self.subscribePromise(step_p, null, on_r, null);
+    }
+    return step_p;
+}
+
+fn asyncFromSyncWrapDoneTrue(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, args: []const JSValue) anyerror!JSValue {
+    const self: *Interpreter = @ptrCast(@alignCast(ctx_ptr));
+    const v = if (args.len > 0) args[0] else JSValue.UNDEFINED;
+    return iterResult(self, v, true);
+}
+
+fn asyncFromSyncReturnNative(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, args: []const JSValue) anyerror!JSValue {
+    const ctx: *@import("interpreter_gc.zig").AsyncFromSyncCtx = @ptrCast(@alignCast(ctx_ptr));
+    const self = ctx.interp;
+    const val = if (args.len > 0) args[0] else JSValue.UNDEFINED;
+    const ret_fn = self.getProperty(ctx.iter, "return") catch |err0| {
+        const err = self.throwIfGap(err0);
+        if (err == error.JsThrow) {
+            const ex = self.pending_exception orelse JSValue.UNDEFINED;
+            self.pending_exception = null;
+            defer ex.deinit();
+            const p = try self.gcNewPromise();
+            try self.rejectPromiseValue(p, ex);
+            return p;
+        }
+        return err;
+    };
+    defer ret_fn.deinit();
+    if (ret_fn.isUndefined() or ret_fn.isNull()) {
+        const res = try iterResult(self, val, true);
+        defer res.deinit();
+        const p = try self.gcNewPromise();
+        try self.resolvePromise(p, res);
+        return p;
+    }
+    const ret_res = self.callValue(ret_fn, ctx.iter, &.{val}, "return") catch |err0| {
+        const err = self.throwIfGap(err0);
+        if (err == error.JsThrow) {
+            const ex = self.pending_exception orelse JSValue.UNDEFINED;
+            self.pending_exception = null;
+            defer ex.deinit();
+            const p = try self.gcNewPromise();
+            try self.rejectPromiseValue(p, ex);
+            return p;
+        }
+        return err;
+    };
+    defer ret_res.deinit();
+    const inner_p = try self.gcNewPromise();
+    defer inner_p.deinit();
+    try self.resolvePromise(inner_p, ret_res);
+    const out_p = try self.gcNewPromise();
+    errdefer out_p.deinit();
+    const on_f = try self.gcNewFunction(.{ .ctx = self, .name = "", .call = asyncFromSyncWrapDoneTrue });
+    defer on_f.deinit();
+    try self.subscribePromise(inner_p, on_f, null, out_p);
+    return out_p;
+}
+
+fn wrapAsyncFromSyncIterator(it: *Interpreter, sync_iter: JSValue) !JSValue {
+    const gc = @import("interpreter_gc.zig");
+    const next_fn = try it.getProperty(sync_iter, "next");
+    defer next_fn.deinit();
+    const ctx = try gc.gcNewAsyncFromSyncCtx(it, sync_iter, next_fn);
+    var wrapper = try it.ordinaryObject();
+    errdefer wrapper.deinit();
+    const nf = try it.gcNewFunction(.{ .ctx = ctx, .name = "next", .call = asyncFromSyncNextNative });
+    errdefer nf.deinit();
+    const rf = try it.gcNewFunction(.{ .ctx = ctx, .name = "return", .call = asyncFromSyncReturnNative });
+    errdefer rf.deinit();
+    try wrapper.asObject().value.set("next", nf);
+    try wrapper.asObject().value.set("return", rf);
+    return wrapper;
+}
+
+pub export fn zrt_async_iter_init(rt: *abi_rt.RtHandle, iterable_bits: abi_rt.JsBits) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const binding = @import("interpreter_binding.zig");
+    const resolved = binding.resolveAsyncIteratorDetail(it, .{ .bits = iterable_bits }) catch |err| {
+        return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    if (resolved.is_async) {
+        return .{ .val = resolved.iter.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+    }
+    defer resolved.iter.deinit();
+    const wrapped = wrapAsyncFromSyncIterator(it, resolved.iter) catch |err| {
+        return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    return .{ .val = wrapped.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
+fn asyncIterCloseInner(it: *Interpreter, iterator: JSValue, is_abrupt: bool) !JSValue {
+    const ret_fn = it.getProperty(iterator, "return") catch |err0| {
+        const err = it.throwIfGap(err0);
+        if (is_abrupt and err == error.JsThrow) {
+            if (it.pending_exception) |pe| {
+                it.pending_exception = null;
+                pe.deinit();
+            }
+            return JSValue.UNDEFINED;
+        }
+        return err;
+    };
+    defer ret_fn.deinit();
+    if (ret_fn.isUndefined() or ret_fn.isNull()) {
+        return JSValue.UNDEFINED;
+    }
+    const pdesc = @import("property_desc.zig");
+    if (!pdesc.isCallableWithInterp(it, ret_fn)) {
+        if (is_abrupt) return JSValue.UNDEFINED;
+        return it.throwError(.type_error, "Iterator return is not a function", .{});
+    }
+    const ret_res = it.callValue(ret_fn, iterator, &.{}, "return") catch |err0| {
+        const err = it.throwIfGap(err0);
+        if (is_abrupt and err == error.JsThrow) {
+            if (it.pending_exception) |pe| {
+                it.pending_exception = null;
+                pe.deinit();
+            }
+            return JSValue.UNDEFINED;
+        }
+        return err;
+    };
+    defer ret_res.deinit();
+    const is_native_promise = if (ret_res.isPromise()) blk: {
+        const ctor_prop = it.getProperty(ret_res, "constructor") catch |err0| {
+            const err = it.throwIfGap(err0);
+            if (is_abrupt and err == error.JsThrow) {
+                if (it.pending_exception) |pe| {
+                    it.pending_exception = null;
+                    pe.deinit();
+                }
+                return JSValue.UNDEFINED;
+            }
+            return err;
+        };
+        defer ctor_prop.deinit();
+        break :blk builtins.isPromiseConstructor(ctor_prop);
+    } else false;
+    if (is_native_promise) return ret_res.retain();
+    const fresh = try it.gcNewPromise();
+    try it.resolvePromise(fresh, ret_res);
+    return fresh;
+}
+
+pub export fn zrt_async_iter_close(rt: *abi_rt.RtHandle, iterator_bits: abi_rt.JsBits, is_abrupt: u8) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const res = asyncIterCloseInner(it, .{ .bits = iterator_bits }, is_abrupt != 0) catch |err| {
+        return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
 pub export fn zrt_iter_close(rt: *abi_rt.RtHandle, iterator_bits: abi_rt.JsBits) callconv(.c) u32 {
     const it: *Interpreter = @ptrCast(@alignCast(rt));
     const binding = @import("interpreter_binding.zig");

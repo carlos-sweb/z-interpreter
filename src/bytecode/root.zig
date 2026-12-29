@@ -223,6 +223,12 @@ const _test_stubs = if (builtin.is_test) struct {
     export fn zrt_iter_close(_: *abi_rt.RtHandle, _: abi_rt.JsBits) callconv(.c) u32 {
         return 0;
     }
+    export fn zrt_async_iter_init(_: *abi_rt.RtHandle, _: abi_rt.JsBits) callconv(.c) abi_rt.CallResult {
+        return .{};
+    }
+    export fn zrt_async_iter_close(_: *abi_rt.RtHandle, _: abi_rt.JsBits, _: u8) callconv(.c) abi_rt.CallResult {
+        return .{};
+    }
     export fn zrt_for_in_keys(_: *abi_rt.RtHandle, _: abi_rt.JsBits) callconv(.c) abi_rt.CallResult {
         return .{};
     }

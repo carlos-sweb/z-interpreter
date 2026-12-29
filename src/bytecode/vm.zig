@@ -1438,7 +1438,10 @@ noinline fn iterInitOp(allocator: Allocator, frame: *CallFrame, frame_regs: []JS
     @branchHint(.cold);
     const iterable = try getRegister(frame_regs, op.b);
     if (frame.interp) |it| {
-        const cr = abi_rt.zrt_iter_init(it, iterable.bits);
+        const cr = if (op.c == 1)
+            abi_rt.zrt_async_iter_init(it, iterable.bits)
+        else
+            abi_rt.zrt_iter_init(it, iterable.bits);
         if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
         try setRegTracked(frame, frame_regs, op.a, .{ .bits = cr.val });
         return;
@@ -3136,26 +3139,49 @@ fn vmResumeGenerator(
     // early without popping `frames[0]`.
     owns_saved_this = false;
     var max_reg_water_mark: usize = reg_top;
-    const res = vmExecLoop(
-        allocator,
-        frames,
-        saved_realms,
-        &frame_count,
-        registers,
-        &reg_top,
-        &reg_top,
-        &max_reg_water_mark,
-        &catch_stack,
-        &catch_top,
-        prop_ic,
-    ) catch |err| {
-        if (err != error.JsThrow and frames[0].owns_this) {
-            frames[0].this_value.deinit();
-            frames[0].owns_this = false;
-        }
-        _ = abi_rt.zrt_vm_gen_save(gen_obj, frames[0].pc, 3, JSValue.UNDEFINED.bits, null, 0, 0, null, 0);
-        out_status.* = 2;
-        return err;
+    const res = while (true) {
+        const val = vmExecLoop(
+            allocator,
+            frames,
+            saved_realms,
+            &frame_count,
+            registers,
+            &reg_top,
+            &reg_top,
+            &max_reg_water_mark,
+            &catch_stack,
+            &catch_top,
+            prop_ic,
+        ) catch |err0| {
+            const has_handler = hasActiveExceptionHandler(frames[0..frame_count], catch_top);
+            const err = if (err0 == error.NotImplemented and has_handler and interp != null) blk_gap: {
+                const ec = abi_rt.zrt_throw_if_gap(interp.?, 1);
+                break :blk_gap if (ec == @backingInt(abi_rt.ErrCode.js_throw)) error.JsThrow else errFromRtCode(ec);
+            } else err0;
+            if (err == error.JsThrow and has_handler and interp != null) {
+                var thrown_bits: abi_rt.JsBits = 0;
+                if (abi_rt.zrt_take_pending_exception(interp.?, &thrown_bits) != 0) {
+                    _ = handleJsThrow(frames, saved_realms, &frame_count, registers, &reg_top, &catch_stack, &catch_top, .{ .bits = thrown_bits }) catch |herr| {
+                        if (herr != error.JsThrow and frames[0].owns_this) {
+                            frames[0].this_value.deinit();
+                            frames[0].owns_this = false;
+                        }
+                        _ = abi_rt.zrt_vm_gen_save(gen_obj, frames[0].pc, 3, JSValue.UNDEFINED.bits, null, 0, 0, null, 0);
+                        out_status.* = 2;
+                        return herr;
+                    };
+                    continue;
+                }
+            }
+            if (err != error.JsThrow and frames[0].owns_this) {
+                frames[0].this_value.deinit();
+                frames[0].owns_this = false;
+            }
+            _ = abi_rt.zrt_vm_gen_save(gen_obj, frames[0].pc, 3, JSValue.UNDEFINED.bits, null, 0, 0, null, 0);
+            out_status.* = 2;
+            return err;
+        };
+        break val;
     };
 
     if (tl_active_gen_suspended) {
@@ -4933,18 +4959,25 @@ noinline fn vmExecLoop(
             const op = code[ip];
             if (frame.interp) |it| {
                 const iter_val = try getRegister(frame_regs, op.a);
-                const is_abrupt = (op.b == 1) or (op.b == 2 and op.c < frame_regs.len and frame_regs[op.c].isNumber() and frame_regs[op.c].asNumber() == 1.0);
-                const ec = abi_rt.zrt_iter_close(it, iter_val.bits);
-                if (ec != @backingInt(abi_rt.ErrCode.ok)) {
-                    if (is_abrupt) {
-                        // ECMA-262 7.4.6 IteratorClose: abrupt completion always wins over return() errors.
-                        var discarded: abi_rt.JsBits = 0;
-                        if (abi_rt.zrt_take_pending_exception(it, &discarded) != 0) {
-                            var dv: JSValue = .{ .bits = discarded };
-                            deinitSlot(&dv);
+                if (op.b == 3 or op.b == 4) {
+                    const is_abrupt_u8: u8 = if (op.b == 4) 1 else 0;
+                    const cr = abi_rt.zrt_async_iter_close(it, iter_val.bits, is_abrupt_u8);
+                    if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+                    try setRegTracked(frame, frame_regs, op.c, .{ .bits = cr.val });
+                } else {
+                    const is_abrupt = (op.b == 1) or (op.b == 2 and op.c < frame_regs.len and frame_regs[op.c].isNumber() and frame_regs[op.c].asNumber() == 1.0);
+                    const ec = abi_rt.zrt_iter_close(it, iter_val.bits);
+                    if (ec != @backingInt(abi_rt.ErrCode.ok)) {
+                        if (is_abrupt) {
+                            // ECMA-262 7.4.6 IteratorClose: abrupt completion always wins over return() errors.
+                            var discarded: abi_rt.JsBits = 0;
+                            if (abi_rt.zrt_take_pending_exception(it, &discarded) != 0) {
+                                var dv: JSValue = .{ .bits = discarded };
+                                deinitSlot(&dv);
+                            }
+                        } else {
+                            return errFromRtCode(ec);
                         }
-                    } else {
-                        return errFromRtCode(ec);
                     }
                 }
             }

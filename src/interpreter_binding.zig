@@ -1159,7 +1159,7 @@ fn asyncFromSyncFulfillTrue(ctx: *anyopaque, allocator: std.mem.Allocator, this_
 /// (performing the spec's `value.constructor` lookup and converting abrupt completions
 /// into a rejected promise after closing the sync iterator when `!done`), and returns
 /// the step Promise settling to `{ value: awaited, done }`.
-fn asyncFromSyncNextPromise(self: *Interpreter, iter: JSValue, next_fn: JSValue, close_on_reject_out: *bool) anyerror!JSValue {
+pub fn asyncFromSyncNextPromise(self: *Interpreter, iter: JSValue, next_fn: JSValue, close_on_reject_out: *bool) anyerror!JSValue {
     close_on_reject_out.* = false;
     const step_result = self.callValue(next_fn, iter, &.{}, "next") catch |err0| {
         const err = self.throwIfGap(err0);

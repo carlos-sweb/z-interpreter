@@ -1781,7 +1781,13 @@ pub const BytecodeEmitter = struct {
     }
 
     fn emitForOf(self: *BytecodeEmitter, item: anytype, body: *const zstatements.Statement) anyerror!void {
-        if (item.is_await) return error.UnsupportedSyntax;
+        if (item.is_await) {
+            if (!self.scope.flags.is_async) return error.UnsupportedSyntax;
+            if (item.binding == .declared and (item.binding.declared.kind == .using or item.binding.declared.kind == .await_using)) {
+                return error.UnsupportedSyntax;
+            }
+            return self.emitForAwaitOf(item, body);
+        }
 
         const has_lex = (item.binding == .declared and item.binding.declared.kind != .@"var");
         const mark = self.bindings.items.len;
@@ -1945,6 +1951,231 @@ pub const BytecodeEmitter = struct {
         self.freeRegister(err_val_reg);
         self.freeRegister(kind_reg);
         self.freeRegister(done_reg);
+        self.freeRegister(iter_reg);
+    }
+
+    fn emitForAwaitOf(self: *BytecodeEmitter, item: anytype, body: *const zstatements.Statement) anyerror!void {
+        const has_lex = (item.binding == .declared and item.binding.declared.kind != .@"var");
+        const mark = self.bindings.items.len;
+        if (has_lex) self.scope_depth += 1;
+        defer if (has_lex) {
+            self.bindings.items.len = mark;
+            self.scope_depth -= 1;
+        };
+        if (has_lex) {
+            const d = item.binding.declared;
+            const lkind: codeblock.LocalKind = if (d.kind == .@"const") .@"const" else .let;
+            try self.prebindPatternLexical(d.pattern, lkind);
+        }
+        if (item.binding == .declared and item.binding.declared.kind != .@"var") {
+            if (exprContainsFunction(item.iterable)) return error.UnsupportedSyntax;
+        }
+
+        const iterable_reg = try self.emitExpression(item.iterable);
+        const iter_reg = try self.allocRegister();
+        try self.emitOp(.{ .opcode = .iter_init, .a = iter_reg, .b = iterable_reg, .c = 1 });
+        self.freeRegister(iterable_reg);
+
+        // Fetch `iter.next` once before the loop.
+        const next_const = try self.addConstant(.{ .property_key = "next" });
+        const done_const = try self.addConstant(.{ .property_key = "done" });
+        const value_const = try self.addConstant(.{ .property_key = "value" });
+        const next_fn_reg = try self.allocRegister();
+        try self.emitOp(.{ .opcode = .get_prop, .a = next_fn_reg, .b = iter_reg, .c = next_const });
+
+        const done_reg = try self.allocRegister();
+        try self.emitOp(.{ .opcode = .load_false, .a = done_reg });
+
+        const kind_reg = try self.allocRegister();
+        const err_val_reg = try self.allocRegister();
+        const ctx_idx = self.finally_stack.items.len;
+        try self.finally_stack.append(self.allocator, .{
+            .kind_reg = kind_reg,
+            .val_reg = err_val_reg,
+        });
+        errdefer {
+            if (self.finally_stack.items.len > ctx_idx) {
+                var fc = self.finally_stack.pop().?;
+                fc.deinit(self.allocator);
+            }
+        }
+
+        var lctx = LoopCtx{
+            .try_depth = self.try_depth,
+            .finally_depth = self.finally_stack.items.len,
+            .label = self.consumePendingLabel(),
+            .is_loop = true,
+            .prev = self.current_loop,
+        };
+        const prev_loop = self.current_loop;
+        self.current_loop = &lctx;
+        defer {
+            self.current_loop = prev_loop;
+            lctx.breaks.deinit(self.allocator);
+            lctx.continues.deinit(self.allocator);
+        }
+
+        const try_start: u32 = @intCast(self.ops.items.len);
+        const loop_start = self.ops.items.len;
+        const step_res = try self.allocRegister();
+        // Mark done before `next()` so a throw inside `next()` skips AsyncIteratorClose.
+        try self.emitOp(.{ .opcode = .load_true, .a = done_reg });
+        try self.emitYieldStarCall0(next_fn_reg, iter_reg, step_res);
+        try self.emitOp(.{ .opcode = .await_value, .a = step_res, .b = step_res });
+        try self.emitIsObjectCheck(step_res);
+        const step_done = try self.allocRegister();
+        try self.emitOp(.{ .opcode = .get_prop, .a = step_done, .b = step_res, .c = done_const });
+        const done_jump = try self.emitJump(.jump_if_true, step_done);
+        self.freeRegister(step_done);
+        const val_reg = try self.allocRegister();
+        try self.emitOp(.{ .opcode = .get_prop, .a = val_reg, .b = step_res, .c = value_const });
+        try self.emitOp(.{ .opcode = .load_undefined, .a = step_res });
+        self.freeRegister(step_res);
+        // Only enable AsyncIteratorClose once `next()`, `await`, `done`, and `value` succeeded.
+        try self.emitOp(.{ .opcode = .load_false, .a = done_reg });
+
+        const iter_env_mark = self.block_env_depth;
+        try self.emitForBindingValue(item.binding, val_reg);
+        self.freeRegister(val_reg);
+
+        try self.emitStatement(body);
+
+        const cont_pc = self.ops.items.len;
+        for (lctx.continues.items) |cj| try self.patchJump(cj, cont_pc);
+        while (self.block_env_depth > iter_env_mark) {
+            try self.emitOp(.{ .opcode = .pop_env });
+            self.block_env_depth -= 1;
+        }
+        const back_jump = try self.emitJump(.jump, 0);
+        try self.patchJump(back_jump, loop_start);
+
+        const normal_done_pc = self.ops.items.len;
+        try self.patchJump(done_jump, normal_done_pc);
+        for (lctx.breaks.items) |bj| try self.patchJump(bj, normal_done_pc);
+        const try_end: u32 = @intCast(self.ops.items.len);
+
+        try self.emitLoadSmallInt(kind_reg, 0.0);
+        const normal_to_fin = try self.emitJump(.jump, 0);
+
+        const throw_handler_pc: u32 = @intCast(self.ops.items.len);
+        try self.exception_ranges.append(self.allocator, .{
+            .start_pc = try_start,
+            .end_pc = try_end,
+            .handler_pc = throw_handler_pc,
+            .target_reg = err_val_reg,
+            .kind = .finally_block,
+            .env_depth = std.math.cast(u8, self.block_env_depth) orelse return error.UnsupportedSyntax,
+        });
+        try self.emitLoadSmallInt(kind_reg, 1.0);
+
+        // Finally body: AsyncIteratorClose if not done
+        const finally_pc = self.ops.items.len;
+        try self.patchJump(normal_to_fin, finally_pc);
+        var ctx = self.finally_stack.pop().?;
+        defer ctx.deinit(self.allocator);
+        for (ctx.jumps.items) |j| try self.patchJump(j, finally_pc);
+
+        const cmp_reg = try self.allocRegister();
+        const code_reg = try self.allocRegister();
+        const skip_close = try self.emitJump(.jump_if_true, done_reg);
+
+        // Check if kind == 1 (abrupt throw) vs non-throw.
+        try self.emitLoadSmallInt(code_reg, 1.0);
+        try self.emitOp(.{ .opcode = .eq, .a = cmp_reg, .b = kind_reg, .c = code_reg });
+        const not_abrupt_close = try self.emitJump(.jump_if_false, cmp_reg);
+
+        // Abrupt throw close: ignore return() rejection so original err_val_reg wins.
+        const close_res = try self.allocRegister();
+        try self.emitOp(.{ .opcode = .iter_close, .a = iter_reg, .b = 4, .c = close_res });
+        const undef_a = try self.emitSimple(.load_undefined);
+        try self.emitOp(.{ .opcode = .eq, .a = cmp_reg, .b = close_res, .c = undef_a });
+        self.freeRegister(undef_a);
+        const skip_aw_a = try self.emitJump(.jump_if_true, cmp_reg);
+        const aw_start: u32 = @intCast(self.ops.items.len);
+        try self.emitOp(.{ .opcode = .await_value, .a = close_res, .b = close_res });
+        const aw_end: u32 = @intCast(self.ops.items.len);
+        const aw_ok = try self.emitJump(.jump, 0);
+        const aw_catch_pc: u32 = @intCast(self.ops.items.len);
+        const disc_err = try self.allocRegister();
+        try self.exception_ranges.append(self.allocator, .{
+            .start_pc = aw_start,
+            .end_pc = aw_end,
+            .handler_pc = aw_catch_pc,
+            .target_reg = disc_err,
+            .kind = .catch_block,
+            .env_depth = std.math.cast(u8, self.block_env_depth) orelse return error.UnsupportedSyntax,
+        });
+        try self.emitOp(.{ .opcode = .load_undefined, .a = disc_err });
+        self.freeRegister(disc_err);
+        try self.patchJump(aw_ok, self.ops.items.len);
+        try self.patchJump(skip_aw_a, self.ops.items.len);
+        const after_close_a = try self.emitJump(.jump, 0);
+
+        // Non-throw close: await result (if != undefined) and validate object.
+        try self.patchJump(not_abrupt_close, self.ops.items.len);
+        try self.emitOp(.{ .opcode = .iter_close, .a = iter_reg, .b = 3, .c = close_res });
+        const undef_n = try self.emitSimple(.load_undefined);
+        try self.emitOp(.{ .opcode = .eq, .a = cmp_reg, .b = close_res, .c = undef_n });
+        self.freeRegister(undef_n);
+        const skip_aw_n = try self.emitJump(.jump_if_true, cmp_reg);
+        try self.emitOp(.{ .opcode = .await_value, .a = close_res, .b = close_res });
+        try self.emitIsObjectCheck(close_res);
+        try self.patchJump(skip_aw_n, self.ops.items.len);
+        try self.emitOp(.{ .opcode = .load_undefined, .a = close_res });
+        self.freeRegister(close_res);
+
+        try self.patchJump(after_close_a, self.ops.items.len);
+        try self.patchJump(skip_close, self.ops.items.len);
+
+        // Epilogue: dispatch on completion kind
+        try self.emitLoadSmallInt(code_reg, 0.0);
+        try self.emitOp(.{ .opcode = .eq, .a = cmp_reg, .b = kind_reg, .c = code_reg });
+        const normal_exit = try self.emitJump(.jump_if_true, cmp_reg);
+
+        try self.emitLoadSmallInt(code_reg, 1.0);
+        try self.emitOp(.{ .opcode = .eq, .a = cmp_reg, .b = kind_reg, .c = code_reg });
+        const not_throw = try self.emitJump(.jump_if_false, cmp_reg);
+        try self.emitOp(.{ .opcode = .throw_value, .a = err_val_reg });
+        try self.patchJump(not_throw, self.ops.items.len);
+
+        if (ctx.has_return) {
+            try self.emitLoadSmallInt(code_reg, 2.0);
+            try self.emitOp(.{ .opcode = .eq, .a = cmp_reg, .b = kind_reg, .c = code_reg });
+            const not_ret = try self.emitJump(.jump_if_false, cmp_reg);
+            if (self.finally_stack.items.len > 0) {
+                const outer = &self.finally_stack.items[self.finally_stack.items.len - 1];
+                if (err_val_reg != outer.val_reg) {
+                    try self.emitOp(.{ .opcode = .move, .a = outer.val_reg, .b = err_val_reg });
+                }
+                try self.emitLoadSmallInt(outer.kind_reg, 2.0);
+                outer.has_return = true;
+                const j = try self.emitJump(.jump, 0);
+                try outer.jumps.append(self.allocator, j);
+            } else {
+                try self.emitOp(.{ .opcode = .return_value, .a = err_val_reg });
+            }
+            try self.patchJump(not_ret, self.ops.items.len);
+        }
+
+        if (ctx.has_break) {
+            try self.emitLoadSmallInt(code_reg, 3.0);
+            try self.emitOp(.{ .opcode = .eq, .a = cmp_reg, .b = kind_reg, .c = code_reg });
+            const not_brk = try self.emitJump(.jump_if_false, cmp_reg);
+            const brk_done = try self.emitJump(.jump, 0);
+            try self.patchJump(not_brk, self.ops.items.len);
+            try self.patchJump(brk_done, self.ops.items.len);
+        }
+
+        try self.emitFinallyPendingTargets(&ctx, kind_reg, cmp_reg, code_reg);
+        self.freeRegister(code_reg);
+        self.freeRegister(cmp_reg);
+        try self.patchJump(normal_exit, self.ops.items.len);
+        self.freeRegister(err_val_reg);
+        self.freeRegister(kind_reg);
+        self.freeRegister(done_reg);
+        try self.emitOp(.{ .opcode = .load_undefined, .a = next_fn_reg });
+        self.freeRegister(next_fn_reg);
+        try self.emitOp(.{ .opcode = .load_undefined, .a = iter_reg });
         self.freeRegister(iter_reg);
     }
 

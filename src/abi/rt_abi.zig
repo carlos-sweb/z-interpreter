@@ -273,6 +273,8 @@ pub extern fn zrt_define_data_prop(rt: *RtHandle, obj: JsBits, key: JsBits, val:
 pub extern fn zrt_iter_init(rt: *RtHandle, iterable: JsBits) callconv(.c) CallResult;
 pub extern fn zrt_iter_next(rt: *RtHandle, iterator: JsBits, out_done: *u8) callconv(.c) CallResult;
 pub extern fn zrt_iter_close(rt: *RtHandle, iterator: JsBits) callconv(.c) u32;
+pub extern fn zrt_async_iter_init(rt: *RtHandle, iterable: JsBits) callconv(.c) CallResult;
+pub extern fn zrt_async_iter_close(rt: *RtHandle, iterator: JsBits, is_abrupt: u8) callconv(.c) CallResult;
 pub extern fn zrt_for_in_keys(rt: *RtHandle, obj: JsBits) callconv(.c) CallResult;
 pub extern fn zrt_make_arguments(rt: *RtHandle, args_ptr: ?[*]const JsBits, args_len: usize) callconv(.c) CallResult;
 pub extern fn zrt_get_construct_new_target(rt: *const RtHandle) callconv(.c) JsBits;
