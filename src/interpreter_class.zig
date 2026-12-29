@@ -1451,7 +1451,9 @@ fn evalDecoratorList(self: *Interpreter, eval_env: *Environment, nodes: []const 
     }
     const pdesc = @import("property_desc.zig");
     for (nodes) |node| {
-        const v = try self.evalExpression(eval_env, node);
+        const cur_this = eval_env.resolveThis();
+        defer cur_this.deinit();
+        const v = try evalClassExprBytecode(self, eval_env, node, cur_this, false);
         if (!pdesc.isCallableWithInterp(self, v)) {
             v.deinit();
             return self.throwError(.type_error, "Decorator expression did not evaluate to a function", .{});
@@ -1571,7 +1573,9 @@ pub fn evalClass(self: *Interpreter, env: *Environment, cnode: *zfunctions.Class
     defer if (super_proto) |sp| sp.deinit();
     const is_derived = cnode.superclass != null;
     if (cnode.superclass) |sc_expr| {
-        const sc = try self.evalExpression(closure_env, sc_expr);
+        const cur_this = closure_env.resolveThis();
+        defer cur_this.deinit();
+        const sc = try evalClassExprBytecode(self, closure_env, sc_expr, cur_this, false);
         if (sc.isNull()) {
             super_proto = JSValue.NULL;
             if (self.protos.function.isObject()) {
@@ -1737,7 +1741,9 @@ pub fn evalClass(self: *Interpreter, env: *Environment, cnode: *zfunctions.Class
                 break :blk try self.encodePrivateKey(cctx, n);
             },
             .computed => |expr| blk: {
-                const kv = try self.evalExpression(closure_env, expr);
+                const cur_this = closure_env.resolveThis();
+                defer cur_this.deinit();
+                const kv = try evalClassExprBytecode(self, closure_env, expr, cur_this, false);
                 defer kv.deinit();
                 key_owned = true;
                 break :blk try self.encodeKey(kv);
