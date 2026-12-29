@@ -160,6 +160,7 @@ pub var zobj_active_len_offset: i32 = 0;
 pub var zobj_is_frozen_offset: i32 = 0;
 pub var zobj_is_extensible_offset: i32 = 0;
 pub var zobj_prototype_offset: i32 = 0;
+pub var zobj_native_external_offset: i32 = 0;
 pub var raw_zobj_shape_id_offset: i32 = 0;
 pub var raw_zobj_cached_len_offset: i32 = 0;
 pub var raw_zobj_entries_bytes_offset: i32 = 0;
@@ -205,6 +206,8 @@ pub const ctx_jit_rt_off: i32 = @offsetOf(abi_jit.OsrContext, "jit_rt");
 pub const ctx_global_ver_ptr_off: i32 = ctx_jit_rt_off + jit_rt_global_ver_ptr_off;
 pub const ctx_env_struct_ver_ptr_off: i32 = ctx_jit_rt_off + jit_rt_env_struct_ver_ptr_off;
 pub const ctx_global_obj_offset: i32 = @offsetOf(abi_jit.OsrContext, "global_obj_box_ptr");
+pub const ctx_object_proto_ptr_off: i32 = @offsetOf(abi_jit.OsrContext, "object_proto_ptr");
+pub const ctx_has_host_destroy_off: i32 = @offsetOf(abi_jit.OsrContext, "has_host_destroy_hook");
 
 pub const osr_ic_shape_off: i32 = @offsetOf(abi_jit.OsrPropIC, "shape_id");
 pub const osr_ic_slot_off: i32 = @offsetOf(abi_jit.OsrPropIC, "slot_idx");
@@ -233,6 +236,7 @@ pub export fn zjit_init(layout: *const abi_jit.JitLayoutTable, helpers: *const a
     zobj_is_frozen_offset = layout.obj_is_frozen_off;
     zobj_is_extensible_offset = layout.obj_is_extensible_off;
     zobj_prototype_offset = layout.obj_proto_off;
+    zobj_native_external_offset = layout.obj_native_external_off;
     raw_zobj_shape_id_offset = layout.raw_obj_shape_id_off;
     raw_zobj_cached_len_offset = layout.raw_obj_cached_len_off;
     raw_zobj_entries_bytes_offset = layout.raw_obj_entries_bytes_off;

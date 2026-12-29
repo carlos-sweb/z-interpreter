@@ -420,6 +420,9 @@ pub noinline fn canCompileFastIntAscii(
         if (str_analysis.elided[ip]) continue;
         switch (op.opcode) {
             .nop, .return_undefined => {},
+            .load_undefined => {
+                if (op.a == 0 or op.a >= block.register_count or op.a < block.local_count) return false;
+            },
             .load_const => {
                 if (op.a == 0 or op.a >= block.register_count or op.b >= block.constants.len) return false;
                 if (block.constants[op.b] != .number) return false;
@@ -479,7 +482,7 @@ pub noinline fn canCompileFastIntAscii(
         if (str_analysis.elided[scan_ip]) continue;
         const sop = block.ops[scan_ip];
         switch (sop.opcode) {
-            .nop => {},
+            .nop, .load_undefined => {},
             .load_const => {
                 if (sop.a < 64) init_allowed_mask |= (@as(u64, 1) << @intCast(sop.a));
             },
@@ -644,7 +647,7 @@ pub noinline fn emitFastIntAsciiTier(
         }
         const op = block.ops[ip];
         switch (op.opcode) {
-            .nop => {},
+            .nop, .load_undefined => {},
             .load_const => {
                 const imm = asExactInt32(block.constants[op.b].number).?;
                 const ra = fast_int_gprs[op.a - 1];

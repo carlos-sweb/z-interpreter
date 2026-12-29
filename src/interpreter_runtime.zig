@@ -1860,6 +1860,7 @@ pub export fn zrt_fill_jit_layout(out: *abi_jit.JitLayoutTable) callconv(.c) voi
         .obj_is_error_data_off = box_val_off + @as(i32, @intCast(@offsetOf(ZObj, "is_error_data"))),
         .obj_is_extensible_off = box_val_off + @as(i32, @intCast(@offsetOf(ZObj, "is_extensible"))),
         .obj_proto_off = box_val_off + @as(i32, @intCast(@offsetOf(ZObj, "prototype"))),
+        .obj_native_external_off = box_val_off + @as(i32, @intCast(@offsetOf(ZObj, "native_external"))),
         .obj_entries_bytes_off = zobj_entries_off + @as(i32, @intCast(@offsetOf(PropDataList, "bytes"))),
         .obj_entries_len_off = zobj_entries_off + @as(i32, @intCast(@offsetOf(PropDataList, "len"))),
         .obj_entries_cap_off = zobj_entries_off + @as(i32, @intCast(@offsetOf(PropDataList, "capacity"))),

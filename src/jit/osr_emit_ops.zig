@@ -19,6 +19,8 @@ const ctx_jit_rt_off = @import("jit_common.zig").ctx_jit_rt_off;
 const ctx_global_ver_ptr_off = @import("jit_common.zig").ctx_global_ver_ptr_off;
 const ctx_env_struct_ver_ptr_off = @import("jit_common.zig").ctx_env_struct_ver_ptr_off;
 const ctx_global_obj_offset = @import("jit_common.zig").ctx_global_obj_offset;
+const ctx_object_proto_ptr_off = @import("jit_common.zig").ctx_object_proto_ptr_off;
+const ctx_has_host_destroy_off = @import("jit_common.zig").ctx_has_host_destroy_off;
 const jitMathRound = @import("jit_common.zig").jitMathRound;
 const osr_ic_shape_off = @import("jit_common.zig").osr_ic_shape_off;
 const osr_ic_slot_off = @import("jit_common.zig").osr_ic_slot_off;
@@ -180,6 +182,22 @@ pub noinline fn emitSetObjectProp(
         try m.extractHeapPtr(.r0, .r1);
         try m.load64(.r1, .r0, jit_common.obj_rc_off);
         try m.cmpImm64(.r1, 1);
+        try m.branch(.ne, slow_lbl);
+
+        // Guard: skip inline recycle when host_box_destroy_fn hook is active.
+        try m.loadZeroExt8(.r1, abi.REG_CTX, ctx_has_host_destroy_off);
+        try m.test64(.r1, .r1);
+        try m.branch(.ne, slow_lbl);
+
+        // Guard: obj.native_external == null (z-object v0.2.4).
+        try m.load64(.r1, .r0, jit_common.zobj_native_external_offset);
+        try m.test64(.r1, .r1);
+        try m.branch(.ne, slow_lbl);
+
+        // Guard: obj.prototype == Object.prototype (never recycle wrappers/subtypes).
+        try m.load64(.r1, .r0, jit_common.zobj_prototype_offset);
+        try m.load64(.r2, abi.REG_CTX, ctx_object_proto_ptr_off);
+        try m.cmp64(.r1, .r2);
         try m.branch(.ne, slow_lbl);
 
         try m.loadZeroExt16(.r1, .r0, jit_common.zobj_cached_len_offset);

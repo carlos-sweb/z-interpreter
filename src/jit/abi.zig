@@ -191,7 +191,7 @@ pub const Fpr = enum(u4) {
 
     pub inline fn cached(idx: usize) Fpr {
         std.debug.assert(idx < MAX_CACHED_SLOTS);
-        return @enumFromInt(@as(u4, @intCast(4 + idx)));
+        return @fromBackingInt(@intCast(@as(u4, @intCast(4 + idx))));
     }
 };
 
@@ -217,11 +217,11 @@ pub inline fn toX64Reg(r: Gpr) x64_asm.Reg {
 }
 
 pub inline fn toX64Xmm(f: Fpr) x64_asm.Xmm {
-    return @enumFromInt(@intFromEnum(f));
+    return @fromBackingInt(@intCast(@backingInt(f)));
 }
 
 pub inline fn fromX64Xmm(x: x64_asm.Xmm) Fpr {
-    return @enumFromInt(@intFromEnum(x));
+    return @fromBackingInt(@intCast(@backingInt(x)));
 }
 
 pub fn x64ArgReg(abi: TargetAbi, index: usize) ?x64_asm.Reg {
@@ -268,7 +268,7 @@ pub inline fn toA64Reg(r: Gpr) a64_asm.Reg {
 }
 
 pub inline fn toA64VReg(f: Fpr) a64_asm.VReg {
-    return @enumFromInt(@intFromEnum(f));
+    return @fromBackingInt(@intCast(@backingInt(f)));
 }
 
 pub fn a64ArgReg(index: usize) ?a64_asm.Reg {

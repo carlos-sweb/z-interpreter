@@ -2692,6 +2692,8 @@ noinline fn tryEnterOsr(
             .env_struct_version_ptr = abi_rt.zrt_env_struct_version_ptr_global(),
         },
         .global_obj_box_ptr = global_obj_box_ptr,
+        .object_proto_ptr = if (tl_object_proto_ptr) |p| @intFromPtr(p) else 0,
+        .has_host_destroy_hook = @intFromBool(tl_has_host_destroy_hook),
     };
     const next_ip: usize = ofn(frame_regs.ptr, &ctx);
     if (next_ip >= start_ip and next_ip <= end_ip) {
@@ -5223,7 +5225,7 @@ fn arithmetic(frame: *CallFrame, registers: []JSValue, op: codeblock.Op, kind: A
             .mod => @rem(lnum, rnum),
             .pow => abi_rt.zrt_math_pow(lnum, rnum),
         };
-        try setRegister(registers, op.a, JSValue.fromNumberFast(result));
+        try setRegister(registers, op.a, if (kind == .div) JSValue.fromNumber(result) else JSValue.fromNumberFast(result));
     } else if (frame.interp) |it| {
         const bop: abi_rt.ZrtBinOp = switch (kind) {
             .add => .add,
@@ -5365,7 +5367,7 @@ fn arithmeticLocalConst(allocator: Allocator, frame: *CallFrame, registers: []JS
             .mod => @rem(lnum, c.number),
             .pow => abi_rt.zrt_math_pow(lnum, c.number),
         };
-        try setRegister(registers, op.a, JSValue.fromNumberFast(result));
+        try setRegister(registers, op.a, if (kind == .div) JSValue.fromNumber(result) else JSValue.fromNumberFast(result));
     } else if (frame.interp) |it| {
         var rval = try constantValue(allocator, block, op.c);
         defer rval.deinit();

@@ -315,6 +315,9 @@ pub const OsrContext = extern struct {
     regs_limit: [*]JSValue,
     jit_rt: JitRuntimeContext,
     global_obj_box_ptr: usize = 0,
+    object_proto_ptr: usize = 0,
+    has_host_destroy_hook: u8 = 0,
+    _pad_hook: [7]u8 = .{ 0, 0, 0, 0, 0, 0, 0 },
 };
 
 pub const OsrPropIC = extern struct {

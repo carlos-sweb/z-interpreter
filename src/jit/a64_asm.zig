@@ -62,7 +62,7 @@ pub const Reg = enum(u5) {
     pub const xzr: Reg = .sp;
 
     pub inline fn enc(self: Reg) u32 {
-        return @intFromEnum(self);
+        return @backingInt(self);
     }
 };
 
@@ -102,7 +102,7 @@ pub const VReg = enum(u5) {
     d31 = 31,
 
     pub inline fn enc(self: VReg) u32 {
-        return @intFromEnum(self);
+        return @backingInt(self);
     }
 };
 
@@ -125,7 +125,7 @@ pub const Cond = enum(u4) {
     al = 0xE, // Always
 
     pub inline fn enc(self: Cond) u32 {
-        return @intFromEnum(self);
+        return @backingInt(self);
     }
 };
 
@@ -175,17 +175,17 @@ pub const Assembler = struct {
     pub noinline fn createLabel(self: *Assembler) !Label {
         const idx: u32 = @intCast(self.labels.items.len);
         try self.labels.append(self.allocator, null);
-        return @enumFromInt(idx);
+        return @fromBackingInt(@intCast(idx));
     }
 
     pub noinline fn bindLabel(self: *Assembler, label: Label) void {
-        self.labels.items[@intFromEnum(label)] = @intCast(self.code.items.len);
+        self.labels.items[@backingInt(label)] = @intCast(self.code.items.len);
     }
 
     /// Resolves all label fixups into `self.code` in-place.
     pub noinline fn patchFixups(self: *Assembler) !void {
         for (self.fixups.items) |fx| {
-            const target = self.labels.items[@intFromEnum(fx.label)] orelse return error.UnboundLabel;
+            const target = self.labels.items[@backingInt(fx.label)] orelse return error.UnboundLabel;
             const byte_delta: i64 = @as(i64, target) - @as(i64, fx.byte_offset);
             std.debug.assert((byte_delta & 3) == 0);
             const word_delta: i64 = byte_delta >> 2;

@@ -117,6 +117,9 @@ pub const OsrContext = extern struct {
     regs_limit: [*]JsBits,
     jit_rt: JitRuntimeContext,
     global_obj_box_ptr: usize = 0,
+    object_proto_ptr: usize = 0,
+    has_host_destroy_hook: u8 = 0,
+    _pad_hook: [7]u8 = .{ 0, 0, 0, 0, 0, 0, 0 },
 };
 
 pub const PropIC = extern struct {
@@ -337,6 +340,7 @@ pub const JitLayoutTable = extern struct {
     obj_is_error_data_off: i32 = 0,
     obj_is_extensible_off: i32 = 0,
     obj_proto_off: i32 = 0,
+    obj_native_external_off: i32 = 0,
     obj_entries_bytes_off: i32 = 0,
     obj_entries_len_off: i32 = 0,
     obj_entries_cap_off: i32 = 0,

@@ -183,7 +183,7 @@ test "calling a non-function throws TypeError" {
 }
 
 test "assigning to an undeclared name throws ReferenceError" {
-    try helpers.runAndCheck("var r; try { zz = 1; } catch (e) { r = e.name; } r;", {}, struct {
+    try helpers.runAndCheck("\"use strict\"; var r; try { zz = 1; } catch (e) { r = e.name; } r;", {}, struct {
         fn check(_: void, r: helpers.Result) !void {
             try testing.expectEqualStrings("ReferenceError", r.value.asString().value.data);
         }

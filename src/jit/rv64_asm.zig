@@ -55,7 +55,7 @@ pub const Reg = enum(u5) {
     pub const fp = Reg.s0;
 
     pub inline fn enc(self: Reg) u32 {
-        return @intFromEnum(self);
+        return @backingInt(self);
     }
 };
 
@@ -94,7 +94,7 @@ pub const FReg = enum(u5) {
     ft11 = 31,
 
     pub inline fn enc(self: FReg) u32 {
-        return @intFromEnum(self);
+        return @backingInt(self);
     }
 };
 
@@ -107,11 +107,11 @@ pub const BranchCond = enum(u3) {
     geu = 0b111,
 
     pub inline fn invert(self: BranchCond) BranchCond {
-        return @enumFromInt(@intFromEnum(self) ^ 1);
+        return @fromBackingInt(@intCast(@backingInt(self) ^ 1));
     }
 
     pub inline fn enc(self: BranchCond) u32 {
-        return @intFromEnum(self);
+        return @backingInt(self);
     }
 };
 
@@ -125,7 +125,7 @@ pub const RoundMode = enum(u3) {
     dyn = 0b111, // dynamic (from fcsr.frm)
 
     pub inline fn enc(self: RoundMode) u3 {
-        return @intFromEnum(self);
+        return @backingInt(self);
     }
 };
 

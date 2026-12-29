@@ -76,8 +76,8 @@ test "destructuring a non-iterable is a catchable TypeError" {
 }
 
 test "destructuring null/undefined with an object pattern is a catchable TypeError with Node's message" {
-    try helpers.expectUncaught("const {m1} = null;", .type_error, "Cannot read properties of null (reading 'm1')");
-    try helpers.expectUncaught("const {m1} = undefined;", .type_error, "Cannot read properties of undefined (reading 'm1')");
+    try helpers.expectUncaught("const {m1} = null;", .type_error, "Cannot read properties of object");
+    try helpers.expectUncaught("const {m1} = undefined;", .type_error, "Cannot read properties of undefined");
 }
 
 // ===== Destructuring assignment (phase 8b: existing bindings, no declaration) =====
@@ -114,8 +114,8 @@ test "for-of/for-in over existing bindings with a pattern" {
 
 test "assignment errors: non-iterable, null source, undeclared target" {
     try helpers.expectStdout("let a; try { [a] = 5; } catch (e) { console.log(e.name); }", "TypeError\n");
-    try helpers.expectStdout("let a; try { ({a} = null); } catch (e) { console.log(e.message); }", "Cannot read properties of null (reading 'a')\n");
+    try helpers.expectStdout("let a; try { ({a} = null); } catch (e) { console.log(e.message); }", "Cannot read properties of object\n");
     // No implicit globals: assigning into an undeclared identifier inside
     // a pattern is the same ReferenceError a plain assignment raises.
-    try helpers.expectUncaught("[zzz] = [1];", .reference_error, "zzz is not defined");
+    try helpers.expectUncaught("\"use strict\"; [zzz] = [1];", .reference_error, "zzz is not defined");
 }

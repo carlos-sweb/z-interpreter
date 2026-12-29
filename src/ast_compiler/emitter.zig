@@ -302,6 +302,7 @@ pub const BytecodeEmitter = struct {
         captured: bool,
         initialized: bool,
         assigned: bool = false,
+        known_number: bool = false,
     };
 
     allocator: Allocator,
@@ -1332,7 +1333,10 @@ pub const BytecodeEmitter = struct {
                 if (!self.scope.capturesLocal(name)) {
                     const local_slot = try small(slot);
                     try self.emitExprInto(init, local_slot, name);
-                    if (self.findBindingIndexBySlot(slot)) |b_idx| self.bindings.items[b_idx].assigned = true;
+                    if (self.findBindingIndexBySlot(slot)) |b_idx| {
+                        self.bindings.items[b_idx].assigned = true;
+                        self.bindings.items[b_idx].known_number = isGuaranteedNumberExpr(init);
+                    }
                 } else {
                     const val_reg = try self.emitNamedExpression(init, name);
                     const constant = try self.addConstant(.{ .property_key = name });
@@ -1347,6 +1351,7 @@ pub const BytecodeEmitter = struct {
                 const local_slot = try small(slot);
                 if (declarator.init) |init| {
                     try self.emitExprInto(init, local_slot, name);
+                    self.bindings.items[b_idx].known_number = isGuaranteedNumberExpr(init);
                 } else {
                     try self.emitOp(.{ .opcode = .load_undefined, .a = local_slot });
                 }
@@ -3245,6 +3250,16 @@ pub const BytecodeEmitter = struct {
                         false;
                     if (!is_const) {
                         const is_inc = (unary.op == .post_inc or unary.op == .pre_inc);
+                        const is_known_num = if (unwrap.data == .identifier)
+                            (if (self.resolveBinding(unwrap.data.identifier)) |b| b.known_number else false)
+                        else
+                            false;
+                        if (is_known_num) {
+                            const one_idx = try self.addConstant(.{ .number = 1.0 });
+                            const super_op: codeblock.Opcode = if (is_inc) .add_local_const else .sub_local_const;
+                            try self.emitOp(.{ .opcode = super_op, .a = local_slot, .b = local_slot, .c = one_idx });
+                            return;
+                        }
                         const old_reg = try self.allocRegister();
                         try self.emitOp(.{ .opcode = .update_step, .a = old_reg, .b = local_slot, .c = @intFromBool(is_inc) });
                         self.freeRegister(old_reg);
@@ -3255,6 +3270,24 @@ pub const BytecodeEmitter = struct {
         }
         const reg = try self.emitExpression(expression);
         self.freeRegister(reg);
+    }
+
+    fn isGuaranteedNumberExpr(node: *const zparser.Node) bool {
+        const cur = unwrapParen(node);
+        return switch (cur.data) {
+            .number_literal => true,
+            .unary => |u| switch (u.op) {
+                .plus, .minus, .bitnot => isGuaranteedNumberExpr(u.operand),
+                else => false,
+            },
+            .binary => |b| switch (b.op) {
+                .sub, .mul, .div, .mod, .pow, .bitand, .bitor, .bitxor, .shl, .shr, .ushr => isGuaranteedNumberExpr(b.left) or isGuaranteedNumberExpr(b.right),
+                .add => isGuaranteedNumberExpr(b.left) and isGuaranteedNumberExpr(b.right),
+                else => false,
+            },
+            .member => |m| !m.computed and m.property.data == .identifier and std.mem.eql(u8, m.property.data.identifier, "length"),
+            else => false,
+        };
     }
 
     fn emitReadOperand(self: *BytecodeEmitter, node: *const zparser.Node) anyerror!u8 {
