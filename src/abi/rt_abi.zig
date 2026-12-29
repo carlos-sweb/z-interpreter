@@ -290,6 +290,13 @@ pub extern fn zrt_push_env_var(rt: *RtHandle, parent: *EnvHandle, name_ptr: [*]c
 pub extern fn zrt_pop_env(env: *EnvHandle) callconv(.c) ?*EnvHandle;
 // Corte 3B-1: core classes, inheritance, super (opcode 153)
 pub extern fn zrt_define_class(rt: *RtHandle, env: *EnvHandle, class_node_ptr: *anyopaque, name_ptr: ?[*]const u8, name_len: usize) callconv(.c) CallResult;
+// Fase 4A: super and #private helpers (opcodes 154..159)
+pub extern fn zrt_super_call(rt: *RtHandle, env: *EnvHandle, args_ptr: ?[*]const JsBits, args_len: usize) callconv(.c) CallResult;
+pub extern fn zrt_super_get_prop(rt: *RtHandle, env: *EnvHandle, key_bits: JsBits) callconv(.c) CallResult;
+pub extern fn zrt_super_set_prop(rt: *RtHandle, env: *EnvHandle, key_bits: JsBits, val_bits: JsBits, strict: u8) callconv(.c) u32;
+pub extern fn zrt_get_private(rt: *RtHandle, env: *EnvHandle, obj_bits: JsBits, name_ptr: [*]const u8, name_len: usize) callconv(.c) CallResult;
+pub extern fn zrt_set_private(rt: *RtHandle, env: *EnvHandle, obj_bits: JsBits, name_ptr: [*]const u8, name_len: usize, val_bits: JsBits) callconv(.c) u32;
+pub extern fn zrt_in_private(rt: *RtHandle, env: *EnvHandle, obj_bits: JsBits, name_ptr: [*]const u8, name_len: usize) callconv(.c) CallResult;
 // Corte 3C-1: VmGeneratorFrame GC-tracked suspension ABI (opcode 167)
 pub extern fn zrt_vm_gen_new(rt: *RtHandle, reg_count: usize, env: ?*EnvHandle, this_val: JsBits, code_block_ptr: ?*anyopaque, is_async: u8) callconv(.c) CallResult;
 pub extern fn zrt_vm_gen_save(gen_obj: JsBits, pc: u32, state: u8, pending_val: JsBits, regs_ptr: ?[*]const JsBits, regs_len: usize) callconv(.c) u32;

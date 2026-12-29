@@ -1587,6 +1587,187 @@ pub export fn zrt_define_class(rt: *abi_rt.RtHandle, env_h: *abi_rt.EnvHandle, c
     return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
 }
 
+fn resolveSuperBaseRt(it: *Interpreter, env: *Environment) anyerror!JSValue {
+    if (env.resolveThisEnv()) |te| {
+        if (!te.this_initialized) {
+            return it.throwError(.reference_error, "Must call super constructor in derived class before accessing 'this' or returning from derived constructor", .{});
+        }
+    }
+    if (env.resolveSuperHome()) |home| {
+        defer home.deinit();
+        const object_builtins = @import("object_builtins.zig");
+        return object_builtins.objectGetPrototypeOf(@ptrCast(it), it.gc_allocator, JSValue.UNDEFINED, &.{home});
+    }
+    return env.resolveSuperProto() orelse
+        return it.throwError(.syntax_error, "'super' keyword unexpected here", .{});
+}
+
+fn superCallInner(it: *Interpreter, env: *Environment, args_ptr: ?[*]const abi_rt.JsBits, args_len: usize) anyerror!JSValue {
+    const iclass = @import("interpreter_class.zig");
+    const sctor: JSValue = blk_sctor: {
+        if (env.resolvePrivateCtx()) |p| {
+            const cctx = interpreter_mod.classCtxFromOpaque(p);
+            if (cctx.class_fn_box) |cfb| {
+                if (it.proto_refs.get(@intFromPtr(cfb))) |dyn| {
+                    break :blk_sctor dyn.retain();
+                }
+            }
+        }
+        break :blk_sctor env.resolveSuperCtor() orelse
+            return it.throwError(.syntax_error, "'super' keyword unexpected here", .{});
+    };
+    defer sctor.deinit();
+    const args: []const JSValue = if (args_len > 0 and args_ptr != null)
+        @as([*]const JSValue, @ptrCast(args_ptr.?))[0..args_len]
+    else
+        &.{};
+    if (!it.isConstructor(sctor)) {
+        return it.throwError(.type_error, "Super constructor is not a constructor", .{});
+    }
+    const prev_target = it.construct_target;
+    const prev_new_target = it.construct_new_target;
+    const cur_nt = env.resolveNewTarget();
+    defer cur_nt.deinit();
+    it.construct_target = if (sctor.isFunction()) sctor.asFunction().value.ctx else null;
+    it.construct_new_target = cur_nt.retain();
+    defer {
+        it.construct_target = prev_target;
+        if (it.construct_new_target) |nt| nt.deinit();
+        it.construct_new_target = prev_new_target;
+    }
+    const this_env = env.resolveThisEnv();
+    const this_v = if (this_env) |te| (te.this_value orelse JSValue.UNDEFINED).retain() else env.resolveThis();
+    defer this_v.deinit();
+    const result = if (sctor.isFunction())
+        try it.invokeFunctionAlloc(sctor, it.gc_allocator, this_v, args)
+    else
+        try it.constructValue(sctor, args, "super");
+    if (this_env) |te| {
+        if (te.this_initialized) {
+            result.deinit();
+            return it.throwError(.reference_error, "Super constructor may only be called once", .{});
+        }
+        const sctor_is_js = sctor.isProxy() or (sctor.isFunction() and (sctor.asFunction().value.call == iclass.closureCall or sctor.asFunction().value.call == iclass.classConstructorCall));
+        const should_adopt = (sctor_is_js and @import("builtin_helpers.zig").isObjectLike(result)) or
+            result.isFunction() or result.isArray() or result.isRegex() or
+            (result.isTemporal() and it.temporal_protos.contains(@intFromPtr(result.asTemporal()))) or
+            result.isTypedArray() or result.isArrayBuffer() or result.isDataView() or result.isSet() or result.isMap() or
+            result.isPromise() or result.isDate();
+        if (should_adopt) {
+            if ((result.isFunction() or result.isArray() or result.isRegex() or result.isPromise() or result.isDate()) and this_v.isObject()) {
+                if (this_v.asObject().value.getPrototype()) |pp| {
+                    const Box = @TypeOf(this_v.asObject().*);
+                    const box: *Box = @fieldParentPtr("value", pp);
+                    try it.setOwnedPrototype(result, JSValue.fromObject(box));
+                }
+            }
+            if (te.this_value) |previous| previous.deinit();
+            te.this_value = result.retain();
+            if (it.adopted_super_this) |previous| previous.deinit();
+            it.adopted_super_this = result.retain();
+        }
+        te.this_initialized = true;
+    }
+    if (it.pending_field_init) |p| {
+        it.pending_field_init = null;
+        const pc: *interpreter_mod.ClassCtx = @ptrCast(@alignCast(p));
+        const this_v2 = if (this_env) |te| (te.this_value orelse JSValue.UNDEFINED).retain() else env.resolveThis();
+        defer this_v2.deinit();
+        try it.runInstanceFields(pc, this_v2);
+    }
+    if (this_env) |te| {
+        if (!zvalue.equality.strictEquals(result, this_v)) result.deinit();
+        return (te.this_value orelse JSValue.UNDEFINED).retain();
+    }
+    return result;
+}
+
+pub export fn zrt_super_call(rt: *abi_rt.RtHandle, env_h: *abi_rt.EnvHandle, args_ptr: ?[*]const abi_rt.JsBits, args_len: usize) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const env: *Environment = @ptrCast(@alignCast(env_h));
+    const res = superCallInner(it, env, args_ptr, args_len) catch |err| {
+        return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
+pub export fn zrt_super_get_prop(rt: *abi_rt.RtHandle, env_h: *abi_rt.EnvHandle, key_bits: abi_rt.JsBits) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const env: *Environment = @ptrCast(@alignCast(env_h));
+    const sproto = resolveSuperBaseRt(it, env) catch |err| {
+        return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    defer sproto.deinit();
+    const key = it.encodeKey(.{ .bits = key_bits }) catch |err| {
+        return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    defer it.gc_allocator.free(key);
+    const this_v = env.resolveThis();
+    defer this_v.deinit();
+    if (sproto.isNull() or sproto.isUndefined()) {
+        const err = it.throwError(.type_error, "Cannot read properties of null (reading '{s}')", .{key});
+        return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
+    }
+    const res = it.getPropertyWithReceiver(sproto, key, this_v) catch |err| {
+        return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
+pub export fn zrt_super_set_prop(rt: *abi_rt.RtHandle, env_h: *abi_rt.EnvHandle, key_bits: abi_rt.JsBits, val_bits: abi_rt.JsBits, strict: u8) callconv(.c) u32 {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const env: *Environment = @ptrCast(@alignCast(env_h));
+    const sproto = resolveSuperBaseRt(it, env) catch |err| {
+        return @backingInt(zrtErrCode(err));
+    };
+    defer sproto.deinit();
+    const key = it.encodeKey(.{ .bits = key_bits }) catch |err| {
+        return @backingInt(zrtErrCode(err));
+    };
+    defer it.gc_allocator.free(key);
+    const this_v = env.resolveThis();
+    defer this_v.deinit();
+    if (sproto.isNull() or sproto.isUndefined()) {
+        const err = it.throwError(.type_error, "Cannot set properties of null (setting '{s}')", .{key});
+        return @backingInt(zrtErrCode(err));
+    }
+    const ok = it.setPropertyWithReceiver(sproto, key, .{ .bits = val_bits }, this_v) catch |err| {
+        return @backingInt(zrtErrCode(err));
+    };
+    if (!ok and strict != 0) {
+        const err = it.throwError(.type_error, "Cannot assign to read only property '{s}'", .{key});
+        return @backingInt(zrtErrCode(err));
+    }
+    return @backingInt(abi_rt.ErrCode.ok);
+}
+
+pub export fn zrt_get_private(rt: *abi_rt.RtHandle, env_h: *abi_rt.EnvHandle, obj_bits: abi_rt.JsBits, name_ptr: [*]const u8, name_len: usize) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const env: *Environment = @ptrCast(@alignCast(env_h));
+    const res = @import("interpreter_class.zig").privateGet(it, env, .{ .bits = obj_bits }, name_ptr[0..name_len]) catch |err| {
+        return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
+pub export fn zrt_set_private(rt: *abi_rt.RtHandle, env_h: *abi_rt.EnvHandle, obj_bits: abi_rt.JsBits, name_ptr: [*]const u8, name_len: usize, val_bits: abi_rt.JsBits) callconv(.c) u32 {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const env: *Environment = @ptrCast(@alignCast(env_h));
+    @import("interpreter_class.zig").privateSet(it, env, .{ .bits = obj_bits }, name_ptr[0..name_len], .{ .bits = val_bits }) catch |err| {
+        return @backingInt(zrtErrCode(err));
+    };
+    return @backingInt(abi_rt.ErrCode.ok);
+}
+
+pub export fn zrt_in_private(rt: *abi_rt.RtHandle, env_h: *abi_rt.EnvHandle, obj_bits: abi_rt.JsBits, name_ptr: [*]const u8, name_len: usize) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const env: *Environment = @ptrCast(@alignCast(env_h));
+    const found = @import("interpreter_class.zig").privateHas(it, env, .{ .bits = obj_bits }, name_ptr[0..name_len]) catch |err| {
+        return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    return .{ .val = JSValue.fromBool(found).bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
 fn newVmGenInner(it: *Interpreter, reg_count: usize, env_h: ?*abi_rt.EnvHandle, this_bits: abi_rt.JsBits, code_block_ptr: ?*anyopaque, is_async: bool) !JSValue {
     const gc = @import("interpreter_gc.zig");
     const env: ?*Environment = if (env_h) |eh| @ptrCast(@alignCast(eh)) else null;

@@ -261,6 +261,24 @@ const _test_stubs = if (builtin.is_test) struct {
     export fn zrt_define_class(_: *abi_rt.RtHandle, _: *abi_rt.EnvHandle, _: *anyopaque, _: ?[*]const u8, _: usize) callconv(.c) abi_rt.CallResult {
         return .{};
     }
+    export fn zrt_super_call(_: *abi_rt.RtHandle, _: *abi_rt.EnvHandle, _: ?[*]const abi_rt.JsBits, _: usize) callconv(.c) abi_rt.CallResult {
+        return .{};
+    }
+    export fn zrt_super_get_prop(_: *abi_rt.RtHandle, _: *abi_rt.EnvHandle, _: abi_rt.JsBits) callconv(.c) abi_rt.CallResult {
+        return .{};
+    }
+    export fn zrt_super_set_prop(_: *abi_rt.RtHandle, _: *abi_rt.EnvHandle, _: abi_rt.JsBits, _: abi_rt.JsBits, _: u8) callconv(.c) u32 {
+        return 0;
+    }
+    export fn zrt_get_private(_: *abi_rt.RtHandle, _: *abi_rt.EnvHandle, _: abi_rt.JsBits, _: [*]const u8, _: usize) callconv(.c) abi_rt.CallResult {
+        return .{};
+    }
+    export fn zrt_set_private(_: *abi_rt.RtHandle, _: *abi_rt.EnvHandle, _: abi_rt.JsBits, _: [*]const u8, _: usize, _: abi_rt.JsBits) callconv(.c) u32 {
+        return 0;
+    }
+    export fn zrt_in_private(_: *abi_rt.RtHandle, _: *abi_rt.EnvHandle, _: abi_rt.JsBits, _: [*]const u8, _: usize) callconv(.c) abi_rt.CallResult {
+        return .{};
+    }
     export fn zrt_vm_gen_new(_: *abi_rt.RtHandle, _: usize, _: ?*abi_rt.EnvHandle, _: abi_rt.JsBits, _: ?*anyopaque, _: u8) callconv(.c) abi_rt.CallResult {
         return .{};
     }

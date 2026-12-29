@@ -2209,20 +2209,41 @@ pub fn invokeFunctionNode(
     while (true) {
         if (self.compile_options.use_bytecode_vm) {
             const has_class_ctx = cur_private_ctx != null or cur_super_proto != null or cur_super_ctor != null or cur_home_object != null or cur_closure_env.resolvePrivateCtx() != null;
-            if (has_class_ctx) {
-                self.tw_fallbacks.fn_class_context += 1;
-            } else if (getOrCompileBytecode(self, cur_fnode)) |cb| {
+            if (getOrCompileBytecode(self, cur_fnode)) |cb| {
                 var resolved_this = false;
                 const actual_this = if (cur_this) |tv| tv else blk: {
                     resolved_this = true;
                     break :blk cur_closure_env.resolveThis();
                 };
                 defer if (resolved_this) actual_this.deinit();
+
+                var vm_env: *Environment = cur_closure_env;
+                if (has_class_ctx) {
+                    const ce = try self.gcChildEnv(cur_closure_env);
+                    ce.escaping = true;
+                    if (cur_this != null) {
+                        ce.this_value = actual_this.retain();
+                        ce.new_target = (self.pending_call_new_target orelse JSValue.UNDEFINED).retain();
+                    }
+                    if (cur_super_proto) |sp| ce.super_proto = sp.retain();
+                    if (cur_super_ctor) |sc| {
+                        ce.super_ctor = sc.retain();
+                        ce.this_initialized = false;
+                        if (ce.this_value == null) {
+                            ce.this_value = actual_this.retain();
+                            ce.new_target = (self.pending_call_new_target orelse JSValue.UNDEFINED).retain();
+                        }
+                    }
+                    if (cur_private_ctx) |pc| ce.private_ctx = pc;
+                    if (cur_home_object) |ho| ce.home_object = ho.retain();
+                    vm_env = ce;
+                }
+
                 const za = self.gcZIntAlloc();
                 const cr = abi_rt.zvm_call(
                     za,
                     cb,
-                    @ptrCast(cur_closure_env),
+                    @ptrCast(vm_env),
                     actual_this.bits,
                     if (cur_args.len > 0) @ptrCast(cur_args.ptr) else null,
                     cur_args.len,
@@ -2241,6 +2262,8 @@ pub fn invokeFunctionNode(
                     };
                 }
                 return .{ .bits = cr.val };
+            } else if (has_class_ctx) {
+                self.tw_fallbacks.fn_class_context += 1;
             }
         }
         const iter_res: anyerror!JSValue = blk_iter: {

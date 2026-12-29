@@ -2608,10 +2608,6 @@ pub const BytecodeEmitter = struct {
 
     fn emitTaggedTemplateImpl(self: *BytecodeEmitter, node: *const zparser.Node, tt: anytype, is_tail: bool) anyerror!u8 {
         const tag = unwrapParen(tt.tag);
-        if (tag.data == .member and tag.data.member.object.data == .super_expr) return error.UnsupportedSyntax;
-        if (tag.data == .member and !tag.data.member.computed and tag.data.member.property.data == .identifier and tag.data.member.property.data.identifier.len > 0 and tag.data.member.property.data.identifier[0] == '#') {
-            return error.UnsupportedSyntax;
-        }
 
         const total_args: u16 = std.math.cast(u16, 1 + tt.expressions.len) orelse return error.TooManyRegisters;
         const arg_count = try small(total_args);
@@ -2620,17 +2616,32 @@ pub const BytecodeEmitter = struct {
         var callee_val: u8 = undefined;
         if (tag.data == .member) {
             const m = tag.data.member;
-            const obj_reg = try self.emitExpression(m.object);
-            this_reg = obj_reg;
-            callee_val = try self.allocTopRegister();
-            if (!m.computed) {
-                if (m.property.data != .identifier) return error.UnsupportedSyntax;
-                const key_const = try self.addConstant(.{ .property_key = m.property.data.identifier });
-                try self.emitOp(.{ .opcode = .get_prop, .a = callee_val, .b = obj_reg, .c = key_const });
-            } else {
-                const key_reg = try self.emitReadOperand(m.property);
-                try self.emitOp(.{ .opcode = .get_elem, .a = callee_val, .b = obj_reg, .c = key_reg });
+            if (m.object.data == .super_expr) {
+                const key_reg = try self.emitSuperKeyReg(m);
+                const tr = try self.allocTopRegister();
+                try self.emitOp(.{ .opcode = .load_this, .a = tr });
+                this_reg = tr;
+                callee_val = try self.allocTopRegister();
+                try self.emitOp(.{ .opcode = .super_get_prop, .a = callee_val, .b = key_reg });
                 self.freeRegister(key_reg);
+            } else {
+                const obj_reg = try self.emitExpression(m.object);
+                this_reg = obj_reg;
+                callee_val = try self.allocTopRegister();
+                if (!m.computed) {
+                    if (m.property.data != .identifier) return error.UnsupportedSyntax;
+                    const prop_name = m.property.data.identifier;
+                    const key_const = try self.addConstant(.{ .property_key = prop_name });
+                    if (prop_name.len > 0 and prop_name[0] == '#') {
+                        try self.emitOp(.{ .opcode = .get_private, .a = callee_val, .b = obj_reg, .c = key_const });
+                    } else {
+                        try self.emitOp(.{ .opcode = .get_prop, .a = callee_val, .b = obj_reg, .c = key_const });
+                    }
+                } else {
+                    const key_reg = try self.emitReadOperand(m.property);
+                    try self.emitOp(.{ .opcode = .get_elem, .a = callee_val, .b = obj_reg, .c = key_reg });
+                    self.freeRegister(key_reg);
+                }
             }
         } else {
             const raw_callee = try self.emitExpression(tag);
@@ -2813,9 +2824,12 @@ pub const BytecodeEmitter = struct {
                     if (!m.computed) {
                         if (m.property.data != .identifier) return error.UnsupportedSyntax;
                         const prop_name = m.property.data.identifier;
-                        if (prop_name.len > 0 and prop_name[0] == '#') return error.UnsupportedSyntax;
                         const key_const = try self.addConstant(.{ .property_key = prop_name });
-                        try self.emitOp(.{ .opcode = .get_prop, .a = next_reg, .b = val_reg, .c = key_const });
+                        if (prop_name.len > 0 and prop_name[0] == '#') {
+                            try self.emitOp(.{ .opcode = .get_private, .a = next_reg, .b = val_reg, .c = key_const });
+                        } else {
+                            try self.emitOp(.{ .opcode = .get_prop, .a = next_reg, .b = val_reg, .c = key_const });
+                        }
                     } else if (asIntegerIndex(m.property)) |num| {
                         const const_idx = try self.addConstant(.{ .number = num });
                         try self.emitOp(.{ .opcode = .get_elem_const, .a = next_reg, .b = val_reg, .c = const_idx });
@@ -2926,10 +2940,17 @@ pub const BytecodeEmitter = struct {
                     } else if (target_unwrapped.data == .member) {
                         const m = target_unwrapped.data.member;
                         if (m.optional) return error.UnsupportedSyntax;
+                        if (m.object.data == .super_expr) {
+                            const key_reg = try self.emitSuperKeyReg(m);
+                            const val_reg = try self.emitExpression(assignment.value);
+                            try self.emitOp(.{ .opcode = .super_set_prop, .a = key_reg, .b = val_reg, .c = @intFromBool(self.scope.flags.is_strict) });
+                            self.freeRegister(key_reg);
+                            return val_reg;
+                        }
                         const rhs_mutates = exprMayMutateLocal(assignment.value);
                         if (!m.computed) {
                             if (m.property.data != .identifier) return error.UnsupportedSyntax;
-                            if (m.property.data.identifier.len > 0 and m.property.data.identifier[0] == '#') return error.UnsupportedSyntax;
+                            const prop_name = m.property.data.identifier;
                             var obj_reg = if (!rhs_mutates)
                                 try self.emitReadOperand(m.object)
                             else
@@ -2939,9 +2960,13 @@ pub const BytecodeEmitter = struct {
                                 try self.emitOp(.{ .opcode = .load_local, .a = tmp, .b = obj_reg });
                                 obj_reg = tmp;
                             }
-                            const key_const = try self.addConstant(.{ .property_key = m.property.data.identifier });
+                            const key_const = try self.addConstant(.{ .property_key = prop_name });
                             const val_reg = try self.emitExpression(assignment.value);
-                            try self.emitOp(.{ .opcode = .set_prop, .a = obj_reg, .b = key_const, .c = val_reg });
+                            if (prop_name.len > 0 and prop_name[0] == '#') {
+                                try self.emitOp(.{ .opcode = .set_private, .a = obj_reg, .b = val_reg, .c = key_const });
+                            } else {
+                                try self.emitOp(.{ .opcode = .set_prop, .a = obj_reg, .b = key_const, .c = val_reg });
+                            }
                             self.freeRegister(obj_reg);
                             return val_reg;
                         } else {
@@ -3033,11 +3058,24 @@ pub const BytecodeEmitter = struct {
                         return res_reg;
                     } else if (target_unwrapped.data == .member) {
                         const m = target_unwrapped.data.member;
-                        if (m.optional or m.object.data == .super_expr) return error.UnsupportedSyntax;
+                        if (m.optional) return error.UnsupportedSyntax;
+                        if (m.object.data == .super_expr) {
+                            const res_reg = try self.allocRegister();
+                            const key_reg = try self.emitSuperKeyReg(m);
+                            const cur_reg = try self.allocRegister();
+                            try self.emitOp(.{ .opcode = .super_get_prop, .a = cur_reg, .b = key_reg });
+                            const rhs_reg = try self.emitReadOperand(assignment.value);
+                            try self.emitOp(.{ .opcode = opcode, .a = res_reg, .b = cur_reg, .c = rhs_reg });
+                            self.freeRegister(rhs_reg);
+                            self.freeRegister(cur_reg);
+                            try self.emitOp(.{ .opcode = .super_set_prop, .a = key_reg, .b = res_reg, .c = @intFromBool(self.scope.flags.is_strict) });
+                            self.freeRegister(key_reg);
+                            return res_reg;
+                        }
                         if (!m.computed) {
                             if (m.property.data != .identifier) return error.UnsupportedSyntax;
                             const prop_name = m.property.data.identifier;
-                            if (prop_name.len > 0 and prop_name[0] == '#') return error.UnsupportedSyntax;
+                            const is_priv = prop_name.len > 0 and prop_name[0] == '#';
                             const res_reg = try self.allocRegister();
                             var obj_reg = try self.emitExpression(m.object);
                             if (obj_reg < self.scope.local_count) {
@@ -3047,12 +3085,20 @@ pub const BytecodeEmitter = struct {
                             }
                             const key_const = try self.addConstant(.{ .property_key = prop_name });
                             const cur_reg = try self.allocRegister();
-                            try self.emitOp(.{ .opcode = .get_prop, .a = cur_reg, .b = obj_reg, .c = key_const });
+                            if (is_priv) {
+                                try self.emitOp(.{ .opcode = .get_private, .a = cur_reg, .b = obj_reg, .c = key_const });
+                            } else {
+                                try self.emitOp(.{ .opcode = .get_prop, .a = cur_reg, .b = obj_reg, .c = key_const });
+                            }
                             const rhs_reg = try self.emitReadOperand(assignment.value);
                             try self.emitOp(.{ .opcode = opcode, .a = res_reg, .b = cur_reg, .c = rhs_reg });
                             self.freeRegister(rhs_reg);
                             self.freeRegister(cur_reg);
-                            try self.emitOp(.{ .opcode = .set_prop, .a = obj_reg, .b = key_const, .c = res_reg });
+                            if (is_priv) {
+                                try self.emitOp(.{ .opcode = .set_private, .a = obj_reg, .b = res_reg, .c = key_const });
+                            } else {
+                                try self.emitOp(.{ .opcode = .set_prop, .a = obj_reg, .b = key_const, .c = res_reg });
+                            }
                             self.freeRegister(obj_reg);
                             return res_reg;
                         } else {
@@ -3117,7 +3163,22 @@ pub const BytecodeEmitter = struct {
                         return res_reg;
                     } else if (target_unwrapped.data == .member) {
                         const m = target_unwrapped.data.member;
-                        if (m.optional or m.object.data == .super_expr) return error.UnsupportedSyntax;
+                        if (m.optional) return error.UnsupportedSyntax;
+                        if (m.object.data == .super_expr) {
+                            const key_reg = try self.emitSuperKeyReg(m);
+                            const res_reg = try self.allocRegister();
+                            try self.emitOp(.{ .opcode = .super_get_prop, .a = res_reg, .b = key_reg });
+                            const skip_jump = try self.emitJump(short_op, res_reg);
+                            const rhs_reg = try self.emitReadOperand(assignment.value);
+                            if (rhs_reg != res_reg) {
+                                try self.emitOp(.{ .opcode = .move, .a = res_reg, .b = rhs_reg });
+                            }
+                            self.freeRegister(rhs_reg);
+                            try self.emitOp(.{ .opcode = .super_set_prop, .a = key_reg, .b = res_reg, .c = @intFromBool(self.scope.flags.is_strict) });
+                            try self.patchJump(skip_jump, self.ops.items.len);
+                            self.freeRegister(key_reg);
+                            return res_reg;
+                        }
                         var obj_reg = try self.emitExpression(m.object);
                         if (obj_reg < self.scope.local_count) {
                             const tmp = try self.allocRegister();
@@ -3128,16 +3189,24 @@ pub const BytecodeEmitter = struct {
                         if (!m.computed) {
                             if (m.property.data != .identifier) return error.UnsupportedSyntax;
                             const prop_name = m.property.data.identifier;
-                            if (prop_name.len > 0 and prop_name[0] == '#') return error.UnsupportedSyntax;
+                            const is_priv = prop_name.len > 0 and prop_name[0] == '#';
                             const key_const = try self.addConstant(.{ .property_key = prop_name });
-                            try self.emitOp(.{ .opcode = .get_prop, .a = res_reg, .b = obj_reg, .c = key_const });
+                            if (is_priv) {
+                                try self.emitOp(.{ .opcode = .get_private, .a = res_reg, .b = obj_reg, .c = key_const });
+                            } else {
+                                try self.emitOp(.{ .opcode = .get_prop, .a = res_reg, .b = obj_reg, .c = key_const });
+                            }
                             const skip_jump = try self.emitJump(short_op, res_reg);
                             const rhs_reg = try self.emitReadOperand(assignment.value);
                             if (rhs_reg != res_reg) {
                                 try self.emitOp(.{ .opcode = .move, .a = res_reg, .b = rhs_reg });
                             }
                             self.freeRegister(rhs_reg);
-                            try self.emitOp(.{ .opcode = .set_prop, .a = obj_reg, .b = key_const, .c = res_reg });
+                            if (is_priv) {
+                                try self.emitOp(.{ .opcode = .set_private, .a = obj_reg, .b = res_reg, .c = key_const });
+                            } else {
+                                try self.emitOp(.{ .opcode = .set_prop, .a = obj_reg, .b = key_const, .c = res_reg });
+                            }
                             try self.patchJump(skip_jump, self.ops.items.len);
                             self.freeRegister(obj_reg);
                             return res_reg;
@@ -3357,7 +3426,20 @@ pub const BytecodeEmitter = struct {
                 const is_post = (unary.op == .post_inc or unary.op == .post_dec);
                 if (op_unwrap.data == .member) {
                     const m = op_unwrap.data.member;
-                    if (m.optional or m.object.data == .super_expr) return error.UnsupportedSyntax;
+                    if (m.optional) return error.UnsupportedSyntax;
+                    if (m.object.data == .super_expr) {
+                        const key_reg = try self.emitSuperKeyReg(m);
+                        const old_reg = try self.allocRegister();
+                        try self.emitOp(.{ .opcode = .super_get_prop, .a = old_reg, .b = key_reg });
+                        const num_reg = try self.allocRegister();
+                        const new_reg = old_reg;
+                        try self.emitOp(.{ .opcode = .update_step, .a = num_reg, .b = new_reg, .c = @intFromBool(is_inc) });
+                        try self.emitOp(.{ .opcode = .super_set_prop, .a = key_reg, .b = new_reg, .c = @intFromBool(self.scope.flags.is_strict) });
+                        self.freeRegister(key_reg);
+                        const ret = if (is_post) num_reg else new_reg;
+                        self.freeRegister(if (ret == num_reg) new_reg else num_reg);
+                        return ret;
+                    }
                     var obj_reg = try self.emitExpression(m.object);
                     if (obj_reg < self.scope.local_count) {
                         const tmp = try self.allocRegister();
@@ -3367,12 +3449,17 @@ pub const BytecodeEmitter = struct {
                     const old_reg = try self.allocRegister();
                     var key_const: u8 = 0;
                     var key_reg: ?u8 = null;
+                    var is_priv = false;
                     if (!m.computed) {
                         if (m.property.data != .identifier) return error.UnsupportedSyntax;
                         const prop_name = m.property.data.identifier;
-                        if (prop_name.len > 0 and prop_name[0] == '#') return error.UnsupportedSyntax;
+                        is_priv = prop_name.len > 0 and prop_name[0] == '#';
                         key_const = try self.addConstant(.{ .property_key = prop_name });
-                        try self.emitOp(.{ .opcode = .get_prop, .a = old_reg, .b = obj_reg, .c = key_const });
+                        if (is_priv) {
+                            try self.emitOp(.{ .opcode = .get_private, .a = old_reg, .b = obj_reg, .c = key_const });
+                        } else {
+                            try self.emitOp(.{ .opcode = .get_prop, .a = old_reg, .b = obj_reg, .c = key_const });
+                        }
                     } else {
                         var kr = try self.emitExpression(m.property);
                         if (kr < self.scope.local_count) {
@@ -3390,6 +3477,8 @@ pub const BytecodeEmitter = struct {
                     if (key_reg) |kr| {
                         try self.emitOp(.{ .opcode = .set_elem, .a = obj_reg, .b = kr, .c = new_reg });
                         self.freeRegister(kr);
+                    } else if (is_priv) {
+                        try self.emitOp(.{ .opcode = .set_private, .a = obj_reg, .b = new_reg, .c = key_const });
                     } else {
                         try self.emitOp(.{ .opcode = .set_prop, .a = obj_reg, .b = key_const, .c = new_reg });
                     }
@@ -3512,7 +3601,12 @@ pub const BytecodeEmitter = struct {
             .instanceof => .instanceof_op,
             .in => blk: {
                 if (binary.left.data == .identifier and binary.left.data.identifier.len > 0 and binary.left.data.identifier[0] == '#') {
-                    return error.UnsupportedSyntax;
+                    const obj_reg = try self.emitReadOperand(binary.right);
+                    const key_const = try self.addConstant(.{ .property_key = binary.left.data.identifier });
+                    const dst = try self.allocRegister();
+                    try self.emitOp(.{ .opcode = .in_private, .a = dst, .b = obj_reg, .c = key_const });
+                    self.freeRegister(obj_reg);
+                    return dst;
                 }
                 break :blk .in_op;
             },
@@ -3724,17 +3818,54 @@ pub const BytecodeEmitter = struct {
             self.freeRegister(callee_reg);
             return dst;
         }
+        if (unwrapped.data == .super_expr) {
+            for (call.args) |arg| {
+                if (arg.data == .spread) return error.UnsupportedSyntax;
+            }
+            const argument_slots: u16 = std.math.cast(u16, call.args.len) orelse return error.TooManyRegisters;
+            const arg_count = try small(argument_slots);
+            const arg_base = self.next_register;
+            self.next_register = arg_base + argument_slots;
+            self.max_register = @max(self.max_register, self.next_register);
+            for (call.args, 0..) |arg, idx| {
+                const target_slot = try small(arg_base + @as(u16, @intCast(idx)));
+                const v = try self.emitExpression(arg);
+                if (v != target_slot) {
+                    try self.emitOp(.{ .opcode = .move, .a = target_slot, .b = v });
+                    self.freeRegister(v);
+                }
+            }
+            for (0..argument_slots) |i| self.freeRegister(@intCast(arg_base + argument_slots - 1 - i));
+            const dst = try self.allocTopRegister();
+            try self.emitOp(.{ .opcode = .super_call, .a = dst, .b = try small(arg_base), .c = arg_count });
+            return dst;
+        }
         var global_call_name: ?[]const u8 = null;
         var callee = if (unwrapped.data == .member) blk: {
             const m = unwrapped.data.member;
             if (m.optional) return error.UnsupportedSyntax;
+            if (m.object.data == .super_expr) {
+                const key_reg = try self.emitSuperKeyReg(m);
+                const tr = try self.allocTopRegister();
+                try self.emitOp(.{ .opcode = .load_this, .a = tr });
+                this_reg = tr;
+                const dst = try self.allocTopRegister();
+                try self.emitOp(.{ .opcode = .super_get_prop, .a = dst, .b = key_reg });
+                self.freeRegister(key_reg);
+                break :blk dst;
+            }
             const obj_reg = try self.emitExpression(m.object);
             this_reg = obj_reg;
             const dst = try self.allocTopRegister();
             if (!m.computed) {
                 if (m.property.data != .identifier) return error.UnsupportedSyntax;
-                const key_const = try self.addConstant(.{ .property_key = m.property.data.identifier });
-                try self.emitOp(.{ .opcode = .get_prop, .a = dst, .b = obj_reg, .c = key_const });
+                const prop_name = m.property.data.identifier;
+                const key_const = try self.addConstant(.{ .property_key = prop_name });
+                if (prop_name.len > 0 and prop_name[0] == '#') {
+                    try self.emitOp(.{ .opcode = .get_private, .a = dst, .b = obj_reg, .c = key_const });
+                } else {
+                    try self.emitOp(.{ .opcode = .get_prop, .a = dst, .b = obj_reg, .c = key_const });
+                }
             } else if (asIntegerIndex(m.property)) |num| {
                 if (self.constants.items.len < std.math.maxInt(u8)) {
                     const const_idx = try self.addConstant(.{ .number = num });
@@ -3921,13 +4052,22 @@ pub const BytecodeEmitter = struct {
                 try self.emitStore(name, src_reg);
             },
             .member => |m| {
-                if (m.optional or m.object.data == .super_expr) return error.UnsupportedSyntax;
+                if (m.optional) return error.UnsupportedSyntax;
+                if (m.object.data == .super_expr) {
+                    const key_reg = try self.emitSuperKeyReg(m);
+                    try self.emitOp(.{ .opcode = .super_set_prop, .a = key_reg, .b = src_reg, .c = @intFromBool(self.scope.flags.is_strict) });
+                    self.freeRegister(key_reg);
+                    return;
+                }
                 const obj_reg = try self.emitExpression(m.object);
                 if (!m.computed and m.property.data == .identifier) {
                     const prop_name = m.property.data.identifier;
-                    if (prop_name.len > 0 and prop_name[0] == '#') return error.UnsupportedSyntax;
                     const key_const = try self.addConstant(.{ .property_key = prop_name });
-                    try self.emitOp(.{ .opcode = .set_prop, .a = obj_reg, .b = key_const, .c = src_reg });
+                    if (prop_name.len > 0 and prop_name[0] == '#') {
+                        try self.emitOp(.{ .opcode = .set_private, .a = obj_reg, .b = src_reg, .c = key_const });
+                    } else {
+                        try self.emitOp(.{ .opcode = .set_prop, .a = obj_reg, .b = key_const, .c = src_reg });
+                    }
                 } else {
                     const key_reg = try self.emitExpression(m.property);
                     try self.emitOp(.{ .opcode = .to_prop_key, .a = key_reg, .b = obj_reg });
@@ -4250,8 +4390,23 @@ pub const BytecodeEmitter = struct {
         }
     }
 
+    fn emitSuperKeyReg(self: *BytecodeEmitter, member: anytype) anyerror!u8 {
+        if (!member.computed) {
+            if (member.property.data != .identifier) return error.UnsupportedSyntax;
+            return self.emitConstant(.{ .string = member.property.data.identifier });
+        }
+        return self.emitReadOperand(member.property);
+    }
+
     fn emitMember(self: *BytecodeEmitter, member: anytype) anyerror!u8 {
         if (member.optional) return error.UnsupportedSyntax;
+        if (member.object.data == .super_expr) {
+            const key_reg = try self.emitSuperKeyReg(member);
+            const dst = try self.allocRegister();
+            try self.emitOp(.{ .opcode = .super_get_prop, .a = dst, .b = key_reg });
+            self.freeRegister(key_reg);
+            return dst;
+        }
         const prop_safe = !member.computed or asIntegerIndex(member.property) != null or !exprMayMutateLocal(member.property);
         var obj_reg = if (prop_safe)
             try self.emitReadOperand(member.object)
@@ -4266,9 +4421,12 @@ pub const BytecodeEmitter = struct {
         if (!member.computed) {
             if (member.property.data != .identifier) return error.UnsupportedSyntax;
             const prop_name = member.property.data.identifier;
-            if (prop_name.len > 0 and prop_name[0] == '#') return error.UnsupportedSyntax;
             const key_const = try self.addConstant(.{ .property_key = prop_name });
-            try self.emitOp(.{ .opcode = .get_prop, .a = dst, .b = obj_reg, .c = key_const });
+            if (prop_name.len > 0 and prop_name[0] == '#') {
+                try self.emitOp(.{ .opcode = .get_private, .a = dst, .b = obj_reg, .c = key_const });
+            } else {
+                try self.emitOp(.{ .opcode = .get_prop, .a = dst, .b = obj_reg, .c = key_const });
+            }
         } else if (asIntegerIndex(member.property)) |num| {
             if (self.constants.items.len < std.math.maxInt(u8)) {
                 const const_idx = try self.addConstant(.{ .number = num });
