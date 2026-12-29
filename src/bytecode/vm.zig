@@ -2912,6 +2912,7 @@ pub export fn zvm_jit_offsets(out: *abi_rt.ZvmJitOffsets) callconv(.c) void {
 
 threadlocal var tl_active_gen_obj: abi_rt.JsBits = 0;
 threadlocal var tl_active_gen_suspended: bool = false;
+threadlocal var tl_active_gen_raw: bool = false;
 
 pub export fn zvm_clear_call_target_caches(block_h: *abi_rt.VmBlockHandle) callconv(.c) void {
     const cb: *codeblock.CompiledCodeBlock = @ptrCast(@alignCast(block_h));
@@ -3097,7 +3098,7 @@ fn vmResumeGenerator(
             _ = abi_rt.zrt_vm_gen_save(gen_obj, saved_pc, 3, JSValue.UNDEFINED.bits, saved_env, saved_dst_reg, saved_env_depth, null, 0);
             out_status.* = 0;
             return if (needsDeinit(sent_val)) sent_val.retain() else sent_val;
-        } else if (resume_kind == 1) {
+        } else if (resume_kind == 1 and yield_c != 2) {
             // saved_pc points to the instruction AFTER `.await_value`/`.yield_value`. Rewind by 1
             // so `findExceptionRange` matches try blocks ending right at `await`/`yield`.
             frames[0].pc = saved_pc -| 1;
@@ -3111,8 +3112,8 @@ fn vmResumeGenerator(
             if (saved_dst_reg < reg_count) {
                 try setRegTracked(&frames[0], registers[0..reg_count], @intCast(saved_dst_reg), if (needsDeinit(sent_val)) sent_val.retain() else sent_val);
             }
-            if (yield_c == 1 and saved_dst_reg + 1 < reg_count) {
-                const k_val = if (resume_kind == 2) JSValue.fromNumberFast(2.0) else JSValue.fromNumberFast(0.0);
+            if ((yield_c == 1 or yield_c == 2) and saved_dst_reg + 1 < reg_count) {
+                const k_val = JSValue.fromNumberFast(@as(f64, @floatFromInt(resume_kind)));
                 try setRegTracked(&frames[0], registers[0..reg_count], @intCast(saved_dst_reg + 1), k_val);
             }
         }
@@ -3120,11 +3121,14 @@ fn vmResumeGenerator(
 
     const prev_gen_obj = tl_active_gen_obj;
     const prev_gen_susp = tl_active_gen_suspended;
+    const prev_gen_raw = tl_active_gen_raw;
     tl_active_gen_obj = gen_obj;
     tl_active_gen_suspended = false;
+    tl_active_gen_raw = false;
     defer {
         tl_active_gen_obj = prev_gen_obj;
         tl_active_gen_suspended = prev_gen_susp;
+        tl_active_gen_raw = prev_gen_raw;
     }
 
     // Ownership of `frames[0].this_value` transfers to `vmExecLoop` when it
@@ -3159,7 +3163,7 @@ fn vmResumeGenerator(
             frames[0].this_value.deinit();
             frames[0].owns_this = false;
         }
-        out_status.* = 1;
+        out_status.* = if (tl_active_gen_raw) 3 else 1;
     } else {
         _ = abi_rt.zrt_vm_gen_save(gen_obj, 0, 3, JSValue.UNDEFINED.bits, null, 0, 0, null, 0);
         out_status.* = 0;
@@ -5250,6 +5254,7 @@ noinline fn vmExecLoop(
             );
             if (ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(ec);
             tl_active_gen_suspended = true;
+            tl_active_gen_raw = (op.c == 2);
             return if (needsDeinit(yielded)) yielded.retain() else yielded;
         },
         .await_value => {

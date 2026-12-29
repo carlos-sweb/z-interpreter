@@ -3479,8 +3479,12 @@ pub const BytecodeEmitter = struct {
             .function_like => |ptr| return self.emitFunctionLike(ptr),
             .class_like => |ptr| return self.emitClassLike(ptr),
             .yield_expr => |y| {
-                if (y.delegate or !self.scope.flags.is_generator) {
+                if (!self.scope.flags.is_generator) {
                     return error.UnsupportedSyntax;
+                }
+                if (y.delegate) {
+                    const arg = y.argument orelse return error.UnsupportedSyntax;
+                    return try self.emitYieldStar(arg);
                 }
                 const val_reg = if (y.argument) |arg|
                     try self.emitExpression(arg)
@@ -3507,29 +3511,7 @@ pub const BytecodeEmitter = struct {
                 self.freeRegister(cmp_reg);
                 self.freeRegister(code_reg);
 
-                // `resume_kind == 2` (`gen.return(v)`): close active iterators LIFO first.
-                var ic_idx = self.iter_close_stack.items.len;
-                while (ic_idx > 0) {
-                    ic_idx -= 1;
-                    const ic = self.iter_close_stack.items[ic_idx];
-                    const skip_close = try self.emitJump(.jump_if_true, ic.done_reg);
-                    try self.emitOp(.{ .opcode = .load_true, .a = ic.done_reg });
-                    try self.emitOp(.{ .opcode = .iter_close, .a = ic.iter_reg, .b = 0 });
-                    try self.patchJump(skip_close, self.ops.items.len);
-                }
-
-                if (self.finally_stack.items.len > 0) {
-                    const outer = &self.finally_stack.items[self.finally_stack.items.len - 1];
-                    if (dst != outer.val_reg) {
-                        try self.emitOp(.{ .opcode = .move, .a = outer.val_reg, .b = dst });
-                    }
-                    try self.emitLoadSmallInt(outer.kind_reg, 2.0);
-                    outer.has_return = true;
-                    const j = try self.emitJump(.jump, 0);
-                    try outer.jumps.append(self.allocator, j);
-                } else {
-                    try self.emitOp(.{ .opcode = .return_value, .a = dst });
-                }
+                try self.emitYieldReturnDispatch(dst);
                 try self.patchJump(normal_jump, self.ops.items.len);
                 self.freeRegister(kind_reg);
                 return dst;
@@ -3544,6 +3526,224 @@ pub const BytecodeEmitter = struct {
             },
             else => return error.UnsupportedSyntax,
         }
+    }
+
+    fn emitYieldReturnDispatch(self: *BytecodeEmitter, val_reg: u8) anyerror!void {
+        // Close active array-destructuring iterators in LIFO order before exiting.
+        var ic_idx = self.iter_close_stack.items.len;
+        while (ic_idx > 0) {
+            ic_idx -= 1;
+            const ic = self.iter_close_stack.items[ic_idx];
+            const skip_close = try self.emitJump(.jump_if_true, ic.done_reg);
+            try self.emitOp(.{ .opcode = .load_true, .a = ic.done_reg });
+            try self.emitOp(.{ .opcode = .iter_close, .a = ic.iter_reg, .b = 0 });
+            try self.patchJump(skip_close, self.ops.items.len);
+        }
+        if (self.finally_stack.items.len > 0) {
+            const outer = &self.finally_stack.items[self.finally_stack.items.len - 1];
+            if (val_reg != outer.val_reg) {
+                try self.emitOp(.{ .opcode = .move, .a = outer.val_reg, .b = val_reg });
+            }
+            try self.emitLoadSmallInt(outer.kind_reg, 2.0);
+            outer.has_return = true;
+            const j = try self.emitJump(.jump, 0);
+            try outer.jumps.append(self.allocator, j);
+        } else {
+            try self.emitOp(.{ .opcode = .return_value, .a = val_reg });
+        }
+    }
+
+    fn emitIsObjectCheck(self: *BytecodeEmitter, val_reg: u8) anyerror!void {
+        const ty_reg = try self.allocRegister();
+        try self.emitOp(.{ .opcode = .typeof, .a = ty_reg, .b = val_reg });
+        const fn_str = try self.emitConstant(.{ .string = "function" });
+        const cmp_reg = try self.allocRegister();
+        try self.emitOp(.{ .opcode = .eq, .a = cmp_reg, .b = ty_reg, .c = fn_str });
+        self.freeRegister(fn_str);
+        const ok_fn = try self.emitJump(.jump_if_true, cmp_reg);
+
+        const obj_str = try self.emitConstant(.{ .string = "object" });
+        try self.emitOp(.{ .opcode = .eq, .a = cmp_reg, .b = ty_reg, .c = obj_str });
+        self.freeRegister(obj_str);
+        const not_obj = try self.emitJump(.jump_if_false, cmp_reg);
+
+        const null_reg = try self.emitSimple(.load_null);
+        try self.emitOp(.{ .opcode = .eq, .a = cmp_reg, .b = val_reg, .c = null_reg });
+        self.freeRegister(null_reg);
+        const ok_obj = try self.emitJump(.jump_if_false, cmp_reg);
+
+        try self.patchJump(not_obj, self.ops.items.len);
+        try self.emitOp(.{ .opcode = .throw_value, .a = 0, .b = 1 });
+        const ok_pc = self.ops.items.len;
+        try self.patchJump(ok_fn, ok_pc);
+        try self.patchJump(ok_obj, ok_pc);
+        self.freeRegister(cmp_reg);
+        self.freeRegister(ty_reg);
+    }
+
+    fn emitYieldStarCall1(self: *BytecodeEmitter, fn_reg: u8, this_reg: u8, arg_reg: u8, dst_reg: u8) anyerror!void {
+        const callee_slot = try self.allocTopRegister();
+        const arg_slot = try self.allocTopRegister();
+        if (fn_reg != callee_slot) try self.emitOp(.{ .opcode = .move, .a = callee_slot, .b = fn_reg });
+        if (arg_reg != arg_slot) try self.emitOp(.{ .opcode = .move, .a = arg_slot, .b = arg_reg });
+        const slot = std.math.cast(u8, self.call_sites.items.len) orelse return error.UnsupportedSyntax;
+        try self.call_sites.append(self.allocator, .{ .arg_count = 1, .this_reg = this_reg, .global_name = null });
+        try self.emitOp(.{ .opcode = .call, .a = callee_slot, .b = callee_slot, .c = slot });
+        if (callee_slot != dst_reg) try self.emitOp(.{ .opcode = .move, .a = dst_reg, .b = callee_slot });
+        try self.emitOp(.{ .opcode = .load_undefined, .a = arg_slot });
+        try self.emitOp(.{ .opcode = .load_undefined, .a = callee_slot });
+        self.freeRegister(arg_slot);
+        self.freeRegister(callee_slot);
+    }
+
+    fn emitYieldStarCall0(self: *BytecodeEmitter, fn_reg: u8, this_reg: u8, dst_reg: u8) anyerror!void {
+        const callee_slot = try self.allocTopRegister();
+        if (fn_reg != callee_slot) try self.emitOp(.{ .opcode = .move, .a = callee_slot, .b = fn_reg });
+        const slot = std.math.cast(u8, self.call_sites.items.len) orelse return error.UnsupportedSyntax;
+        try self.call_sites.append(self.allocator, .{ .arg_count = 0, .this_reg = this_reg, .global_name = null });
+        try self.emitOp(.{ .opcode = .call, .a = callee_slot, .b = callee_slot, .c = slot });
+        if (callee_slot != dst_reg) try self.emitOp(.{ .opcode = .move, .a = dst_reg, .b = callee_slot });
+        try self.emitOp(.{ .opcode = .load_undefined, .a = callee_slot });
+        self.freeRegister(callee_slot);
+    }
+
+    fn emitYieldStarMethodCheck(self: *BytecodeEmitter, fn_reg: u8) anyerror!usize {
+        // Returns jump index taken when fn_reg is null or undefined (GetMethod -> undefined).
+        const cmp_reg = try self.allocRegister();
+        const undef_reg = try self.emitSimple(.load_undefined);
+        try self.emitOp(.{ .opcode = .eq, .a = cmp_reg, .b = fn_reg, .c = undef_reg });
+        self.freeRegister(undef_reg);
+        const is_undef = try self.emitJump(.jump_if_true, cmp_reg);
+
+        const null_reg = try self.emitSimple(.load_null);
+        try self.emitOp(.{ .opcode = .eq, .a = cmp_reg, .b = fn_reg, .c = null_reg });
+        self.freeRegister(null_reg);
+        const is_null = try self.emitJump(.jump_if_true, cmp_reg);
+
+        // Non-nullish: must be callable (`typeof === "function"`), else TypeError.
+        const ty_reg = try self.allocRegister();
+        try self.emitOp(.{ .opcode = .typeof, .a = ty_reg, .b = fn_reg });
+        const fn_str = try self.emitConstant(.{ .string = "function" });
+        try self.emitOp(.{ .opcode = .eq, .a = cmp_reg, .b = ty_reg, .c = fn_str });
+        self.freeRegister(fn_str);
+        self.freeRegister(ty_reg);
+        const is_callable = try self.emitJump(.jump_if_true, cmp_reg);
+        self.freeRegister(cmp_reg);
+        try self.emitOp(.{ .opcode = .throw_value, .a = 0, .b = 1 });
+        const callable_pc = self.ops.items.len;
+        try self.patchJump(is_callable, callable_pc);
+
+        // Emit a dedicated skip-to-absent trampoline patched by caller.
+        const skip_absent = try self.emitJump(.jump, 0);
+        const absent_pc = self.ops.items.len;
+        try self.patchJump(is_undef, absent_pc);
+        try self.patchJump(is_null, absent_pc);
+        return skip_absent;
+    }
+
+    fn emitYieldStar(self: *BytecodeEmitter, arg_node: *const zparser.Node) anyerror!u8 {
+        const iterable_reg = try self.emitExpression(arg_node);
+        const iter_reg = try self.allocRegister();
+        try self.emitOp(.{ .opcode = .iter_init, .a = iter_reg, .b = iterable_reg });
+        self.freeRegister(iterable_reg);
+
+        const next_const = try self.addConstant(.{ .property_key = "next" });
+        const done_const = try self.addConstant(.{ .property_key = "done" });
+        const value_const = try self.addConstant(.{ .property_key = "value" });
+        const throw_const = try self.addConstant(.{ .property_key = "throw" });
+        const return_const = try self.addConstant(.{ .property_key = "return" });
+
+        // Fetch `iter.next` once before the loop (ECMA-262 15.5.5).
+        const next_fn_reg = try self.allocRegister();
+        try self.emitOp(.{ .opcode = .get_prop, .a = next_fn_reg, .b = iter_reg, .c = next_const });
+        const inner_res = try self.allocRegister();
+        const last_kind = try self.allocRegister();
+        try self.emitLoadSmallInt(last_kind, 0.0);
+
+        // Consecutive pair `(recv_reg, kind_reg)` for raw `.yield_value` (op.c == 2).
+        const recv_reg = try self.allocTopRegister();
+        const kind_reg = try self.allocTopRegister();
+
+        // Initial call: `innerResult = next.call(iter)`
+        try self.emitYieldStarCall0(next_fn_reg, iter_reg, inner_res);
+
+        const check_result_pc = self.ops.items.len;
+        try self.emitIsObjectCheck(inner_res);
+        const done_reg = try self.allocRegister();
+        try self.emitOp(.{ .opcode = .get_prop, .a = done_reg, .b = inner_res, .c = done_const });
+        const done_jump = try self.emitJump(.jump_if_true, done_reg);
+        self.freeRegister(done_reg);
+
+        // Not done: suspend raw yielding `inner_res` directly (out_status == 3).
+        try self.emitOp(.{ .opcode = .yield_value, .a = recv_reg, .b = inner_res, .c = 2 });
+
+        // Dispatch resumed `(recv_reg, kind_reg)`: 0=next, 1=throw, 2=return.
+        const cmp_reg = try self.allocRegister();
+        const code_reg = try self.allocRegister();
+        try self.emitLoadSmallInt(code_reg, 0.0);
+        try self.emitOp(.{ .opcode = .eq, .a = cmp_reg, .b = kind_reg, .c = code_reg });
+        const not_next = try self.emitJump(.jump_if_false, cmp_reg);
+        try self.emitLoadSmallInt(last_kind, 0.0);
+        try self.emitYieldStarCall1(next_fn_reg, iter_reg, recv_reg, inner_res);
+        const back_from_next = try self.emitJump(.jump, 0);
+        try self.patchJump(back_from_next, check_result_pc);
+        try self.patchJump(not_next, self.ops.items.len);
+
+        try self.emitLoadSmallInt(code_reg, 1.0);
+        try self.emitOp(.{ .opcode = .eq, .a = cmp_reg, .b = kind_reg, .c = code_reg });
+        const not_throw = try self.emitJump(.jump_if_false, cmp_reg);
+        self.freeRegister(cmp_reg);
+        self.freeRegister(code_reg);
+
+        // `resume_kind == 1` (`gen.throw(e)`): GetMethod(iter, "throw").
+        try self.emitLoadSmallInt(last_kind, 0.0);
+        const throw_fn_reg = try self.allocRegister();
+        try self.emitOp(.{ .opcode = .get_prop, .a = throw_fn_reg, .b = iter_reg, .c = throw_const });
+        const throw_skip_absent = try self.emitYieldStarMethodCheck(throw_fn_reg);
+        // Absent `throw` method: close iterator then throw TypeError.
+        try self.emitOp(.{ .opcode = .iter_close, .a = iter_reg, .b = 0 });
+        try self.emitOp(.{ .opcode = .throw_value, .a = 0, .b = 1 });
+        try self.patchJump(throw_skip_absent, self.ops.items.len);
+        try self.emitYieldStarCall1(throw_fn_reg, iter_reg, recv_reg, inner_res);
+        self.freeRegister(throw_fn_reg);
+        const back_from_throw = try self.emitJump(.jump, 0);
+        try self.patchJump(back_from_throw, check_result_pc);
+
+        // `resume_kind == 2` (`gen.return(v)`): GetMethod(iter, "return").
+        try self.patchJump(not_throw, self.ops.items.len);
+        try self.emitLoadSmallInt(last_kind, 2.0);
+        const ret_fn_reg = try self.allocRegister();
+        try self.emitOp(.{ .opcode = .get_prop, .a = ret_fn_reg, .b = iter_reg, .c = return_const });
+        const ret_skip_absent = try self.emitYieldStarMethodCheck(ret_fn_reg);
+        // Absent `return` method: propagate ReturnCompletion(recv_reg).
+        try self.emitYieldReturnDispatch(recv_reg);
+        try self.patchJump(ret_skip_absent, self.ops.items.len);
+        try self.emitYieldStarCall1(ret_fn_reg, iter_reg, recv_reg, inner_res);
+        self.freeRegister(ret_fn_reg);
+        const back_from_ret = try self.emitJump(.jump, 0);
+        try self.patchJump(back_from_ret, check_result_pc);
+
+        // Loop exit (`done` is truthy): read `innerResult.value` once.
+        try self.patchJump(done_jump, self.ops.items.len);
+        const out_reg = try self.allocRegister();
+        try self.emitOp(.{ .opcode = .get_prop, .a = out_reg, .b = inner_res, .c = value_const });
+        const d_cmp = try self.allocRegister();
+        const d_code = try self.allocRegister();
+        try self.emitLoadSmallInt(d_code, 2.0);
+        try self.emitOp(.{ .opcode = .eq, .a = d_cmp, .b = last_kind, .c = d_code });
+        const normal_done = try self.emitJump(.jump_if_false, d_cmp);
+        self.freeRegister(d_code);
+        self.freeRegister(d_cmp);
+        try self.emitYieldReturnDispatch(out_reg);
+        try self.patchJump(normal_done, self.ops.items.len);
+
+        // Release internal registers (keep `out_reg`!).
+        try self.emitOp(.{ .opcode = .load_undefined, .a = kind_reg });
+        try self.emitOp(.{ .opcode = .load_undefined, .a = recv_reg });
+        try self.emitOp(.{ .opcode = .load_undefined, .a = inner_res });
+        try self.emitOp(.{ .opcode = .load_undefined, .a = next_fn_reg });
+        try self.emitOp(.{ .opcode = .load_undefined, .a = iter_reg });
+        return out_reg;
     }
 
     fn emitIdentifier(self: *BytecodeEmitter, name: []const u8) !u8 {

@@ -4093,6 +4093,10 @@ fn vmGeneratorStep(self: *Interpreter, gen_obj: JSValue, f: *@import("interprete
         };
     }
     const res_val: JSValue = .{ .bits = cr.val };
+    if (out_status == 3) {
+        // Raw yield* IteratorResult: transfer ownership directly without wrapping.
+        return res_val;
+    }
     defer res_val.deinit();
     if (out_status == 1) {
         return iterResult(self, res_val, false);
