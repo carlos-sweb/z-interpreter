@@ -2913,6 +2913,26 @@ pub export fn zvm_jit_offsets(out: *abi_rt.ZvmJitOffsets) callconv(.c) void {
 threadlocal var tl_active_gen_obj: abi_rt.JsBits = 0;
 threadlocal var tl_active_gen_suspended: bool = false;
 
+pub export fn zvm_clear_call_target_caches(block_h: *abi_rt.VmBlockHandle) callconv(.c) void {
+    const cb: *codeblock.CompiledCodeBlock = @ptrCast(@alignCast(block_h));
+    for (cb.block.call_target_cache) |*cs| {
+        if (cs.callee) |v| {
+            var val = v;
+            val.deinit();
+            cs.callee = null;
+        }
+        cs.target_block = null;
+        cs.closure_env = null;
+        cs.interp = null;
+        cs.global_version = 0;
+    }
+}
+
+pub export fn zvm_block_register_count(block_h: *const abi_rt.VmBlockHandle) callconv(.c) u16 {
+    const cb: *const codeblock.CompiledCodeBlock = @ptrCast(@alignCast(block_h));
+    return cb.block.register_count;
+}
+
 pub export fn zvm_resume_generator(
     alloc_za: *const @import("abi_value").ZIntAlloc,
     gen_obj: abi_rt.JsBits,
@@ -2972,6 +2992,7 @@ fn vmResumeGenerator(
     var saved_pc: u32 = 0;
     var saved_state: u8 = 0;
     var saved_pending_bits: abi_rt.JsBits = JSValue.UNDEFINED.bits;
+    var saved_this_bits: abi_rt.JsBits = JSValue.UNDEFINED.bits;
     var saved_env: ?*abi_rt.EnvHandle = null;
     var saved_dst_reg: u16 = 0;
     var saved_env_depth: u8 = 0;
@@ -2981,6 +3002,7 @@ fn vmResumeGenerator(
         &saved_pc,
         &saved_state,
         &saved_pending_bits,
+        &saved_this_bits,
         &saved_env,
         &saved_dst_reg,
         &saved_env_depth,
@@ -2989,12 +3011,19 @@ fn vmResumeGenerator(
     );
     if (load_ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(load_ec);
     (JSValue{ .bits = saved_pending_bits }).deinit();
+    const saved_this: JSValue = .{ .bits = saved_this_bits };
+    var owns_saved_this = needsDeinit(saved_this);
+    defer if (owns_saved_this) saved_this.deinit();
     reg_top = reg_count;
 
     if (saved_state == 3) {
         out_status.* = 0;
         return JSValue.UNDEFINED;
     }
+
+    const prev_strict: bool = if (interp) |it| abi_rt.zrt_get_strict_mode(it) != 0 else block.flags.is_strict;
+    if (interp) |it| abi_rt.zrt_set_strict_mode(it, @intFromBool(block.flags.is_strict));
+    defer if (interp) |it| abi_rt.zrt_set_strict_mode(it, @intFromBool(prev_strict));
 
     var catch_stack: [MAX_CATCH_HANDLERS]CatchHandler = undefined;
     var catch_top: usize = 0;
@@ -3005,15 +3034,59 @@ fn vmResumeGenerator(
         .block = block,
         .closure_env = saved_env,
         .interp = interp,
-        .this_value = JSValue.UNDEFINED,
+        .this_value = saved_this,
         .pc = saved_pc,
         .reg_base = 0,
         .env_depth = saved_env_depth,
         .return_reg = 0,
         .has_rc = true,
-        .saved_strict = block.flags.is_strict,
+        .saved_strict = prev_strict,
+        .owns_this = owns_saved_this,
     };
     saved_realms[0] = .{};
+
+    const VmRootsWalker = struct {
+        fn walk(
+            state: *const abi_rt.ZvmActiveRoots,
+            ctx: ?*anyopaque,
+            mark_val: abi_rt.ZvmRootMarkValueFn,
+            mark_env: abi_rt.ZvmRootMarkEnvFn,
+        ) callconv(.c) void {
+            const fc = if (state.frame_count_ptr) |p| p.* else 0;
+            if (state.frames_ptr) |fp| {
+                const frs: [*]const CallFrame = @ptrCast(@alignCast(fp));
+                for (frs[0..fc]) |*fr| {
+                    if (fr.closure_env) |ce| mark_env(ctx, ce);
+                    mark_val(ctx, fr.this_value.bits);
+                    mark_val(ctx, fr.new_target.bits);
+                    for (fr.block.call_target_cache) |*cs| {
+                        if (cs.callee) |callee| mark_val(ctx, callee.bits);
+                    }
+                }
+            }
+            const rt_len = if (state.reg_top_ptr) |p| p.* else 0;
+            if (state.registers_ptr) |rp| {
+                for (rp[0..rt_len]) |bits| {
+                    mark_val(ctx, bits);
+                }
+            }
+            for (obj_pool[0..obj_pool_len]) |b| {
+                mark_val(ctx, JSValue.fromObject(b).bits);
+            }
+            for (arr_pool[0..arr_pool_len]) |b| {
+                mark_val(ctx, JSValue.fromArray(b).bits);
+            }
+        }
+    };
+    var active_roots: abi_rt.ZvmActiveRoots = .{
+        .frames_ptr = frames.ptr,
+        .frame_count_ptr = &frame_count,
+        .registers_ptr = @ptrCast(registers.ptr),
+        .reg_top_ptr = &reg_top,
+        .walk_fn = VmRootsWalker.walk,
+    };
+    if (interp) |it| abi_rt.zrt_vm_roots_push(it, &active_roots);
+    defer if (interp) |it| abi_rt.zrt_vm_roots_pop(it, &active_roots);
 
     if (saved_state == 1) {
         if (resume_kind == 2) {
@@ -3021,6 +3094,9 @@ fn vmResumeGenerator(
             out_status.* = 0;
             return if (needsDeinit(sent_val)) sent_val.retain() else sent_val;
         } else if (resume_kind == 1) {
+            // saved_pc points to the instruction AFTER `.await_value`. Rewind by 1
+            // so `findExceptionRange` matches try blocks ending right at `await`.
+            frames[0].pc = saved_pc -| 1;
             const thrown = if (needsDeinit(sent_val)) sent_val.retain() else sent_val;
             _ = handleJsThrow(frames, saved_realms, &frame_count, registers, &reg_top, &catch_stack, &catch_top, thrown) catch |err| {
                 _ = abi_rt.zrt_vm_gen_save(gen_obj, saved_pc, 3, JSValue.UNDEFINED.bits, null, 0, 0, null, 0);
@@ -3043,6 +3119,10 @@ fn vmResumeGenerator(
         tl_active_gen_suspended = prev_gen_susp;
     }
 
+    // Ownership of `frames[0].this_value` transfers to `vmExecLoop` when it
+    // returns normally or throws; only take it back if `.await_value` suspended
+    // early without popping `frames[0]`.
+    owns_saved_this = false;
     var max_reg_water_mark: usize = reg_top;
     const res = vmExecLoop(
         allocator,
@@ -3057,12 +3137,20 @@ fn vmResumeGenerator(
         &catch_top,
         prop_ic,
     ) catch |err| {
+        if (err != error.JsThrow and frames[0].owns_this) {
+            frames[0].this_value.deinit();
+            frames[0].owns_this = false;
+        }
         _ = abi_rt.zrt_vm_gen_save(gen_obj, frames[0].pc, 3, JSValue.UNDEFINED.bits, null, 0, 0, null, 0);
         out_status.* = 2;
         return err;
     };
 
     if (tl_active_gen_suspended) {
+        if (frames[0].owns_this) {
+            frames[0].this_value.deinit();
+            frames[0].owns_this = false;
+        }
         out_status.* = 1;
     } else {
         _ = abi_rt.zrt_vm_gen_save(gen_obj, 0, 3, JSValue.UNDEFINED.bits, null, 0, 0, null, 0);

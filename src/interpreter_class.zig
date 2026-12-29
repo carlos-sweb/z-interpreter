@@ -2258,7 +2258,7 @@ pub fn invokeFunctionNode(
     while (true) {
         if (self.compile_options.use_bytecode_vm) {
             const has_class_ctx = cur_private_ctx != null or cur_super_proto != null or cur_super_ctor != null or cur_home_object != null or cur_closure_env.resolvePrivateCtx() != null;
-            if (getOrCompileBytecode(self, cur_fnode)) |cb| {
+            if (if (!cur_fnode.is_async and !cur_fnode.is_generator) getOrCompileBytecode(self, cur_fnode) else null) |cb| {
                 var resolved_this = false;
                 const actual_this = if (cur_this) |tv| tv else blk: {
                     resolved_this = true;
@@ -2422,6 +2422,9 @@ pub fn closureCall(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, a
         return closure_ctx.interp.makeGeneratorObject(fnode, closure_ctx.closure_env, this, closure_ctx.super_proto, closure_ctx.private_ctx, args, closure_ctx.home_object, gen_fn);
     }
     if (fnode.is_async) {
+        if (try @import("interpreter_runtime.zig").runAsyncFunctionBytecode(closure_ctx.interp, fnode, closure_ctx.closure_env, this, closure_ctx.super_proto, closure_ctx.private_ctx, args, closure_ctx.home_object)) |p| {
+            return p;
+        }
         return closure_ctx.interp.runAsyncFunction(fnode, closure_ctx.closure_env, this, closure_ctx.super_proto, closure_ctx.private_ctx, args, closure_ctx.home_object);
     }
     return invokeFunctionNode(closure_ctx.interp, fnode, closure_ctx.closure_env, allocator, this, closure_ctx.super_proto, null, closure_ctx.private_ctx, args, closure_ctx.home_object);

@@ -351,9 +351,9 @@ pub const BytecodeEmitter = struct {
     is_script: bool = false,
 
     pub fn emit(allocator: Allocator, function: *const zfunctions.FunctionNode) !CompiledCodeBlock {
-        if (function.is_generator or function.is_async) return error.UnsupportedSyntax;
+        if (function.is_generator) return error.UnsupportedSyntax;
         const scope = try codeblock.ScopeAnalyzer.analyze(allocator, function);
-        if (scope.flags.has_super) {
+        if (scope.flags.has_super or (function.is_async and scope.flags.needs_arguments)) {
             var mut_scope = scope;
             mut_scope.deinit(allocator);
             return error.UnsupportedSyntax;
@@ -3457,7 +3457,15 @@ pub const BytecodeEmitter = struct {
             },
             .function_like => |ptr| return self.emitFunctionLike(ptr),
             .class_like => |ptr| return self.emitClassLike(ptr),
-            .yield_expr, .await_expr => return error.UnsupportedSyntax,
+            .yield_expr => return error.UnsupportedSyntax,
+            .await_expr => |inner| {
+                if (!self.scope.flags.is_async) return error.UnsupportedSyntax;
+                const val_reg = try self.emitExpression(inner);
+                const dst = try self.allocRegister();
+                try self.emitOp(.{ .opcode = .await_value, .a = dst, .b = val_reg });
+                self.freeRegister(val_reg);
+                return dst;
+            },
             else => return error.UnsupportedSyntax,
         }
     }

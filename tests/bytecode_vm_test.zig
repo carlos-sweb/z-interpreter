@@ -1098,13 +1098,15 @@ test "phase 3C-1: VmGeneratorFrame GC save/load/cycle-break and sync generator p
         var out_pc: u32 = 0;
         var out_state: u8 = 0;
         var out_pending: abi_rt.JsBits = 0;
+        var out_this: abi_rt.JsBits = 0;
         var out_env: ?*abi_rt.EnvHandle = @ptrFromInt(0x10);
         var out_dst_reg: u16 = 0;
         var out_env_depth: u8 = 0;
         var regs_out = [_]abi_rt.JsBits{ 0, 0 };
-        try testing.expectEqual(@backingInt(abi_rt.ErrCode.ok), abi_rt.zrt_vm_gen_load(g.bits, &out_pc, &out_state, &out_pending, &out_env, &out_dst_reg, &out_env_depth, &regs_out, regs_out.len));
+        try testing.expectEqual(@backingInt(abi_rt.ErrCode.ok), abi_rt.zrt_vm_gen_load(g.bits, &out_pc, &out_state, &out_pending, &out_this, &out_env, &out_dst_reg, &out_env_depth, &regs_out, regs_out.len));
         try testing.expectEqual(@as(u32, 7), out_pc);
         try testing.expectEqual(@as(u8, 1), out_state);
+        try testing.expectEqual(JSValue.UNDEFINED.bits, out_this);
         try testing.expectEqual(fake_env, out_env);
         try testing.expectEqual(@as(u16, 3), out_dst_reg);
         try testing.expectEqual(@as(u8, 2), out_env_depth);
@@ -1112,6 +1114,7 @@ test "phase 3C-1: VmGeneratorFrame GC save/load/cycle-break and sync generator p
         try testing.expectEqual(@as(f64, 11), (JSValue{ .bits = regs_out[0] }).asNumber());
         try testing.expectEqual(@as(f64, 22), (JSValue{ .bits = regs_out[1] }).asNumber());
         (JSValue{ .bits = out_pending }).deinit();
+        (JSValue{ .bits = out_this }).deinit();
         (JSValue{ .bits = regs_out[0] }).deinit();
         (JSValue{ .bits = regs_out[1] }).deinit();
 

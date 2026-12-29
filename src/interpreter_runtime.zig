@@ -1844,6 +1844,7 @@ pub export fn zrt_vm_gen_load(
     out_pc: *u32,
     out_state: *u8,
     out_pending_bits: *abi_rt.JsBits,
+    out_this_bits: *abi_rt.JsBits,
     out_env: *?*abi_rt.EnvHandle,
     out_dst_reg: *u16,
     out_env_depth: *u8,
@@ -1854,6 +1855,7 @@ pub export fn zrt_vm_gen_load(
     out_pc.* = f.pc;
     out_state.* = @backingInt(f.state);
     out_pending_bits.* = f.pending_val.retain().bits;
+    out_this_bits.* = f.this_value.retain().bits;
     out_env.* = if (f.env) |e| @ptrCast(e) else null;
     out_dst_reg.* = f.dst_reg;
     out_env_depth.* = f.env_depth;
@@ -1865,6 +1867,147 @@ pub export fn zrt_vm_gen_load(
         }
     }
     return @backingInt(abi_rt.ErrCode.ok);
+}
+
+fn finishAsyncVmCtx(ctx: *@import("interpreter_gc.zig").AsyncVmCtx) void {
+    if (ctx.settled) return;
+    ctx.settled = true;
+    const old_gen = ctx.gen_obj;
+    const old_p = ctx.promise;
+    ctx.gen_obj = JSValue.UNDEFINED;
+    ctx.promise = JSValue.UNDEFINED;
+    old_gen.deinit();
+    old_p.deinit();
+}
+
+fn asyncVmOnFulfilled(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, args: []const JSValue) anyerror!JSValue {
+    const ctx: *@import("interpreter_gc.zig").AsyncVmCtx = @ptrCast(@alignCast(ctx_ptr));
+    const v = if (args.len > 0) args[0] else JSValue.UNDEFINED;
+    try stepAsyncVm(ctx, 0, v);
+    return JSValue.UNDEFINED;
+}
+
+fn asyncVmOnRejected(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, args: []const JSValue) anyerror!JSValue {
+    const ctx: *@import("interpreter_gc.zig").AsyncVmCtx = @ptrCast(@alignCast(ctx_ptr));
+    const reason = if (args.len > 0) args[0] else JSValue.UNDEFINED;
+    try stepAsyncVm(ctx, 1, reason);
+    return JSValue.UNDEFINED;
+}
+
+fn stepAsyncVm(ctx: *@import("interpreter_gc.zig").AsyncVmCtx, resume_kind: u8, sent_val: JSValue) anyerror!void {
+    if (ctx.settled) return;
+    const self = ctx.interp;
+    const za = self.gcZIntAlloc();
+    var out_status: u8 = 0;
+    const cr = abi_rt.zvm_resume_generator(za, ctx.gen_obj.bits, ctx.block, resume_kind, sent_val.bits, @ptrCast(self), &out_status);
+    if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) {
+        const err_code: abi_rt.ErrCode = @fromBackingInt(cr.err_code);
+        if (err_code == .js_throw or out_status == 2) {
+            const ex = self.pending_exception orelse JSValue.UNDEFINED;
+            self.pending_exception = null;
+            defer ex.deinit();
+            const p = ctx.promise.retain();
+            defer p.deinit();
+            finishAsyncVmCtx(ctx);
+            try self.rejectPromiseValue(p, ex);
+            return;
+        }
+        finishAsyncVmCtx(ctx);
+        return switch (err_code) {
+            .out_of_memory => error.OutOfMemory,
+            .not_implemented => error.NotImplemented,
+            .stack_overflow => error.StackOverflow,
+            else => error.UnsupportedOpcode,
+        };
+    }
+    const res_val: JSValue = .{ .bits = cr.val };
+    defer res_val.deinit();
+    if (out_status == 0) {
+        const p = ctx.promise.retain();
+        defer p.deinit();
+        finishAsyncVmCtx(ctx);
+        try self.resolvePromise(p, res_val);
+        return;
+    }
+    if (out_status == 2) {
+        const ex = self.pending_exception orelse res_val;
+        self.pending_exception = null;
+        const p = ctx.promise.retain();
+        defer p.deinit();
+        finishAsyncVmCtx(ctx);
+        try self.rejectPromiseValue(p, ex);
+        return;
+    }
+    // Suspended at `await`: PromiseResolve(res_val) and subscribe reactions.
+    const is_native_promise = if (res_val.isPromise()) blk: {
+        const ctor_prop = self.getProperty(res_val, "constructor") catch |err0| {
+            const err = self.throwIfGap(err0);
+            if (err == error.JsThrow) {
+                const ex = self.pending_exception orelse JSValue.UNDEFINED;
+                self.pending_exception = null;
+                defer ex.deinit();
+                try stepAsyncVm(ctx, 1, ex);
+                return;
+            }
+            finishAsyncVmCtx(ctx);
+            return err;
+        };
+        defer ctor_prop.deinit();
+        break :blk builtins.isPromiseConstructor(ctor_prop);
+    } else false;
+    const awaited_p = if (is_native_promise)
+        res_val.retain()
+    else blk: {
+        const fresh = try self.gcNewPromise();
+        try self.resolvePromise(fresh, res_val);
+        break :blk fresh;
+    };
+    defer awaited_p.deinit();
+    const on_f = try self.gcNewFunction(.{ .ctx = ctx, .name = "", .call = asyncVmOnFulfilled });
+    defer on_f.deinit();
+    const on_r = try self.gcNewFunction(.{ .ctx = ctx, .name = "", .call = asyncVmOnRejected });
+    defer on_r.deinit();
+    try self.subscribePromise(awaited_p, on_f, on_r, null);
+}
+
+pub fn runAsyncFunctionBytecode(
+    self: *Interpreter,
+    fnode: *zfunctions.FunctionNode,
+    closure_env: *Environment,
+    this_value: ?JSValue,
+    super_proto: ?JSValue,
+    private_ctx: ?*anyopaque,
+    args: []const JSValue,
+    home_object: ?JSValue,
+) anyerror!?JSValue {
+    if (!self.compile_options.use_bytecode_vm) return null;
+    if (fnode.is_generator) return null;
+    if (private_ctx != null or super_proto != null or home_object != null or closure_env.resolvePrivateCtx() != null) {
+        return null;
+    }
+    const iclass = @import("interpreter_class.zig");
+    const cb = iclass.getOrCompileBytecode(self, fnode) orelse return null;
+    var resolved_this = false;
+    const actual_this = if (this_value) |tv| tv else blk: {
+        resolved_this = true;
+        break :blk closure_env.resolveThis();
+    };
+    defer if (resolved_this) actual_this.deinit();
+    const reg_count: usize = abi_rt.zvm_block_register_count(cb);
+    const p = try self.gcNewPromise();
+    errdefer p.deinit();
+    const gen_obj = try newVmGenInner(self, reg_count, @ptrCast(closure_env), actual_this.bits, @ptrCast(@constCast(cb)), true);
+    defer gen_obj.deinit();
+    const init_n = @min(args.len, reg_count);
+    if (init_n > 0) {
+        const regs_bits: [*]const abi_rt.JsBits = @ptrCast(args.ptr);
+        const save_ec = zrt_vm_gen_save(gen_obj.bits, 0, 0, JSValue.UNDEFINED.bits, @ptrCast(closure_env), 0, 0, regs_bits, init_n);
+        if (save_ec != @backingInt(abi_rt.ErrCode.ok)) return error.OutOfMemory;
+    }
+    const gc = @import("interpreter_gc.zig");
+    const ctx = try gc.gcNewAsyncVmCtx(self, gen_obj, p, cb);
+    try stepAsyncVm(ctx, 0, JSValue.UNDEFINED);
+    return p;
 }
 
 pub export fn zrt_add_disposable(rt: *abi_rt.RtHandle, env_h: *abi_rt.EnvHandle, val_bits: abi_rt.JsBits, is_async: u8) callconv(.c) u32 {

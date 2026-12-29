@@ -315,6 +315,7 @@ pub extern fn zrt_vm_gen_load(
     out_pc: *u32,
     out_state: *u8,
     out_pending_val: *JsBits,
+    out_this_val: *JsBits,
     out_env: *?*EnvHandle,
     out_dst_reg: *u16,
     out_env_depth: *u8,
@@ -426,6 +427,7 @@ pub extern fn zvm_block_from_ir(alloc: *const value_abi.ZIntAlloc, ir_block: *co
 pub extern fn zvm_block_deinit(alloc: *const value_abi.ZIntAlloc, block: *VmBlockHandle) callconv(.c) void;
 pub extern fn zvm_block_set_strict(block: *VmBlockHandle, is_strict: u8) callconv(.c) void;
 pub extern fn zvm_block_set_jit_interp(block: *VmBlockHandle, rt: *RtHandle) callconv(.c) void;
+pub extern fn zvm_block_register_count(block: *const VmBlockHandle) callconv(.c) u16;
 pub extern fn zvm_block_disassemble(alloc: *const value_abi.ZIntAlloc, block: *const VmBlockHandle, out_view: *SliceView) callconv(.c) u32;
 pub extern fn zvm_block_jit_info(callee: JsBits, out: *ZvmBlockJitInfo) callconv(.c) u8;
 pub extern fn zvm_jit_offsets(out: *ZvmJitOffsets) callconv(.c) void;
@@ -452,6 +454,7 @@ pub extern fn zvm_resume_generator(
 ) callconv(.c) CallResult;
 pub extern fn zvm_clear_global_cache() callconv(.c) void;
 pub extern fn zvm_clear_prop_ic() callconv(.c) void;
+pub extern fn zvm_clear_call_target_caches(block: *VmBlockHandle) callconv(.c) void;
 
 comptime {
     std.debug.assert(@sizeOf(CallResult) == 16);

@@ -79,6 +79,14 @@ pub const VmGeneratorFrame = struct {
     is_async: bool = false,
 };
 
+pub const AsyncVmCtx = struct {
+    interp: *Interpreter,
+    gen_obj: JSValue = JSValue.UNDEFINED,
+    promise: JSValue = JSValue.UNDEFINED,
+    block: *const @import("abi_rt").VmBlockHandle,
+    settled: bool = false,
+};
+
 const GcNode = union(enum) {
     array: *zvalue.Rc(zarray.ZArray(JSValue)),
     object: *zvalue.Rc(zobject.ZObject(JSValue)),
@@ -147,6 +155,7 @@ const GcNode = union(enum) {
     revoke_ctx: *builtins.RevokeCtx,
     upvalue_cell: *UpvalueCell,
     vm_gen_frame: *VmGeneratorFrame,
+    async_vm_ctx: *AsyncVmCtx,
     array_iter_ctx: *builtins.ArrayIterCtx,
     wrapped_fn_ctx: *interpreter_mod.WrappedFnCtx,
 
@@ -283,6 +292,10 @@ const Marker = struct {
                 self.value(f.this_value);
                 self.value(f.pending_val);
                 for (f.regs) |r| self.value(r);
+            },
+            .async_vm_ctx => |c| {
+                self.value(c.gen_obj);
+                self.value(c.promise);
             },
             .array_iter_ctx => |c| {
                 self.value(c.source);
@@ -712,6 +725,28 @@ pub fn gcNewVmGenFrame(self: *Interpreter, reg_count: usize, env: ?*Environment,
     errdefer f.this_value.deinit();
     try self.gcTrackNode(.{ .vm_gen_frame = f });
     return f;
+}
+pub fn gcNewAsyncVmCtx(
+    self: *Interpreter,
+    gen_obj: JSValue,
+    promise: JSValue,
+    block: *const @import("abi_rt").VmBlockHandle,
+) !*AsyncVmCtx {
+    const c = try self.gc_allocator.create(AsyncVmCtx);
+    errdefer self.gc_allocator.destroy(c);
+    c.* = .{
+        .interp = self,
+        .gen_obj = gen_obj.retain(),
+        .promise = promise.retain(),
+        .block = block,
+        .settled = false,
+    };
+    errdefer {
+        c.gen_obj.deinit();
+        c.promise.deinit();
+    }
+    try self.gcTrackNode(.{ .async_vm_ctx = c });
+    return c;
 }
 pub fn gcTrackArrayIterCtx(self: *Interpreter, c: *builtins.ArrayIterCtx) !void {
     try self.gcTrackNode(.{ .array_iter_ctx = c });
@@ -1444,6 +1479,15 @@ pub fn freeGarbageNode(self: *Interpreter, node: GcNode, sweeper: *Sweeper) void
             if (f.regs.len > 0) self.gc_allocator.free(f.regs);
             self.gc_allocator.destroy(f);
         },
+        .async_vm_ctx => |c| {
+            const old_gen = c.gen_obj;
+            const old_p = c.promise;
+            c.gen_obj = JSValue.UNDEFINED;
+            c.promise = JSValue.UNDEFINED;
+            sweeper.value(old_gen);
+            sweeper.value(old_p);
+            self.gc_allocator.destroy(c);
+        },
         .array_iter_ctx => |c| {
             sweeper.value(c.source);
             for (c.items) |v| sweeper.value(v);
@@ -1466,6 +1510,15 @@ pub fn freeGarbageNode(self: *Interpreter, node: GcNode, sweeper: *Sweeper) void
 pub fn collectGarbage(self: *Interpreter) void {
     if (@import("builtin").mode == .debug and self.no_gc_depth > 0) {
         @panic("GC triggered while inside a NativeFastFn marked no_gc");
+    }
+    if (self.vm_roots_head == null) {
+        const abi_rt = @import("abi_rt");
+        var bcit = self.compiled_bytecode.valueIterator();
+        while (bcit.next()) |maybe_cb| {
+            if (maybe_cb.*) |cb| {
+                abi_rt.zvm_clear_call_target_caches(cb);
+            }
+        }
     }
     var marker = Marker{ .interp = self };
     defer marker.reached.deinit(self.gc_allocator);
