@@ -1816,6 +1816,23 @@ pub export fn zrt_define_class(rt: *abi_rt.RtHandle, env_h: *abi_rt.EnvHandle, c
     return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
 }
 
+pub export fn zrt_define_class_vals(rt: *abi_rt.RtHandle, env_h: *abi_rt.EnvHandle, class_node_ptr: *anyopaque, name_ptr: ?[*]const u8, name_len: usize, vals_arr_bits: abi_rt.JsBits) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const env: *Environment = @ptrCast(@alignCast(env_h));
+    const cnode = zfunctions.asClassNode(class_node_ptr);
+    const prev_pending = it.pending_class_name;
+    if (name_ptr) |np| {
+        if (name_len > 0) it.pending_class_name = np[0..name_len];
+    }
+    defer it.pending_class_name = prev_pending;
+    const vals_arr: JSValue = .{ .bits = vals_arr_bits };
+    const pre_evaled: []const JSValue = if (vals_arr.isArray()) vals_arr.asArray().value.items.items else &.{};
+    const res = @import("interpreter_class.zig").evalClassWithVals(it, env, cnode, pre_evaled) catch |err| {
+        return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
 fn resolveSuperBaseRt(it: *Interpreter, env: *Environment) anyerror!JSValue {
     if (env.resolveThisEnv()) |te| {
         if (!te.this_initialized) {
@@ -2103,6 +2120,10 @@ fn finishAsyncVmCtx(ctx: *@import("interpreter_gc.zig").AsyncVmCtx) void {
     ctx.promise = JSValue.UNDEFINED;
     old_gen.deinit();
     old_p.deinit();
+    if (ctx.owns_block) {
+        ctx.owns_block = false;
+        abi_rt.zvm_block_deinit(ctx.interp.gcZIntAlloc(), @constCast(ctx.block));
+    }
 }
 
 fn asyncVmOnFulfilled(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, args: []const JSValue) anyerror!JSValue {
@@ -3235,6 +3256,48 @@ pub fn tryRunProgramBytecode(
 /// against its linked `ModuleEnvironment` (`env`) when `use_bytecode_vm` is
 /// enabled. Returns `true` if executed in bytecode, `false` to fall back to
 /// the tree-walker statement loop.
+pub fn tryRunAsyncModuleBytecode(
+    self: *Interpreter,
+    env: *Environment,
+    program: []const *zstatements.Statement,
+    capability: JSValue,
+) anyerror!bool {
+    if (!self.compile_options.use_bytecode_vm) return false;
+    const za = self.gcZIntAlloc();
+    var compiled: ?*abi_rt.VmBlockHandle = null;
+    const status = abi_rt.zvm_compile_module_ast(za, @ptrCast(program.ptr), program.len, &compiled);
+    switch (status) {
+        .ok => {},
+        .unsupported_syntax => {
+            self.tw_fallbacks.unsupported_syntax += 1;
+            return false;
+        },
+        .unknown_local => {
+            self.tw_fallbacks.unknown_local += 1;
+            return false;
+        },
+        .out_of_memory => return error.OutOfMemory,
+        .too_many_registers => return error.TooManyRegisters,
+        .other_error => return false,
+    }
+    const block = compiled orelse return false;
+    abi_rt.zvm_block_set_strict(block, 1);
+    const reg_count: usize = abi_rt.zvm_block_register_count(block);
+    const gen_obj = newVmGenInner(self, reg_count, @ptrCast(env), JSValue.UNDEFINED.bits, @ptrCast(block), true) catch |err| {
+        abi_rt.zvm_block_deinit(za, block);
+        return err;
+    };
+    defer gen_obj.deinit();
+    const gc = @import("interpreter_gc.zig");
+    const ctx = gc.gcNewAsyncVmCtx(self, gen_obj, capability, block) catch |err| {
+        abi_rt.zvm_block_deinit(za, block);
+        return err;
+    };
+    ctx.owns_block = true;
+    try stepAsyncVm(ctx, 0, JSValue.UNDEFINED);
+    return true;
+}
+
 pub fn tryRunModuleBytecode(
     self: *Interpreter,
     env: *Environment,

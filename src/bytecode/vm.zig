@@ -5164,23 +5164,28 @@ noinline fn vmExecLoop(
                 else => return error.InvalidConstant,
             };
             var name_slice: ?[]const u8 = null;
-            if (op.c > 0) {
-                const name_idx: usize = op.c - 1;
-                if (name_idx < frame.block.constants.len) {
-                    name_slice = switch (frame.block.constants[name_idx]) {
-                        .property_key => |k| k,
-                        .string => |s| s,
-                        else => null,
-                    };
+            const cr = if (op.c == 255) blk_vals: {
+                const vals_arr = try getRegister(frame_regs, op.a);
+                break :blk_vals abi_rt.zrt_define_class_vals(it, env, cnode_ptr, null, 0, vals_arr.bits);
+            } else blk_plain: {
+                if (op.c > 0) {
+                    const name_idx: usize = op.c - 1;
+                    if (name_idx < frame.block.constants.len) {
+                        name_slice = switch (frame.block.constants[name_idx]) {
+                            .property_key => |k| k,
+                            .string => |s| s,
+                            else => null,
+                        };
+                    }
                 }
-            }
-            const cr = abi_rt.zrt_define_class(
-                it,
-                env,
-                cnode_ptr,
-                if (name_slice) |n| n.ptr else null,
-                if (name_slice) |n| n.len else 0,
-            );
+                break :blk_plain abi_rt.zrt_define_class(
+                    it,
+                    env,
+                    cnode_ptr,
+                    if (name_slice) |n| n.ptr else null,
+                    if (name_slice) |n| n.len else 0,
+                );
+            };
             if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
             if (name_slice) |n| abi_rt.zrt_set_fn_name(it, cr.val, n.ptr, n.len);
             try setRegTracked(frame, frame_regs, op.a, .{ .bits = cr.val });

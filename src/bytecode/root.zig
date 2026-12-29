@@ -267,6 +267,9 @@ const _test_stubs = if (builtin.is_test) struct {
     export fn zrt_define_class(_: *abi_rt.RtHandle, _: *abi_rt.EnvHandle, _: *anyopaque, _: ?[*]const u8, _: usize) callconv(.c) abi_rt.CallResult {
         return .{};
     }
+    export fn zrt_define_class_vals(_: *abi_rt.RtHandle, _: *abi_rt.EnvHandle, _: *anyopaque, _: ?[*]const u8, _: usize, _: abi_rt.JsBits) callconv(.c) abi_rt.CallResult {
+        return .{};
+    }
     export fn zrt_super_call(_: *abi_rt.RtHandle, _: *abi_rt.EnvHandle, _: ?[*]const abi_rt.JsBits, _: usize) callconv(.c) abi_rt.CallResult {
         return .{};
     }

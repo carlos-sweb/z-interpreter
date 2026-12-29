@@ -1521,17 +1521,36 @@ fn finishInitList(opt_list: ?*DecoratorInitList) void {
 /// holds the instance methods/accessors and chains to the parent's prototype;
 /// statics live in the function's bag, chained to the parent's bag.
 pub fn evalClass(self: *Interpreter, env: *Environment, cnode: *zfunctions.ClassNode) anyerror!JSValue {
+    return evalClassWithVals(self, env, cnode, null);
+}
+
+pub fn evalClassWithVals(self: *Interpreter, env: *Environment, cnode: *zfunctions.ClassNode, pre_evaled: ?[]const JSValue) anyerror!JSValue {
     const arena = self.gc_allocator;
     const pdesc = @import("property_desc.zig");
     const inferred_name = self.pending_class_name;
     self.pending_class_name = null;
+    var pre_idx: usize = 0;
 
     // Evaluate Stage 3 class decorators in the enclosing scope before
     // entering the class body's own scope.
-    var class_decs: std.ArrayList(JSValue) = if (cnode.decorators.len > 0)
-        try evalDecoratorList(self, env, cnode.decorators)
-    else
-        .empty;
+    var class_decs: std.ArrayList(JSValue) = blk: {
+        if (cnode.decorators.len == 0) break :blk .empty;
+        if (pre_evaled) |pe| {
+            var out: std.ArrayList(JSValue) = .empty;
+            errdefer deinitValueList(arena, &out);
+            for (cnode.decorators) |_| {
+                const v = (if (pre_idx < pe.len) pe[pre_idx] else JSValue.UNDEFINED).retain();
+                pre_idx += 1;
+                if (!pdesc.isCallableWithInterp(self, v)) {
+                    v.deinit();
+                    return self.throwError(.type_error, "Decorator is not a function", .{});
+                }
+                try out.append(arena, v);
+            }
+            break :blk out;
+        }
+        break :blk try evalDecoratorList(self, env, cnode.decorators);
+    };
     defer deinitValueList(arena, &class_decs);
 
     // Named classes (or classes with private elements) get a classScope child
@@ -1550,9 +1569,15 @@ pub fn evalClass(self: *Interpreter, env: *Environment, cnode: *zfunctions.Class
     defer if (super_proto) |sp| sp.deinit();
     const is_derived = cnode.superclass != null;
     if (cnode.superclass) |sc_expr| {
-        const cur_this = closure_env.resolveThis();
-        defer cur_this.deinit();
-        const sc = try evalClassExprBytecode(self, closure_env, sc_expr, cur_this, false);
+        const sc = if (pre_evaled) |pe| sc_blk: {
+            const v = (if (pre_idx < pe.len) pe[pre_idx] else JSValue.UNDEFINED).retain();
+            pre_idx += 1;
+            break :sc_blk v;
+        } else sc_blk: {
+            const cur_this = closure_env.resolveThis();
+            defer cur_this.deinit();
+            break :sc_blk try evalClassExprBytecode(self, closure_env, sc_expr, cur_this, false);
+        };
         if (sc.isNull()) {
             super_proto = JSValue.NULL;
             if (self.protos.function.isObject()) {
@@ -1695,10 +1720,24 @@ pub fn evalClass(self: *Interpreter, env: *Environment, cnode: *zfunctions.Class
         }
 
         // Stage 3: element decorators evaluate before computed property keys.
-        var el_decs: std.ArrayList(JSValue) = if (el.decorators.len > 0)
-            try evalDecoratorList(self, closure_env, el.decorators)
-        else
-            .empty;
+        var el_decs: std.ArrayList(JSValue) = blk: {
+            if (el.decorators.len == 0) break :blk .empty;
+            if (pre_evaled) |pe| {
+                var out: std.ArrayList(JSValue) = .empty;
+                errdefer deinitValueList(arena, &out);
+                for (el.decorators) |_| {
+                    const v = (if (pre_idx < pe.len) pe[pre_idx] else JSValue.UNDEFINED).retain();
+                    pre_idx += 1;
+                    if (!pdesc.isCallableWithInterp(self, v)) {
+                        v.deinit();
+                        return self.throwError(.type_error, "Decorator is not a function", .{});
+                    }
+                    try out.append(arena, v);
+                }
+                break :blk out;
+            }
+            break :blk try evalDecoratorList(self, closure_env, el.decorators);
+        };
         defer deinitValueList(arena, &el_decs);
 
         // Computed/private keys are temporary; property storage copies them.
@@ -1718,9 +1757,15 @@ pub fn evalClass(self: *Interpreter, env: *Environment, cnode: *zfunctions.Class
                 break :blk try self.encodePrivateKey(cctx, n);
             },
             .computed => |expr| blk: {
-                const cur_this = closure_env.resolveThis();
-                defer cur_this.deinit();
-                const kv = try evalClassExprBytecode(self, closure_env, expr, cur_this, false);
+                const kv = if (pre_evaled) |pe| kv_blk: {
+                    const v = (if (pre_idx < pe.len) pe[pre_idx] else JSValue.UNDEFINED).retain();
+                    pre_idx += 1;
+                    break :kv_blk v;
+                } else kv_blk: {
+                    const cur_this = closure_env.resolveThis();
+                    defer cur_this.deinit();
+                    break :kv_blk try evalClassExprBytecode(self, closure_env, expr, cur_this, false);
+                };
                 defer kv.deinit();
                 key_owned = true;
                 break :blk try self.encodeKey(kv);

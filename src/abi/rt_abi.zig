@@ -292,6 +292,7 @@ pub extern fn zrt_push_env_var(rt: *RtHandle, parent: *EnvHandle, name_ptr: [*]c
 pub extern fn zrt_pop_env(env: *EnvHandle) callconv(.c) ?*EnvHandle;
 // Corte 3B-1: core classes, inheritance, super (opcode 153)
 pub extern fn zrt_define_class(rt: *RtHandle, env: *EnvHandle, class_node_ptr: *anyopaque, name_ptr: ?[*]const u8, name_len: usize) callconv(.c) CallResult;
+pub extern fn zrt_define_class_vals(rt: *RtHandle, env: *EnvHandle, class_node_ptr: *anyopaque, name_ptr: ?[*]const u8, name_len: usize, vals_arr: JsBits) callconv(.c) CallResult;
 // Fase 4A: super and #private helpers (opcodes 154..159)
 pub extern fn zrt_super_call(rt: *RtHandle, env: *EnvHandle, args_ptr: ?[*]const JsBits, args_len: usize) callconv(.c) CallResult;
 pub extern fn zrt_super_get_prop(rt: *RtHandle, env: *EnvHandle, key_bits: JsBits) callconv(.c) CallResult;

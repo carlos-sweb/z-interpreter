@@ -2016,6 +2016,11 @@ fn executeAsyncModule(self: *Interpreter, rec: *ModuleRecord) anyerror!void {
     defer on_r.deinit();
     try self.subscribePromise(capability, on_f, on_r, null);
 
+    if (try @import("interpreter_runtime.zig").tryRunAsyncModuleBytecode(self, rec.env.?, rec.stmts, capability)) {
+        capability.deinit();
+        return;
+    }
+
     const fs = try gc.create(FiberState);
     fs.* = .{
         .is_generator = false,

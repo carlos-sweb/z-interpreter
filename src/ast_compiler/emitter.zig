@@ -694,6 +694,111 @@ pub const BytecodeEmitter = struct {
     /// Compiles a synchronous ES Module top-level body directly against its
     /// linked `ModuleEnvironment` (`env`), preserving live bindings across
     /// imports/exports (`load_global` / `store_global` on depth-0 bindings).
+    fn exprContainsTopLevelAwait(node: *const zparser.Node) bool {
+        return switch (node.data) {
+            .await_expr => true,
+            .function_like, .class_like => false,
+            .paren, .spread => |inner| exprContainsTopLevelAwait(inner),
+            .unary => |u| exprContainsTopLevelAwait(u.operand),
+            .binary => |b| exprContainsTopLevelAwait(b.left) or exprContainsTopLevelAwait(b.right),
+            .logical => |l| exprContainsTopLevelAwait(l.left) or exprContainsTopLevelAwait(l.right),
+            .assignment => |a| exprContainsTopLevelAwait(a.target) or exprContainsTopLevelAwait(a.value),
+            .conditional => |c| exprContainsTopLevelAwait(c.test_expr) or exprContainsTopLevelAwait(c.consequent) or exprContainsTopLevelAwait(c.alternate),
+            .sequence => |items| blk: {
+                for (items) |it| if (exprContainsTopLevelAwait(it)) break :blk true;
+                break :blk false;
+            },
+            .call => |c| blk: {
+                if (exprContainsTopLevelAwait(c.callee)) break :blk true;
+                for (c.args) |a| if (exprContainsTopLevelAwait(a)) break :blk true;
+                break :blk false;
+            },
+            .new_expr => |ne| blk: {
+                if (exprContainsTopLevelAwait(ne.callee)) break :blk true;
+                if (ne.args) |args| for (args) |a| if (exprContainsTopLevelAwait(a)) break :blk true;
+                break :blk false;
+            },
+            .member => |m| exprContainsTopLevelAwait(m.object) or (m.computed and exprContainsTopLevelAwait(m.property)),
+            .array_literal => |items| blk: {
+                for (items) |maybe_it| if (maybe_it) |it| if (exprContainsTopLevelAwait(it)) break :blk true;
+                break :blk false;
+            },
+            .object_literal => |items| blk: {
+                for (items) |it| switch (it) {
+                    .spread => |s| if (exprContainsTopLevelAwait(s)) break :blk true,
+                    .property => |p| {
+                        if (p.computed and exprContainsTopLevelAwait(p.key)) break :blk true;
+                        if (exprContainsTopLevelAwait(p.value)) break :blk true;
+                    },
+                };
+                break :blk false;
+            },
+            else => false,
+        };
+    }
+
+    fn stmtContainsTopLevelAwait(stmt: *const zstatements.Statement) bool {
+        return switch (stmt.data) {
+            .expr_stmt => |e| exprContainsTopLevelAwait(e),
+            .variable => |v| blk: {
+                if (v.kind == .await_using) break :blk true;
+                for (v.declarators) |d| if (d.init) |init| if (exprContainsTopLevelAwait(init)) break :blk true;
+                break :blk false;
+            },
+            .block => |items| blk: {
+                for (items) |s| if (stmtContainsTopLevelAwait(s)) break :blk true;
+                break :blk false;
+            },
+            .if_stmt => |s| exprContainsTopLevelAwait(s.test_expr) or stmtContainsTopLevelAwait(s.consequent) or (if (s.alternate) |alt| stmtContainsTopLevelAwait(alt) else false),
+            .while_stmt => |s| exprContainsTopLevelAwait(s.test_expr) or stmtContainsTopLevelAwait(s.body),
+            .do_while => |s| stmtContainsTopLevelAwait(s.body) or exprContainsTopLevelAwait(s.test_expr),
+            .for_stmt => |s| blk: {
+                switch (s.head) {
+                    .c_style => |cs| {
+                        if (cs.init) |init| switch (init) {
+                            .decl => |v| {
+                                if (v.kind == .await_using) break :blk true;
+                                for (v.declarators) |d| if (d.init) |e| if (exprContainsTopLevelAwait(e)) break :blk true;
+                            },
+                            .expr => |e| if (exprContainsTopLevelAwait(e)) break :blk true,
+                        };
+                        if (cs.test_expr) |t| if (exprContainsTopLevelAwait(t)) break :blk true;
+                        if (cs.update) |u| if (exprContainsTopLevelAwait(u)) break :blk true;
+                    },
+                    .for_in => |fi| if (exprContainsTopLevelAwait(fi.object)) break :blk true,
+                    .for_of => |fo| {
+                        if (fo.is_await) break :blk true;
+                        if (fo.binding == .declared and fo.binding.declared.kind == .await_using) break :blk true;
+                        if (exprContainsTopLevelAwait(fo.iterable)) break :blk true;
+                    },
+                }
+                break :blk stmtContainsTopLevelAwait(s.body);
+            },
+            .switch_stmt => |s| blk: {
+                if (exprContainsTopLevelAwait(s.discriminant)) break :blk true;
+                for (s.cases) |c| {
+                    if (c.test_expr) |t| if (exprContainsTopLevelAwait(t)) break :blk true;
+                    for (c.consequent) |st| if (stmtContainsTopLevelAwait(st)) break :blk true;
+                }
+                break :blk false;
+            },
+            .try_stmt => |s| blk: {
+                if (stmtContainsTopLevelAwait(s.block)) break :blk true;
+                if (s.handler) |h| if (stmtContainsTopLevelAwait(h.body)) break :blk true;
+                if (s.finalizer) |f| if (stmtContainsTopLevelAwait(f)) break :blk true;
+                break :blk false;
+            },
+            .throw_stmt => |e| exprContainsTopLevelAwait(e),
+            .labelled => |l| stmtContainsTopLevelAwait(l.body),
+            .export_decl => |es| switch (es) {
+                .default => |e| exprContainsTopLevelAwait(e),
+                .declaration => |d| stmtContainsTopLevelAwait(d),
+                else => false,
+            },
+            else => false,
+        };
+    }
+
     pub fn emitModule(allocator: Allocator, statements: anytype) !CompiledCodeBlock {
         const scope = try codeblock.ScopeAnalyzer.analyzeStatements(allocator, statements);
         if (scope.flags.has_super) {
@@ -709,6 +814,12 @@ pub const BytecodeEmitter = struct {
             .is_module = true,
         };
         self.scope.flags.is_strict = true;
+        for (statements) |s| {
+            if (stmtContainsTopLevelAwait(s)) {
+                self.scope.flags.is_async = true;
+                break;
+            }
+        }
         // Execute directly inside the linked `ModuleEnvironment` instead of
         // wrapping it in a throwaway child env via `vmCallDispatch.needs_env`.
         self.scope.flags.has_nested_fn = false;
@@ -2403,11 +2514,64 @@ pub const BytecodeEmitter = struct {
         self.freeRegister(fn_reg);
     }
 
+    fn classHasAwaitInHeader(cnode: *const zfunctions.ClassNode) bool {
+        for (cnode.decorators) |dec| {
+            if (exprContainsTopLevelAwait(dec)) return true;
+        }
+        if (cnode.superclass) |sc| {
+            if (exprContainsTopLevelAwait(sc)) return true;
+        }
+        for (cnode.elements) |el| {
+            for (el.decorators) |dec| {
+                if (exprContainsTopLevelAwait(dec)) return true;
+            }
+            if (el.key == .computed) {
+                if (exprContainsTopLevelAwait(el.key.computed)) return true;
+            }
+        }
+        return false;
+    }
+
+    fn emitClassHeaderVals(self: *BytecodeEmitter, cnode: *const zfunctions.ClassNode) anyerror!u8 {
+        const arr_reg = try self.allocRegister();
+        try self.emitOp(.{ .opcode = .new_array, .a = arr_reg, .b = 0 });
+        for (cnode.decorators) |dec| {
+            const v = try self.emitExpression(dec);
+            try self.emitOp(.{ .opcode = .array_push, .a = arr_reg, .b = v });
+            self.freeRegister(v);
+        }
+        if (cnode.superclass) |sc| {
+            const v = try self.emitExpression(sc);
+            try self.emitOp(.{ .opcode = .array_push, .a = arr_reg, .b = v });
+            self.freeRegister(v);
+        }
+        for (cnode.elements) |el| {
+            for (el.decorators) |dec| {
+                const v = try self.emitExpression(dec);
+                try self.emitOp(.{ .opcode = .array_push, .a = arr_reg, .b = v });
+                self.freeRegister(v);
+            }
+            if (el.key == .computed) {
+                const v = try self.emitExpression(el.key.computed);
+                try self.emitOp(.{ .opcode = .array_push, .a = arr_reg, .b = v });
+                self.freeRegister(v);
+            }
+        }
+        return arr_reg;
+    }
+
     fn emitClassDeclaration(self: *BytecodeEmitter, ptr: anytype) anyerror!void {
         const cnode = zfunctions.asClassNode(ptr);
         const const_idx = try self.addConstant(.{ .function_node = @ptrCast(cnode) });
-        const cls_reg = try self.allocRegister();
-        try self.emitOp(.{ .opcode = .define_class, .a = cls_reg, .b = const_idx });
+        const cls_reg = if (self.scope.flags.is_async and classHasAwaitInHeader(cnode)) blk: {
+            const vals_reg = try self.emitClassHeaderVals(cnode);
+            try self.emitOp(.{ .opcode = .define_class, .a = vals_reg, .b = const_idx, .c = 255 });
+            break :blk vals_reg;
+        } else blk: {
+            const r = try self.allocRegister();
+            try self.emitOp(.{ .opcode = .define_class, .a = r, .b = const_idx });
+            break :blk r;
+        };
         if (cnode.name) |name| {
             if (self.is_module and self.scope_depth == 0) {
                 const constant = try self.addConstant(.{ .property_key = name });
@@ -2441,12 +2605,17 @@ pub const BytecodeEmitter = struct {
     fn emitClassLikeNamed(self: *BytecodeEmitter, ptr: anytype, inferred_name: ?[]const u8) anyerror!u8 {
         const cnode = zfunctions.asClassNode(ptr);
         const const_idx = try self.addConstant(.{ .function_node = @ptrCast(cnode) });
+        if (self.scope.flags.is_async and classHasAwaitInHeader(cnode)) {
+            const vals_reg = try self.emitClassHeaderVals(cnode);
+            try self.emitOp(.{ .opcode = .define_class, .a = vals_reg, .b = const_idx, .c = 255 });
+            return vals_reg;
+        }
         const cls_reg = try self.allocRegister();
         var name_enc: u8 = 0;
         if (inferred_name) |n| {
             if (cnode.name == null and n.len > 0) {
                 const name_const = try self.addConstant(.{ .property_key = n });
-                if (name_const < 255) name_enc = name_const + 1;
+                if (name_const < 254) name_enc = name_const + 1;
             }
         }
         try self.emitOp(.{ .opcode = .define_class, .a = cls_reg, .b = const_idx, .c = name_enc });

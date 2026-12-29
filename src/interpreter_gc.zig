@@ -88,6 +88,7 @@ pub const AsyncVmCtx = struct {
     promise: JSValue = JSValue.UNDEFINED,
     block: *const @import("abi_rt").VmBlockHandle,
     settled: bool = false,
+    owns_block: bool = false,
 };
 
 pub const AsyncDisposeCtx = struct {
@@ -1612,6 +1613,10 @@ pub fn freeGarbageNode(self: *Interpreter, node: GcNode, sweeper: *Sweeper) void
             c.promise = JSValue.UNDEFINED;
             sweeper.value(old_gen);
             sweeper.value(old_p);
+            if (c.owns_block) {
+                c.owns_block = false;
+                @import("abi_rt").zvm_block_deinit(self.gcZIntAlloc(), @constCast(c.block));
+            }
             self.gc_allocator.destroy(c);
         },
         .async_dispose_ctx => |c| {
