@@ -2455,11 +2455,12 @@ pub const BytecodeEmitter = struct {
     }
 
     fn emitSwitch(self: *BytecodeEmitter, item: anytype) anyerror!void {
-        // Reject `using` / `await using` inside switch cases (need CaseBlockEnv disposal).
+        var has_using = false;
         for (item.cases) |case_item| {
             for (case_item.consequent) |stmt| {
-                if (stmt.data == .variable and (stmt.data.variable.kind == .using or stmt.data.variable.kind == .await_using)) {
-                    return error.UnsupportedSyntax;
+                if (stmt.data == .variable) {
+                    if (stmt.data.variable.kind == .await_using) return error.UnsupportedSyntax;
+                    if (stmt.data.variable.kind == .using) has_using = true;
                 }
             }
         }
@@ -2492,7 +2493,30 @@ pub const BytecodeEmitter = struct {
             if (b.captured) return error.UnsupportedSyntax;
         }
 
+        // ECMA-262: evaluate discriminant before entering the CaseBlockEnv / `using` scope.
         const disc_reg = try self.emitExpression(item.discriminant);
+        const env_mark = self.block_env_depth;
+        var kind_reg: u8 = 0;
+        var err_val_reg: u8 = 0;
+        var fin_ctx_idx: usize = 0;
+        var try_start: u32 = 0;
+        if (has_using) {
+            kind_reg = try self.allocRegister();
+            err_val_reg = try self.allocRegister();
+            fin_ctx_idx = self.finally_stack.items.len;
+            try self.finally_stack.append(self.allocator, .{
+                .kind_reg = kind_reg,
+                .val_reg = err_val_reg,
+            });
+            try_start = @intCast(self.ops.items.len);
+        }
+        errdefer if (has_using) {
+            if (self.finally_stack.items.len > fin_ctx_idx) {
+                var fc = self.finally_stack.pop().?;
+                fc.deinit(self.allocator);
+            }
+        };
+
         const case_jumps = try self.allocator.alloc(?usize, item.cases.len);
         defer self.allocator.free(case_jumps);
         @memset(case_jumps, null);
@@ -2531,10 +2555,77 @@ pub const BytecodeEmitter = struct {
                 try self.emitStatement(stmt);
             }
         }
-        const after = self.ops.items.len;
         if (default_idx == null) {
-            try self.patchJump(no_match_jump, after);
+            try self.patchJump(no_match_jump, self.ops.items.len);
         }
+        if (has_using) {
+            const try_end: u32 = @intCast(self.ops.items.len);
+            try self.emitLoadSmallInt(kind_reg, 0.0);
+            const normal_to_fin = try self.emitJump(.jump, 0);
+            const throw_handler_pc: u32 = @intCast(self.ops.items.len);
+            try self.exception_ranges.append(self.allocator, .{
+                .start_pc = try_start,
+                .end_pc = try_end,
+                .handler_pc = throw_handler_pc,
+                .target_reg = err_val_reg,
+                .kind = .finally_block,
+                .env_depth = std.math.cast(u8, env_mark) orelse return error.UnsupportedSyntax,
+            });
+            try self.emitLoadSmallInt(kind_reg, 1.0);
+            const finally_pc = self.ops.items.len;
+            try self.patchJump(normal_to_fin, finally_pc);
+            var ctx = self.finally_stack.pop().?;
+            defer ctx.deinit(self.allocator);
+            for (ctx.jumps.items) |j| try self.patchJump(j, finally_pc);
+            while (self.block_env_depth > env_mark) {
+                try self.emitOp(.{ .opcode = .pop_env });
+                self.block_env_depth -= 1;
+            }
+            try self.emitOp(.{ .opcode = .dispose_scope, .a = err_val_reg, .b = kind_reg });
+            const cmp_reg = try self.allocRegister();
+            const code_reg = try self.allocRegister();
+            try self.emitLoadSmallInt(code_reg, 0.0);
+            try self.emitOp(.{ .opcode = .eq, .a = cmp_reg, .b = kind_reg, .c = code_reg });
+            const normal_exit = try self.emitJump(.jump_if_true, cmp_reg);
+            try self.emitLoadSmallInt(code_reg, 1.0);
+            try self.emitOp(.{ .opcode = .eq, .a = cmp_reg, .b = kind_reg, .c = code_reg });
+            const not_throw = try self.emitJump(.jump_if_false, cmp_reg);
+            try self.emitOp(.{ .opcode = .throw_value, .a = err_val_reg });
+            try self.patchJump(not_throw, self.ops.items.len);
+            if (ctx.has_return) {
+                try self.emitLoadSmallInt(code_reg, 2.0);
+                try self.emitOp(.{ .opcode = .eq, .a = cmp_reg, .b = kind_reg, .c = code_reg });
+                const not_ret = try self.emitJump(.jump_if_false, cmp_reg);
+                if (self.finally_stack.items.len > 0) {
+                    const outer = &self.finally_stack.items[self.finally_stack.items.len - 1];
+                    if (err_val_reg != outer.val_reg) {
+                        try self.emitOp(.{ .opcode = .move, .a = outer.val_reg, .b = err_val_reg });
+                    }
+                    try self.emitLoadSmallInt(outer.kind_reg, 2.0);
+                    outer.has_return = true;
+                    const j = try self.emitJump(.jump, 0);
+                    try outer.jumps.append(self.allocator, j);
+                } else {
+                    try self.emitOp(.{ .opcode = .return_value, .a = err_val_reg });
+                }
+                try self.patchJump(not_ret, self.ops.items.len);
+            }
+            if (ctx.has_break) {
+                try self.emitLoadSmallInt(code_reg, 3.0);
+                try self.emitOp(.{ .opcode = .eq, .a = cmp_reg, .b = kind_reg, .c = code_reg });
+                const not_brk = try self.emitJump(.jump_if_false, cmp_reg);
+                const brk_done = try self.emitJump(.jump, 0);
+                try self.patchJump(not_brk, self.ops.items.len);
+                try self.patchJump(brk_done, self.ops.items.len);
+            }
+            try self.emitFinallyPendingTargets(&ctx, kind_reg, cmp_reg, code_reg);
+            self.freeRegister(code_reg);
+            self.freeRegister(cmp_reg);
+            try self.patchJump(normal_exit, self.ops.items.len);
+            self.freeRegister(err_val_reg);
+            self.freeRegister(kind_reg);
+        }
+        const after = self.ops.items.len;
         for (lctx.breaks.items) |bj| try self.patchJump(bj, after);
     }
 
