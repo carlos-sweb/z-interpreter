@@ -4873,11 +4873,19 @@ noinline fn vmExecLoop(
             const op = code[ip];
             const it = frame.interp orelse return error.UnsupportedOpcode;
             const env = frame.closure_env orelse return error.UnsupportedOpcode;
-            const args_start: usize = op.b;
-            const args_len: usize = op.c;
-            if (args_start + args_len > frame_regs.len) return error.InvalidRegister;
-            const args_ptr: ?[*]const abi_rt.JsBits = if (args_len > 0) @ptrCast(frame_regs[args_start..].ptr) else null;
-            const cr = abi_rt.zrt_super_call(it, env, args_ptr, args_len);
+            const cr = if (op.c == 255) blk: {
+                const args_arr = try getRegister(frame_regs, op.b);
+                if (!args_arr.isArray()) return error.UnsupportedOpcode;
+                const slice = args_arr.asArray().value.toSlice();
+                const ap: ?[*]const abi_rt.JsBits = if (slice.len > 0) @ptrCast(slice.ptr) else null;
+                break :blk abi_rt.zrt_super_call(it, env, ap, slice.len);
+            } else blk: {
+                const args_start: usize = op.b;
+                const args_len: usize = op.c;
+                if (args_start + args_len > frame_regs.len) return error.InvalidRegister;
+                const args_ptr: ?[*]const abi_rt.JsBits = if (args_len > 0) @ptrCast(frame_regs[args_start..].ptr) else null;
+                break :blk abi_rt.zrt_super_call(it, env, args_ptr, args_len);
+            };
             if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
             const new_this: JSValue = .{ .bits = cr.val };
             if (new_this.bits != frame.this_value.bits) {

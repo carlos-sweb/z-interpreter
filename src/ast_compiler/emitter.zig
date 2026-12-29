@@ -3899,11 +3899,33 @@ pub const BytecodeEmitter = struct {
             return dst;
         }
         if (unwrapped.data == .super_expr) {
+            var has_spread = false;
             for (call.args) |arg| {
-                if (arg.data == .spread) return error.UnsupportedSyntax;
+                if (arg.data == .spread) {
+                    has_spread = true;
+                    break;
+                }
             }
-            const argument_slots: u16 = std.math.cast(u16, call.args.len) orelse return error.TooManyRegisters;
-            const arg_count = try small(argument_slots);
+            if (has_spread) {
+                const args_arr = try self.allocTopRegister();
+                try self.emitOp(.{ .opcode = .new_array, .a = args_arr, .b = 0 });
+                for (call.args) |arg| {
+                    if (arg.data == .spread) {
+                        const sp_reg = try self.emitExpression(arg.data.spread);
+                        try self.emitOp(.{ .opcode = .array_push_spread, .a = args_arr, .b = sp_reg });
+                        self.freeRegister(sp_reg);
+                    } else {
+                        const v_reg = try self.emitExpression(arg);
+                        try self.emitOp(.{ .opcode = .array_push, .a = args_arr, .b = v_reg });
+                        self.freeRegister(v_reg);
+                    }
+                }
+                try self.emitOp(.{ .opcode = .super_call, .a = args_arr, .b = args_arr, .c = 255 });
+                return args_arr;
+            }
+            if (call.args.len >= 255) return error.TooManyRegisters;
+            const argument_slots: u16 = @intCast(call.args.len);
+            const arg_count: u8 = @intCast(argument_slots);
             const arg_base = self.next_register;
             self.next_register = arg_base + argument_slots;
             self.max_register = @max(self.max_register, self.next_register);
