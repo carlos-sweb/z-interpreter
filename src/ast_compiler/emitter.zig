@@ -3477,7 +3477,17 @@ pub const BytecodeEmitter = struct {
                     if (self.resolveBinding(name)) |b| {
                         if (!b.initialized) return error.UnsupportedSyntax;
                     } else {
-                        if (std.mem.eql(u8, name, "arguments")) return error.UnsupportedSyntax;
+                        if (std.mem.eql(u8, name, "arguments")) {
+                            if (self.scope.flags.is_arrow) return error.UnsupportedSyntax;
+                            if (!self.is_script and !self.is_module) {
+                                const arg_reg = try self.allocRegister();
+                                try self.emitOp(.{ .opcode = .load_arguments, .a = arg_reg });
+                                const destination = try self.allocRegister();
+                                try self.emitOp(.{ .opcode = .typeof, .a = destination, .b = arg_reg });
+                                self.freeRegister(arg_reg);
+                                return destination;
+                            }
+                        }
                         const name_const = try self.addConstant(.{ .property_key = name });
                         const destination = try self.allocRegister();
                         try self.emitOp(.{ .opcode = .typeof_global, .a = destination, .b = name_const });
@@ -4263,14 +4273,6 @@ pub const BytecodeEmitter = struct {
                 const check_reg = try self.emitConstant(.{ .string = "" });
                 try self.emitOp(.{ .opcode = .to_prop_key, .a = check_reg, .b = src_reg });
                 self.freeRegister(check_reg);
-                // ECMA-262 destructuring assignment evaluates computed member target keys
-                // before reading the source property, then calls ToPropertyKey after.
-                for (items) |item| {
-                    if (item == .property) {
-                        const t = unwrapParen(item.property.value);
-                        if (t.data == .member and t.data.member.computed) return error.UnsupportedSyntax;
-                    }
-                }
                 var has_rest = false;
                 for (items) |item| {
                     if (item == .spread) {
@@ -4287,14 +4289,43 @@ pub const BytecodeEmitter = struct {
                     switch (item) {
                         .property => |prop| {
                             const val_reg = try self.allocRegister();
-                            if (prop.computed) {
-                                const key_reg = try self.emitExpression(prop.key);
-                                try self.emitOp(.{ .opcode = .to_prop_key, .a = key_reg, .b = src_reg });
+                            const prop_key_reg: ?u8 = if (prop.computed) blk_k: {
+                                const kr = try self.emitExpression(prop.key);
+                                try self.emitOp(.{ .opcode = .to_prop_key, .a = kr, .b = src_reg });
                                 if (excl_reg) |er| {
-                                    try self.emitOp(.{ .opcode = .array_push, .a = er, .b = key_reg });
+                                    try self.emitOp(.{ .opcode = .array_push, .a = er, .b = kr });
                                 }
-                                try self.emitOp(.{ .opcode = .get_elem, .a = val_reg, .b = src_reg, .c = key_reg });
-                                self.freeRegister(key_reg);
+                                break :blk_k kr;
+                            } else null;
+
+                            // ECMA-262 KeyedDestructuringAssignmentEvaluation: evaluate computed
+                            // member LHS target (obj & key) before reading the source property.
+                            const pt = unwrapParen(prop.value);
+                            var pre_tgt_obj: ?u8 = null;
+                            var pre_tgt_key: ?u8 = null;
+                            var pre_default: ?*const zparser.Node = null;
+                            if (pt.data == .member and pt.data.member.computed and !pt.data.member.optional and pt.data.member.object.data != .super_expr) {
+                                const m = pt.data.member;
+                                const obj_r = try self.emitExpression(m.object);
+                                const key_r = try self.emitExpression(m.property);
+                                pre_tgt_obj = obj_r;
+                                pre_tgt_key = key_r;
+                            } else if (pt.data == .assignment and pt.data.assignment.op == .assign) {
+                                const a = pt.data.assignment;
+                                const at = unwrapParen(a.target);
+                                if (at.data == .member and at.data.member.computed and !at.data.member.optional and at.data.member.object.data != .super_expr) {
+                                    const m = at.data.member;
+                                    const obj_r = try self.emitExpression(m.object);
+                                    const key_r = try self.emitExpression(m.property);
+                                    pre_tgt_obj = obj_r;
+                                    pre_tgt_key = key_r;
+                                    pre_default = a.value;
+                                }
+                            }
+
+                            if (prop_key_reg) |kr| {
+                                try self.emitOp(.{ .opcode = .get_elem, .a = val_reg, .b = src_reg, .c = kr });
+                                self.freeRegister(kr);
                             } else {
                                 const key_name = switch (prop.key.data) {
                                     .identifier => |n| n,
@@ -4309,7 +4340,20 @@ pub const BytecodeEmitter = struct {
                                 }
                                 try self.emitOp(.{ .opcode = .get_prop, .a = val_reg, .b = src_reg, .c = key_const });
                             }
-                            try self.emitAssignTarget(prop.value, val_reg);
+
+                            if (pre_tgt_obj != null and pre_tgt_key != null) {
+                                if (pre_default) |def_node| {
+                                    try self.emitDefaultIfUndefinedNamed(val_reg, def_node, null);
+                                }
+                                try self.emitOp(.{ .opcode = .to_prop_key, .a = pre_tgt_key.?, .b = pre_tgt_obj.? });
+                                try self.emitOp(.{ .opcode = .set_elem, .a = pre_tgt_obj.?, .b = pre_tgt_key.?, .c = val_reg });
+                                try self.emitOp(.{ .opcode = .load_undefined, .a = pre_tgt_key.? });
+                                try self.emitOp(.{ .opcode = .load_undefined, .a = pre_tgt_obj.? });
+                                self.freeRegister(pre_tgt_key.?);
+                                self.freeRegister(pre_tgt_obj.?);
+                            } else {
+                                try self.emitAssignTarget(prop.value, val_reg);
+                            }
                             self.freeRegister(val_reg);
                         },
                         .spread => |sp_node| {
