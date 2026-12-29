@@ -285,13 +285,38 @@ pub const BytecodeEmitter = struct {
         prev: ?*LoopCtx = null,
     };
 
+    const PendingTarget = struct {
+        code: f64,
+        lctx: *LoopCtx,
+        is_continue: bool,
+    };
+
     const FinallyCtx = struct {
         kind_reg: u8,
         val_reg: u8,
         jumps: std.ArrayListUnmanaged(usize) = .empty,
+        pending_targets: std.ArrayListUnmanaged(PendingTarget) = .empty,
         has_return: bool = false,
         has_break: bool = false,
         has_continue: bool = false,
+
+        fn deinit(self: *FinallyCtx, allocator: Allocator) void {
+            self.jumps.deinit(allocator);
+            self.pending_targets.deinit(allocator);
+        }
+
+        fn registerTarget(self: *FinallyCtx, allocator: Allocator, lctx: *LoopCtx, is_continue: bool) !f64 {
+            for (self.pending_targets.items) |pt| {
+                if (pt.lctx == lctx and pt.is_continue == is_continue) return pt.code;
+            }
+            const code: f64 = 5.0 + @as(f64, @floatFromInt(self.pending_targets.items.len));
+            try self.pending_targets.append(allocator, .{
+                .code = code,
+                .lctx = lctx,
+                .is_continue = is_continue,
+            });
+            return code;
+        }
     };
 
     const EmitterBinding = struct {
@@ -343,7 +368,7 @@ pub const BytecodeEmitter = struct {
         defer self.call_sites.deinit(allocator);
         defer self.bindings.deinit(allocator);
         defer {
-            for (self.finally_stack.items) |*fc| fc.jumps.deinit(allocator);
+            for (self.finally_stack.items) |*fc| fc.deinit(allocator);
             self.finally_stack.deinit(allocator);
         }
         errdefer self.ops.deinit(allocator);
@@ -519,7 +544,7 @@ pub const BytecodeEmitter = struct {
         defer self.call_sites.deinit(allocator);
         defer self.bindings.deinit(allocator);
         defer {
-            for (self.finally_stack.items) |*fc| fc.jumps.deinit(allocator);
+            for (self.finally_stack.items) |*fc| fc.deinit(allocator);
             self.finally_stack.deinit(allocator);
         }
         errdefer self.ops.deinit(allocator);
@@ -670,7 +695,7 @@ pub const BytecodeEmitter = struct {
         defer self.call_sites.deinit(allocator);
         defer self.bindings.deinit(allocator);
         defer {
-            for (self.finally_stack.items) |*fc| fc.jumps.deinit(allocator);
+            for (self.finally_stack.items) |*fc| fc.deinit(allocator);
             self.finally_stack.deinit(allocator);
         }
         errdefer self.ops.deinit(allocator);
@@ -919,7 +944,7 @@ pub const BytecodeEmitter = struct {
                     errdefer {
                         if (self.finally_stack.items.len > ctx_idx) {
                             var fc = self.finally_stack.pop().?;
-                            fc.jumps.deinit(self.allocator);
+                            fc.deinit(self.allocator);
                         }
                     }
                     const try_start: u32 = @intCast(self.ops.items.len);
@@ -939,7 +964,7 @@ pub const BytecodeEmitter = struct {
                     const finally_pc = self.ops.items.len;
                     try self.patchJump(normal_to_fin, finally_pc);
                     var ctx = self.finally_stack.pop().?;
-                    defer ctx.jumps.deinit(self.allocator);
+                    defer ctx.deinit(self.allocator);
                     for (ctx.jumps.items) |j| try self.patchJump(j, finally_pc);
                     while (self.block_env_depth > env_mark) {
                         try self.emitOp(.{ .opcode = .pop_env });
@@ -974,6 +999,7 @@ pub const BytecodeEmitter = struct {
                         }
                         try self.patchJump(not_ret, self.ops.items.len);
                     }
+                    try self.emitFinallyPendingTargets(&ctx, kind_reg, cmp_reg, code_reg);
                     self.freeRegister(code_reg);
                     self.freeRegister(cmp_reg);
                     try self.patchJump(normal_exit, self.ops.items.len);
@@ -1036,10 +1062,14 @@ pub const BytecodeEmitter = struct {
             .break_stmt => |label| {
                 const lctx = self.findBreakTarget(label) orelse return error.UnsupportedSyntax;
                 if (self.finally_stack.items.len > lctx.finally_depth) {
-                    if (label != null or lctx != self.current_loop) return error.UnsupportedSyntax;
                     const ctx = &self.finally_stack.items[self.finally_stack.items.len - 1];
-                    try self.emitLoadSmallInt(ctx.kind_reg, 3);
-                    ctx.has_break = true;
+                    if (label == null and lctx == self.current_loop) {
+                        try self.emitLoadSmallInt(ctx.kind_reg, 3);
+                        ctx.has_break = true;
+                    } else {
+                        const target_code = try ctx.registerTarget(self.allocator, lctx, false);
+                        try self.emitLoadSmallInt(ctx.kind_reg, target_code);
+                    }
                     const j = try self.emitJump(.jump, 0);
                     try ctx.jumps.append(self.allocator, j);
                 } else {
@@ -1050,10 +1080,14 @@ pub const BytecodeEmitter = struct {
             .continue_stmt => |label| {
                 const lctx = self.findContinueTarget(label) orelse return error.UnsupportedSyntax;
                 if (self.finally_stack.items.len > lctx.finally_depth) {
-                    if (label != null or lctx != self.current_loop) return error.UnsupportedSyntax;
                     const ctx = &self.finally_stack.items[self.finally_stack.items.len - 1];
-                    try self.emitLoadSmallInt(ctx.kind_reg, 4);
-                    ctx.has_continue = true;
+                    if (label == null and lctx == self.current_loop) {
+                        try self.emitLoadSmallInt(ctx.kind_reg, 4);
+                        ctx.has_continue = true;
+                    } else {
+                        const target_code = try ctx.registerTarget(self.allocator, lctx, true);
+                        try self.emitLoadSmallInt(ctx.kind_reg, target_code);
+                    }
                     const j = try self.emitJump(.jump, 0);
                     try ctx.jumps.append(self.allocator, j);
                 } else {
@@ -1751,7 +1785,7 @@ pub const BytecodeEmitter = struct {
         errdefer {
             if (self.finally_stack.items.len > ctx_idx) {
                 var fc = self.finally_stack.pop().?;
-                fc.jumps.deinit(self.allocator);
+                fc.deinit(self.allocator);
             }
         }
 
@@ -1817,7 +1851,7 @@ pub const BytecodeEmitter = struct {
         const finally_pc = self.ops.items.len;
         try self.patchJump(normal_to_fin, finally_pc);
         var ctx = self.finally_stack.pop().?;
-        defer ctx.jumps.deinit(self.allocator);
+        defer ctx.deinit(self.allocator);
         for (ctx.jumps.items) |j| try self.patchJump(j, finally_pc);
 
         const skip_close = try self.emitJump(.jump_if_true, done_reg);
@@ -1870,6 +1904,7 @@ pub const BytecodeEmitter = struct {
             try self.patchJump(brk_done, self.ops.items.len);
         }
 
+        try self.emitFinallyPendingTargets(&ctx, kind_reg, cmp_reg, code_reg);
         self.freeRegister(code_reg);
         self.freeRegister(cmp_reg);
         try self.patchJump(normal_exit, self.ops.items.len);
@@ -2213,7 +2248,7 @@ pub const BytecodeEmitter = struct {
         errdefer {
             if (self.finally_stack.items.len > ctx_idx) {
                 var fc = self.finally_stack.pop().?;
-                fc.jumps.deinit(self.allocator);
+                fc.deinit(self.allocator);
             }
         }
 
@@ -2273,7 +2308,7 @@ pub const BytecodeEmitter = struct {
         const finally_pc = self.ops.items.len;
         try self.patchJump(normal_to_fin, finally_pc);
         var ctx = self.finally_stack.pop().?;
-        defer ctx.jumps.deinit(self.allocator);
+        defer ctx.deinit(self.allocator);
         for (ctx.jumps.items) |j| {
             try self.patchJump(j, finally_pc);
         }
@@ -2354,11 +2389,41 @@ pub const BytecodeEmitter = struct {
             try self.patchJump(not_cont, self.ops.items.len);
         }
 
+        try self.emitFinallyPendingTargets(&ctx, kind_reg, cmp_reg, code_reg);
         self.freeRegister(code_reg);
         self.freeRegister(cmp_reg);
         self.freeRegister(val_reg);
         self.freeRegister(kind_reg);
         try self.patchJump(normal_exit, self.ops.items.len);
+    }
+
+    fn emitFinallyPendingTargets(
+        self: *BytecodeEmitter,
+        ctx: *const FinallyCtx,
+        kind_reg: u8,
+        cmp_reg: u8,
+        code_reg: u8,
+    ) anyerror!void {
+        for (ctx.pending_targets.items) |pt| {
+            try self.emitLoadSmallInt(code_reg, pt.code);
+            try self.emitOp(.{ .opcode = .eq, .a = cmp_reg, .b = kind_reg, .c = code_reg });
+            const not_match = try self.emitJump(.jump_if_false, cmp_reg);
+            if (self.finally_stack.items.len > pt.lctx.finally_depth) {
+                const outer = &self.finally_stack.items[self.finally_stack.items.len - 1];
+                const outer_code = try outer.registerTarget(self.allocator, pt.lctx, pt.is_continue);
+                try self.emitLoadSmallInt(outer.kind_reg, outer_code);
+                const j = try self.emitJump(.jump, 0);
+                try outer.jumps.append(self.allocator, j);
+            } else {
+                const j = try self.emitJump(.jump, 0);
+                if (pt.is_continue) {
+                    try pt.lctx.continues.append(self.allocator, j);
+                } else {
+                    try pt.lctx.breaks.append(self.allocator, j);
+                }
+            }
+            try self.patchJump(not_match, self.ops.items.len);
+        }
     }
 
     fn consumePendingLabel(self: *BytecodeEmitter) ?[]const u8 {
