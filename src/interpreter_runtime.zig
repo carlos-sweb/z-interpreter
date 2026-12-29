@@ -1556,9 +1556,13 @@ pub export fn zrt_push_env_var(
     const parent: *Environment = @ptrCast(@alignCast(parent_h));
     const child_env = it.gcChildEnv(parent) catch |err| return @backingInt(zrtErrCode(err));
     const name = name_ptr[0..name_len];
-    const init_val: JSValue = .{ .bits = init_val_bits };
-    child_env.define(it.gc_allocator, name, init_val.retain()) catch |err| return @backingInt(zrtErrCode(err));
-    if (is_const != 0) {
+    if (is_const & 2 != 0) {
+        child_env.markTDZ(it.gc_allocator, name) catch |err| return @backingInt(zrtErrCode(err));
+    } else {
+        const init_val: JSValue = .{ .bits = init_val_bits };
+        child_env.define(it.gc_allocator, name, init_val.retain()) catch |err| return @backingInt(zrtErrCode(err));
+    }
+    if (is_const & 1 != 0) {
         child_env.markConst(it.gc_allocator, name) catch |err| return @backingInt(zrtErrCode(err));
     }
     zrt_env_struct_version_ptr_global().* +%= 1;

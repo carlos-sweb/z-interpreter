@@ -328,6 +328,7 @@ pub const BytecodeEmitter = struct {
         initialized: bool,
         assigned: bool = false,
         known_number: bool = false,
+        prebound_tdz: bool = false,
     };
 
     allocator: Allocator,
@@ -1139,7 +1140,7 @@ pub const BytecodeEmitter = struct {
             }
             self.bindings.items[b_idx].initialized = true;
             self.bindings.items[b_idx].assigned = true;
-        } else if (self.scope_depth > 0) {
+        } else if (self.scope_depth > 0 and !self.bindings.items[b_idx].prebound_tdz) {
             self.bindings.items[b_idx].initialized = true;
             const is_const_flag: u8 = if (var_kind == .@"const" or var_kind == .using or var_kind == .await_using) 1 else 0;
             const constant = try self.addConstant(.{ .property_key = name });
@@ -1393,7 +1394,7 @@ pub const BytecodeEmitter = struct {
                 if (is_using) try self.emitOp(.{ .opcode = .add_disposable, .a = local_slot, .b = is_async_using });
                 self.bindings.items[b_idx].initialized = true;
                 self.bindings.items[b_idx].assigned = true;
-            } else if (self.scope_depth > 0) {
+            } else if (self.scope_depth > 0 and !self.bindings.items[b_idx].prebound_tdz) {
                 const val_reg = if (declarator.init) |init|
                     try self.emitNamedExpression(init, name)
                 else
@@ -1944,7 +1945,7 @@ pub const BytecodeEmitter = struct {
                     try self.emitOp(.{ .opcode = .store_local, .a = local_slot, .b = cls_reg });
                     self.bindings.items[b_idx].initialized = true;
                     self.bindings.items[b_idx].assigned = true;
-                } else if (self.scope_depth > 0) {
+                } else if (self.scope_depth > 0 and !self.bindings.items[b_idx].prebound_tdz) {
                     self.bindings.items[b_idx].initialized = true;
                     self.bindings.items[b_idx].assigned = true;
                     const constant = try self.addConstant(.{ .property_key = name });
@@ -2488,10 +2489,14 @@ pub const BytecodeEmitter = struct {
         for (item.cases) |c| {
             try self.prebindBlockLexicals(c.consequent);
         }
-        // Captured lexical bindings in a switch require a shared TDZ-aware CaseBlockEnv.
+        var has_captured_lex = false;
         for (self.bindings.items[mark..]) |b| {
-            if (b.captured) return error.UnsupportedSyntax;
+            if (b.captured) {
+                has_captured_lex = true;
+                break;
+            }
         }
+        const need_case_env = has_using or has_captured_lex;
 
         // ECMA-262: evaluate discriminant before entering the CaseBlockEnv / `using` scope.
         const disc_reg = try self.emitExpression(item.discriminant);
@@ -2500,7 +2505,7 @@ pub const BytecodeEmitter = struct {
         var err_val_reg: u8 = 0;
         var fin_ctx_idx: usize = 0;
         var try_start: u32 = 0;
-        if (has_using) {
+        if (need_case_env) {
             kind_reg = try self.allocRegister();
             err_val_reg = try self.allocRegister();
             fin_ctx_idx = self.finally_stack.items.len;
@@ -2509,8 +2514,22 @@ pub const BytecodeEmitter = struct {
                 .val_reg = err_val_reg,
             });
             try_start = @intCast(self.ops.items.len);
+            if (has_captured_lex) {
+                const undef_reg = try self.emitSimple(.load_undefined);
+                for (self.bindings.items[mark..]) |*b| {
+                    if (b.captured) {
+                        const is_const_flag: u8 = 2 | @as(u8, if (b.kind == .@"const") 1 else 0);
+                        const constant = try self.addConstant(.{ .property_key = b.name });
+                        try self.emitOp(.{ .opcode = .push_env_var, .a = constant, .b = is_const_flag, .c = undef_reg });
+                        self.block_env_depth += 1;
+                        b.prebound_tdz = true;
+                        b.initialized = true;
+                    }
+                }
+                self.freeRegister(undef_reg);
+            }
         }
-        errdefer if (has_using) {
+        errdefer if (need_case_env) {
             if (self.finally_stack.items.len > fin_ctx_idx) {
                 var fc = self.finally_stack.pop().?;
                 fc.deinit(self.allocator);
@@ -2543,7 +2562,7 @@ pub const BytecodeEmitter = struct {
             // (falling back to UnsupportedSyntax instead of reading stale/undefined).
             if (i > 0) {
                 for (self.bindings.items[mark..]) |*b| {
-                    b.initialized = false;
+                    if (!b.prebound_tdz) b.initialized = false;
                 }
             }
             const pc = self.ops.items.len;
@@ -2558,7 +2577,7 @@ pub const BytecodeEmitter = struct {
         if (default_idx == null) {
             try self.patchJump(no_match_jump, self.ops.items.len);
         }
-        if (has_using) {
+        if (need_case_env) {
             const try_end: u32 = @intCast(self.ops.items.len);
             try self.emitLoadSmallInt(kind_reg, 0.0);
             const normal_to_fin = try self.emitJump(.jump, 0);
@@ -2581,7 +2600,9 @@ pub const BytecodeEmitter = struct {
                 try self.emitOp(.{ .opcode = .pop_env });
                 self.block_env_depth -= 1;
             }
-            try self.emitOp(.{ .opcode = .dispose_scope, .a = err_val_reg, .b = kind_reg });
+            if (has_using) {
+                try self.emitOp(.{ .opcode = .dispose_scope, .a = err_val_reg, .b = kind_reg });
+            }
             const cmp_reg = try self.allocRegister();
             const code_reg = try self.allocRegister();
             try self.emitLoadSmallInt(code_reg, 0.0);
