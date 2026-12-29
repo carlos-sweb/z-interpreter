@@ -192,7 +192,21 @@ Para cargas con 100k–1M objetos/strings JS (SQLite, DOM/HTML, JSON/Pug):
 **Fase 3D — CERRADA.** *(3D-1..3D-5 completados.)*
 - [x] **Criterio de cierre:** `TreeWalkerFallbackStats` (`interp.tw_fallbacks`) instrumentado en todos los puntos de fallback + fix de parámetros capturados en `emitter.zig` → `tw_fallbacks.total() == 0` en el test de cierre de Fase 3 (Debug + ReleaseFast, 0 leaks, incluyendo closures recursivos, `runPreload`/`runScriptFile`/`evalSource` y módulos ESM). *(Pendiente de Fase 4: `module_tla`, `fn_class_context` y eliminación definitiva del Tree-Walker y tests `use_bytecode_vm = false`.)*
 
-### Fase 4 — Eliminación del Tree-Walker y re-validación final
+### Fase 4 — Eliminación del Tree-Walker y re-validación final *(en progreso — rama `feat/phase4-remove-tree-walker`)*
+- [x] **Fase 4A Paso 1 (`eb5be6f`):** cableados opcodes `super`/`#private` (`154..159`) en `rt_abi.zig`, `interpreter_runtime.zig`, `codeblock.zig`, `vm.zig`, `emitter.zig` y stubs de `bytecode/root.zig`; funciones con contexto de clase ejecutan en VM con `Environment` hijo GC (`ce.escaping = true`).
+- [x] **Fase 4B-1 (`74ecda3`):** soporte de `spread` en optional calls (`a?.b(...x)`) vía `.call_spread`, limpieza de ramas muertas de spread y `delete super.x` → `throw_value` (`ReferenceError`).
+- [x] **Fase 4B-2a (`520b6dc`):** computed member targets en array destructuring assignment (directo, con default y `...rest`).
+- [x] **Fase 4B-2b (`fb84a5c`):** `break`/`continue` con label cruzando 1 o más `finally` (`PendingTarget` en `FinallyCtx` y `emitFinallyPendingTargets`).
+- [x] **Fase 4B-2c (`cfb9dae`):** `let`/`const`/`class` no capturados dentro de `switch` (reseteo TDZ por `case`).
+- [x] **Fase 4B-2d (`ee3d3c7`):** `env_depth` en `ExceptionRange` (16 B) y `CallFrame` (`@sizeOf == 64`), desenrollado vía `zrt_pop_env` en `handleJsThrow` y levantados los 3 guards `try_depth > 0`.
+- [x] **Fase 4B-3a (`6e049fa`):** `catch_env_mark` + `pop_env` en `emitCatchBindingAndBody` y levantados los 2 guards de `catch` shadowing.
+- [x] **Fase 4B-3b (`bac0cf2`):** `addConstantWide` (`u16`) en `emitConstant` vía `emitOpWide(.load_const)` y `.load_arguments` en `arguments()`.
+- [x] **Fase 4B-3c (`1501077`):** computed member targets en object destructuring (orden ECMA-262 `evalKey,getSrc,toKey`) y `typeof arguments`.
+- [x] **Fase 4A Paso 2 (`b894255`, `48669bb`):** `static {}` blocks, instance/static fields (con reset de `new.target`), `extends`, claves computadas y decorators ejecutados en bytecode.
+- [x] **Fase 4A Paso 3 (`ab46a64`):** `evalExprBytecode` compartido en `interpreter_runtime.zig` y `import()` dinámico migrado (`specifier` y `options`).
+- [x] **Fallbacks sync cerrados (`8c94f87`, `d83b7b1`, `a3a459b`):** `super(...spread)` vía centinela `op.c == 255` en `.super_call`, `using` síncrono en `switch` y bindings capturados con TDZ en `switch` (bit `2` en `zrt_push_env_var`).
+- [ ] **Fallbacks sync restantes (3):** `delete ident` sloppy, `eval` dentro de método (`home_object`/`super` en `direct_eval`) y `exprContainsFunction` en headers/defaults.
+- [ ] **Fase 4C (pendiente):** `async`/`await`, generadores (`function*`/`yield`/`yield*`), `for await..of`, `await using` y módulos con Top-Level `await` (`module_tla`).
 - [ ] Eliminar `evalBody`, `evalStatement`, `evalStatementList`, `evalExpression`, `evalCall`, `evalTailExpression`, `evalPreparedFunctionBody`, ruta JS de `fiber.zig` y flag `use_bytecode_vm`.
 - [ ] Quitar los imports temporales `zparser`, `zstatements` y `zfunctions` de `runtime.o`.
 - [ ] Limpiar de `~/z-run/build.zig` cualquier referencia residual a `zinterpreter_module.import_table.get("zfunctions")`.
