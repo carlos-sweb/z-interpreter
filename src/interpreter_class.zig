@@ -1271,30 +1271,7 @@ fn evalClassExprBytecode(
     this_val: JSValue,
     reset_new_target: bool,
 ) anyerror!JSValue {
-    if (self.compile_options.use_bytecode_vm) {
-        var stmt: zstatements.Statement = .{
-            .start = expr.start,
-            .end = expr.end,
-            .data = .{ .expr_stmt = expr },
-        };
-        const prev_strict = self.strict_mode;
-        self.strict_mode = true;
-        defer self.strict_mode = prev_strict;
-        const prev_cnt = if (reset_new_target) self.construct_new_target else null;
-        const prev_pcnt = if (reset_new_target) self.pending_call_new_target else null;
-        if (reset_new_target) {
-            self.construct_new_target = null;
-            self.pending_call_new_target = null;
-        }
-        defer if (reset_new_target) {
-            self.construct_new_target = prev_cnt;
-            self.pending_call_new_target = prev_pcnt;
-        };
-        if (try @import("interpreter_runtime.zig").tryRunProgramBytecode(self, env, &.{&stmt}, this_val, false, false)) |val| {
-            return val;
-        }
-    }
-    return self.evalExpression(env, expr);
+    return @import("interpreter_runtime.zig").evalExprBytecode(self, env, expr, this_val, true, reset_new_target);
 }
 
 pub fn runInstanceFields(self: *Interpreter, cctx: *ClassCtx, instance: JSValue) anyerror!void {

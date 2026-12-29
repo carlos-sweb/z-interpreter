@@ -2442,6 +2442,42 @@ fn awaitOnRejected(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, a
     return JSValue.UNDEFINED;
 }
 
+pub fn evalExprBytecode(
+    self: *Interpreter,
+    env: *Environment,
+    expr: *zparser.Node,
+    this_val: JSValue,
+    force_strict: bool,
+    reset_new_target: bool,
+) anyerror!JSValue {
+    if (self.compile_options.use_bytecode_vm) {
+        var stmt: zstatements.Statement = .{
+            .start = expr.start,
+            .end = expr.end,
+            .data = .{ .expr_stmt = expr },
+        };
+        const prev_strict = self.strict_mode;
+        if (force_strict) self.strict_mode = true;
+        defer if (force_strict) {
+            self.strict_mode = prev_strict;
+        };
+        const prev_cnt = if (reset_new_target) self.construct_new_target else null;
+        const prev_pcnt = if (reset_new_target) self.pending_call_new_target else null;
+        if (reset_new_target) {
+            self.construct_new_target = null;
+            self.pending_call_new_target = null;
+        }
+        defer if (reset_new_target) {
+            self.construct_new_target = prev_cnt;
+            self.pending_call_new_target = prev_pcnt;
+        };
+        if (try tryRunProgramBytecode(self, env, &.{&stmt}, this_val, false, false)) |val| {
+            return val;
+        }
+    }
+    return self.evalExpression(env, expr);
+}
+
 /// Compiles and executes a top-level statement list on `env` via the bytecode VM
 /// when `self.compile_options.use_bytecode_vm` is enabled.
 /// Returns `null` when bytecode is disabled or compilation/execution falls back

@@ -118,10 +118,13 @@ const DynamicImportCtx = struct {
 pub fn evalImportCall(self: *Interpreter, env: *Environment, ic: anytype) anyerror!JSValue {
     // Steps 2-5: Evaluate specifier & optional options synchronously.
     // Abrupt completions here propagate synchronously, NOT as a rejected Promise.
-    const spec_val = try self.evalExpression(env, ic.specifier);
+    const rt = @import("interpreter_runtime.zig");
+    const cur_this = env.resolveThis();
+    defer cur_this.deinit();
+    const spec_val = try rt.evalExprBytecode(self, env, ic.specifier, cur_this, false, false);
     defer spec_val.deinit();
     const opts_val: JSValue = if (ic.options) |opt_node|
-        try self.evalExpression(env, opt_node)
+        try rt.evalExprBytecode(self, env, opt_node, cur_this, false, false)
     else
         JSValue.UNDEFINED;
     defer opts_val.deinit();
