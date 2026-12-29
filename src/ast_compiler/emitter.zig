@@ -2491,12 +2491,12 @@ pub const BytecodeEmitter = struct {
     }
 
     fn emitSwitch(self: *BytecodeEmitter, item: anytype) anyerror!void {
-        // Switch blocks with lexical declarations need ECMA-262's shared CaseBlockEnv
-        // so closures and case clauses observe the exact TDZ/shadowing boundaries.
+        // Reject `using` / `await using` inside switch cases (need CaseBlockEnv disposal).
         for (item.cases) |case_item| {
             for (case_item.consequent) |stmt| {
-                if (stmt.data == .variable and stmt.data.variable.kind != .@"var") return error.UnsupportedSyntax;
-                if (stmt.data == .class_declaration) return error.UnsupportedSyntax;
+                if (stmt.data == .variable and (stmt.data.variable.kind == .using or stmt.data.variable.kind == .await_using)) {
+                    return error.UnsupportedSyntax;
+                }
             }
         }
         var lctx = LoopCtx{
@@ -2523,6 +2523,10 @@ pub const BytecodeEmitter = struct {
         for (item.cases) |c| {
             try self.prebindBlockLexicals(c.consequent);
         }
+        // Captured lexical bindings in a switch require a shared TDZ-aware CaseBlockEnv.
+        for (self.bindings.items[mark..]) |b| {
+            if (b.captured) return error.UnsupportedSyntax;
+        }
 
         const disc_reg = try self.emitExpression(item.discriminant);
         const case_jumps = try self.allocator.alloc(?usize, item.cases.len);
@@ -2546,6 +2550,14 @@ pub const BytecodeEmitter = struct {
 
         const no_match_jump = try self.emitJump(.jump, 0);
         for (item.cases, 0..) |c, i| {
+            // Reset initialization state at each case entry so cross-case reads
+            // that might skip an earlier case's initializer preserve TDZ semantics
+            // (falling back to UnsupportedSyntax instead of reading stale/undefined).
+            if (i > 0) {
+                for (self.bindings.items[mark..]) |*b| {
+                    b.initialized = false;
+                }
+            }
             const pc = self.ops.items.len;
             if (case_jumps[i]) |cj| try self.patchJump(cj, pc);
             if (default_idx != null and default_idx.? == i) {
