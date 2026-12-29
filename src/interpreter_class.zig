@@ -1264,6 +1264,39 @@ pub fn privateHas(self: *Interpreter, env: *Environment, obj: JSValue, name: []c
     return holder.asObject().value.getOwnRecord(key) != null;
 }
 
+fn evalClassExprBytecode(
+    self: *Interpreter,
+    env: *Environment,
+    expr: *zparser.Node,
+    this_val: JSValue,
+    reset_new_target: bool,
+) anyerror!JSValue {
+    if (self.compile_options.use_bytecode_vm) {
+        var stmt: zstatements.Statement = .{
+            .start = expr.start,
+            .end = expr.end,
+            .data = .{ .expr_stmt = expr },
+        };
+        const prev_strict = self.strict_mode;
+        self.strict_mode = true;
+        defer self.strict_mode = prev_strict;
+        const prev_cnt = if (reset_new_target) self.construct_new_target else null;
+        const prev_pcnt = if (reset_new_target) self.pending_call_new_target else null;
+        if (reset_new_target) {
+            self.construct_new_target = null;
+            self.pending_call_new_target = null;
+        }
+        defer if (reset_new_target) {
+            self.construct_new_target = prev_cnt;
+            self.pending_call_new_target = prev_pcnt;
+        };
+        if (try @import("interpreter_runtime.zig").tryRunProgramBytecode(self, env, &.{&stmt}, this_val, false, false)) |val| {
+            return val;
+        }
+    }
+    return self.evalExpression(env, expr);
+}
+
 pub fn runInstanceFields(self: *Interpreter, cctx: *ClassCtx, instance: JSValue) anyerror!void {
     if (cctx.instance_fields.len == 0 and cctx.private_method_keys.len == 0 and cctx.instance_extra_initializers.len == 0) return;
     if (!@import("builtin_helpers.zig").isObjectLike(instance)) return;
@@ -1280,7 +1313,7 @@ pub fn runInstanceFields(self: *Interpreter, cctx: *ClassCtx, instance: JSValue)
         field_env.new_target = JSValue.UNDEFINED;
         const field_attrs = zvalue.PropertyDescriptor{ .writable = true, .enumerable = true, .configurable = true };
         for (cctx.instance_fields) |fd| {
-            var v = if (fd.value) |vexpr| try self.evalExpression(field_env, vexpr) else JSValue.UNDEFINED;
+            var v = if (fd.value) |vexpr| try evalClassExprBytecode(self, field_env, vexpr, instance, true) else JSValue.UNDEFINED;
             {
                 errdefer v.deinit();
                 if (fd.value) |vexpr| try self.maybeNameAnonymousValue(vexpr, v, fieldDisplayName(fd.key));
@@ -1922,7 +1955,40 @@ pub fn evalClass(self: *Interpreter, env: *Environment, cnode: *zfunctions.Class
                 sb_env.private_ctx = cctx;
                 sb_env.in_field_initializer = true;
                 sb_env.new_target = JSValue.UNDEFINED;
-                switch (fn_node.body) {
+                var ran_vm = false;
+                if (self.compile_options.use_bytecode_vm) {
+                    if (getOrCompileBytecode(self, fn_node)) |cb| {
+                        const prev_strict = self.strict_mode;
+                        self.strict_mode = true;
+                        defer self.strict_mode = prev_strict;
+                        const prev_cnt = self.construct_new_target;
+                        const prev_pcnt = self.pending_call_new_target;
+                        self.construct_new_target = null;
+                        self.pending_call_new_target = null;
+                        defer {
+                            self.construct_new_target = prev_cnt;
+                            self.pending_call_new_target = prev_pcnt;
+                        }
+                        const za = self.gcZIntAlloc();
+                        const cr = abi_rt.zvm_call(za, cb, @ptrCast(sb_env), cur_class.bits, null, 0, @ptrCast(self));
+                        if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) {
+                            return switch (@as(abi_rt.ErrCode, @fromBackingInt(cr.err_code))) {
+                                .js_throw => error.JsThrow,
+                                .out_of_memory => error.OutOfMemory,
+                                .not_implemented => error.NotImplemented,
+                                .stack_overflow => error.StackOverflow,
+                                else => blk_err: {
+                                    self.tw_fallbacks.unsupported_opcode += 1;
+                                    break :blk_err error.UnsupportedOpcode;
+                                },
+                            };
+                        }
+                        const ret_v: JSValue = .{ .bits = cr.val };
+                        ret_v.deinit();
+                        ran_vm = true;
+                    }
+                }
+                if (!ran_vm) switch (fn_node.body) {
                     .block => |b| {
                         const comp = try self.evalBody(sb_env, b.data.block);
                         comp.value.deinit();
@@ -1931,7 +1997,7 @@ pub fn evalClass(self: *Interpreter, env: *Environment, cnode: *zfunctions.Class
                         const v = try self.evalExpression(sb_env, e);
                         v.deinit();
                     },
-                }
+                };
             },
             .field => |sf| {
                 const field_env = try self.gcChildEnv(closure_env);
@@ -1940,7 +2006,7 @@ pub fn evalClass(self: *Interpreter, env: *Environment, cnode: *zfunctions.Class
                 field_env.private_ctx = cctx;
                 field_env.in_field_initializer = true;
                 field_env.new_target = JSValue.UNDEFINED;
-                var v = if (sf.value) |vexpr| try self.evalExpression(field_env, vexpr) else JSValue.UNDEFINED;
+                var v = if (sf.value) |vexpr| try evalClassExprBytecode(self, field_env, vexpr, cur_class, true) else JSValue.UNDEFINED;
                 defer v.deinit();
                 if (sf.value) |vexpr| try self.maybeNameAnonymousValue(vexpr, v, fieldDisplayName(sf.key));
                 for (sf.initializers) |init_fn| {
