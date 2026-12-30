@@ -1550,7 +1550,7 @@ fn linkModuleGraph(self: *Interpreter, root: *ModuleRecord) anyerror!void {
                     }
                 }
                 const fn_val = try self.makeClosure(env, @ptrCast(fnode));
-                try self.maybeNameAnonymousValue(expr, fn_val, "default");
+                try self.maybeNameAnonymousValue(@ptrCast(expr), fn_val, "default");
                 try env.define(gc, local_name, fn_val);
             } else {
                 try env.markTDZ(gc, local_name);

@@ -4,8 +4,6 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const zparser = @import("zparser");
-const zfunctions = @import("zfunctions");
 const zvalue = @import("zvalue");
 const JSValue = zvalue.JSValue;
 
@@ -20,60 +18,13 @@ const ClassCtx = interpreter_mod.ClassCtx;
 const ClosureCtx = interpreter_mod.ClosureCtx;
 const FieldDef = interpreter_mod.FieldDef;
 
-/// Unwraps `(expr)` nodes -- real spec's `IsAnonymousFunctionDefinition`
-/// looks through parenthesization (`let x = (() => {})` still names `x`,
-/// confirmed against real Node), but this AST keeps `paren` as its own
-/// node (semantically load-bearing elsewhere, e.g. `(-2) ** 2`), so
-/// every syntactic check below has to see past it explicitly.
-fn unwrapParen(node: *const zparser.Node) *const zparser.Node {
-    var n = node;
-    while (n.data == .paren) n = n.data.paren;
-    return n;
-}
-
-/// ECMA-262 `IsAnonymousFunctionDefinition`: true only for a
-/// FunctionExpression/GeneratorExpression/AsyncFunctionExpression/
-/// AsyncGeneratorExpression with no BindingIdentifier, or an
-/// ArrowFunction/AsyncArrowFunction (always anonymous by grammar) --
-/// NOT "any expression that happens to evaluate to a function" (e.g.
-/// `let x = make()` never triggers this, even if `make()` returns an
-/// anonymous arrow). Generator/async-ness is an orthogonal flag on the
-/// same `FunctionNode`, so no separate check is needed for those.
-fn isAnonFnNode(node: *const zparser.Node) bool {
-    const n = unwrapParen(node);
-    if (n.data != .function_like) return false;
-    const fnode = zfunctions.asFunctionNode(n.data.function_like);
-    return switch (fnode.kind) {
-        .arrow => true,
-        .function_expr => |e| e.name == null,
-        .function_decl, .method => false,
-    };
-}
-
-/// Same idea as `isAnonFnNode`, for `ClassExpression` with no
-/// `BindingIdentifier`.
-pub fn isAnonClassNode(node: *const zparser.Node) bool {
-    const n = unwrapParen(node);
-    if (n.data != .class_like) return false;
-    return zfunctions.asClassNode(n.data.class_like).name == null;
-}
-
-/// ECMA-262 NamedEvaluation: if `init_node` is syntactically one of the
+/// ECMA-262 NamedEvaluation: if `init_expr` is syntactically one of the
 /// anonymous-function-definition productions above, and the value it
 /// evaluated to is a nameless `.function`, gives it `name` -- the
 /// SetFunctionName step every named binding/assignment/property-value/
 /// default/class-field context has to run. `name` is always dupe'd
-/// rather than trusted to outlive the call (some callers -- e.g. a
-/// computed object-literal property key -- free their copy before this
-/// returns) -- onto `arena_state`, NOT `gc_allocator`: `Callable.name`
-/// is never freed by `Callable.deinit()` (every existing name is an
-/// AST-borrowed slice, permanent for the parse tree's lifetime), so a
-/// `gc_allocator` dupe here would leak on every rename (confirmed: it
-/// did, before this fix, showing up as a real leaked-allocation in
-/// nearly every test that declares a named const/let arrow). `arena_
-/// state` is the same "AST-adjacent, freed once at shutdown, never
-/// individually freed" category this codebase already uses for exactly
-/// this kind of permanent-but-not-GC-traced string.
+/// onto `arena_state`, NOT `gc_allocator`: `Callable.name` is never freed
+/// by `Callable.deinit()`.
 pub fn setFunctionName(self: *Interpreter, value: JSValue, key_str: []const u8, prefix: ?[]const u8) anyerror!void {
     if (!value.isFunction()) return;
     const alloc = self.arena_state.allocator();
@@ -98,8 +49,8 @@ pub fn setFunctionName(self: *Interpreter, value: JSValue, key_str: []const u8, 
     }
 }
 
-pub fn maybeNameAnonymousValue(self: *Interpreter, init_node: *const zparser.Node, value: JSValue, name: []const u8) anyerror!void {
-    if (!isAnonFnNode(init_node) and !isAnonClassNode(init_node)) return;
+pub fn maybeNameAnonymousValue(self: *Interpreter, init_expr: *const abi_fe.FeExpr, value: JSValue, name: []const u8) anyerror!void {
+    if (abi_fe.zfe_expr_is_anon_fn_def(init_expr) == 0) return;
     if (!value.isFunction() or value.asFunction().value.name.len != 0) return;
     if (value.asFunction().value.statics) |bag| {
         if (bag.asObject().value.hasOwnProperty("name")) return;
@@ -330,11 +281,11 @@ pub fn privateHas(self: *Interpreter, env: *Environment, obj: JSValue, name: []c
 fn evalClassExprBytecode(
     self: *Interpreter,
     env: *Environment,
-    expr: *zparser.Node,
+    expr_h: *const abi_fe.FeExpr,
     this_val: JSValue,
     reset_new_target: bool,
 ) anyerror!JSValue {
-    return @import("interpreter_runtime.zig").evalExprBytecode(self, env, @ptrCast(expr), this_val, true, reset_new_target);
+    return @import("interpreter_runtime.zig").evalExprBytecode(self, env, expr_h, this_val, true, reset_new_target);
 }
 
 pub fn runInstanceFields(self: *Interpreter, cctx: *ClassCtx, instance: JSValue) anyerror!void {
@@ -356,7 +307,12 @@ pub fn runInstanceFields(self: *Interpreter, cctx: *ClassCtx, instance: JSValue)
             var v = if (fd.value) |vexpr| try evalClassExprBytecode(self, field_env, vexpr, instance, true) else JSValue.UNDEFINED;
             {
                 errdefer v.deinit();
-                if (fd.value) |vexpr| try self.maybeNameAnonymousValue(vexpr, v, fieldDisplayName(fd.key));
+                if (fd.is_anon_fn_def) {
+                    if (v.isFunction() and v.asFunction().value.name.len == 0) {
+                        const has_own_name = if (v.asFunction().value.statics) |bag| bag.asObject().value.hasOwnProperty("name") else false;
+                        if (!has_own_name) try setFunctionName(self, v, fieldDisplayName(fd.key), null);
+                    }
+                }
                 for (fd.initializers) |init_fn| {
                     const next_v = try self.invokeFunction(init_fn, instance, &.{v});
                     v.deinit();
@@ -483,17 +439,17 @@ fn decoratorAddInitializerCall(ctx: *anyopaque, _: Allocator, _: JSValue, args: 
     return JSValue.UNDEFINED;
 }
 
-fn evalDecoratorList(self: *Interpreter, eval_env: *Environment, nodes: []const *zparser.Node) anyerror!std.ArrayList(JSValue) {
+fn evalDecoratorList(self: *Interpreter, eval_env: *Environment, exprs: []const *const abi_fe.FeExpr) anyerror!std.ArrayList(JSValue) {
     var out: std.ArrayList(JSValue) = .empty;
     errdefer {
         for (out.items) |v| v.deinit();
         out.deinit(self.gc_allocator);
     }
     const pdesc = @import("property_desc.zig");
-    for (nodes) |node| {
+    for (exprs) |expr_h| {
         const cur_this = eval_env.resolveThis();
         defer cur_this.deinit();
-        const v = try evalClassExprBytecode(self, eval_env, node, cur_this, false);
+        const v = try evalClassExprBytecode(self, eval_env, expr_h, cur_this, false);
         if (!pdesc.isCallableWithInterp(self, v)) {
             v.deinit();
             return self.throwError(.type_error, "Decorator expression did not evaluate to a function", .{});
@@ -543,7 +499,8 @@ const StaticInit = union(enum) {
     field: struct {
         key: []const u8,
         is_private: bool,
-        value: ?*zparser.Node,
+        value: ?*const abi_fe.FeExpr,
+        is_anon_fn_def: bool = false,
         initializers: []const JSValue = &.{},
     },
     block: *const abi_fe.FeFn,
@@ -588,21 +545,28 @@ pub fn evalClass(self: *Interpreter, env: *Environment, class_h: *const abi_fe.F
 }
 
 pub fn evalClassWithVals(self: *Interpreter, env: *Environment, class_h: *const abi_fe.FeClass, pre_evaled: ?[]const JSValue) anyerror!JSValue {
-    const cnode = zfunctions.asClassNode(@constCast(class_h));
+    const za = self.gcZIntAlloc();
+    var cdesc: abi_fe.FeClassDesc = .{};
+    if (abi_fe.zfe_inspect_class(za, class_h, &cdesc) == 0) return error.OutOfMemory;
+    defer abi_fe.zfe_free_class_desc(za, &cdesc);
+
     const arena = self.gc_allocator;
     const pdesc = @import("property_desc.zig");
     const inferred_name = self.pending_class_name;
     self.pending_class_name = null;
     var pre_idx: usize = 0;
+    const class_name_opt = cdesc.name();
+    const class_decs_fe = cdesc.decorators();
+    const class_elems_fe = cdesc.elements();
 
     // Evaluate Stage 3 class decorators in the enclosing scope before
     // entering the class body's own scope.
     var class_decs: std.ArrayList(JSValue) = blk: {
-        if (cnode.decorators.len == 0) break :blk .empty;
+        if (class_decs_fe.len == 0) break :blk .empty;
         if (pre_evaled) |pe| {
             var out: std.ArrayList(JSValue) = .empty;
             errdefer deinitValueList(arena, &out);
-            for (cnode.decorators) |_| {
+            for (class_decs_fe) |_| {
                 const v = (if (pre_idx < pe.len) pe[pre_idx] else JSValue.UNDEFINED).retain();
                 pre_idx += 1;
                 if (!pdesc.isCallableWithInterp(self, v)) {
@@ -613,7 +577,7 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, class_h: *const 
             }
             break :blk out;
         }
-        break :blk try evalDecoratorList(self, env, cnode.decorators);
+        break :blk try evalDecoratorList(self, env, class_decs_fe);
     };
     defer deinitValueList(arena, &class_decs);
 
@@ -621,7 +585,7 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, class_h: *const 
     // environment so className is in TDZ + immutable and private_ctx is visible
     // inside computed property keys and method bodies.
     const closure_env = try self.gcChildEnv(env);
-    if (cnode.name) |n| {
+    if (class_name_opt) |n| {
         try closure_env.markTDZ(arena, n);
         try closure_env.markConst(arena, n);
     }
@@ -631,8 +595,8 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, class_h: *const 
     defer if (super_ctor) |sc| sc.deinit();
     var super_proto: ?JSValue = null;
     defer if (super_proto) |sp| sp.deinit();
-    const is_derived = cnode.superclass != null;
-    if (cnode.superclass) |sc_expr| {
+    const is_derived = cdesc.super_expr != null;
+    if (cdesc.super_expr) |sc_expr| {
         const sc = if (pre_evaled) |pe| sc_blk: {
             const v = (if (pre_idx < pe.len) pe[pre_idx] else JSValue.UNDEFINED).retain();
             pre_idx += 1;
@@ -676,40 +640,24 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, class_h: *const 
         try proto.asObject().value.setPrototype(&self.protos.object.asObject().value);
     }
 
-    var ctor_fnode: ?*const abi_fe.FeFn = null;
-    for (cnode.elements) |el| {
-        if (!el.is_static and el.kind == .method and el.key == .ident and std.mem.eql(u8, el.key.ident, "constructor")) {
-            ctor_fnode = if (el.function) |fn_ptr| @ptrCast(fn_ptr) else null;
-        }
-    }
+    const ctor_fnode = cdesc.ctor_fn;
 
     var private_names_list: std.ArrayList([]const u8) = .empty;
-    for (cnode.elements) |el| {
-        if (el.key == .private) {
-            const raw = el.key.private;
-            const bare = if (raw.len > 0 and raw[0] == '#') raw[1..] else raw;
-            var dup = false;
-            for (private_names_list.items) |existing| {
-                if (std.mem.eql(u8, existing, bare)) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (!dup) try private_names_list.append(self.arena_state.allocator(), try self.arena_state.allocator().dupe(u8, bare));
-        }
+    for (cdesc.privateNames()) |pn_slice| {
+        try private_names_list.append(self.arena_state.allocator(), try self.arena_state.allocator().dupe(u8, pn_slice.slice()));
     }
     const outer_private_ctx: ?*ClassCtx = if (env.resolvePrivateCtx()) |p| interpreter_mod.classCtxFromOpaque(p) else null;
 
     const cctx = try arena.create(ClassCtx);
     const class_src_text: ?[]const u8 = if (self.current_source) |s|
-        if (cnode.end <= s.len and cnode.start <= cnode.end) s[cnode.start..cnode.end] else null
+        if (cdesc.source_end <= s.len and cdesc.source_start <= cdesc.source_end) s[cdesc.source_start..cdesc.source_end] else null
     else
         null;
     cctx.* = .{
         .interp = self,
         .ctor_fnode = ctor_fnode,
         .closure_env = closure_env,
-        .name = cnode.name orelse (inferred_name orelse ""),
+        .name = class_name_opt orelse (inferred_name orelse ""),
         .super_ctor = if (super_ctor) |sc| sc.retain() else null,
         .super_proto = if (super_proto) |sp| sp.retain() else null,
         .is_derived = is_derived,
@@ -721,15 +669,8 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, class_h: *const 
     try self.gcTrackClassCtx(cctx);
     const class_fn = try self.gcNewFunction(.{
         .ctx = cctx,
-        .name = cnode.name orelse (inferred_name orelse ""),
-        .arity = blk_arity: {
-            if (ctor_fnode) |f| {
-                var cinfo: abi_fe.FeFnInfo = .{};
-                abi_fe.zfe_fn_info(f, &cinfo);
-                break :blk_arity cinfo.arity;
-            }
-            break :blk_arity 0;
-        },
+        .name = class_name_opt orelse (inferred_name orelse ""),
+        .arity = cdesc.ctor_arity,
         .call = classConstructorCall,
         .constructable = true,
     });
@@ -752,17 +693,8 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, class_h: *const 
         }
     }
 
-    // The class's own name binds BEFORE static elements run (spec:
-    // ClassDefinitionEvaluation initializes the inner binding before
-    // static fields/blocks execute, so `static { C.x = 1 }` works).
-    // immutable-bindings.md: this binds ONLY the class's internal
-    // self-reference (visible inside the class body) as immutable --
-    // NOT the outer binding a `class C {}` DECLARATION creates in the
-    // enclosing scope (interpreter_stmt.zig's `.class_declaration`
-    // case, untouched): confirmed against Node that `class C {} C =
-    // 5;` does NOT throw (IsConstantDeclaration is false for
-    // ClassDeclaration), only the inner self-reference does.
-    if (cnode.name) |n| {
+    // The class's own name binds BEFORE static elements run.
+    if (class_name_opt) |n| {
         try closure_env.define(arena, n, class_fn.retain());
         try closure_env.markConst(arena, n);
     }
@@ -784,19 +716,20 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, class_h: *const 
     defer finishInitList(static_extra_inits);
     var private_method_keys: std.ArrayList([]const u8) = .empty;
     var private_static_method_keys: std.ArrayList([]const u8) = .empty;
-    for (cnode.elements) |el| {
+    for (class_elems_fe) |el| {
         if (el.kind == .static_block) {
-            try static_inits.append(arena, .{ .block = @ptrCast(el.function.?) });
+            try static_inits.append(arena, .{ .block = el.fn_handle.? });
             continue;
         }
 
         // Stage 3: element decorators evaluate before computed property keys.
+        const el_decs_fe = el.decorators();
         var el_decs: std.ArrayList(JSValue) = blk: {
-            if (el.decorators.len == 0) break :blk .empty;
+            if (el_decs_fe.len == 0) break :blk .empty;
             if (pre_evaled) |pe| {
                 var out: std.ArrayList(JSValue) = .empty;
                 errdefer deinitValueList(arena, &out);
-                for (el.decorators) |_| {
+                for (el_decs_fe) |_| {
                     const v = (if (pre_idx < pe.len) pe[pre_idx] else JSValue.UNDEFINED).retain();
                     pre_idx += 1;
                     if (!pdesc.isCallableWithInterp(self, v)) {
@@ -807,14 +740,17 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, class_h: *const 
                 }
                 break :blk out;
             }
-            break :blk try evalDecoratorList(self, closure_env, el.decorators);
+            break :blk try evalDecoratorList(self, closure_env, el_decs_fe);
         };
         defer deinitValueList(arena, &el_decs);
 
         // Computed/private keys are temporary; property storage copies them.
         var key_owned = false;
-        const key: []const u8 = switch (el.key) {
-            .ident => |n| blk: {
+        const key_is_private = el.key_kind == .private;
+        const el_is_static = el.is_static != 0;
+        const key: []const u8 = switch (el.key_kind) {
+            .ident => blk: {
+                const n = el.keyName();
                 if (n.len > 0 and ((n[0] >= '0' and n[0] <= '9') or (n.len > 1 and n[0] == '.' and n[1] >= '0' and n[1] <= '9'))) {
                     if (std.fmt.parseFloat(f64, n)) |num| {
                         key_owned = true;
@@ -823,11 +759,11 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, class_h: *const 
                 }
                 break :blk n;
             },
-            .private => |n| blk: {
+            .private => blk: {
                 key_owned = true;
-                break :blk try self.encodePrivateKey(cctx, n);
+                break :blk try self.encodePrivateKey(cctx, el.keyName());
             },
-            .computed => |expr| blk: {
+            .computed => blk: {
                 const kv = if (pre_evaled) |pe| kv_blk: {
                     const v = (if (pre_idx < pe.len) pe[pre_idx] else JSValue.UNDEFINED).retain();
                     pre_idx += 1;
@@ -835,7 +771,7 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, class_h: *const 
                 } else kv_blk: {
                     const cur_this = closure_env.resolveThis();
                     defer cur_this.deinit();
-                    break :kv_blk try evalClassExprBytecode(self, closure_env, expr, cur_this, false);
+                    break :kv_blk try evalClassExprBytecode(self, closure_env, el.key_expr.?, cur_this, false);
                 };
                 defer kv.deinit();
                 key_owned = true;
@@ -844,7 +780,7 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, class_h: *const 
         };
         defer if (key_owned) self.gc_allocator.free(key);
 
-        if (el.is_static and std.mem.eql(u8, key, "prototype")) {
+        if (el_is_static and std.mem.eql(u8, key, "prototype")) {
             return self.throwError(.type_error, "Classes may not have a static property named 'prototype'", .{});
         }
 
@@ -852,7 +788,7 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, class_h: *const 
             const dup_key = try self.arena_state.allocator().dupe(u8, key);
             var field_inits_slice: []const JSValue = &.{};
             if (el_decs.items.len > 0) {
-                const list_ptr = if (el.is_static) blk: {
+                const list_ptr = if (el_is_static) blk: {
                     if (static_extra_inits == null) {
                         const l = try self.arena_state.allocator().create(DecoratorInitList);
                         l.* = .{ .interp = self };
@@ -874,7 +810,7 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, class_h: *const 
                 var di: usize = el_decs.items.len;
                 while (di > 0) {
                     di -= 1;
-                    const ctx_obj = try makeDecoratorContext(self, "field", name_val, false, el.is_static, el.key == .private, list_ptr);
+                    const ctx_obj = try makeDecoratorContext(self, "field", name_val, false, el_is_static, key_is_private, list_ptr);
                     defer ctx_obj.deinit();
                     const ret = try self.invokeFunction(el_decs.items[di], JSValue.UNDEFINED, &.{ JSValue.UNDEFINED, ctx_obj });
                     if (ret.isUndefined()) continue;
@@ -886,24 +822,30 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, class_h: *const 
                 }
                 field_inits_slice = try field_inits.toOwnedSlice(arena);
             }
-            if (el.is_static) {
+            if (el_is_static) {
                 try static_inits.append(arena, .{ .field = .{
                     .key = dup_key,
-                    .is_private = el.key == .private,
-                    .value = el.value,
+                    .is_private = key_is_private,
+                    .value = el.init_expr,
+                    .is_anon_fn_def = el.init_is_anon_fn_def != 0,
                     .initializers = field_inits_slice,
                 } });
             } else {
-                try instance_fields.append(arena, .{ .key = dup_key, .value = el.value, .initializers = field_inits_slice });
+                try instance_fields.append(arena, .{
+                    .key = dup_key,
+                    .value = el.init_expr,
+                    .is_anon_fn_def = el.init_is_anon_fn_def != 0,
+                    .initializers = field_inits_slice,
+                });
             }
             continue;
         }
 
         // Methods / accessors.
-        if (!el.is_static and el.kind == .method and el.key == .ident and std.mem.eql(u8, el.key.ident, "constructor")) continue;
-        const m_super = if (el.is_static) static_super_proto else inst_super_proto;
-        const m_home = if (el.is_static) try self.functionStatics(class_fn) else proto;
-        var m = try self.makeMethodClosure(closure_env, @ptrCast(el.function.?), m_super, cctx, m_home);
+        if (!el_is_static and el.kind == .method and el.key_kind == .ident and std.mem.eql(u8, el.keyName(), "constructor")) continue;
+        const m_super = if (el_is_static) static_super_proto else inst_super_proto;
+        const m_home = if (el_is_static) try self.functionStatics(class_fn) else proto;
+        var m = try self.makeMethodClosure(closure_env, el.fn_handle.?, m_super, cctx, m_home);
         const name_prefix: ?[]const u8 = switch (el.kind) {
             .method => null,
             .get => "get",
@@ -914,7 +856,7 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, class_h: *const 
             errdefer m.deinit();
             try setFunctionName(self, m, key, name_prefix);
             if (el_decs.items.len > 0) {
-                const list_ptr = if (el.is_static) blk: {
+                const list_ptr = if (el_is_static) blk: {
                     if (static_extra_inits == null) {
                         const l = try self.arena_state.allocator().create(DecoratorInitList);
                         l.* = .{ .interp = self };
@@ -940,7 +882,7 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, class_h: *const 
                 var di: usize = el_decs.items.len;
                 while (di > 0) {
                     di -= 1;
-                    const ctx_obj = try makeDecoratorContext(self, kind_str, name_val, false, el.is_static, el.key == .private, list_ptr);
+                    const ctx_obj = try makeDecoratorContext(self, kind_str, name_val, false, el_is_static, key_is_private, list_ptr);
                     defer ctx_obj.deinit();
                     const ret = try self.invokeFunction(el_decs.items[di], JSValue.UNDEFINED, &.{ m, ctx_obj });
                     if (ret.isUndefined()) continue;
@@ -953,14 +895,13 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, class_h: *const 
                 }
             }
         }
-        const is_private = el.key == .private;
-        if (is_private and el.is_static and el.kind == .method) {
+        if (key_is_private and el_is_static and el.kind == .method) {
             errdefer m.deinit();
             try private_static_method_keys.append(self.arena_state.allocator(), try self.arena_state.allocator().dupe(u8, key));
         }
-        const target = if (el.is_static)
+        const target = if (el_is_static)
             try self.functionStatics(class_fn)
-        else if (is_private) blk: {
+        else if (key_is_private) blk: {
             errdefer m.deinit();
             if (cctx.private_methods == null) cctx.private_methods = try self.gcNewObject();
             var seen = false;
@@ -973,7 +914,7 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, class_h: *const 
             if (!seen) try private_method_keys.append(self.arena_state.allocator(), try self.arena_state.allocator().dupe(u8, key));
             break :blk cctx.private_methods.?;
         } else proto;
-        const method_attrs = zvalue.PropertyDescriptor{ .writable = !is_private, .enumerable = false, .configurable = true };
+        const method_attrs = zvalue.PropertyDescriptor{ .writable = !key_is_private, .enumerable = false, .configurable = true };
         switch (el.kind) {
             .method => {
                 try target.objectDefine(key, m, method_attrs);
@@ -1009,7 +950,7 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, class_h: *const 
         const l = try self.arena_state.allocator().create(DecoratorInitList);
         l.* = .{ .interp = self };
         class_extra_inits = l;
-        const class_name_val: JSValue = if (cnode.name orelse inferred_name) |cn|
+        const class_name_val: JSValue = if (class_name_opt orelse inferred_name) |cn|
             try self.gcNewString(cn)
         else
             JSValue.UNDEFINED;
@@ -1027,7 +968,7 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, class_h: *const 
             }
             cur_class.deinit();
             cur_class = ret;
-            if (cnode.name) |n| {
+            if (class_name_opt) |n| {
                 if (closure_env.bindingIndex(n)) |idx| {
                     closure_env.bindings.items[idx].value.deinit();
                     closure_env.bindings.items[idx].value = cur_class.retain();
@@ -1066,7 +1007,6 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, class_h: *const 
                     self.construct_new_target = prev_cnt;
                     self.pending_call_new_target = prev_pcnt;
                 }
-                const za = self.gcZIntAlloc();
                 const cr = abi_rt.zvm_call(za, cb, @ptrCast(sb_env), cur_class.bits, null, 0, @ptrCast(self));
                 if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) {
                     return switch (@as(abi_rt.ErrCode, @fromBackingInt(cr.err_code))) {
@@ -1092,7 +1032,12 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, class_h: *const 
                 field_env.new_target = JSValue.UNDEFINED;
                 var v = if (sf.value) |vexpr| try evalClassExprBytecode(self, field_env, vexpr, cur_class, true) else JSValue.UNDEFINED;
                 defer v.deinit();
-                if (sf.value) |vexpr| try self.maybeNameAnonymousValue(vexpr, v, fieldDisplayName(sf.key));
+                if (sf.is_anon_fn_def) {
+                    if (v.isFunction() and v.asFunction().value.name.len == 0) {
+                        const has_own_name = if (v.asFunction().value.statics) |bag| bag.asObject().value.hasOwnProperty("name") else false;
+                        if (!has_own_name) try setFunctionName(self, v, fieldDisplayName(sf.key), null);
+                    }
+                }
                 for (sf.initializers) |init_fn| {
                     const next_v = try self.invokeFunction(init_fn, cur_class, &.{v});
                     v.deinit();

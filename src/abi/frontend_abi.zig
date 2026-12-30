@@ -223,6 +223,77 @@ pub const FeProgramDecls = extern struct {
     }
 };
 
+pub const FeClassKeyKind = enum(u8) {
+    ident = 0,
+    private = 1,
+    computed = 2,
+};
+
+pub const FeClassElementKind = enum(u8) {
+    method = 0,
+    get = 1,
+    set = 2,
+    field = 3,
+    static_block = 4,
+};
+
+pub const FeClassElementDesc = extern struct {
+    kind: FeClassElementKind = .method,
+    is_static: u8 = 0,
+    key_kind: FeClassKeyKind = .ident,
+    init_is_anon_fn_def: u8 = 0,
+    key_name_ptr: ?[*]const u8 = null,
+    key_name_len: usize = 0,
+    key_expr: ?*const FeExpr = null,
+    fn_handle: ?*const FeFn = null,
+    init_expr: ?*const FeExpr = null,
+    decorators_ptr: ?[*]const *const FeExpr = null,
+    decorators_len: usize = 0,
+
+    pub inline fn keyName(self: *const FeClassElementDesc) []const u8 {
+        return if (self.key_name_ptr) |p| p[0..self.key_name_len] else "";
+    }
+
+    pub inline fn decorators(self: *const FeClassElementDesc) []const *const FeExpr {
+        return if (self.decorators_ptr) |p| p[0..self.decorators_len] else &.{};
+    }
+};
+
+/// Flat POD summary of a `FeClass` (slices allocated in `scratch_za`; handles live in `ast_za`).
+pub const FeClassDesc = extern struct {
+    name_ptr: ?[*]const u8 = null,
+    name_len: usize = 0,
+    has_name: u8 = 0,
+    source_start: usize = 0,
+    source_end: usize = 0,
+    super_expr: ?*const FeExpr = null,
+    ctor_fn: ?*const FeFn = null,
+    ctor_arity: usize = 0,
+    decorators_ptr: ?[*]const *const FeExpr = null,
+    decorators_len: usize = 0,
+    elements_ptr: ?[*]FeClassElementDesc = null,
+    elements_len: usize = 0,
+    private_names_ptr: ?[*]FeSlice = null,
+    private_names_len: usize = 0,
+
+    pub inline fn name(self: *const FeClassDesc) ?[]const u8 {
+        if (self.has_name == 0) return null;
+        return if (self.name_ptr) |p| p[0..self.name_len] else "";
+    }
+
+    pub inline fn decorators(self: *const FeClassDesc) []const *const FeExpr {
+        return if (self.decorators_ptr) |p| p[0..self.decorators_len] else &.{};
+    }
+
+    pub inline fn elements(self: *const FeClassDesc) []const FeClassElementDesc {
+        return if (self.elements_ptr) |p| p[0..self.elements_len] else &.{};
+    }
+
+    pub inline fn privateNames(self: *const FeClassDesc) []const FeSlice {
+        return if (self.private_names_ptr) |p| p[0..self.private_names_len] else &.{};
+    }
+};
+
 pub extern fn zfe_fn_info(
     fn_h: *const FeFn,
     out: *FeFnInfo,
@@ -287,11 +358,28 @@ pub extern fn zfe_free_program_decls(
     decls: *FeProgramDecls,
 ) callconv(.c) void;
 
+pub extern fn zfe_expr_is_anon_fn_def(
+    expr_h: *const FeExpr,
+) callconv(.c) u8;
+
+pub extern fn zfe_inspect_class(
+    scratch_za: *const ZIntAlloc,
+    class_h: *const FeClass,
+    out: *FeClassDesc,
+) callconv(.c) u8;
+
+pub extern fn zfe_free_class_desc(
+    scratch_za: *const ZIntAlloc,
+    desc: *FeClassDesc,
+) callconv(.c) void;
+
 comptime {
     std.debug.assert(@sizeOf(FeFnFlags) == 1);
     std.debug.assert(@sizeOf(FeDynFnStatus) == 1);
     std.debug.assert(@sizeOf(FeParseStatus) == 1);
     std.debug.assert(@sizeOf(FeDirectDeclKind) == 1);
+    std.debug.assert(@sizeOf(FeClassKeyKind) == 1);
+    std.debug.assert(@sizeOf(FeClassElementKind) == 1);
 }
 
 test "FeFnInfo flag helpers round-trip" {

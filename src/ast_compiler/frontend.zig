@@ -1747,3 +1747,169 @@ pub export fn zfe_free_program_decls(
     if (decls.eval_checks_ptr) |p| alloc.free(p[0..decls.eval_checks_len]);
     decls.* = .{};
 }
+
+// ===== Class inspection & anonymous definition checks =====
+
+fn unwrapParen(node: *const zparser.Node) *const zparser.Node {
+    var n = node;
+    while (n.data == .paren) n = n.data.paren;
+    return n;
+}
+
+fn isAnonFnOrClassNode(node: *const zparser.Node) bool {
+    const n = unwrapParen(node);
+    return switch (n.data) {
+        .function_like => |ptr| blk: {
+            const fnode = zfunctions.asFunctionNode(ptr);
+            break :blk switch (fnode.kind) {
+                .arrow => true,
+                .function_expr => |e| e.name == null,
+                .function_decl, .method => false,
+            };
+        },
+        .class_like => |ptr| zfunctions.asClassNode(ptr).name == null,
+        else => false,
+    };
+}
+
+pub export fn zfe_expr_is_anon_fn_def(expr_h: *const abi_fe.FeExpr) callconv(.c) u8 {
+    const node: *const zparser.Node = @ptrCast(@alignCast(expr_h));
+    return @intFromBool(isAnonFnOrClassNode(node));
+}
+
+pub export fn zfe_inspect_class(
+    scratch_za: *const abi_value.ZIntAlloc,
+    class_h: *const abi_fe.FeClass,
+    out: *abi_fe.FeClassDesc,
+) callconv(.c) u8 {
+    const alloc = allocatorFromZInt(scratch_za);
+    const cnode: *const zfunctions.ClassNode = @ptrCast(@alignCast(class_h));
+
+    const class_decs = alloc.alloc(*const abi_fe.FeExpr, cnode.decorators.len) catch return 0;
+    errdefer alloc.free(class_decs);
+    for (cnode.decorators, 0..) |dec, i| class_decs[i] = @ptrCast(dec);
+
+    const elements = alloc.alloc(abi_fe.FeClassElementDesc, cnode.elements.len) catch return 0;
+    var filled_elems: usize = 0;
+    errdefer {
+        for (elements[0..filled_elems]) |el| {
+            if (el.decorators_ptr) |p| alloc.free(p[0..el.decorators_len]);
+        }
+        alloc.free(elements);
+    }
+
+    var ctor_fn: ?*const abi_fe.FeFn = null;
+    var ctor_arity: usize = 0;
+    var private_names: std.ArrayList(abi_fe.FeSlice) = .empty;
+    errdefer private_names.deinit(alloc);
+
+    for (cnode.elements, 0..) |el, i| {
+        const el_decs = alloc.alloc(*const abi_fe.FeExpr, el.decorators.len) catch return 0;
+        for (el.decorators, 0..) |dec, di| el_decs[di] = @ptrCast(dec);
+
+        var key_kind: abi_fe.FeClassKeyKind = .ident;
+        var key_name: []const u8 = "";
+        var key_expr: ?*const abi_fe.FeExpr = null;
+        switch (el.key) {
+            .ident => |n| {
+                key_kind = .ident;
+                key_name = n;
+            },
+            .private => |raw| {
+                key_kind = .private;
+                key_name = raw;
+                const bare = if (raw.len > 0 and raw[0] == '#') raw[1..] else raw;
+                var dup = false;
+                for (private_names.items) |existing| {
+                    if (std.mem.eql(u8, existing.slice(), bare)) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    private_names.append(alloc, abi_fe.FeSlice.fromSlice(bare)) catch {
+                        alloc.free(el_decs);
+                        return 0;
+                    };
+                }
+            },
+            .computed => |expr| {
+                key_kind = .computed;
+                key_expr = @ptrCast(expr);
+            },
+        }
+
+        const kind: abi_fe.FeClassElementKind = switch (el.kind) {
+            .method => .method,
+            .get => .get,
+            .set => .set,
+            .field => .field,
+            .static_block => .static_block,
+        };
+        if (!el.is_static and el.kind == .method and el.key == .ident and std.mem.eql(u8, el.key.ident, "constructor")) {
+            if (el.function) |f| {
+                ctor_fn = @ptrCast(f);
+                ctor_arity = expectedArgumentCount(f.params);
+            } else {
+                ctor_fn = null;
+                ctor_arity = 0;
+            }
+        }
+        const init_expr: ?*const abi_fe.FeExpr = if (el.value) |v| @ptrCast(v) else null;
+        const init_is_anon = if (el.value) |v| isAnonFnOrClassNode(v) else false;
+
+        elements[i] = .{
+            .kind = kind,
+            .is_static = @intFromBool(el.is_static),
+            .key_kind = key_kind,
+            .init_is_anon_fn_def = @intFromBool(init_is_anon),
+            .key_name_ptr = if (key_name.len > 0) key_name.ptr else null,
+            .key_name_len = key_name.len,
+            .key_expr = key_expr,
+            .fn_handle = if (el.function) |f| @ptrCast(f) else null,
+            .init_expr = init_expr,
+            .decorators_ptr = if (el_decs.len > 0) el_decs.ptr else null,
+            .decorators_len = el_decs.len,
+        };
+        if (el_decs.len == 0) alloc.free(el_decs);
+        filled_elems += 1;
+    }
+
+    const pn_slice = private_names.toOwnedSlice(alloc) catch return 0;
+
+    out.* = .{
+        .name_ptr = if (cnode.name) |n| (if (n.len > 0) n.ptr else null) else null,
+        .name_len = if (cnode.name) |n| n.len else 0,
+        .has_name = @intFromBool(cnode.name != null),
+        .source_start = cnode.start,
+        .source_end = cnode.end,
+        .super_expr = if (cnode.superclass) |sc| @ptrCast(sc) else null,
+        .ctor_fn = ctor_fn,
+        .ctor_arity = ctor_arity,
+        .decorators_ptr = if (class_decs.len > 0) class_decs.ptr else null,
+        .decorators_len = class_decs.len,
+        .elements_ptr = if (elements.len > 0) elements.ptr else null,
+        .elements_len = elements.len,
+        .private_names_ptr = if (pn_slice.len > 0) pn_slice.ptr else null,
+        .private_names_len = pn_slice.len,
+    };
+    if (class_decs.len == 0) alloc.free(class_decs);
+    if (elements.len == 0) alloc.free(elements);
+    return 1;
+}
+
+pub export fn zfe_free_class_desc(
+    scratch_za: *const abi_value.ZIntAlloc,
+    desc: *abi_fe.FeClassDesc,
+) callconv(.c) void {
+    const alloc = allocatorFromZInt(scratch_za);
+    if (desc.decorators_ptr) |p| alloc.free(p[0..desc.decorators_len]);
+    if (desc.elements_ptr) |elems| {
+        for (elems[0..desc.elements_len]) |el| {
+            if (el.decorators_ptr) |dp| alloc.free(dp[0..el.decorators_len]);
+        }
+        alloc.free(elems[0..desc.elements_len]);
+    }
+    if (desc.private_names_ptr) |p| alloc.free(p[0..desc.private_names_len]);
+    desc.* = .{};
+}

@@ -1,6 +1,5 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const zparser = @import("zparser");
 const zstatements = @import("zstatements");
 const zvalue = @import("zvalue");
 const znumber = @import("znumber");
@@ -444,7 +443,8 @@ pub const PendingTailCall = struct {
 
 pub const FieldDef = struct {
     key: []const u8,
-    value: ?*zparser.Node,
+    value: ?*const abi_fe.FeExpr,
+    is_anon_fn_def: bool = false,
     initializers: []const JSValue = &.{},
 };
 
