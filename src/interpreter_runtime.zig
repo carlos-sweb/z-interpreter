@@ -23,9 +23,6 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const zparser = @import("zparser");
-const zstatements = @import("zstatements");
-const zfunctions = @import("zfunctions");
 const zvalue = @import("zvalue");
 const JSValue = zvalue.JSValue;
 const coercion = @import("coercion.zig");
@@ -41,21 +38,6 @@ const FiberState = interpreter_mod.FiberState;
 const native_helpers = @import("native_helpers.zig");
 const interp = native_helpers.interp;
 const abi_jit = @import("abi_jit");
-
-/// TODO(Fase 4): temporary AST Tree-Walker helper (mirrors scope_analyzer.hasUseStrict).
-pub fn hasUseStrict(statements: anytype) bool {
-    for (statements) |stmt| {
-        switch (stmt.data) {
-            .expr_stmt => |expr| {
-                if (expr.data == .string_literal) {
-                    if (std.mem.eql(u8, expr.data.string_literal, "use strict")) return true;
-                } else break;
-            },
-            else => break,
-        }
-    }
-    return false;
-}
 
 /// Single authoritative global shape ID counter for multi-`.o` builds.
 /// Matches `z-object/src/zobject.zig::nextGlobalShapeId` (initial value 2, bit 31 = 1).
@@ -1957,13 +1939,13 @@ pub export fn zrt_pop_env(env_h: *abi_rt.EnvHandle) callconv(.c) ?*abi_rt.EnvHan
 pub export fn zrt_define_class(rt: *abi_rt.RtHandle, env_h: *abi_rt.EnvHandle, class_node_ptr: *anyopaque, name_ptr: ?[*]const u8, name_len: usize) callconv(.c) abi_rt.CallResult {
     const it: *Interpreter = @ptrCast(@alignCast(rt));
     const env: *Environment = @ptrCast(@alignCast(env_h));
-    const cnode = zfunctions.asClassNode(class_node_ptr);
+    const class_h: *const abi_fe.FeClass = @ptrCast(class_node_ptr);
     const prev_pending = it.pending_class_name;
     if (name_ptr) |np| {
         if (name_len > 0) it.pending_class_name = np[0..name_len];
     }
     defer it.pending_class_name = prev_pending;
-    const res = @import("interpreter_class.zig").evalClass(it, env, cnode) catch |err| {
+    const res = @import("interpreter_class.zig").evalClass(it, env, class_h) catch |err| {
         return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
     };
     return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
@@ -1972,7 +1954,7 @@ pub export fn zrt_define_class(rt: *abi_rt.RtHandle, env_h: *abi_rt.EnvHandle, c
 pub export fn zrt_define_class_vals(rt: *abi_rt.RtHandle, env_h: *abi_rt.EnvHandle, class_node_ptr: *anyopaque, name_ptr: ?[*]const u8, name_len: usize, vals_arr_bits: abi_rt.JsBits) callconv(.c) abi_rt.CallResult {
     const it: *Interpreter = @ptrCast(@alignCast(rt));
     const env: *Environment = @ptrCast(@alignCast(env_h));
-    const cnode = zfunctions.asClassNode(class_node_ptr);
+    const class_h: *const abi_fe.FeClass = @ptrCast(class_node_ptr);
     const prev_pending = it.pending_class_name;
     if (name_ptr) |np| {
         if (name_len > 0) it.pending_class_name = np[0..name_len];
@@ -1980,7 +1962,7 @@ pub export fn zrt_define_class_vals(rt: *abi_rt.RtHandle, env_h: *abi_rt.EnvHand
     defer it.pending_class_name = prev_pending;
     const vals_arr: JSValue = .{ .bits = vals_arr_bits };
     const pre_evaled: []const JSValue = if (vals_arr.isArray()) vals_arr.asArray().value.items.items else &.{};
-    const res = @import("interpreter_class.zig").evalClassWithVals(it, env, cnode, pre_evaled) catch |err| {
+    const res = @import("interpreter_class.zig").evalClassWithVals(it, env, class_h, pre_evaled) catch |err| {
         return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
     };
     return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
@@ -3266,16 +3248,13 @@ fn awaitOnRejected(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, a
 pub fn evalExprBytecode(
     self: *Interpreter,
     env: *Environment,
-    expr: *zparser.Node,
+    expr_h: *const abi_fe.FeExpr,
     this_val: JSValue,
     force_strict: bool,
     reset_new_target: bool,
 ) anyerror!JSValue {
-    var stmt: zstatements.Statement = .{
-        .start = expr.start,
-        .end = expr.end,
-        .data = .{ .expr_stmt = expr },
-    };
+    var scratch: [128]u8 align(16) = undefined;
+    const sslice = abi_fe.zfe_init_expr_stmt_buf(expr_h, &scratch, scratch.len);
     const prev_strict = self.strict_mode;
     if (force_strict) self.strict_mode = true;
     defer if (force_strict) {
@@ -3291,31 +3270,22 @@ pub fn evalExprBytecode(
         self.construct_new_target = prev_cnt;
         self.pending_call_new_target = prev_pcnt;
     };
-    if (try tryRunProgramBytecode(self, env, &.{&stmt}, this_val, false, false)) |val| {
+    if (try tryRunStmtSliceBytecode(self, env, sslice, this_val, null)) |val| {
         return val;
     }
     return error.UnsupportedSyntax;
 }
 
-/// Compiles and executes a top-level statement list on `env` via the bytecode VM
-/// when `self.compile_options.use_bytecode_vm` is enabled.
-/// Returns `null` when bytecode is disabled or compilation/execution falls back
-/// to the tree-walker (`UnsupportedSyntax` / `UnsupportedOpcode`).
-/// Throws `error.JsThrow` (with `self.pending_exception` set) or fatal errors.
-pub fn tryRunProgramBytecode(
+fn tryRunStmtSliceBytecode(
     self: *Interpreter,
     env: *Environment,
-    program: []const *zstatements.Statement,
+    sslice: abi_fe.FeStmtSlice,
     this_val: JSValue,
-    validate_global_decls: bool,
-    hoist_env: bool,
+    hoist_decls: ?*const abi_fe.FeProgramDecls,
 ) anyerror!?JSValue {
-    if (validate_global_decls) {
-        try globalValidateScriptDecls(self, env, program);
-    }
     const za = self.gcZIntAlloc();
     var compiled: ?*abi_rt.VmBlockHandle = null;
-    const status = abi_rt.zvm_compile_script_ast(za, @ptrCast(program.ptr), program.len, &compiled);
+    const status = abi_rt.zvm_compile_script_ast(za, sslice.ptr, sslice.len, &compiled);
     switch (status) {
         .ok => {},
         .unsupported_syntax => {
@@ -3340,9 +3310,10 @@ pub fn tryRunProgramBytecode(
     if (self.strict_mode) abi_rt.zvm_block_set_strict(block, 1);
     defer abi_rt.zvm_block_deinit(za, block);
 
-    if (hoist_env) {
-        try self.hoistVarScope(env, program);
-        try self.hoistLexical(env, program);
+    if (hoist_decls) |decls| {
+        const istmt = @import("interpreter_stmt.zig");
+        try istmt.hoistVarDecls(self, env, decls);
+        try istmt.hoistLexicalDecls(self, env, decls);
     }
     if (self.compile_options.disasm) {
         var sv: abi_rt.SliceView = .{};
@@ -3376,19 +3347,43 @@ pub fn tryRunProgramBytecode(
     return err;
 }
 
-/// Compiles and executes a synchronous ES Module top-level body directly
-/// against its linked `ModuleEnvironment` (`env`) when `use_bytecode_vm` is
-/// enabled. Returns `true` if executed in bytecode, `false` to fall back to
-/// the tree-walker statement loop.
+/// Compiles and executes a top-level `FeProgram` on `env` via the bytecode VM.
+/// Throws `error.JsThrow` (with `self.pending_exception` set) or fatal errors.
+pub fn tryRunProgramBytecode(
+    self: *Interpreter,
+    env: *Environment,
+    program: *const abi_fe.FeProgram,
+    this_val: JSValue,
+    validate_global_decls: bool,
+    hoist_env: bool,
+) anyerror!?JSValue {
+    const za = self.gcZIntAlloc();
+    var decls: abi_fe.FeProgramDecls = .{};
+    const need_decls = validate_global_decls or hoist_env;
+    if (need_decls) {
+        if (abi_fe.zfe_extract_program_decls(za, program, &decls) == 0) return error.OutOfMemory;
+    }
+    defer if (need_decls) abi_fe.zfe_free_program_decls(za, &decls);
+
+    if (validate_global_decls) {
+        try globalValidateProgramDecls(self, env, &decls);
+    }
+    const sslice = abi_fe.zfe_program_stmts(program);
+    return tryRunStmtSliceBytecode(self, env, sslice, this_val, if (hoist_env) &decls else null);
+}
+
+/// Compiles and executes an async ES Module top-level body (with TLA) directly
+/// against its linked `ModuleEnvironment` (`env`).
 pub fn tryRunAsyncModuleBytecode(
     self: *Interpreter,
     env: *Environment,
-    program: []const *zstatements.Statement,
+    program: *const abi_fe.FeProgram,
     capability: JSValue,
 ) anyerror!bool {
     const za = self.gcZIntAlloc();
+    const sslice = abi_fe.zfe_program_stmts(program);
     var compiled: ?*abi_rt.VmBlockHandle = null;
-    const status = abi_rt.zvm_compile_module_ast(za, @ptrCast(program.ptr), program.len, &compiled);
+    const status = abi_rt.zvm_compile_module_ast(za, sslice.ptr, sslice.len, &compiled);
     switch (status) {
         .ok => {},
         .unsupported_syntax => {
@@ -3424,11 +3419,12 @@ pub fn tryRunAsyncModuleBytecode(
 pub fn tryRunModuleBytecode(
     self: *Interpreter,
     env: *Environment,
-    program: []const *zstatements.Statement,
+    program: *const abi_fe.FeProgram,
 ) anyerror!bool {
     const za = self.gcZIntAlloc();
+    const sslice = abi_fe.zfe_program_stmts(program);
     var compiled: ?*abi_rt.VmBlockHandle = null;
-    const status = abi_rt.zvm_compile_module_ast(za, @ptrCast(program.ptr), program.len, &compiled);
+    const status = abi_rt.zvm_compile_module_ast(za, sslice.ptr, sslice.len, &compiled);
     switch (status) {
         .ok => {},
         .unsupported_syntax => {
@@ -3494,37 +3490,53 @@ pub fn run(self: *Interpreter, source: []const u8) anyerror!JSValue {
     }
     if (self.script_env == null) {
         self.script_env = try self.gcChildEnv(self.global_env);
-        // Real spec: a classic Script's top-level `this` is globalThis
-        // -- run() IS the classic-script entry point (eval/REPL/embed),
-        // unlike runModule(), so there's no module-vs-script ambiguity
-        // to resolve here at all. Confirmed against real Node this was
-        // simply missing (this === undefined before this fix).
         if (self.global_object) |go| self.script_env.?.this_value = go.retain();
     }
     if (self.global_var_env == null) self.global_var_env = self.script_env;
-    // AST nodes stay on the arena (immutable, bulk-freed with the
-    // whole run -- never GC-tracked); everything else this function
-    // creates goes through gc_allocator.
-    const ast_arena = self.arena_state.allocator();
+
     const prev_source = self.current_source;
     defer self.current_source = prev_source;
-    const parsed = try @import("interpreter_class.zig").parseProgramWithAsi(ast_arena, source, self.stack_limit, null);
-    self.current_source = parsed.source;
-    const program = parsed.program;
-    if (hasUseStrict(program)) self.strict_mode = true;
-    interpreter_mod.normalizePrivateInProgramMode(ast_arena, parsed.source, program, self.strict_mode) catch |err| switch (err) {
-        error.InvalidOctalLiteral => {
+
+    const opts = abi_fe.FeParseOptions{
+        .stack_limit = self.stack_limit,
+        .outer_strict = @intFromBool(self.strict_mode),
+    };
+    var fe_prog: ?*const abi_fe.FeProgram = null;
+    var pinfo: abi_fe.FeProgramInfo = .{};
+    const pstatus = abi_fe.zfe_parse_program(
+        self.astZIntAlloc(),
+        self.gcZIntAlloc(),
+        if (source.len > 0) source.ptr else null,
+        source.len,
+        &opts,
+        &fe_prog,
+        &pinfo,
+    );
+    switch (pstatus) {
+        .ok => {},
+        .out_of_memory => return error.OutOfMemory,
+        .max_nesting_depth => return error.MaxNestingDepthExceeded,
+        .unexpected_token => return error.UnexpectedToken,
+        .missing_semicolon => return error.MissingSemicolon,
+        .octal_literal => {
+            self.current_source = pinfo.source();
+            if (pinfo.has_use_strict != 0) self.strict_mode = true;
             _ = self.throwError(.syntax_error, "Octal literals are not allowed in strict mode", .{}) catch {};
             return error.UncaughtException;
         },
-        error.InvalidStrictAssignment => {
+        .strict_assignment => {
+            self.current_source = pinfo.source();
+            if (pinfo.has_use_strict != 0) self.strict_mode = true;
             _ = self.throwError(.syntax_error, "Unexpected eval or arguments in strict mode", .{}) catch {};
             return error.UncaughtException;
         },
-        else => return err,
-    };
+        else => return error.SyntaxError,
+    }
+    self.current_source = pinfo.source();
+    if (pinfo.has_use_strict != 0) self.strict_mode = true;
+
     const this_val = if (self.global_object) |go| go else JSValue.UNDEFINED;
-    const maybe_vm_result = tryRunProgramBytecode(self, self.script_env.?, program, this_val, true, true) catch |err0| {
+    const maybe_vm_result = tryRunProgramBytecode(self, self.script_env.?, fe_prog.?, this_val, true, true) catch |err0| {
         const err = self.throwIfGap(err0);
         if (err == error.JsThrow) return error.UncaughtException;
         return err;
@@ -3536,250 +3548,8 @@ pub fn run(self: *Interpreter, source: []const u8) anyerror!JSValue {
     return error.UnsupportedSyntax;
 }
 
-const EvalValidFlags = struct {
-    allow_arguments: bool,
-    allow_super_call: bool,
-    allow_super_property: bool,
-    allow_new_target: bool = true,
-};
-
-const EvalValidError = error{
-    InvalidArguments,
-    InvalidSuperCall,
-    InvalidSuperProperty,
-    InvalidNewTarget,
-};
-
-fn validateEvalPattern(pattern: *const zstatements.BindingPattern, flags: EvalValidFlags) EvalValidError!void {
-    switch (pattern.*) {
-        .identifier => {},
-        .array => |arr| {
-            for (arr.elements) |maybe_el| if (maybe_el) |el| {
-                try validateEvalPattern(el.pattern, flags);
-                if (el.default) |d| try validateEvalNode(d, flags);
-            };
-            if (arr.rest) |r| try validateEvalPattern(r, flags);
-        },
-        .object => |obj| {
-            for (obj.properties) |p| {
-                if (p.computed_key) |ck| try validateEvalNode(ck, flags);
-                try validateEvalPattern(p.value, flags);
-                if (p.default) |d| try validateEvalNode(d, flags);
-            }
-        },
-    }
-}
-
-fn validateEvalFunction(fnode: *const zfunctions.FunctionNode, outer_flags: EvalValidFlags, force_super_call: bool, force_super_prop: bool) EvalValidError!void {
-    const inner_flags: EvalValidFlags = if (fnode.kind == .arrow)
-        outer_flags
-    else
-        .{
-            .allow_arguments = true,
-            .allow_super_call = force_super_call,
-            .allow_super_property = force_super_prop or fnode.kind == .method,
-        };
-    for (fnode.params.items) |param| {
-        try validateEvalPattern(param.pattern, inner_flags);
-        if (param.default) |d| try validateEvalNode(d, inner_flags);
-    }
-    if (fnode.params.rest) |r| try validateEvalPattern(r, inner_flags);
-    switch (fnode.body) {
-        .block => |b| try validateEvalStatement(b, inner_flags),
-        .expression => |e| try validateEvalNode(e, inner_flags),
-    }
-}
-
-fn validateEvalClass(cnode: *const zfunctions.ClassNode, outer_flags: EvalValidFlags) EvalValidError!void {
-    for (cnode.decorators) |dec| try validateEvalNode(dec, outer_flags);
-    if (cnode.superclass) |sc| try validateEvalNode(sc, outer_flags);
-    for (cnode.elements) |el| {
-        for (el.decorators) |dec| try validateEvalNode(dec, outer_flags);
-        if (el.key == .computed) try validateEvalNode(el.key.computed, outer_flags);
-        if (el.kind == .static_block) {
-            if (el.function) |fn_node| {
-                const sb_flags = EvalValidFlags{ .allow_arguments = false, .allow_super_call = false, .allow_super_property = true };
-                switch (fn_node.body) {
-                    .block => |b| try validateEvalStatement(b, sb_flags),
-                    .expression => |e| try validateEvalNode(e, sb_flags),
-                }
-            }
-        } else if (el.kind == .field) {
-            if (el.value) |vexpr| {
-                try validateEvalNode(vexpr, .{ .allow_arguments = false, .allow_super_call = false, .allow_super_property = true });
-            }
-        } else if (el.function) |fn_node| {
-            const is_ctor = !el.is_static and el.kind == .method and el.key == .ident and std.mem.eql(u8, el.key.ident, "constructor");
-            try validateEvalFunction(fn_node, outer_flags, is_ctor and cnode.superclass != null, true);
-        }
-    }
-}
-
-fn validateEvalStatement(stmt: *const zstatements.Statement, flags: EvalValidFlags) EvalValidError!void {
-    switch (stmt.data) {
-        .empty, .continue_stmt, .break_stmt, .debugger, .import_decl => {},
-        .expr_stmt, .throw_stmt => |e| try validateEvalNode(e, flags),
-        .return_stmt => |maybe_e| if (maybe_e) |e| try validateEvalNode(e, flags),
-        .block => |stmts| for (stmts) |s| try validateEvalStatement(s, flags),
-        .variable => |v| for (v.declarators) |decl| {
-            try validateEvalPattern(decl.pattern, flags);
-            if (decl.init) |init| try validateEvalNode(init, flags);
-        },
-        .if_stmt => |s| {
-            try validateEvalNode(s.test_expr, flags);
-            try validateEvalStatement(s.consequent, flags);
-            if (s.alternate) |alt| try validateEvalStatement(alt, flags);
-        },
-        .while_stmt => |s| {
-            try validateEvalNode(s.test_expr, flags);
-            try validateEvalStatement(s.body, flags);
-        },
-        .do_while => |s| {
-            try validateEvalStatement(s.body, flags);
-            try validateEvalNode(s.test_expr, flags);
-        },
-        .for_stmt => |s| {
-            switch (s.head) {
-                .c_style => |h| {
-                    if (h.init) |ic| switch (ic) {
-                        .decl => |d| for (d.declarators) |decl| {
-                            try validateEvalPattern(decl.pattern, flags);
-                            if (decl.init) |init| try validateEvalNode(init, flags);
-                        },
-                        .expr => |e| try validateEvalNode(e, flags),
-                    };
-                    if (h.test_expr) |te| try validateEvalNode(te, flags);
-                    if (h.update) |up| try validateEvalNode(up, flags);
-                },
-                .for_in => |h| {
-                    switch (h.binding) {
-                        .declared => |d| try validateEvalPattern(d.pattern, flags),
-                        .existing => |bn| if (!flags.allow_arguments and std.mem.eql(u8, bn.name, "arguments")) return error.InvalidArguments,
-                        .existing_pattern => |e| try validateEvalNode(e, flags),
-                    }
-                    try validateEvalNode(h.object, flags);
-                },
-                .for_of => |h| {
-                    switch (h.binding) {
-                        .declared => |d| try validateEvalPattern(d.pattern, flags),
-                        .existing => |bn| if (!flags.allow_arguments and std.mem.eql(u8, bn.name, "arguments")) return error.InvalidArguments,
-                        .existing_pattern => |e| try validateEvalNode(e, flags),
-                    }
-                    try validateEvalNode(h.iterable, flags);
-                },
-            }
-            try validateEvalStatement(s.body, flags);
-        },
-        .labelled => |s| try validateEvalStatement(s.body, flags),
-        .try_stmt => |s| {
-            try validateEvalStatement(s.block, flags);
-            if (s.handler) |h| {
-                if (h.param) |p| try validateEvalPattern(p, flags);
-                try validateEvalStatement(h.body, flags);
-            }
-            if (s.finalizer) |fin| try validateEvalStatement(fin, flags);
-        },
-        .switch_stmt => |s| {
-            try validateEvalNode(s.discriminant, flags);
-            for (s.cases) |c| {
-                if (c.test_expr) |te| try validateEvalNode(te, flags);
-                for (c.consequent) |cs| try validateEvalStatement(cs, flags);
-            }
-        },
-        .with_stmt => |s| {
-            try validateEvalNode(s.object, flags);
-            try validateEvalStatement(s.body, flags);
-        },
-        .function_declaration => |ptr| try validateEvalFunction(zfunctions.asFunctionNode(ptr), flags, false, false),
-        .class_declaration => |ptr| try validateEvalClass(zfunctions.asClassNode(ptr), flags),
-        .export_decl => |e| switch (e) {
-            .declaration => |inner| try validateEvalStatement(inner, flags),
-            .default => |expr| try validateEvalNode(expr, flags),
-            .named, .all => {},
-        },
-    }
-}
-
-fn validateEvalNode(node: *const zparser.Node, flags: EvalValidFlags) EvalValidError!void {
-    switch (node.data) {
-        .identifier => |name| {
-            if (!flags.allow_arguments and std.mem.eql(u8, name, "arguments")) {
-                return error.InvalidArguments;
-            }
-        },
-        .super_expr => {
-            if (!flags.allow_super_property and !flags.allow_super_call) {
-                return error.InvalidSuperProperty;
-            }
-        },
-        .template_literal => |t| for (t.expressions) |e| try validateEvalNode(e, flags),
-        .tagged_template => |t| {
-            try validateEvalNode(t.tag, flags);
-            for (t.expressions) |e| try validateEvalNode(e, flags);
-        },
-        .array_literal => |items| for (items) |maybe_e| if (maybe_e) |e| try validateEvalNode(e, flags),
-        .object_literal => |items| for (items) |item| switch (item) {
-            .spread => |e| try validateEvalNode(e, flags),
-            .property => |p| {
-                if (p.computed) try validateEvalNode(p.key, flags);
-                try validateEvalNode(p.value, flags);
-            },
-        },
-        .spread, .paren, .await_expr => |op| try validateEvalNode(op, flags),
-        .unary => |u| try validateEvalNode(u.operand, flags),
-        .binary => |b| {
-            try validateEvalNode(b.left, flags);
-            try validateEvalNode(b.right, flags);
-        },
-        .logical => |l| {
-            try validateEvalNode(l.left, flags);
-            try validateEvalNode(l.right, flags);
-        },
-        .assignment => |a| {
-            try validateEvalNode(a.target, flags);
-            try validateEvalNode(a.value, flags);
-        },
-        .conditional => |c| {
-            try validateEvalNode(c.test_expr, flags);
-            try validateEvalNode(c.consequent, flags);
-            try validateEvalNode(c.alternate, flags);
-        },
-        .sequence => |items| for (items) |e| try validateEvalNode(e, flags),
-        .call => |c| {
-            if (c.callee.data == .super_expr) {
-                if (!flags.allow_super_call) return error.InvalidSuperCall;
-            } else {
-                try validateEvalNode(c.callee, flags);
-            }
-            for (c.args) |a| try validateEvalNode(a, flags);
-        },
-        .new_expr => |n| {
-            try validateEvalNode(n.callee, flags);
-            if (n.args) |args| for (args) |a| try validateEvalNode(a, flags);
-        },
-        .member => |m| {
-            if (m.object.data == .super_expr) {
-                if (!flags.allow_super_property) return error.InvalidSuperProperty;
-            } else {
-                try validateEvalNode(m.object, flags);
-            }
-            if (m.computed) try validateEvalNode(m.property, flags);
-        },
-        .function_like => |ptr| try validateEvalFunction(zfunctions.asFunctionNode(ptr), flags, false, false),
-        .class_like => |ptr| try validateEvalClass(zfunctions.asClassNode(ptr), flags),
-        .yield_expr => |y| if (y.argument) |a| try validateEvalNode(a, flags),
-        .import_call => |ic| {
-            try validateEvalNode(ic.specifier, flags);
-            if (ic.options) |o| try validateEvalNode(o, flags);
-        },
-        .new_target => if (!flags.allow_new_target) return error.InvalidNewTarget,
-        .number_literal, .bigint_literal, .string_literal, .boolean_literal, .null_literal, .regex_literal, .this_expr, .import_meta => {},
-    }
-}
-
 /// Parse and run `src` (an `eval` string) as a program in a fresh child of
-/// `scope`. Always-strict, so eval gets its own scope and declarations
-/// don't leak. A parse error becomes a catchable SyntaxError; a thrown
+/// `scope`. A parse error becomes a catchable SyntaxError; a thrown
 /// exception from the code propagates. Returns eval's completion value.
 pub fn evalSource(self: *Interpreter, scope: *Environment, src: []const u8) anyerror!JSValue {
     return evalSourceImpl(self, scope, src, true);
@@ -3789,7 +3559,7 @@ pub fn evalSourceIndirect(self: *Interpreter, scope: *Environment, src: []const 
     return evalSourceImpl(self, scope, src, false);
 }
 
-fn evalIndirectParsed(self: *Interpreter, scope: *Environment, program: []const *zstatements.Statement, is_eval_strict: bool) anyerror!JSValue {
+fn evalIndirectParsed(self: *Interpreter, scope: *Environment, program: *const abi_fe.FeProgram, is_eval_strict: bool) anyerror!JSValue {
     const prev_strict = self.strict_mode;
     const prev_sloppy_eval = self.in_sloppy_eval;
     self.strict_mode = is_eval_strict;
@@ -3801,34 +3571,41 @@ fn evalIndirectParsed(self: *Interpreter, scope: *Environment, program: []const 
 
     const var_env = self.global_var_env orelse self.script_env orelse scope;
     if (!is_eval_strict) {
-        try evalValidateGlobalDecls(self, var_env, program);
-        try evalHoistVarScope(self, var_env, program);
-        // Hoist top-level function declarations onto global var_env (CreateGlobalFunctionBinding(fn, V, true))
-        for (program) |stmt| {
-            if (stmt.data == .function_declaration) {
-                const fnode = zfunctions.asFunctionNode(stmt.data.function_declaration);
-                const name = fnode.kind.function_decl.name;
-                const value = try self.makeClosure(var_env, @ptrCast(fnode));
-                try evalCreateGlobalFunctionBinding(self, var_env, name, value);
+        const za = self.gcZIntAlloc();
+        var decls: abi_fe.FeProgramDecls = .{};
+        if (abi_fe.zfe_extract_program_decls(za, program, &decls) == 0) return error.OutOfMemory;
+        defer abi_fe.zfe_free_program_decls(za, &decls);
+
+        for (decls.evalGlobalChecks()) |chk| {
+            try evalCheckGlobalBinding(self, var_env, chk.name(), chk.is_func != 0);
+        }
+        for (decls.hoistedVars()) |hv| {
+            if (hv.in_with_or_export == 0) {
+                try evalCreateGlobalVarBinding(self, var_env, hv.name());
+            }
+        }
+        for (decls.directDecls()) |d| {
+            if (d.kind == .func_decl and d.is_export == 0) {
+                const value = try self.makeClosure(var_env, d.fn_handle.?);
+                try evalCreateGlobalFunctionBinding(self, var_env, d.name(), value);
             }
         }
         const lex_scope = try self.gcChildEnv(var_env);
-        // Hoist only lexical declarations (let/const/class) in lex_scope
-        for (program) |stmt| {
-            switch (stmt.data) {
-                .variable => |v| if (v.kind != .@"var") {
-                    for (v.declarators) |decl| try self.markPatternTDZ(lex_scope, decl.pattern);
-                    if (v.kind == .@"const" or v.kind == .using or v.kind == .await_using) {
-                        for (v.declarators) |decl| try self.markPatternConst(lex_scope, decl.pattern);
+        const istmt = @import("interpreter_stmt.zig");
+        for (decls.directDecls()) |d| {
+            if (d.is_export != 0) continue;
+            switch (d.kind) {
+                .lex_binding => {
+                    try istmt.markLexNameTDZ(self, lex_scope, d.name());
+                    if (d.is_const_like != 0) {
+                        try lex_scope.markConst(self.gc_allocator, d.name());
                     }
                 },
-                .class_declaration => |ptr| {
-                    const cnode = zfunctions.asClassNode(ptr);
-                    const name = cnode.name.?;
-                    if (lex_scope.declaresLocally(name)) {
-                        return self.throwError(.syntax_error, "Identifier '{s}' has already been declared", .{name});
+                .class_decl => {
+                    if (lex_scope.declaresLocally(d.name())) {
+                        return self.throwError(.syntax_error, "Identifier '{s}' has already been declared", .{d.name()});
                     }
-                    try lex_scope.markTDZ(self.gc_allocator, name);
+                    try lex_scope.markTDZ(self.gc_allocator, d.name());
                 },
                 else => {},
             }
@@ -3836,10 +3613,14 @@ fn evalIndirectParsed(self: *Interpreter, scope: *Environment, program: []const 
         const this_val = if (self.global_object) |go| go else JSValue.UNDEFINED;
         var last: JSValue = JSValue.UNDEFINED;
         errdefer last.deinit();
-        for (program) |stmt| {
-            if (stmt.data == .function_declaration) continue;
-            if (try tryRunProgramBytecode(self, lex_scope, &.{stmt}, this_val, false, false)) |val| {
-                if (stmt.data != .variable and stmt.data != .empty and stmt.data != .class_declaration) {
+        const stmt_count = abi_fe.zfe_program_stmt_count(program);
+        var idx: usize = 0;
+        while (idx < stmt_count) : (idx += 1) {
+            var skind: abi_fe.FeStmtEvalKind = .value_completion;
+            const sslice = abi_fe.zfe_program_stmt_slice(program, idx, &skind);
+            if (skind == .skip_fn_decl) continue;
+            if (try tryRunStmtSliceBytecode(self, lex_scope, sslice, this_val, null)) |val| {
+                if (skind == .value_completion) {
                     last.deinit();
                     last = val;
                 } else {
@@ -3878,57 +3659,49 @@ pub fn evalShadowRealmSource(
     const prev_caller = self.switchRealm(caller_realm);
     defer self.restoreRealm(prev_caller);
 
-    const parsed = @import("interpreter_class.zig").parseProgramWithAsi(
-        ast_arena,
-        owned_src,
-        self.stack_limit,
-        false,
-    ) catch |err| switch (err) {
-        error.MaxNestingDepthExceeded => return self.throwError(.range_error, "Maximum call stack size exceeded", .{}),
+    const opts = abi_fe.FeParseOptions{
+        .stack_limit = self.stack_limit,
+        .new_target_mode = 1, // false
+        .validate_privates = 1,
+        .validate_top_flow = 1,
+        .validate_eval_flags = 1,
+        .allow_arguments = 1,
+        .allow_super_call = 0,
+        .allow_super_property = 0,
+        .allow_new_target = 0,
+    };
+    var fe_prog: ?*const abi_fe.FeProgram = null;
+    var pinfo: abi_fe.FeProgramInfo = .{};
+    const pstatus = abi_fe.zfe_parse_program(
+        self.astZIntAlloc(),
+        self.gcZIntAlloc(),
+        if (owned_src.len > 0) owned_src.ptr else null,
+        owned_src.len,
+        &opts,
+        &fe_prog,
+        &pinfo,
+    );
+    switch (pstatus) {
+        .ok => {},
+        .out_of_memory => return error.OutOfMemory,
+        .max_nesting_depth => return self.throwError(.range_error, "Maximum call stack size exceeded", .{}),
+        .octal_literal => return self.throwError(.syntax_error, "Octal literals are not allowed in strict mode", .{}),
+        .strict_assignment => return self.throwError(.syntax_error, "Unexpected eval or arguments in strict mode", .{}),
+        .undeclared_private => return self.throwError(.syntax_error, "Private field must be declared in an enclosing class", .{}),
+        .illegal_flow => return self.throwError(.syntax_error, "Illegal return, break, or continue statement in ShadowRealm.prototype.evaluate", .{}),
+        .invalid_arguments => return self.throwError(.syntax_error, "'arguments' is not allowed here", .{}),
+        .invalid_super_call => return self.throwError(.syntax_error, "'super' call unexpected here", .{}),
+        .invalid_super_property => return self.throwError(.syntax_error, "'super' keyword unexpected here", .{}),
+        .invalid_new_target => return self.throwError(.syntax_error, "'new.target' expression is not allowed here", .{}),
         else => return self.throwError(.syntax_error, "Invalid or unexpected token in ShadowRealm.prototype.evaluate", .{}),
-    };
-    self.current_source = parsed.source;
-    const program = parsed.program;
-    const is_eval_strict = hasUseStrict(program);
-
-    interpreter_mod.normalizePrivateInProgramMode(ast_arena, parsed.source, program, is_eval_strict) catch |err| switch (err) {
-        error.InvalidOctalLiteral => return self.throwError(.syntax_error, "Octal literals are not allowed in strict mode", .{}),
-        error.InvalidStrictAssignment => return self.throwError(.syntax_error, "Unexpected eval or arguments in strict mode", .{}),
-        else => return err,
-    };
-    {
-        var declared_privates: std.StringHashMapUnmanaged(void) = .empty;
-        defer declared_privates.deinit(ast_arena);
-        for (program) |stmt| {
-            if (!try @import("interpreter_class.zig").validatePrivateInStatement(ast_arena, stmt, &declared_privates)) {
-                return self.throwError(.syntax_error, "Private field must be declared in an enclosing class", .{});
-            }
-        }
     }
-    for (program) |stmt| {
-        validateTopLevelFlow(stmt, false, false) catch {
-            return self.throwError(.syntax_error, "Illegal return, break, or continue statement in ShadowRealm.prototype.evaluate", .{});
-        };
-    }
-    const flags = EvalValidFlags{
-        .allow_arguments = true,
-        .allow_super_call = false,
-        .allow_super_property = false,
-        .allow_new_target = false,
-    };
-    for (program) |stmt| {
-        validateEvalStatement(stmt, flags) catch |err| switch (err) {
-            error.InvalidArguments => return self.throwError(.syntax_error, "'arguments' is not allowed here", .{}),
-            error.InvalidSuperCall => return self.throwError(.syntax_error, "'super' call unexpected here", .{}),
-            error.InvalidSuperProperty => return self.throwError(.syntax_error, "'super' keyword unexpected here", .{}),
-            error.InvalidNewTarget => return self.throwError(.syntax_error, "'new.target' expression is not allowed here", .{}),
-        };
-    }
+    self.current_source = pinfo.source();
+    const is_eval_strict = pinfo.has_use_strict != 0;
 
     // Phase 2: evaluate inside target_realm; any abrupt completion becomes caller_realm.TypeError.
     const prev_target = self.switchRealm(target_realm);
     const scope = self.global_var_env orelse self.script_env orelse self.global_env;
-    const result = evalIndirectParsed(self, scope, program, is_eval_strict) catch |err0| {
+    const result = evalIndirectParsed(self, scope, fe_prog.?, is_eval_strict) catch |err0| {
         self.restoreRealm(prev_target);
         const err = self.throwIfGap(err0);
         if (err == error.JsThrow) {
@@ -3946,104 +3719,77 @@ pub fn evalShadowRealmSource(
 
 fn evalSourceImpl(self: *Interpreter, scope: *Environment, src: []const u8, is_direct: bool) anyerror!JSValue {
     const ast_arena = self.arena_state.allocator();
-    // The AST points into its source text (identifiers, string bodies),
-    // and `src` belongs to the caller's string, which can die as soon as
-    // eval() returns -- while functions defined in the code live on. The
-    // arena copy lives as long as the AST.
     const owned_src = try ast_arena.dupe(u8, src);
     const prev_source = self.current_source;
     defer self.current_source = prev_source;
-    const parsed = @import("interpreter_class.zig").parseProgramWithAsi(
-        ast_arena,
-        owned_src,
-        self.stack_limit,
-        is_direct and scope.allowsNewTarget(),
-    ) catch |err| switch (err) {
-        error.MaxNestingDepthExceeded => return self.throwError(.range_error, "Maximum call stack size exceeded", .{}),
+
+    var priv_list: std.ArrayList(abi_fe.FeSlice) = .empty;
+    defer priv_list.deinit(self.gc_allocator);
+    if (is_direct) {
+        var cur: ?*interpreter_mod.ClassCtx = if (scope.resolvePrivateCtx()) |p| interpreter_mod.classCtxFromOpaque(p) else null;
+        while (cur) |cctx| : (cur = cctx.outer_private_ctx) {
+            for (cctx.private_names) |pn| {
+                try priv_list.append(self.gc_allocator, abi_fe.FeSlice.fromSlice(pn));
+            }
+        }
+    }
+
+    const allow_args = !is_direct or !scope.isInFieldInitializer();
+    const allow_sc = is_direct and scope.allowsSuperCall();
+    const allow_sp = is_direct and scope.allowsSuperProperty();
+    const allow_nt = is_direct and scope.allowsNewTarget();
+    const opts = abi_fe.FeParseOptions{
+        .stack_limit = self.stack_limit,
+        .new_target_mode = if (allow_nt) 2 else 1,
+        .outer_strict = @intFromBool(is_direct and (self.strict_mode or !self.in_sloppy_eval)),
+        .validate_privates = 1,
+        .validate_top_flow = 1,
+        .validate_eval_flags = @intFromBool(!allow_args or !allow_sc or !allow_sp or !allow_nt),
+        .allow_arguments = @intFromBool(allow_args),
+        .allow_super_call = @intFromBool(allow_sc),
+        .allow_super_property = @intFromBool(allow_sp),
+        .allow_new_target = @intFromBool(allow_nt),
+        .allowed_privates_ptr = if (priv_list.items.len > 0) priv_list.items.ptr else null,
+        .allowed_privates_len = priv_list.items.len,
+    };
+
+    var fe_prog: ?*const abi_fe.FeProgram = null;
+    var pinfo: abi_fe.FeProgramInfo = .{};
+    const pstatus = abi_fe.zfe_parse_program(
+        self.astZIntAlloc(),
+        self.gcZIntAlloc(),
+        if (owned_src.len > 0) owned_src.ptr else null,
+        owned_src.len,
+        &opts,
+        &fe_prog,
+        &pinfo,
+    );
+    switch (pstatus) {
+        .ok => {},
+        .out_of_memory => return error.OutOfMemory,
+        .max_nesting_depth => return self.throwError(.range_error, "Maximum call stack size exceeded", .{}),
+        .octal_literal => return self.throwError(.syntax_error, "Octal literals are not allowed in strict mode", .{}),
+        .strict_assignment => return self.throwError(.syntax_error, "Unexpected eval or arguments in strict mode", .{}),
+        .undeclared_private => return self.throwError(.syntax_error, "Private field must be declared in an enclosing class", .{}),
+        .illegal_flow => return self.throwError(.syntax_error, "Illegal return, break, or continue statement in eval", .{}),
+        .invalid_arguments => return self.throwError(.syntax_error, "'arguments' is not allowed in class field initializer", .{}),
+        .invalid_super_call => return self.throwError(.syntax_error, "'super' call unexpected here", .{}),
+        .invalid_super_property => return self.throwError(.syntax_error, "'super' keyword unexpected here", .{}),
+        .invalid_new_target => return self.throwError(.syntax_error, "'new.target' expression is not allowed here", .{}),
         else => return self.throwError(.syntax_error, "Invalid or unexpected token in eval", .{}),
-    };
-    self.current_source = parsed.source;
-    const program = parsed.program;
-    const eval_is_strict = (is_direct and (self.strict_mode or !self.in_sloppy_eval)) or hasUseStrict(program);
-    interpreter_mod.normalizePrivateInProgramMode(ast_arena, parsed.source, program, eval_is_strict) catch |err| switch (err) {
-        error.InvalidOctalLiteral => return self.throwError(.syntax_error, "Octal literals are not allowed in strict mode", .{}),
-        error.InvalidStrictAssignment => return self.throwError(.syntax_error, "Unexpected eval or arguments in strict mode", .{}),
-        else => return err,
-    };
-    {
-        var declared_privates: std.StringHashMapUnmanaged(void) = .empty;
-        defer declared_privates.deinit(ast_arena);
-        if (is_direct) {
-            var cur: ?*interpreter_mod.ClassCtx = if (scope.resolvePrivateCtx()) |p| interpreter_mod.classCtxFromOpaque(p) else null;
-            while (cur) |cctx| : (cur = cctx.outer_private_ctx) {
-                for (cctx.private_names) |pn| {
-                    const with_hash = if (pn.len > 0 and pn[0] == '#') pn else try std.fmt.allocPrint(ast_arena, "#{s}", .{pn});
-                    try declared_privates.put(ast_arena, with_hash, {});
-                }
-            }
-        }
-        for (program) |stmt| {
-            if (!try @import("interpreter_class.zig").validatePrivateInStatement(ast_arena, stmt, &declared_privates)) {
-                return self.throwError(.syntax_error, "Private field must be declared in an enclosing class", .{});
-            }
-        }
     }
-    const flags = EvalValidFlags{
-        .allow_arguments = !is_direct or !scope.isInFieldInitializer(),
-        .allow_super_call = is_direct and scope.allowsSuperCall(),
-        .allow_super_property = is_direct and scope.allowsSuperProperty(),
-        .allow_new_target = is_direct and scope.allowsNewTarget(),
-    };
-    for (program) |stmt| {
-        validateTopLevelFlow(stmt, false, false) catch {
-            return self.throwError(.syntax_error, "Illegal return, break, or continue statement in eval", .{});
-        };
-    }
-    if (!flags.allow_arguments or !flags.allow_super_call or !flags.allow_super_property or !flags.allow_new_target) {
-        for (program) |stmt| {
-            validateEvalStatement(stmt, flags) catch |err| switch (err) {
-                error.InvalidArguments => return self.throwError(.syntax_error, "'arguments' is not allowed in class field initializer", .{}),
-                error.InvalidSuperCall => return self.throwError(.syntax_error, "'super' call unexpected here", .{}),
-                error.InvalidSuperProperty => return self.throwError(.syntax_error, "'super' keyword unexpected here", .{}),
-                error.InvalidNewTarget => return self.throwError(.syntax_error, "'new.target' expression is not allowed here", .{}),
-            };
-        }
-    }
+    self.current_source = pinfo.source();
+
     if (!is_direct) {
-        return evalIndirectParsed(self, scope, program, hasUseStrict(program));
+        return evalIndirectParsed(self, scope, fe_prog.?, pinfo.has_use_strict != 0);
     }
     const eval_scope = try self.gcChildEnv(scope);
     const this_val = eval_scope.resolveThis();
     defer this_val.deinit();
-    if (try tryRunProgramBytecode(self, eval_scope, program, this_val, false, true)) |val| {
+    if (try tryRunProgramBytecode(self, eval_scope, fe_prog.?, this_val, false, true)) |val| {
         return val;
     }
     return error.UnsupportedSyntax;
-}
-
-fn validateTopLevelFlow(stmt: *const zstatements.Statement, in_loop: bool, in_switch: bool) error{InvalidFlow}!void {
-    switch (stmt.data) {
-        .return_stmt => return error.InvalidFlow,
-        .continue_stmt => if (!in_loop) return error.InvalidFlow,
-        .break_stmt => |label| if (!in_loop and !in_switch and label == null) return error.InvalidFlow,
-        .block => |stmts| for (stmts) |s| try validateTopLevelFlow(s, in_loop, in_switch),
-        .if_stmt => |s| {
-            try validateTopLevelFlow(s.consequent, in_loop, in_switch);
-            if (s.alternate) |alt| try validateTopLevelFlow(alt, in_loop, in_switch);
-        },
-        .while_stmt => |s| try validateTopLevelFlow(s.body, true, in_switch),
-        .do_while => |s| try validateTopLevelFlow(s.body, true, in_switch),
-        .for_stmt => |s| try validateTopLevelFlow(s.body, true, in_switch),
-        .switch_stmt => |s| for (s.cases) |c| for (c.consequent) |cs| try validateTopLevelFlow(cs, in_loop, true),
-        .try_stmt => |s| {
-            try validateTopLevelFlow(s.block, in_loop, in_switch);
-            if (s.handler) |h| try validateTopLevelFlow(h.body, in_loop, in_switch);
-            if (s.finalizer) |fin| try validateTopLevelFlow(fin, in_loop, in_switch);
-        },
-        .labelled => |s| try validateTopLevelFlow(s.body, in_loop, in_switch),
-        .with_stmt => |s| try validateTopLevelFlow(s.body, in_loop, in_switch),
-        else => {},
-    }
 }
 
 fn evalCreateGlobalVarBinding(self: *Interpreter, var_env: *Environment, name: []const u8) anyerror!void {
@@ -4108,62 +3854,6 @@ fn evalCreateGlobalFunctionBinding(self: *Interpreter, var_env: *Environment, na
     }
 }
 
-fn evalHoistVarPattern(self: *Interpreter, var_env: *Environment, pat: *const zstatements.BindingPattern) anyerror!void {
-    switch (pat.*) {
-        .identifier => |id| try evalCreateGlobalVarBinding(self, var_env, id.name),
-        .array => |arr| {
-            for (arr.elements) |maybe_el| if (maybe_el) |el| try evalHoistVarPattern(self, var_env, el.pattern);
-            if (arr.rest) |r| try evalHoistVarPattern(self, var_env, r);
-        },
-        .object => |obj| {
-            for (obj.properties) |p| try evalHoistVarPattern(self, var_env, p.value);
-            if (obj.rest) |r| try evalCreateGlobalVarBinding(self, var_env, r.name);
-        },
-    }
-}
-
-fn evalHoistVarScope(self: *Interpreter, var_env: *Environment, stmts: []const *zstatements.Statement) anyerror!void {
-    for (stmts) |stmt| {
-        switch (stmt.data) {
-            .variable => |v| if (v.kind == .@"var") {
-                for (v.declarators) |d| try evalHoistVarPattern(self, var_env, d.pattern);
-            },
-            .block => |inner| try evalHoistVarScope(self, var_env, inner),
-            .if_stmt => |i| {
-                try evalHoistVarScope(self, var_env, &.{i.consequent});
-                if (i.alternate) |alt| try evalHoistVarScope(self, var_env, &.{alt});
-            },
-            .while_stmt => |w| try evalHoistVarScope(self, var_env, &.{w.body}),
-            .do_while => |d| try evalHoistVarScope(self, var_env, &.{d.body}),
-            .for_stmt => |f| {
-                switch (f.head) {
-                    .c_style => |cs| if (cs.init) |init| switch (init) {
-                        .decl => |d| if (d.kind == .@"var") for (d.declarators) |decl| try evalHoistVarPattern(self, var_env, decl.pattern),
-                        else => {},
-                    },
-                    .for_in => |fi| switch (fi.binding) {
-                        .declared => |d| if (d.kind == .@"var") try evalHoistVarPattern(self, var_env, d.pattern),
-                        else => {},
-                    },
-                    .for_of => |fo| switch (fo.binding) {
-                        .declared => |d| if (d.kind == .@"var") try evalHoistVarPattern(self, var_env, d.pattern),
-                        else => {},
-                    },
-                }
-                try evalHoistVarScope(self, var_env, &.{f.body});
-            },
-            .try_stmt => |t| {
-                try evalHoistVarScope(self, var_env, &.{t.block});
-                if (t.handler) |h| try evalHoistVarScope(self, var_env, &.{h.body});
-                if (t.finalizer) |fin| try evalHoistVarScope(self, var_env, &.{fin});
-            },
-            .switch_stmt => |s| for (s.cases) |sc| try evalHoistVarScope(self, var_env, sc.consequent),
-            .labelled => |l| try evalHoistVarScope(self, var_env, &.{l.body}),
-            else => {},
-        }
-    }
-}
-
 fn isLexicallyDeclaredInGlobal(self: *Interpreter, var_env: *Environment, name: []const u8) bool {
     return var_env.declaresLocally(name) and !self.global_var_names.contains(name) and !self.eval_var_names.contains(name);
 }
@@ -4179,7 +3869,13 @@ fn hasRestrictedGlobalProperty(self: *Interpreter, name: []const u8) bool {
     return false;
 }
 
-pub fn globalValidateScriptDecls(self: *Interpreter, var_env: *Environment, stmts: []const *zstatements.Statement) anyerror!void {
+fn globalValidateProgramDecls(self: *Interpreter, var_env: *Environment, decls: *const abi_fe.FeProgramDecls) anyerror!void {
+    switch (decls.early_err_kind) {
+        .none => {},
+        .illegal_flow => return self.throwError(.syntax_error, "Illegal return, break, or continue statement in script", .{}),
+        .duplicate_lex => return self.throwError(.syntax_error, "Identifier '{s}' has already been declared", .{decls.earlyErrName()}),
+    }
+
     const arena = self.gc_allocator;
     var lex_names: std.StringHashMapUnmanaged(void) = .empty;
     defer lex_names.deinit(arena);
@@ -4188,30 +3884,24 @@ pub fn globalValidateScriptDecls(self: *Interpreter, var_env: *Environment, stmt
     var fn_names: std.ArrayList([]const u8) = .empty;
     defer fn_names.deinit(arena);
 
-    for (stmts) |stmt| {
-        validateTopLevelFlow(stmt, false, false) catch {
-            return self.throwError(.syntax_error, "Illegal return, break, or continue statement in script", .{});
-        };
-        switch (stmt.data) {
-            .variable => |v| if (v.kind != .@"var") {
-                for (v.declarators) |d| try collectLexPatternNames(self, arena, d.pattern, &lex_names);
+    for (decls.directDecls()) |d| {
+        if (d.is_export != 0) continue;
+        switch (d.kind) {
+            .lex_binding, .class_decl => {
+                try lex_names.put(arena, d.name(), {});
             },
-            .class_declaration => |ptr| {
-                const name = zfunctions.asClassNode(ptr).name.?;
-                if (lex_names.contains(name)) {
-                    return self.throwError(.syntax_error, "Identifier '{s}' has already been declared", .{name});
-                }
-                try lex_names.put(arena, name, {});
+            .func_decl => {
+                try fn_names.append(arena, d.name());
+                try var_names.append(arena, d.name());
             },
-            .function_declaration => |ptr| {
-                const name = zfunctions.asFunctionNode(ptr).kind.function_decl.name;
-                try fn_names.append(arena, name);
-                try var_names.append(arena, name);
-            },
-            else => {},
+            .var_check => {},
         }
     }
-    try collectHoistedVarNames(arena, stmts, &var_names);
+    for (decls.hoistedVars()) |hv| {
+        if (hv.in_with_or_export == 0) {
+            try var_names.append(arena, hv.name());
+        }
+    }
 
     var lex_it = lex_names.keyIterator();
     while (lex_it.next()) |k| {
@@ -4239,119 +3929,43 @@ pub fn globalValidateScriptDecls(self: *Interpreter, var_env: *Environment, stmt
     }
 }
 
-fn collectLexPatternNames(self: *Interpreter, arena: Allocator, pat: *const zstatements.BindingPattern, set: *std.StringHashMapUnmanaged(void)) anyerror!void {
-    switch (pat.*) {
-        .identifier => |id| {
-            if (set.contains(id.name)) {
-                return self.throwError(.syntax_error, "Identifier '{s}' has already been declared", .{id.name});
-            }
-            try set.put(arena, id.name, {});
-        },
-        .array => |arr| {
-            for (arr.elements) |maybe_el| if (maybe_el) |el| try collectLexPatternNames(self, arena, el.pattern, set);
-            if (arr.rest) |r| try collectLexPatternNames(self, arena, r, set);
-        },
-        .object => |obj| {
-            for (obj.properties) |p| try collectLexPatternNames(self, arena, p.value, set);
-            if (obj.rest) |r| {
-                if (set.contains(r.name)) {
-                    return self.throwError(.syntax_error, "Identifier '{s}' has already been declared", .{r.name});
-                }
-                try set.put(arena, r.name, {});
-            }
-        },
-    }
-}
-
-fn collectVarPatternNames(arena: Allocator, pat: *const zstatements.BindingPattern, list: *std.ArrayList([]const u8)) !void {
-    switch (pat.*) {
-        .identifier => |id| try list.append(arena, id.name),
-        .array => |arr| {
-            for (arr.elements) |maybe_el| if (maybe_el) |el| try collectVarPatternNames(arena, el.pattern, list);
-            if (arr.rest) |r| try collectVarPatternNames(arena, r, list);
-        },
-        .object => |obj| {
-            for (obj.properties) |p| try collectVarPatternNames(arena, p.value, list);
-            if (obj.rest) |r| try list.append(arena, r.name);
-        },
-    }
-}
-
-fn collectHoistedVarNames(arena: Allocator, stmts: []const *zstatements.Statement, list: *std.ArrayList([]const u8)) !void {
-    for (stmts) |stmt| {
-        switch (stmt.data) {
-            .variable => |v| if (v.kind == .@"var") {
-                for (v.declarators) |d| try collectVarPatternNames(arena, d.pattern, list);
-            },
-            .block => |inner| try collectHoistedVarNames(arena, inner, list),
-            .if_stmt => |i| {
-                try collectHoistedVarNames(arena, &.{i.consequent}, list);
-                if (i.alternate) |alt| try collectHoistedVarNames(arena, &.{alt}, list);
-            },
-            .while_stmt => |w| try collectHoistedVarNames(arena, &.{w.body}, list),
-            .do_while => |d| try collectHoistedVarNames(arena, &.{d.body}, list),
-            .for_stmt => |f| {
-                switch (f.head) {
-                    .c_style => |cs| if (cs.init) |init| switch (init) {
-                        .decl => |d| if (d.kind == .@"var") for (d.declarators) |decl| try collectVarPatternNames(arena, decl.pattern, list),
-                        else => {},
-                    },
-                    .for_in => |fi| switch (fi.binding) {
-                        .declared => |d| if (d.kind == .@"var") try collectVarPatternNames(arena, d.pattern, list),
-                        else => {},
-                    },
-                    .for_of => |fo| switch (fo.binding) {
-                        .declared => |d| if (d.kind == .@"var") try collectVarPatternNames(arena, d.pattern, list),
-                        else => {},
-                    },
-                }
-                try collectHoistedVarNames(arena, &.{f.body}, list);
-            },
-            .try_stmt => |t| {
-                try collectHoistedVarNames(arena, &.{t.block}, list);
-                if (t.handler) |h| try collectHoistedVarNames(arena, &.{h.body}, list);
-                if (t.finalizer) |fin| try collectHoistedVarNames(arena, &.{fin}, list);
-            },
-            .switch_stmt => |s| for (s.cases) |sc| try collectHoistedVarNames(arena, sc.consequent, list),
-            .labelled => |l| try collectHoistedVarNames(arena, &.{l.body}, list),
-            else => {},
-        }
-    }
-}
-
 pub fn evalScriptSource(self: *Interpreter, src: []const u8) anyerror!JSValue {
     const ast_arena = self.arena_state.allocator();
     const owned_src = try ast_arena.dupe(u8, src);
     const prev_source = self.current_source;
     defer self.current_source = prev_source;
-    const parsed = @import("interpreter_class.zig").parseProgramWithAsi(
-        ast_arena,
-        owned_src,
-        self.stack_limit,
-        false,
-    ) catch |err| switch (err) {
-        error.MaxNestingDepthExceeded => return self.throwError(.range_error, "Maximum call stack size exceeded", .{}),
-        else => return self.throwError(.syntax_error, "Invalid or unexpected token in evalScript", .{}),
+
+    const opts = abi_fe.FeParseOptions{
+        .stack_limit = self.stack_limit,
+        .new_target_mode = 1, // false
     };
-    self.current_source = parsed.source;
-    const program = parsed.program;
+    var fe_prog: ?*const abi_fe.FeProgram = null;
+    var pinfo: abi_fe.FeProgramInfo = .{};
+    const pstatus = abi_fe.zfe_parse_program(
+        self.astZIntAlloc(),
+        self.gcZIntAlloc(),
+        if (owned_src.len > 0) owned_src.ptr else null,
+        owned_src.len,
+        &opts,
+        &fe_prog,
+        &pinfo,
+    );
+    switch (pstatus) {
+        .ok => {},
+        .out_of_memory => return error.OutOfMemory,
+        .max_nesting_depth => return self.throwError(.range_error, "Maximum call stack size exceeded", .{}),
+        .octal_literal => return self.throwError(.syntax_error, "Octal literals are not allowed in strict mode", .{}),
+        .strict_assignment => return self.throwError(.syntax_error, "Unexpected eval or arguments in strict mode", .{}),
+        else => return self.throwError(.syntax_error, "Invalid or unexpected token in evalScript", .{}),
+    }
+    self.current_source = pinfo.source();
     const prev_strict = self.strict_mode;
-    self.strict_mode = hasUseStrict(program);
+    self.strict_mode = pinfo.has_use_strict != 0;
     defer self.strict_mode = prev_strict;
 
-    interpreter_mod.normalizePrivateInProgramMode(ast_arena, parsed.source, program, self.strict_mode) catch |err| switch (err) {
-        error.InvalidOctalLiteral => return self.throwError(.syntax_error, "Octal literals are not allowed in strict mode", .{}),
-        error.InvalidStrictAssignment => return self.throwError(.syntax_error, "Unexpected eval or arguments in strict mode", .{}),
-        else => return err,
-    };
-
     const var_env = self.global_var_env orelse self.script_env orelse self.global_env;
-    globalValidateScriptDecls(self, var_env, program) catch |err| switch (err) {
-        error.InvalidFlow => return self.throwError(.syntax_error, "Illegal return, break, or continue statement in script", .{}),
-        else => return err,
-    };
     const this_val = if (self.global_object) |go| go else JSValue.UNDEFINED;
-    if (try tryRunProgramBytecode(self, var_env, program, this_val, true, true)) |val| {
+    if (try tryRunProgramBytecode(self, var_env, fe_prog.?, this_val, true, true)) |val| {
         return val;
     }
     return error.UnsupportedSyntax;
@@ -4374,66 +3988,6 @@ fn evalCheckGlobalBinding(self: *Interpreter, var_env: *Environment, name: []con
             }
         } else if (!go_obj.is_extensible and !var_env.declaresLocally(name) and !self.global_env.declaresLocally(name)) {
             return self.throwError(.type_error, "Cannot define property {s}, object is not extensible", .{name});
-        }
-    }
-}
-
-fn evalCheckPatternGlobal(self: *Interpreter, var_env: *Environment, pat: *const zstatements.BindingPattern) anyerror!void {
-    switch (pat.*) {
-        .identifier => |id| try evalCheckGlobalBinding(self, var_env, id.name, false),
-        .array => |arr| {
-            for (arr.elements) |maybe_el| if (maybe_el) |el| try evalCheckPatternGlobal(self, var_env, el.pattern);
-            if (arr.rest) |r| try evalCheckPatternGlobal(self, var_env, r);
-        },
-        .object => |obj| {
-            for (obj.properties) |p| try evalCheckPatternGlobal(self, var_env, p.value);
-            if (obj.rest) |r| try evalCheckGlobalBinding(self, var_env, r.name, false);
-        },
-    }
-}
-
-fn evalValidateGlobalDecls(self: *Interpreter, var_env: *Environment, stmts: []const *zstatements.Statement) anyerror!void {
-    for (stmts) |stmt| {
-        switch (stmt.data) {
-            .function_declaration => |ptr| {
-                const name = zfunctions.asFunctionNode(ptr).kind.function_decl.name;
-                try evalCheckGlobalBinding(self, var_env, name, true);
-            },
-            .variable => |v| if (v.kind == .@"var") {
-                for (v.declarators) |d| try evalCheckPatternGlobal(self, var_env, d.pattern);
-            },
-            .block => |inner| try evalValidateGlobalDecls(self, var_env, inner),
-            .if_stmt => |i| {
-                try evalValidateGlobalDecls(self, var_env, &.{i.consequent});
-                if (i.alternate) |alt| try evalValidateGlobalDecls(self, var_env, &.{alt});
-            },
-            .while_stmt => |w| try evalValidateGlobalDecls(self, var_env, &.{w.body}),
-            .do_while => |d| try evalValidateGlobalDecls(self, var_env, &.{d.body}),
-            .for_stmt => |f| {
-                switch (f.head) {
-                    .c_style => |cs| if (cs.init) |init| switch (init) {
-                        .decl => |d| if (d.kind == .@"var") for (d.declarators) |decl| try evalCheckPatternGlobal(self, var_env, decl.pattern),
-                        else => {},
-                    },
-                    .for_in => |fi| switch (fi.binding) {
-                        .declared => |d| if (d.kind == .@"var") try evalCheckPatternGlobal(self, var_env, d.pattern),
-                        else => {},
-                    },
-                    .for_of => |fo| switch (fo.binding) {
-                        .declared => |d| if (d.kind == .@"var") try evalCheckPatternGlobal(self, var_env, d.pattern),
-                        else => {},
-                    },
-                }
-                try evalValidateGlobalDecls(self, var_env, &.{f.body});
-            },
-            .try_stmt => |t| {
-                try evalValidateGlobalDecls(self, var_env, &.{t.block});
-                if (t.handler) |h| try evalValidateGlobalDecls(self, var_env, &.{h.body});
-                if (t.finalizer) |fin| try evalValidateGlobalDecls(self, var_env, &.{fin});
-            },
-            .switch_stmt => |s| for (s.cases) |sc| try evalValidateGlobalDecls(self, var_env, sc.consequent),
-            .labelled => |l| try evalValidateGlobalDecls(self, var_env, &.{l.body}),
-            else => {},
         }
     }
 }

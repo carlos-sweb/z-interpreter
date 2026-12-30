@@ -2,7 +2,6 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const zparser = @import("zparser");
 const zstatements = @import("zstatements");
-const zfunctions = @import("zfunctions");
 const zvalue = @import("zvalue");
 const znumber = @import("znumber");
 const JSValue = zvalue.JSValue;
@@ -514,6 +513,7 @@ pub const ModuleState = enum { parsed, linking, linked, evaluating, evaluating_a
 pub const ModuleRecord = struct {
     path: []const u8,
     source: []const u8 = "",
+    fe_program: ?*const abi_fe.FeProgram = null,
     stmts: []const *zstatements.Statement = &.{},
     env: ?*Environment = null,
     namespace: ?JSValue = null,
@@ -1907,12 +1907,7 @@ pub const Interpreter = struct {
     // z-interpreter-refactor.md, Step 5 Phase C batch 8: statement/
     // hoisting/loop cluster, split into interpreter_stmt.zig.
     pub const hoistVarScope = interpreter_stmt.hoistVarScope;
-    pub const hoistVarsInStatement = interpreter_stmt.hoistVarsInStatement;
-    pub const hoistVarForBinding = interpreter_stmt.hoistVarForBinding;
-    pub const hoistVarPattern = interpreter_stmt.hoistVarPattern;
     pub const hoistLexical = interpreter_stmt.hoistLexical;
-    pub const markPatternTDZ = interpreter_stmt.markPatternTDZ;
-    pub const markPatternConst = interpreter_stmt.markPatternConst;
 
     // z-interpreter-refactor.md, Step 5 Phase C batch 7: binding+iter
     // cluster, split into interpreter_binding.zig.
@@ -2008,10 +2003,6 @@ pub const Interpreter = struct {
 };
 
 pub const invokeFunctionNode = interpreter_class.invokeFunctionNode;
-pub const normalizePrivateInProgram = interpreter_class.normalizePrivateInProgram;
-pub const normalizePrivateInProgramMode = interpreter_class.normalizePrivateInProgramMode;
-pub const normalizePrivateInNode = interpreter_class.normalizePrivateInNode;
-pub const normalizePrivateInNodeMode = interpreter_class.normalizePrivateInNodeMode;
 
 // ---- GC tests (roadmap item 15, phase 5) -----------------------------
 // White-box: collectGarbage()/gc_registry are private, so these live here

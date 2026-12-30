@@ -11,6 +11,7 @@ const zfunctions = @import("zfunctions");
 const json_bridge = @import("json_bridge.zig");
 const zvalue = @import("zvalue");
 const JSValue = zvalue.JSValue;
+const abi_fe = @import("abi_fe");
 
 const interpreter_mod = @import("interpreter.zig");
 const Interpreter = interpreter_mod.Interpreter;
@@ -548,31 +549,43 @@ fn runScriptBody(self: *Interpreter, path_opt: ?[]const u8, source: []const u8) 
         self.current_module_path = resolved;
     }
 
-    const parsed = try @import("interpreter_class.zig").parseProgramWithOptions(
-        ast_arena,
-        source,
-        self.stack_limit,
-        null,
-        false,
+    const opts = abi_fe.FeParseOptions{
+        .stack_limit = self.stack_limit,
+    };
+    var fe_prog: ?*const abi_fe.FeProgram = null;
+    var pinfo: abi_fe.FeProgramInfo = .{};
+    const pstatus = abi_fe.zfe_parse_program(
+        self.astZIntAlloc(),
+        self.gcZIntAlloc(),
+        if (source.len > 0) source.ptr else null,
+        source.len,
+        &opts,
+        &fe_prog,
+        &pinfo,
     );
-    self.current_source = parsed.source;
-    const program = parsed.program;
-    const is_strict = @import("interpreter_runtime.zig").hasUseStrict(program);
-    interpreter_mod.normalizePrivateInProgramMode(ast_arena, parsed.source, program, is_strict) catch |err| switch (err) {
-        error.InvalidOctalLiteral => {
+    switch (pstatus) {
+        .ok => {},
+        .out_of_memory => return error.OutOfMemory,
+        .max_nesting_depth => return error.MaxNestingDepthExceeded,
+        .unexpected_token => return error.UnexpectedToken,
+        .missing_semicolon => return error.MissingSemicolon,
+        .octal_literal => {
+            self.current_source = pinfo.source();
             _ = self.throwError(.syntax_error, "Octal literals are not allowed in strict mode", .{}) catch {};
             return error.UncaughtException;
         },
-        error.InvalidStrictAssignment => {
+        .strict_assignment => {
+            self.current_source = pinfo.source();
             _ = self.throwError(.syntax_error, "Unexpected eval or arguments in strict mode", .{}) catch {};
             return error.UncaughtException;
         },
-        else => return err,
-    };
+        else => return error.SyntaxError,
+    }
+    self.current_source = pinfo.source();
 
     self.strict_mode = true;
     const this_val = if (self.global_object) |go| go else JSValue.UNDEFINED;
-    const maybe_vm_val = @import("interpreter_runtime.zig").tryRunProgramBytecode(self, self.script_env.?, program, this_val, true, true) catch |err0| {
+    const maybe_vm_val = @import("interpreter_runtime.zig").tryRunProgramBytecode(self, self.script_env.?, fe_prog.?, this_val, true, true) catch |err0| {
         const err = self.throwIfGap(err0);
         if (err != error.JsThrow) return err;
         return error.UncaughtException;
@@ -767,39 +780,45 @@ fn parseModuleGraph(self: *Interpreter, specifier: []const u8, referrer: ?[]cons
     }
 
     const parse_as_module = force_module or referrer != null;
-    const parsed = try @import("interpreter_class.zig").parseProgramWithOptions(
-        ast_arena,
-        loaded.source,
-        self.stack_limit,
-        null,
-        parse_as_module,
+    const opts = abi_fe.FeParseOptions{
+        .stack_limit = self.stack_limit,
+        .is_module = @intFromBool(parse_as_module),
+        .auto_detect_module = 1,
+        .validate_privates = @intFromBool(parse_as_module),
+    };
+    var fe_prog: ?*const abi_fe.FeProgram = null;
+    var pinfo: abi_fe.FeProgramInfo = .{};
+    const pstatus = abi_fe.zfe_parse_program(
+        self.astZIntAlloc(),
+        self.gcZIntAlloc(),
+        if (loaded.source.len > 0) loaded.source.ptr else null,
+        loaded.source.len,
+        &opts,
+        &fe_prog,
+        &pinfo,
     );
-    const program = parsed.program;
-    var has_module_syntax = false;
-    for (program) |stmt| {
-        if (stmt.data == .import_decl or stmt.data == .export_decl) {
-            has_module_syntax = true;
-            break;
-        }
+    switch (pstatus) {
+        .ok => {},
+        .out_of_memory => return error.OutOfMemory,
+        .max_nesting_depth => return error.MaxNestingDepthExceeded,
+        .unexpected_token => return error.UnexpectedToken,
+        .missing_semicolon => return error.MissingSemicolon,
+        .octal_literal => return error.InvalidOctalLiteral,
+        .strict_assignment => return error.InvalidStrictAssignment,
+        .undeclared_private => return self.throwError(.syntax_error, "Private field must be declared in an enclosing class", .{}),
+        else => return error.SyntaxError,
     }
-    const is_module = parse_as_module or has_module_syntax;
-    const is_strict = is_module or @import("interpreter_runtime.zig").hasUseStrict(program);
-    try interpreter_mod.normalizePrivateInProgramMode(ast_arena, parsed.source, program, is_strict);
+    const is_module = pinfo.is_module != 0;
+    const program = @as([*]const *zstatements.Statement, @ptrCast(@alignCast(pinfo.stmts.ptr)))[0..pinfo.stmts.len];
     if (is_module) {
-        var declared_privates: std.StringHashMapUnmanaged(void) = .empty;
-        defer declared_privates.deinit(ast_arena);
-        for (program) |stmt| {
-            if (!try @import("interpreter_class.zig").validatePrivateInStatement(ast_arena, stmt, &declared_privates)) {
-                return self.throwError(.syntax_error, "Private field must be declared in an enclosing class", .{});
-            }
-        }
         try validateModuleDeclCollisions(self, program);
     }
 
     const rec = try gc.create(ModuleRecord);
     rec.* = .{
         .path = loaded.path,
-        .source = parsed.source,
+        .source = pinfo.source(),
+        .fe_program = fe_prog,
         .stmts = program,
         .has_tla = if (is_module) programHasTopLevelAwait(program) else false,
         .is_module = is_module,
@@ -965,7 +984,7 @@ fn evalLegacyScriptModule(self: *Interpreter, rec: *ModuleRecord) anyerror!void 
     }
     const is_global_var_env = self.global_var_env == module_env;
     const this_val = if (self.global_object) |go| go else JSValue.UNDEFINED;
-    if (try @import("interpreter_runtime.zig").tryRunProgramBytecode(self, module_env, rec.stmts, this_val, is_global_var_env, true)) |v| {
+    if (try @import("interpreter_runtime.zig").tryRunProgramBytecode(self, module_env, rec.fe_program.?, this_val, is_global_var_env, true)) |v| {
         v.deinit();
         rec.state = .evaluated;
         return;
@@ -1509,8 +1528,8 @@ fn linkModuleGraph(self: *Interpreter, root: *ModuleRecord) anyerror!void {
         }
 
         // Hoist `var` and `function` declarations, plus `export default function`.
-        try self.hoistVarScope(env, m.stmts);
-        try self.hoistLexical(env, m.stmts);
+        try self.hoistVarScope(env, m.fe_program.?);
+        try self.hoistLexical(env, m.fe_program.?);
 
         // Handle `export default` binding instantiation:
         // - Hoistable function/generator/async-function: instantiate immediately!
@@ -1969,7 +1988,7 @@ fn executeAsyncModule(self: *Interpreter, rec: *ModuleRecord) anyerror!void {
     defer on_r.deinit();
     try self.subscribePromise(capability, on_f, on_r, null);
 
-    if (try @import("interpreter_runtime.zig").tryRunAsyncModuleBytecode(self, rec.env.?, rec.stmts, capability)) {
+    if (try @import("interpreter_runtime.zig").tryRunAsyncModuleBytecode(self, rec.env.?, rec.fe_program.?, capability)) {
         capability.deinit();
         return;
     }
@@ -2082,7 +2101,7 @@ fn execModuleStatements(self: *Interpreter, rec: *ModuleRecord) anyerror!void {
         self.tw_fallbacks.module_tla += 1;
         return error.UnsupportedSyntax;
     }
-    const ran_bytecode = @import("interpreter_runtime.zig").tryRunModuleBytecode(self, env, rec.stmts) catch |err| blk_e: {
+    const ran_bytecode = @import("interpreter_runtime.zig").tryRunModuleBytecode(self, env, rec.fe_program.?) catch |err| blk_e: {
         eval_err = err;
         break :blk_e true;
     };

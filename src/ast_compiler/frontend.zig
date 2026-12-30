@@ -793,3 +793,957 @@ pub export fn zfe_parse_dynamic_function(
     out_fn.* = @ptrCast(fnode);
     return .ok;
 }
+
+// ===== Program parsing, ASI preprocessing, early-error validation & hoisting extraction =====
+
+const ProgramBox = struct {
+    source: []const u8,
+    stmts: []const *zstatements.Statement,
+    has_use_strict: bool,
+    is_module: bool,
+};
+
+fn preprocessSource(allocator: Allocator, source: []const u8) ![]const u8 {
+    if (std.mem.indexOf(u8, source, "\u{2028}") == null and std.mem.indexOf(u8, source, "\u{2029}") == null) {
+        return source;
+    }
+    const out = try allocator.dupe(u8, source);
+    var i: usize = 0;
+    var state: enum { normal, single_quote, double_quote, template, line_comment, block_comment } = .normal;
+    if (out.len >= 2 and out[0] == '#' and out[1] == '!') {
+        state = .line_comment;
+        i = 2;
+    }
+    while (i < out.len) {
+        const c = out[i];
+        switch (state) {
+            .normal => {
+                if (c == '\'') {
+                    state = .single_quote;
+                    i += 1;
+                } else if (c == '"') {
+                    state = .double_quote;
+                    i += 1;
+                } else if (c == '`') {
+                    state = .template;
+                    i += 1;
+                } else if (c == '/' and i + 1 < out.len and out[i + 1] == '/') {
+                    state = .line_comment;
+                    i += 2;
+                } else if (c == '/' and i + 1 < out.len and out[i + 1] == '*') {
+                    state = .block_comment;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            },
+            .single_quote => {
+                if (c == '\\' and i + 1 < out.len) {
+                    i += 2;
+                } else if (c == '\'') {
+                    state = .normal;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            },
+            .double_quote => {
+                if (c == '\\' and i + 1 < out.len) {
+                    i += 2;
+                } else if (c == '"') {
+                    state = .normal;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            },
+            .template => {
+                if (c == '\\' and i + 1 < out.len) {
+                    i += 2;
+                } else if (c == '`') {
+                    state = .normal;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            },
+            .line_comment => {
+                if (c == '\n' or c == '\r') {
+                    state = .normal;
+                    i += 1;
+                } else if (c == 0xE2 and i + 2 < out.len and out[i + 1] == 0x80 and (out[i + 2] == 0xA8 or out[i + 2] == 0xA9)) {
+                    out[i] = '\n';
+                    out[i + 1] = ' ';
+                    out[i + 2] = ' ';
+                    state = .normal;
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            },
+            .block_comment => {
+                if (c == '*' and i + 1 < out.len and out[i + 1] == '/') {
+                    state = .normal;
+                    i += 2;
+                } else if (c == 0xE2 and i + 2 < out.len and out[i + 1] == 0x80 and (out[i + 2] == 0xA8 or out[i + 2] == 0xA9)) {
+                    out[i] = '\n';
+                    out[i + 1] = ' ';
+                    out[i + 2] = ' ';
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            },
+        }
+    }
+    return out;
+}
+
+fn tryInsertDoWhileAsi(allocator: Allocator, source: []const u8, offending_start: usize) !?[]const u8 {
+    if (offending_start == 0 or offending_start > source.len) return null;
+    if (std.mem.indexOf(u8, source[0..offending_start], "do") == null) return null;
+    var p = offending_start;
+    while (p > 0 and (source[p - 1] == ' ' or source[p - 1] == '\t' or source[p - 1] == 0x0B or source[p - 1] == 0x0C)) : (p -= 1) {}
+    if (p == 0 or source[p - 1] != ')') return null;
+    const rparen_idx = p - 1;
+    var depth: usize = 1;
+    var q = rparen_idx;
+    while (q > 0 and depth > 0) {
+        q -= 1;
+        if (source[q] == ')') depth += 1 else if (source[q] == '(') depth -= 1;
+    }
+    if (depth != 0) return null;
+    while (q > 0 and (source[q - 1] == ' ' or source[q - 1] == '\t' or source[q - 1] == '\n' or source[q - 1] == '\r')) : (q -= 1) {}
+    if (q < 5 or !std.mem.eql(u8, source[q - 5 .. q], "while")) return null;
+    if (q > 5) {
+        const prev = source[q - 6];
+        if (std.ascii.isAlphanumeric(prev) or prev == '_' or prev == '$' or prev == '.') return null;
+    }
+    var buf = try allocator.alloc(u8, source.len + 1);
+    @memcpy(buf[0 .. rparen_idx + 1], source[0 .. rparen_idx + 1]);
+    buf[rparen_idx + 1] = ';';
+    @memcpy(buf[rparen_idx + 2 ..], source[rparen_idx + 1 ..]);
+    return buf;
+}
+
+const ParsedRaw = struct {
+    source: []const u8,
+    program: []const *zstatements.Statement,
+};
+
+fn parseProgramInternal(allocator: Allocator, source_in: []const u8, stack_limit: usize, new_target_allowed: ?bool, is_module: bool) !ParsedRaw {
+    var cur_src = try preprocessSource(allocator, source_in);
+    var attempts: usize = 0;
+    while (true) : (attempts += 1) {
+        var parser = try zfunctions.Parser.init(allocator, cur_src);
+        parser.setStackLimit(stack_limit);
+        if (is_module) parser.setModuleMode(true);
+        if (new_target_allowed) |nta| parser.stmt_parser.expr_parser.new_target_allowed = nta;
+        const program = parser.parseProgram() catch |err| {
+            if (err == error.MissingSemicolon and attempts < 16) {
+                const off = parser.stmt_parser.expr_parser.current.start;
+                if (try tryInsertDoWhileAsi(allocator, cur_src, off)) |patched| {
+                    cur_src = patched;
+                    continue;
+                }
+            }
+            return err;
+        };
+        return .{ .source = cur_src, .program = program };
+    }
+}
+
+fn validateTopLevelFlow(stmt: *const zstatements.Statement, in_loop: bool, in_switch: bool) error{InvalidFlow}!void {
+    switch (stmt.data) {
+        .return_stmt => return error.InvalidFlow,
+        .continue_stmt => if (!in_loop) return error.InvalidFlow,
+        .break_stmt => |label| if (!in_loop and !in_switch and label == null) return error.InvalidFlow,
+        .block => |stmts| for (stmts) |s| try validateTopLevelFlow(s, in_loop, in_switch),
+        .if_stmt => |s| {
+            try validateTopLevelFlow(s.consequent, in_loop, in_switch);
+            if (s.alternate) |alt| try validateTopLevelFlow(alt, in_loop, in_switch);
+        },
+        .while_stmt => |s| try validateTopLevelFlow(s.body, true, in_switch),
+        .do_while => |s| try validateTopLevelFlow(s.body, true, in_switch),
+        .for_stmt => |s| try validateTopLevelFlow(s.body, true, in_switch),
+        .switch_stmt => |s| for (s.cases) |c| for (c.consequent) |cs| try validateTopLevelFlow(cs, in_loop, true),
+        .try_stmt => |s| {
+            try validateTopLevelFlow(s.block, in_loop, in_switch);
+            if (s.handler) |h| try validateTopLevelFlow(h.body, in_loop, in_switch);
+            if (s.finalizer) |fin| try validateTopLevelFlow(fin, in_loop, in_switch);
+        },
+        .labelled => |s| try validateTopLevelFlow(s.body, in_loop, in_switch),
+        .with_stmt => |s| try validateTopLevelFlow(s.body, in_loop, in_switch),
+        else => {},
+    }
+}
+
+const EvalValidFlags = struct {
+    allow_arguments: bool,
+    allow_super_call: bool,
+    allow_super_property: bool,
+    allow_new_target: bool = true,
+};
+
+const EvalValidError = error{
+    InvalidArguments,
+    InvalidSuperCall,
+    InvalidSuperProperty,
+    InvalidNewTarget,
+};
+
+fn validateEvalPattern(pattern: *const zstatements.BindingPattern, flags: EvalValidFlags) EvalValidError!void {
+    switch (pattern.*) {
+        .identifier => {},
+        .array => |arr| {
+            for (arr.elements) |maybe_el| if (maybe_el) |el| {
+                try validateEvalPattern(el.pattern, flags);
+                if (el.default) |d| try validateEvalNode(d, flags);
+            };
+            if (arr.rest) |r| try validateEvalPattern(r, flags);
+        },
+        .object => |obj| {
+            for (obj.properties) |p| {
+                if (p.computed_key) |ck| try validateEvalNode(ck, flags);
+                try validateEvalPattern(p.value, flags);
+                if (p.default) |d| try validateEvalNode(d, flags);
+            }
+        },
+    }
+}
+
+fn validateEvalFunction(fnode: *const zfunctions.FunctionNode, outer_flags: EvalValidFlags, force_super_call: bool, force_super_prop: bool) EvalValidError!void {
+    const inner_flags: EvalValidFlags = if (fnode.kind == .arrow)
+        outer_flags
+    else
+        .{
+            .allow_arguments = true,
+            .allow_super_call = force_super_call,
+            .allow_super_property = force_super_prop or fnode.kind == .method,
+        };
+    for (fnode.params.items) |param| {
+        try validateEvalPattern(param.pattern, inner_flags);
+        if (param.default) |d| try validateEvalNode(d, inner_flags);
+    }
+    if (fnode.params.rest) |r| try validateEvalPattern(r, inner_flags);
+    switch (fnode.body) {
+        .block => |b| try validateEvalStatement(b, inner_flags),
+        .expression => |e| try validateEvalNode(e, inner_flags),
+    }
+}
+
+fn validateEvalClass(cnode: *const zfunctions.ClassNode, outer_flags: EvalValidFlags) EvalValidError!void {
+    for (cnode.decorators) |dec| try validateEvalNode(dec, outer_flags);
+    if (cnode.superclass) |sc| try validateEvalNode(sc, outer_flags);
+    for (cnode.elements) |el| {
+        for (el.decorators) |dec| try validateEvalNode(dec, outer_flags);
+        if (el.key == .computed) try validateEvalNode(el.key.computed, outer_flags);
+        if (el.kind == .static_block) {
+            if (el.function) |fn_node| {
+                const sb_flags = EvalValidFlags{ .allow_arguments = false, .allow_super_call = false, .allow_super_property = true };
+                switch (fn_node.body) {
+                    .block => |b| try validateEvalStatement(b, sb_flags),
+                    .expression => |e| try validateEvalNode(e, sb_flags),
+                }
+            }
+        } else if (el.kind == .field) {
+            if (el.value) |vexpr| {
+                try validateEvalNode(vexpr, .{ .allow_arguments = false, .allow_super_call = false, .allow_super_property = true });
+            }
+        } else if (el.function) |fn_node| {
+            const is_ctor = !el.is_static and el.kind == .method and el.key == .ident and std.mem.eql(u8, el.key.ident, "constructor");
+            try validateEvalFunction(fn_node, outer_flags, is_ctor and cnode.superclass != null, true);
+        }
+    }
+}
+
+fn validateEvalStatement(stmt: *const zstatements.Statement, flags: EvalValidFlags) EvalValidError!void {
+    switch (stmt.data) {
+        .empty, .continue_stmt, .break_stmt, .debugger, .import_decl => {},
+        .expr_stmt, .throw_stmt => |e| try validateEvalNode(e, flags),
+        .return_stmt => |maybe_e| if (maybe_e) |e| try validateEvalNode(e, flags),
+        .block => |stmts| for (stmts) |s| try validateEvalStatement(s, flags),
+        .variable => |v| for (v.declarators) |decl| {
+            try validateEvalPattern(decl.pattern, flags);
+            if (decl.init) |init| try validateEvalNode(init, flags);
+        },
+        .if_stmt => |s| {
+            try validateEvalNode(s.test_expr, flags);
+            try validateEvalStatement(s.consequent, flags);
+            if (s.alternate) |alt| try validateEvalStatement(alt, flags);
+        },
+        .while_stmt => |s| {
+            try validateEvalNode(s.test_expr, flags);
+            try validateEvalStatement(s.body, flags);
+        },
+        .do_while => |s| {
+            try validateEvalStatement(s.body, flags);
+            try validateEvalNode(s.test_expr, flags);
+        },
+        .for_stmt => |s| {
+            switch (s.head) {
+                .c_style => |h| {
+                    if (h.init) |ic| switch (ic) {
+                        .decl => |d| for (d.declarators) |decl| {
+                            try validateEvalPattern(decl.pattern, flags);
+                            if (decl.init) |init| try validateEvalNode(init, flags);
+                        },
+                        .expr => |e| try validateEvalNode(e, flags),
+                    };
+                    if (h.test_expr) |te| try validateEvalNode(te, flags);
+                    if (h.update) |up| try validateEvalNode(up, flags);
+                },
+                .for_in => |h| {
+                    switch (h.binding) {
+                        .declared => |d| try validateEvalPattern(d.pattern, flags),
+                        .existing => |bn| if (!flags.allow_arguments and std.mem.eql(u8, bn.name, "arguments")) return error.InvalidArguments,
+                        .existing_pattern => |e| try validateEvalNode(e, flags),
+                    }
+                    try validateEvalNode(h.object, flags);
+                },
+                .for_of => |h| {
+                    switch (h.binding) {
+                        .declared => |d| try validateEvalPattern(d.pattern, flags),
+                        .existing => |bn| if (!flags.allow_arguments and std.mem.eql(u8, bn.name, "arguments")) return error.InvalidArguments,
+                        .existing_pattern => |e| try validateEvalNode(e, flags),
+                    }
+                    try validateEvalNode(h.iterable, flags);
+                },
+            }
+            try validateEvalStatement(s.body, flags);
+        },
+        .labelled => |s| try validateEvalStatement(s.body, flags),
+        .try_stmt => |s| {
+            try validateEvalStatement(s.block, flags);
+            if (s.handler) |h| {
+                if (h.param) |p| try validateEvalPattern(p, flags);
+                try validateEvalStatement(h.body, flags);
+            }
+            if (s.finalizer) |fin| try validateEvalStatement(fin, flags);
+        },
+        .switch_stmt => |s| {
+            try validateEvalNode(s.discriminant, flags);
+            for (s.cases) |c| {
+                if (c.test_expr) |te| try validateEvalNode(te, flags);
+                for (c.consequent) |cs| try validateEvalStatement(cs, flags);
+            }
+        },
+        .with_stmt => |s| {
+            try validateEvalNode(s.object, flags);
+            try validateEvalStatement(s.body, flags);
+        },
+        .function_declaration => |ptr| try validateEvalFunction(zfunctions.asFunctionNode(ptr), flags, false, false),
+        .class_declaration => |ptr| try validateEvalClass(zfunctions.asClassNode(ptr), flags),
+        .export_decl => |e| switch (e) {
+            .declaration => |inner| try validateEvalStatement(inner, flags),
+            .default => |expr| try validateEvalNode(expr, flags),
+            .named, .all => {},
+        },
+    }
+}
+
+fn validateEvalNode(node: *const zparser.Node, flags: EvalValidFlags) EvalValidError!void {
+    switch (node.data) {
+        .identifier => |name| {
+            if (!flags.allow_arguments and std.mem.eql(u8, name, "arguments")) {
+                return error.InvalidArguments;
+            }
+        },
+        .super_expr => {
+            if (!flags.allow_super_property and !flags.allow_super_call) {
+                return error.InvalidSuperProperty;
+            }
+        },
+        .template_literal => |t| for (t.expressions) |e| try validateEvalNode(e, flags),
+        .tagged_template => |t| {
+            try validateEvalNode(t.tag, flags);
+            for (t.expressions) |e| try validateEvalNode(e, flags);
+        },
+        .array_literal => |items| for (items) |maybe_e| if (maybe_e) |e| try validateEvalNode(e, flags),
+        .object_literal => |items| for (items) |item| switch (item) {
+            .spread => |e| try validateEvalNode(e, flags),
+            .property => |p| {
+                if (p.computed) try validateEvalNode(p.key, flags);
+                try validateEvalNode(p.value, flags);
+            },
+        },
+        .spread, .paren, .await_expr => |op| try validateEvalNode(op, flags),
+        .unary => |u| try validateEvalNode(u.operand, flags),
+        .binary => |b| {
+            try validateEvalNode(b.left, flags);
+            try validateEvalNode(b.right, flags);
+        },
+        .logical => |l| {
+            try validateEvalNode(l.left, flags);
+            try validateEvalNode(l.right, flags);
+        },
+        .assignment => |a| {
+            try validateEvalNode(a.target, flags);
+            try validateEvalNode(a.value, flags);
+        },
+        .conditional => |c| {
+            try validateEvalNode(c.test_expr, flags);
+            try validateEvalNode(c.consequent, flags);
+            try validateEvalNode(c.alternate, flags);
+        },
+        .sequence => |items| for (items) |e| try validateEvalNode(e, flags),
+        .call => |c| {
+            if (c.callee.data == .super_expr) {
+                if (!flags.allow_super_call) return error.InvalidSuperCall;
+            } else {
+                try validateEvalNode(c.callee, flags);
+            }
+            for (c.args) |a| try validateEvalNode(a, flags);
+        },
+        .new_expr => |n| {
+            try validateEvalNode(n.callee, flags);
+            if (n.args) |args| for (args) |a| try validateEvalNode(a, flags);
+        },
+        .member => |m| {
+            if (m.object.data == .super_expr) {
+                if (!flags.allow_super_property) return error.InvalidSuperProperty;
+            } else {
+                try validateEvalNode(m.object, flags);
+            }
+            if (m.computed) try validateEvalNode(m.property, flags);
+        },
+        .function_like => |ptr| try validateEvalFunction(zfunctions.asFunctionNode(ptr), flags, false, false),
+        .class_like => |ptr| try validateEvalClass(zfunctions.asClassNode(ptr), flags),
+        .yield_expr => |y| if (y.argument) |a| try validateEvalNode(a, flags),
+        .import_call => |ic| {
+            try validateEvalNode(ic.specifier, flags);
+            if (ic.options) |o| try validateEvalNode(o, flags);
+        },
+        .new_target => if (!flags.allow_new_target) return error.InvalidNewTarget,
+        .number_literal, .bigint_literal, .string_literal, .boolean_literal, .null_literal, .regex_literal, .this_expr, .import_meta => {},
+    }
+}
+
+pub export fn zfe_parse_program(
+    ast_za: *const abi_value.ZIntAlloc,
+    scratch_za: *const abi_value.ZIntAlloc,
+    src_ptr: ?[*]const u8,
+    src_len: usize,
+    opts: *const abi_fe.FeParseOptions,
+    out_prog: *?*const abi_fe.FeProgram,
+    out_info: *abi_fe.FeProgramInfo,
+) callconv(.c) abi_fe.FeParseStatus {
+    const ast_alloc = allocatorFromZInt(ast_za);
+    const scratch_alloc = allocatorFromZInt(scratch_za);
+    const src_in: []const u8 = if (src_ptr) |p| p[0..src_len] else "";
+    const nta: ?bool = switch (opts.new_target_mode) {
+        1 => false,
+        2 => true,
+        else => null,
+    };
+    const parsed = parseProgramInternal(ast_alloc, src_in, opts.stack_limit, nta, opts.is_module != 0) catch |err| {
+        return switch (err) {
+            error.OutOfMemory => .out_of_memory,
+            error.MaxNestingDepthExceeded => .max_nesting_depth,
+            error.UnexpectedToken => .unexpected_token,
+            error.MissingSemicolon => .missing_semicolon,
+            else => .syntax_error,
+        };
+    };
+
+    const has_use_strict = scope_analyzer.hasUseStrict(parsed.program);
+    var has_mod_syntax = false;
+    for (parsed.program) |stmt| {
+        if (stmt.data == .import_decl or stmt.data == .export_decl) {
+            has_mod_syntax = true;
+            break;
+        }
+    }
+    const effective_is_module = (opts.is_module != 0) or (opts.auto_detect_module != 0 and has_mod_syntax);
+    out_info.* = .{
+        .source_ptr = if (parsed.source.len > 0) parsed.source.ptr else null,
+        .source_len = parsed.source.len,
+        .stmts = .{
+            .ptr = @ptrCast(parsed.program.ptr),
+            .len = parsed.program.len,
+        },
+        .has_use_strict = @intFromBool(has_use_strict),
+        .is_module = @intFromBool(effective_is_module),
+    };
+
+    const effective_strict = (opts.outer_strict != 0) or effective_is_module or has_use_strict;
+    normalizePrivateInProgramMode(ast_alloc, parsed.source, parsed.program, effective_strict) catch |err| {
+        return switch (err) {
+            error.InvalidOctalLiteral => .octal_literal,
+            error.InvalidStrictAssignment => .strict_assignment,
+            error.OutOfMemory => .out_of_memory,
+            else => .syntax_error,
+        };
+    };
+
+    if (opts.validate_privates != 0 or (opts.auto_detect_module != 0 and effective_is_module)) {
+        var declared_privates: std.StringHashMapUnmanaged(void) = .empty;
+        defer declared_privates.deinit(scratch_alloc);
+        if (opts.allowed_privates_ptr) |ap_ptr| {
+            for (ap_ptr[0..opts.allowed_privates_len]) |fs| {
+                const pn = fs.slice();
+                const with_hash = if (pn.len > 0 and pn[0] == '#')
+                    pn
+                else
+                    std.fmt.allocPrint(ast_alloc, "#{s}", .{pn}) catch return .out_of_memory;
+                declared_privates.put(scratch_alloc, with_hash, {}) catch return .out_of_memory;
+            }
+        }
+        for (parsed.program) |stmt| {
+            const ok = validatePrivateInStatement(ast_alloc, scratch_alloc, stmt, &declared_privates) catch |err| {
+                return if (err == error.OutOfMemory) .out_of_memory else .undeclared_private;
+            };
+            if (!ok) return .undeclared_private;
+        }
+    }
+
+    if (opts.validate_top_flow != 0) {
+        for (parsed.program) |stmt| {
+            validateTopLevelFlow(stmt, false, false) catch return .illegal_flow;
+        }
+    }
+
+    if (opts.validate_eval_flags != 0) {
+        const flags = EvalValidFlags{
+            .allow_arguments = opts.allow_arguments != 0,
+            .allow_super_call = opts.allow_super_call != 0,
+            .allow_super_property = opts.allow_super_property != 0,
+            .allow_new_target = opts.allow_new_target != 0,
+        };
+        for (parsed.program) |stmt| {
+            validateEvalStatement(stmt, flags) catch |err| {
+                return switch (err) {
+                    error.InvalidArguments => .invalid_arguments,
+                    error.InvalidSuperCall => .invalid_super_call,
+                    error.InvalidSuperProperty => .invalid_super_property,
+                    error.InvalidNewTarget => .invalid_new_target,
+                };
+            };
+        }
+    }
+
+    const box = ast_alloc.create(ProgramBox) catch return .out_of_memory;
+    box.* = .{
+        .source = parsed.source,
+        .stmts = parsed.program,
+        .has_use_strict = has_use_strict,
+        .is_module = effective_is_module,
+    };
+    out_prog.* = @ptrCast(box);
+    return .ok;
+}
+
+pub export fn zfe_program_stmts(prog_h: *const abi_fe.FeProgram) callconv(.c) abi_fe.FeStmtSlice {
+    const box: *const ProgramBox = @ptrCast(@alignCast(prog_h));
+    return .{
+        .ptr = @ptrCast(box.stmts.ptr),
+        .len = box.stmts.len,
+    };
+}
+
+pub export fn zfe_program_stmt_count(prog_h: *const abi_fe.FeProgram) callconv(.c) usize {
+    const box: *const ProgramBox = @ptrCast(@alignCast(prog_h));
+    return box.stmts.len;
+}
+
+pub export fn zfe_program_stmt_slice(
+    prog_h: *const abi_fe.FeProgram,
+    idx: usize,
+    out_kind: *abi_fe.FeStmtEvalKind,
+) callconv(.c) abi_fe.FeStmtSlice {
+    const box: *const ProgramBox = @ptrCast(@alignCast(prog_h));
+    const stmt = box.stmts[idx];
+    out_kind.* = switch (stmt.data) {
+        .function_declaration => .skip_fn_decl,
+        .variable, .empty, .class_declaration => .empty_completion,
+        else => .value_completion,
+    };
+    const sub = box.stmts[idx .. idx + 1];
+    return .{
+        .ptr = @ptrCast(sub.ptr),
+        .len = 1,
+    };
+}
+
+const ExprStmtBuf = struct {
+    stmt: zstatements.Statement,
+    arr: [1]*const zstatements.Statement,
+};
+
+pub export fn zfe_init_expr_stmt_buf(
+    expr_h: *const abi_fe.FeExpr,
+    buf_ptr: [*]u8,
+    buf_len: usize,
+) callconv(.c) abi_fe.FeStmtSlice {
+    comptime std.debug.assert(@sizeOf(ExprStmtBuf) <= 128 and @alignOf(ExprStmtBuf) <= 16);
+    std.debug.assert(buf_len >= @sizeOf(ExprStmtBuf));
+    const expr: *zparser.Node = @ptrCast(@alignCast(@constCast(expr_h)));
+    const es: *ExprStmtBuf = @ptrCast(@alignCast(buf_ptr));
+    es.stmt = .{
+        .start = expr.start,
+        .end = expr.end,
+        .data = .{ .expr_stmt = expr },
+    };
+    es.arr = .{&es.stmt};
+    return .{
+        .ptr = @ptrCast(&es.arr),
+        .len = 1,
+    };
+}
+
+fn appendHoistedVarPattern(
+    alloc: Allocator,
+    pat: *const zstatements.BindingPattern,
+    in_we: bool,
+    list: *std.ArrayList(abi_fe.FeHoistedVar),
+) !void {
+    switch (pat.*) {
+        .identifier => |id| try list.append(alloc, .{
+            .name_ptr = if (id.name.len > 0) id.name.ptr else null,
+            .name_len = id.name.len,
+            .is_obj_rest = 0,
+            .in_with_or_export = @intFromBool(in_we),
+        }),
+        .array => |arr| {
+            for (arr.elements) |maybe_el| if (maybe_el) |el| try appendHoistedVarPattern(alloc, el.pattern, in_we, list);
+            if (arr.rest) |r| try appendHoistedVarPattern(alloc, r, in_we, list);
+        },
+        .object => |obj| {
+            for (obj.properties) |p| try appendHoistedVarPattern(alloc, p.value, in_we, list);
+            if (obj.rest) |r| try list.append(alloc, .{
+                .name_ptr = if (r.name.len > 0) r.name.ptr else null,
+                .name_len = r.name.len,
+                .is_obj_rest = 1,
+                .in_with_or_export = @intFromBool(in_we),
+            });
+        },
+    }
+}
+
+fn collectHoistedVarsInStmt(
+    alloc: Allocator,
+    stmt: *const zstatements.Statement,
+    in_we: bool,
+    list: *std.ArrayList(abi_fe.FeHoistedVar),
+) !void {
+    switch (stmt.data) {
+        .variable => |v| if (v.kind == .@"var") {
+            for (v.declarators) |d| try appendHoistedVarPattern(alloc, d.pattern, in_we, list);
+        },
+        .block => |stmts| for (stmts) |s| try collectHoistedVarsInStmt(alloc, s, in_we, list),
+        .if_stmt => |s| {
+            try collectHoistedVarsInStmt(alloc, s.consequent, in_we, list);
+            if (s.alternate) |alt| try collectHoistedVarsInStmt(alloc, alt, in_we, list);
+        },
+        .while_stmt => |s| try collectHoistedVarsInStmt(alloc, s.body, in_we, list),
+        .do_while => |s| try collectHoistedVarsInStmt(alloc, s.body, in_we, list),
+        .for_stmt => |s| {
+            switch (s.head) {
+                .c_style => |head| if (head.init) |ic| switch (ic) {
+                    .decl => |d| if (d.kind == .@"var") for (d.declarators) |decl| try appendHoistedVarPattern(alloc, decl.pattern, in_we, list),
+                    .expr => {},
+                },
+                .for_in => |head| switch (head.binding) {
+                    .declared => |d| if (d.kind == .@"var") try appendHoistedVarPattern(alloc, d.pattern, in_we, list),
+                    .existing, .existing_pattern => {},
+                },
+                .for_of => |head| switch (head.binding) {
+                    .declared => |d| if (d.kind == .@"var") try appendHoistedVarPattern(alloc, d.pattern, in_we, list),
+                    .existing, .existing_pattern => {},
+                },
+            }
+            try collectHoistedVarsInStmt(alloc, s.body, in_we, list);
+        },
+        .labelled => |s| try collectHoistedVarsInStmt(alloc, s.body, in_we, list),
+        .try_stmt => |s| {
+            try collectHoistedVarsInStmt(alloc, s.block, in_we, list);
+            if (s.handler) |h| try collectHoistedVarsInStmt(alloc, h.body, in_we, list);
+            if (s.finalizer) |fin| try collectHoistedVarsInStmt(alloc, fin, in_we, list);
+        },
+        .switch_stmt => |s| for (s.cases) |case| for (case.consequent) |cs| try collectHoistedVarsInStmt(alloc, cs, in_we, list),
+        .with_stmt => |s| try collectHoistedVarsInStmt(alloc, s.body, true, list),
+        .export_decl => |e| switch (e) {
+            .declaration => |inner| try collectHoistedVarsInStmt(alloc, inner, true, list),
+            else => {},
+        },
+        else => {},
+    }
+}
+
+fn appendDirectPatternDecls(
+    alloc: Allocator,
+    pat: *const zstatements.BindingPattern,
+    kind: abi_fe.FeDirectDeclKind,
+    is_const_like: bool,
+    is_export: bool,
+    list: *std.ArrayList(abi_fe.FeDirectDecl),
+) !void {
+    switch (pat.*) {
+        .identifier => |id| try list.append(alloc, .{
+            .name_ptr = if (id.name.len > 0) id.name.ptr else null,
+            .name_len = id.name.len,
+            .kind = kind,
+            .is_const_like = @intFromBool(is_const_like),
+            .is_export = @intFromBool(is_export),
+        }),
+        .array => |arr| {
+            for (arr.elements) |maybe_el| if (maybe_el) |el| try appendDirectPatternDecls(alloc, el.pattern, kind, is_const_like, is_export, list);
+            if (arr.rest) |r| try appendDirectPatternDecls(alloc, r, kind, is_const_like, is_export, list);
+        },
+        .object => |obj| {
+            for (obj.properties) |p| try appendDirectPatternDecls(alloc, p.value, kind, is_const_like, is_export, list);
+            if (obj.rest) |r| try list.append(alloc, .{
+                .name_ptr = if (r.name.len > 0) r.name.ptr else null,
+                .name_len = r.name.len,
+                .kind = kind,
+                .is_const_like = @intFromBool(is_const_like),
+                .is_export = @intFromBool(is_export),
+            });
+        },
+    }
+}
+
+fn collectDirectDeclsInStmt(
+    alloc: Allocator,
+    stmt: *const zstatements.Statement,
+    is_export: bool,
+    list: *std.ArrayList(abi_fe.FeDirectDecl),
+) !void {
+    switch (stmt.data) {
+        .function_declaration => |ptr| {
+            const fnode = zfunctions.asFunctionNode(ptr);
+            const fname = fnode.kind.function_decl.name;
+            try list.append(alloc, .{
+                .name_ptr = if (fname.len > 0) fname.ptr else null,
+                .name_len = fname.len,
+                .fn_handle = @ptrCast(fnode),
+                .kind = .func_decl,
+                .is_export = @intFromBool(is_export),
+            });
+        },
+        .variable => |v| {
+            if (v.kind == .@"var") {
+                for (v.declarators) |d| try appendDirectPatternDecls(alloc, d.pattern, .var_check, false, is_export, list);
+            } else {
+                const is_const_like = v.kind == .@"const" or v.kind == .using or v.kind == .await_using;
+                for (v.declarators) |d| try appendDirectPatternDecls(alloc, d.pattern, .lex_binding, is_const_like, is_export, list);
+            }
+        },
+        .class_declaration => |ptr| {
+            const cname = zfunctions.asClassNode(ptr).name.?;
+            try list.append(alloc, .{
+                .name_ptr = if (cname.len > 0) cname.ptr else null,
+                .name_len = cname.len,
+                .kind = .class_decl,
+                .is_export = @intFromBool(is_export),
+            });
+        },
+        .export_decl => |e| switch (e) {
+            .declaration => |inner| try collectDirectDeclsInStmt(alloc, inner, true, list),
+            else => {},
+        },
+        else => {},
+    }
+}
+
+fn appendEvalVarChecks(
+    alloc: Allocator,
+    pat: *const zstatements.BindingPattern,
+    list: *std.ArrayList(abi_fe.FeEvalGlobalCheck),
+) !void {
+    switch (pat.*) {
+        .identifier => |id| try list.append(alloc, .{
+            .name_ptr = if (id.name.len > 0) id.name.ptr else null,
+            .name_len = id.name.len,
+            .is_func = 0,
+        }),
+        .array => |arr| {
+            for (arr.elements) |maybe_el| if (maybe_el) |el| try appendEvalVarChecks(alloc, el.pattern, list);
+            if (arr.rest) |r| try appendEvalVarChecks(alloc, r, list);
+        },
+        .object => |obj| {
+            for (obj.properties) |p| try appendEvalVarChecks(alloc, p.value, list);
+            if (obj.rest) |r| try list.append(alloc, .{
+                .name_ptr = if (r.name.len > 0) r.name.ptr else null,
+                .name_len = r.name.len,
+                .is_func = 0,
+            });
+        },
+    }
+}
+
+fn collectEvalGlobalChecksInStmt(
+    alloc: Allocator,
+    stmt: *const zstatements.Statement,
+    list: *std.ArrayList(abi_fe.FeEvalGlobalCheck),
+) !void {
+    switch (stmt.data) {
+        .function_declaration => |ptr| {
+            const fname = zfunctions.asFunctionNode(ptr).kind.function_decl.name;
+            try list.append(alloc, .{
+                .name_ptr = if (fname.len > 0) fname.ptr else null,
+                .name_len = fname.len,
+                .is_func = 1,
+            });
+        },
+        .variable => |v| if (v.kind == .@"var") {
+            for (v.declarators) |d| try appendEvalVarChecks(alloc, d.pattern, list);
+        },
+        .block => |inner| for (inner) |s| try collectEvalGlobalChecksInStmt(alloc, s, list),
+        .if_stmt => |i| {
+            try collectEvalGlobalChecksInStmt(alloc, i.consequent, list);
+            if (i.alternate) |alt| try collectEvalGlobalChecksInStmt(alloc, alt, list);
+        },
+        .while_stmt => |w| try collectEvalGlobalChecksInStmt(alloc, w.body, list),
+        .do_while => |d| try collectEvalGlobalChecksInStmt(alloc, d.body, list),
+        .for_stmt => |f| {
+            switch (f.head) {
+                .c_style => |cs| if (cs.init) |init| switch (init) {
+                    .decl => |d| if (d.kind == .@"var") for (d.declarators) |decl| try appendEvalVarChecks(alloc, decl.pattern, list),
+                    else => {},
+                },
+                .for_in => |fi| switch (fi.binding) {
+                    .declared => |d| if (d.kind == .@"var") try appendEvalVarChecks(alloc, d.pattern, list),
+                    else => {},
+                },
+                .for_of => |fo| switch (fo.binding) {
+                    .declared => |d| if (d.kind == .@"var") try appendEvalVarChecks(alloc, d.pattern, list),
+                    else => {},
+                },
+            }
+            try collectEvalGlobalChecksInStmt(alloc, f.body, list);
+        },
+        .try_stmt => |t| {
+            try collectEvalGlobalChecksInStmt(alloc, t.block, list);
+            if (t.handler) |h| try collectEvalGlobalChecksInStmt(alloc, h.body, list);
+            if (t.finalizer) |fin| try collectEvalGlobalChecksInStmt(alloc, fin, list);
+        },
+        .switch_stmt => |s| for (s.cases) |sc| for (sc.consequent) |cs| try collectEvalGlobalChecksInStmt(alloc, cs, list),
+        .labelled => |l| try collectEvalGlobalChecksInStmt(alloc, l.body, list),
+        else => {},
+    }
+}
+
+fn checkDupLexPattern(
+    alloc: Allocator,
+    pat: *const zstatements.BindingPattern,
+    set: *std.StringHashMapUnmanaged(void),
+) !?[]const u8 {
+    switch (pat.*) {
+        .identifier => |id| {
+            if (set.contains(id.name)) return id.name;
+            try set.put(alloc, id.name, {});
+            return null;
+        },
+        .array => |arr| {
+            for (arr.elements) |maybe_el| if (maybe_el) |el| {
+                if (try checkDupLexPattern(alloc, el.pattern, set)) |dup| return dup;
+            };
+            if (arr.rest) |r| return checkDupLexPattern(alloc, r, set);
+            return null;
+        },
+        .object => |obj| {
+            for (obj.properties) |p| {
+                if (try checkDupLexPattern(alloc, p.value, set)) |dup| return dup;
+            }
+            if (obj.rest) |r| {
+                if (set.contains(r.name)) return r.name;
+                try set.put(alloc, r.name, {});
+            }
+            return null;
+        },
+    }
+}
+
+pub export fn zfe_extract_program_decls(
+    scratch_za: *const abi_value.ZIntAlloc,
+    prog_h: *const abi_fe.FeProgram,
+    out: *abi_fe.FeProgramDecls,
+) callconv(.c) u8 {
+    const alloc = allocatorFromZInt(scratch_za);
+    const box: *const ProgramBox = @ptrCast(@alignCast(prog_h));
+
+    var hoisted_vars: std.ArrayList(abi_fe.FeHoistedVar) = .empty;
+    errdefer hoisted_vars.deinit(alloc);
+    var direct_decls: std.ArrayList(abi_fe.FeDirectDecl) = .empty;
+    errdefer direct_decls.deinit(alloc);
+    var eval_checks: std.ArrayList(abi_fe.FeEvalGlobalCheck) = .empty;
+    errdefer eval_checks.deinit(alloc);
+
+    var early_kind: abi_fe.FeEarlyDeclErr = .none;
+    var early_name: []const u8 = "";
+    {
+        var lex_set: std.StringHashMapUnmanaged(void) = .empty;
+        defer lex_set.deinit(alloc);
+        for (box.stmts) |stmt| {
+            validateTopLevelFlow(stmt, false, false) catch {
+                early_kind = .illegal_flow;
+                break;
+            };
+            switch (stmt.data) {
+                .variable => |v| if (v.kind != .@"var") {
+                    for (v.declarators) |d| {
+                        const maybe_dup = checkDupLexPattern(alloc, d.pattern, &lex_set) catch return 0;
+                        if (maybe_dup) |dup| {
+                            early_kind = .duplicate_lex;
+                            early_name = dup;
+                            break;
+                        }
+                    }
+                    if (early_kind != .none) break;
+                },
+                .class_declaration => |ptr| {
+                    const cname = zfunctions.asClassNode(ptr).name.?;
+                    if (lex_set.contains(cname)) {
+                        early_kind = .duplicate_lex;
+                        early_name = cname;
+                        break;
+                    }
+                    lex_set.put(alloc, cname, {}) catch return 0;
+                },
+                else => {},
+            }
+        }
+    }
+
+    for (box.stmts) |stmt| {
+        collectHoistedVarsInStmt(alloc, stmt, false, &hoisted_vars) catch return 0;
+        collectDirectDeclsInStmt(alloc, stmt, false, &direct_decls) catch return 0;
+        collectEvalGlobalChecksInStmt(alloc, stmt, &eval_checks) catch return 0;
+    }
+
+    const hv_slice = hoisted_vars.toOwnedSlice(alloc) catch return 0;
+    const dd_slice = direct_decls.toOwnedSlice(alloc) catch {
+        alloc.free(hv_slice);
+        return 0;
+    };
+    const ec_slice = eval_checks.toOwnedSlice(alloc) catch {
+        alloc.free(dd_slice);
+        alloc.free(hv_slice);
+        return 0;
+    };
+
+    out.* = .{
+        .hoisted_vars_ptr = if (hv_slice.len > 0) hv_slice.ptr else null,
+        .hoisted_vars_len = hv_slice.len,
+        .direct_decls_ptr = if (dd_slice.len > 0) dd_slice.ptr else null,
+        .direct_decls_len = dd_slice.len,
+        .eval_checks_ptr = if (ec_slice.len > 0) ec_slice.ptr else null,
+        .eval_checks_len = ec_slice.len,
+        .early_err_kind = early_kind,
+        .early_err_name_ptr = if (early_name.len > 0) early_name.ptr else null,
+        .early_err_name_len = early_name.len,
+    };
+    return 1;
+}
+
+pub export fn zfe_free_program_decls(
+    scratch_za: *const abi_value.ZIntAlloc,
+    decls: *abi_fe.FeProgramDecls,
+) callconv(.c) void {
+    const alloc = allocatorFromZInt(scratch_za);
+    if (decls.hoisted_vars_ptr) |p| alloc.free(p[0..decls.hoisted_vars_len]);
+    if (decls.direct_decls_ptr) |p| alloc.free(p[0..decls.direct_decls_len]);
+    if (decls.eval_checks_ptr) |p| alloc.free(p[0..decls.eval_checks_len]);
+    decls.* = .{};
+}
