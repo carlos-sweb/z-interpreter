@@ -94,18 +94,21 @@ fn promiseConstructor(ctx: *anyopaque, allocator: Allocator, this_value: JSValue
     const resolve_fn = try interp(ctx).gcNewFunction(.{ .ctx = cap, .name = "", .arity = 1, .call = capResolve });
     const reject_fn = try interp(ctx).gcNewFunction(.{ .ctx = cap, .name = "", .arity = 1, .call = capReject });
 
-    _ = self.invokeFunctionAlloc(executor, allocator, JSValue.UNDEFINED, &.{ resolve_fn, reject_fn }) catch |err0| {
+    if (self.invokeFunctionAlloc(executor, allocator, JSValue.UNDEFINED, &.{ resolve_fn, reject_fn })) |exec_res| {
+        exec_res.deinit();
+    } else |err0| {
         const err = self.throwIfGap(err0);
         if (err != error.JsThrow) return err;
         const ex = self.pending_exception.?;
         self.pending_exception = null;
         if (!cap.already_resolved) {
             cap.already_resolved = true;
+            defer ex.deinit();
             try self.rejectPromiseValue(p, ex);
         } else {
             ex.deinit();
         }
-    };
+    }
     return p;
 }
 
@@ -477,8 +480,8 @@ pub const AllCtx = struct {
             for (c.results) |r| _ = try array.asArray().value.push(r.retain());
             break :blk array;
         };
+        defer out_val.deinit();
         if (c.resolve_fn.isFunction()) {
-            defer out_val.deinit();
             const r = try c.interp.invokeFunction(c.resolve_fn, JSValue.UNDEFINED, &.{out_val});
             r.deinit();
         } else {

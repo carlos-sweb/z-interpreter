@@ -171,11 +171,22 @@ pub fn regexState(self: *Interpreter, value: JSValue) *RegexState {
 
 /// Stores a named own property on an array (via the array_props side
 /// table) -- exec/match result arrays' index/input/groups.
+/// Takes ownership of `value` (releasing it on OOM or if displacing an existing value).
 pub fn setArrayExtra(self: *Interpreter, array: JSValue, key: []const u8, value: JSValue) anyerror!void {
     const arena = self.gc_allocator;
-    const gop = try self.array_props.getOrPut(arena, @intFromPtr(array.asArray()));
-    if (!gop.found_existing) gop.value_ptr.* = try self.gcNewObject();
-    try gop.value_ptr.asObject().value.set(key, value.retain());
+    const arr_key = @intFromPtr(array.asArray());
+    const gop = self.array_props.getOrPut(arena, arr_key) catch |err| {
+        value.deinit();
+        return err;
+    };
+    if (!gop.found_existing) {
+        gop.value_ptr.* = self.gcNewObject() catch |err| {
+            _ = self.array_props.remove(arr_key);
+            value.deinit();
+            return err;
+        };
+    }
+    try gop.value_ptr.objectSet(key, value);
 }
 
 /// A named own property of an array, if any (array_props side table).
@@ -433,12 +444,9 @@ pub fn toPrimitive(self: *Interpreter, v: JSValue, hint: PrimitiveHint) anyerror
             }
             const hint_str = try self.gcNewString(@tagName(hint));
             defer hint_str.deinit();
-            // A call's result may be BORROWED: `return someVar` hands back
-            // the binding's own reference unretained (invokeFunctionNode
-            // returns the completion value as-is). Never deinit it; retain
-            // what we return. Worst case a fresh result lives until GC.
             const result = try self.callValue(exotic, v, &.{hint_str}, "[Symbol.toPrimitive]");
-            if (isPrimitiveTag(result)) return result.retain();
+            if (isPrimitiveTag(result)) return result;
+            result.deinit();
             return self.throwError(.type_error, "Cannot convert object to primitive value", .{});
         }
     }
@@ -463,7 +471,8 @@ pub fn ordinaryToPrimitive(self: *Interpreter, v: JSValue, hint: OrdinaryHint) a
         defer method.deinit();
         if (!method.isFunction() and !method.isProxy()) continue;
         const result = try self.callValue(method, v, &.{}, method_name);
-        if (isPrimitiveTag(result)) return result.retain();
+        if (isPrimitiveTag(result)) return result;
+        result.deinit();
     }
     return self.throwError(.type_error, "Cannot convert object to primitive value", .{});
 }

@@ -531,6 +531,7 @@ fn arrayJoin(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: [
     while (i < len) : (i += 1) {
         if (i > 0) try appendWtf8Merged(&buf, allocator, sep);
         const item = (try arrayLikeElem(ctx, allocator, obj, i)) orelse JSValue.UNDEFINED;
+        defer item.deinit();
         const piece = try Interpreter.joinElementToStringJS(self, item, allocator);
         defer allocator.free(piece);
         try appendWtf8Merged(&buf, allocator, piece);
@@ -565,7 +566,8 @@ fn arraySlice(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: 
         var i = start;
         while (i < end) : (i += 1) {
             if (try arrayLikeElem(ctx, allocator, obj, i)) |item| {
-                _ = try result.asArray().value.push(item.retain());
+                errdefer item.deinit();
+                _ = try result.asArray().value.push(item);
             } else {
                 try result.asArray().value.appendHole();
             }
@@ -751,6 +753,7 @@ fn arrayMap(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []
     var i: usize = 0;
     while (i < len) : (i += 1) {
         if (try arrayLikeElem(ctx, allocator, obj, i)) |item| {
+            defer item.deinit();
             const v = try callCallbackWithThis(self, cb, allocator, this_arg, item, i, obj);
             if (sp.is_default) {
                 _ = try result.asArray().value.push(v);
@@ -779,7 +782,10 @@ fn arrayFilter(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args:
     var i: usize = 0;
     while (i < len) : (i += 1) {
         const item = try arrayLikeElem(ctx, allocator, obj, i) orelse continue;
-        if (coercion.isTruthy(try callCallbackWithThis(self, cb, allocator, this_arg, item, i, obj))) {
+        defer item.deinit();
+        const pred = try callCallbackWithThis(self, cb, allocator, this_arg, item, i, obj);
+        defer pred.deinit();
+        if (coercion.isTruthy(pred)) {
             if (sp.is_default) {
                 _ = try result.asArray().value.push(item.retain());
             } else {
@@ -800,7 +806,9 @@ fn arrayForEach(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args
     var i: usize = 0;
     while (i < len) : (i += 1) {
         const item = try arrayLikeElem(ctx, allocator, obj, i) orelse continue;
-        _ = try callCallbackWithThis(interp(ctx), cb, allocator, this_arg, item, i, obj);
+        defer item.deinit();
+        const res = try callCallbackWithThis(interp(ctx), cb, allocator, this_arg, item, i, obj);
+        res.deinit();
     }
     return JSValue.UNDEFINED;
 }
@@ -810,9 +818,10 @@ fn arrayReduce(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args:
     defer obj.deinit();
     const len = try arrayLikeLength(ctx, obj);
     const cb = try requireCallback(ctx, args);
-    var acc: JSValue = undefined;
+    var acc: JSValue = JSValue.UNDEFINED;
     var have = args.len > 1;
     if (have) acc = args[1].retain();
+    errdefer if (have) acc.deinit();
     var i: usize = 0;
     while (i < len) : (i += 1) {
         const item = try arrayLikeElem(ctx, allocator, obj, i) orelse continue;
@@ -821,9 +830,14 @@ fn arrayReduce(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args:
             have = true;
             continue;
         }
+        defer item.deinit();
+        const old_acc = acc;
+        have = false;
+        defer old_acc.deinit();
         acc = try interp(ctx).invokeFunctionAlloc(cb, allocator, JSValue.UNDEFINED, &.{
-            acc, item, JSValue.fromNumber(@floatFromInt(i)), obj,
+            old_acc, item, JSValue.fromNumber(@floatFromInt(i)), obj,
         });
+        have = true;
     }
     if (!have) return interp(ctx).throwError(.type_error, "Reduce of empty array with no initial value", .{});
     return acc;
@@ -838,7 +852,10 @@ fn arrayFind(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: [
     var i: usize = 0;
     while (i < len) : (i += 1) {
         const item = (try arrayLikeElem(ctx, allocator, obj, i)) orelse JSValue.UNDEFINED;
-        if (coercion.isTruthy(try callCallbackWithThis(interp(ctx), cb, allocator, this_arg, item, i, obj))) return item.retain();
+        defer item.deinit();
+        const pred = try callCallbackWithThis(interp(ctx), cb, allocator, this_arg, item, i, obj);
+        defer pred.deinit();
+        if (coercion.isTruthy(pred)) return item.retain();
     }
     return JSValue.UNDEFINED;
 }
@@ -852,7 +869,10 @@ fn arraySome(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: [
     var i: usize = 0;
     while (i < len) : (i += 1) {
         const item = try arrayLikeElem(ctx, allocator, obj, i) orelse continue;
-        if (coercion.isTruthy(try callCallbackWithThis(interp(ctx), cb, allocator, this_arg, item, i, obj))) return JSValue.fromBool(true);
+        defer item.deinit();
+        const pred = try callCallbackWithThis(interp(ctx), cb, allocator, this_arg, item, i, obj);
+        defer pred.deinit();
+        if (coercion.isTruthy(pred)) return JSValue.fromBool(true);
     }
     return JSValue.fromBool(false);
 }
@@ -866,7 +886,10 @@ fn arrayEvery(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: 
     var i: usize = 0;
     while (i < len) : (i += 1) {
         const item = try arrayLikeElem(ctx, allocator, obj, i) orelse continue;
-        if (!coercion.isTruthy(try callCallbackWithThis(interp(ctx), cb, allocator, this_arg, item, i, obj))) return JSValue.fromBool(false);
+        defer item.deinit();
+        const pred = try callCallbackWithThis(interp(ctx), cb, allocator, this_arg, item, i, obj);
+        defer pred.deinit();
+        if (!coercion.isTruthy(pred)) return JSValue.fromBool(false);
     }
     return JSValue.fromBool(true);
 }
@@ -1072,7 +1095,10 @@ fn arrayFindIndex(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, ar
     var i: usize = 0;
     while (i < len) : (i += 1) {
         const item = (try arrayLikeElem(ctx, allocator, obj, i)) orelse JSValue.UNDEFINED;
-        if (coercion.isTruthy(try callCallbackWithThis(interp(ctx), cb, allocator, this_arg, item, i, obj))) return JSValue.fromNumber(@floatFromInt(i));
+        defer item.deinit();
+        const pred = try callCallbackWithThis(interp(ctx), cb, allocator, this_arg, item, i, obj);
+        defer pred.deinit();
+        if (coercion.isTruthy(pred)) return JSValue.fromNumber(@floatFromInt(i));
     }
     return JSValue.fromNumber(-1);
 }
@@ -1086,7 +1112,10 @@ fn arrayFindLast(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, arg
     while (i > 0) {
         i -= 1;
         const item = (try arrayLikeElem(ctx, allocator, obj, i)) orelse JSValue.UNDEFINED;
-        if (coercion.isTruthy(try callCallbackWithThis(interp(ctx), cb, allocator, this_arg, item, i, obj))) return item.retain();
+        defer item.deinit();
+        const pred = try callCallbackWithThis(interp(ctx), cb, allocator, this_arg, item, i, obj);
+        defer pred.deinit();
+        if (coercion.isTruthy(pred)) return item.retain();
     }
     return JSValue.UNDEFINED;
 }
@@ -1100,7 +1129,10 @@ fn arrayFindLastIndex(ctx: *anyopaque, allocator: Allocator, this_value: JSValue
     while (i > 0) {
         i -= 1;
         const item = (try arrayLikeElem(ctx, allocator, obj, i)) orelse JSValue.UNDEFINED;
-        if (coercion.isTruthy(try callCallbackWithThis(interp(ctx), cb, allocator, this_arg, item, i, obj))) return JSValue.fromNumber(@floatFromInt(i));
+        defer item.deinit();
+        const pred = try callCallbackWithThis(interp(ctx), cb, allocator, this_arg, item, i, obj);
+        defer pred.deinit();
+        if (coercion.isTruthy(pred)) return JSValue.fromNumber(@floatFromInt(i));
     }
     return JSValue.fromNumber(-1);
 }
@@ -1110,9 +1142,10 @@ fn arrayReduceRight(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, 
     defer obj.deinit();
     var i: usize = try arrayLikeLength(ctx, obj);
     const cb = try requireCallback(ctx, args);
-    var acc: JSValue = undefined;
+    var acc: JSValue = JSValue.UNDEFINED;
     var have = args.len > 1;
     if (have) acc = args[1].retain();
+    errdefer if (have) acc.deinit();
     while (i > 0) {
         i -= 1;
         const item = try arrayLikeElem(ctx, allocator, obj, i) orelse continue;
@@ -1121,7 +1154,12 @@ fn arrayReduceRight(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, 
             have = true;
             continue;
         }
-        acc = try interp(ctx).invokeFunctionAlloc(cb, allocator, JSValue.UNDEFINED, &.{ acc, item, JSValue.fromNumber(@floatFromInt(i)), obj });
+        defer item.deinit();
+        const old_acc = acc;
+        have = false;
+        defer old_acc.deinit();
+        acc = try interp(ctx).invokeFunctionAlloc(cb, allocator, JSValue.UNDEFINED, &.{ old_acc, item, JSValue.fromNumber(@floatFromInt(i)), obj });
+        have = true;
     }
     if (!have) return interp(ctx).throwError(.type_error, "Reduce of empty array with no initial value", .{});
     return acc;
@@ -1141,7 +1179,9 @@ fn arrayFlatMap(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args
     var i: usize = 0;
     while (i < len) : (i += 1) {
         const item = try arrayLikeElem(ctx, allocator, obj, i) orelse continue;
+        defer item.deinit();
         const v = try callCallbackWithThis(self, cb, allocator, this_arg, item, i, obj);
+        defer v.deinit();
         if (try isArrayValue(self, v)) {
             const vlen = try arrayLikeLength(ctx, v);
             var j: usize = 0;
@@ -1337,7 +1377,7 @@ fn arrayToReversed(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, a
     while (i > 0) {
         i -= 1;
         const item = (try arrayLikeElem(ctx, allocator, obj, i)) orelse JSValue.UNDEFINED;
-        _ = try result.asArray().value.push(item.retain());
+        _ = try result.asArray().value.push(item);
     }
     return result;
 }
@@ -1369,7 +1409,7 @@ fn arrayToSorted(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, arg
         items[j] = key;
     }
     var result = try interp(ctx).gcNewArray();
-    for (items) |it| _ = try result.asArray().value.push(it.retain());
+    for (items) |it| _ = try result.asArray().value.push(it);
     return result;
 }
 
@@ -1403,13 +1443,13 @@ fn arrayToSpliced(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, ar
     var i: usize = 0;
     while (i < actual_start) : (i += 1) {
         const item = (try arrayLikeElem(ctx, allocator, obj, i)) orelse JSValue.UNDEFINED;
-        _ = try result.asArray().value.push(item.retain());
+        _ = try result.asArray().value.push(item);
     }
     for (raw_inserts) |ins| _ = try result.asArray().value.push(ins.retain());
     i = actual_start + delete_count;
     while (i < len) : (i += 1) {
         const item = (try arrayLikeElem(ctx, allocator, obj, i)) orelse JSValue.UNDEFINED;
-        _ = try result.asArray().value.push(item.retain());
+        _ = try result.asArray().value.push(item);
     }
     return result;
 }
@@ -1437,7 +1477,7 @@ fn arrayWith(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: [
             _ = try result.asArray().value.push(value.retain());
         } else {
             const item = (try arrayLikeElem(ctx, allocator, obj, i)) orelse JSValue.UNDEFINED;
-            _ = try result.asArray().value.push(item.retain());
+            _ = try result.asArray().value.push(item);
         }
     }
     return result;

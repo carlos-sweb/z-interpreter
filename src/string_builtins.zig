@@ -706,10 +706,12 @@ fn stringRaw(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: [
         return self.throwError(.type_error, "Cannot convert undefined or null to object", .{});
     }
     const raw = try self.getProperty(template, "raw");
+    defer raw.deinit();
     if (raw.tag() == .undefined or raw.tag() == .null) {
         return self.throwError(.type_error, "Cannot convert undefined or null to object", .{});
     }
     const len_val = try self.getProperty(raw, "length");
+    defer len_val.deinit();
     const len_f = try self.toNumberJS(len_val);
     // ToLength clamps to [0, 2^53-1] (real spec) -- well within usize
     // range on any platform this engine targets, so a straight
@@ -724,6 +726,7 @@ fn stringRaw(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: [
         const key = try std.fmt.allocPrint(allocator, "{d}", .{i});
         defer allocator.free(key);
         const lit_val = try self.getProperty(raw, key);
+        defer lit_val.deinit();
         const lit = try self.toDisplayStringJS(allocator, lit_val);
         defer allocator.free(lit);
         try out.appendSlice(allocator, lit);

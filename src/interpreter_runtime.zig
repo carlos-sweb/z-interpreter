@@ -844,8 +844,11 @@ fn arrayPushSpreadInner(it: *Interpreter, arr: JSValue, iterable: JSValue) !void
     if (!arr.isArray()) return error.InvalidArgument;
     const items = try it.iterableItems(iterable);
     defer it.gc_allocator.free(items);
+    var moved: usize = 0;
+    errdefer for (items[moved..]) |item| item.deinit();
     for (items) |item| {
-        _ = try arr.asArray().value.push(item.retain());
+        _ = try arr.asArray().value.push(item);
+        moved += 1;
     }
 }
 
@@ -2336,8 +2339,10 @@ fn stepAsyncVm(ctx: *@import("interpreter_gc.zig").AsyncVmCtx, resume_kind: u8, 
         return;
     }
     if (out_status == 2) {
+        const has_pe = self.pending_exception != null;
         const ex = self.pending_exception orelse res_val;
         self.pending_exception = null;
+        defer if (has_pe) ex.deinit();
         const p = ctx.promise.retain();
         defer p.deinit();
         finishAsyncVmCtx(ctx);
@@ -4022,11 +4027,12 @@ pub fn runPendingJob(self: *Interpreter) anyerror!void {
     if (self.pending_jobs.items.len == 0) return;
     const job = self.pending_jobs.orderedRemove(0);
     const arena = self.gc_allocator;
-    // The job holds its own reference to its argument and handler (the
-    // promise that queued it may be gone by now); dropped once it ran.
+    // The job holds its own reference to its argument, handler, and derived
+    // promise (the promise that queued it may be gone by now); dropped once it ran.
     defer {
         job.argument.deinit();
         if (job.handler) |h| h.deinit();
+        if (job.derived) |d| d.deinit();
     }
 
     const handler = job.handler orelse {
@@ -4045,9 +4051,11 @@ pub fn runPendingJob(self: *Interpreter) anyerror!void {
         if (err != error.JsThrow) return err;
         const ex = self.pending_exception.?;
         self.pending_exception = null;
+        defer ex.deinit();
         if (job.derived) |d| try self.settlePromise(d, .rejected, ex);
         return;
     };
+    defer result.deinit();
     if (job.derived) |d| try self.resolvePromise(d, result);
 }
 
@@ -4068,6 +4076,7 @@ fn thenableJobCall(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, a
         self.pending_exception = null;
         if (!cap.already_resolved) {
             cap.already_resolved = true;
+            defer ex.deinit();
             try self.rejectPromiseValue(c.aux, ex);
         } else {
             ex.deinit();
@@ -4086,6 +4095,7 @@ pub fn resolvePromise(self: *Interpreter, p: JSValue, value: JSValue) anyerror!v
     if (value.isPromise()) {
         if (value.asPromise() == p.asPromise()) {
             const cycle = try self.gcNewError(.type_error, "Chaining cycle detected for promise");
+            defer cycle.deinit();
             return self.settlePromise(p, .rejected, cycle);
         }
     }
@@ -4095,6 +4105,7 @@ pub fn resolvePromise(self: *Interpreter, p: JSValue, value: JSValue) anyerror!v
             if (err != error.JsThrow) return err;
             const ex = self.pending_exception.?;
             self.pending_exception = null;
+            defer ex.deinit();
             return self.settlePromise(p, .rejected, ex);
         };
         if (then_val.isFunction()) {
@@ -4124,10 +4135,16 @@ pub fn rejectPromiseValue(self: *Interpreter, p: JSValue, reason: JSValue) anyer
 /// Settles (idempotently -- a second settle is the spec's no-op) and
 /// enqueues every stored reaction with the settlement.
 pub fn settlePromise(self: *Interpreter, p: JSValue, state: zvalue.PromiseState, value: JSValue) anyerror!void {
+    if (p.asPromise().value.state != .pending) return;
     const arena = self.gc_allocator;
     const reactions = try p.asPromise().value.settle(arena, state, value.retain());
     defer arena.free(reactions);
     for (reactions) |r| {
+        if (state == .fulfilled) {
+            if (r.on_rejected) |unused| unused.deinit();
+        } else {
+            if (r.on_fulfilled) |unused| unused.deinit();
+        }
         try self.pending_jobs.append(arena, .{
             .handler = if (state == .fulfilled) r.on_fulfilled else r.on_rejected,
             .argument = value.retain(),
@@ -4143,19 +4160,33 @@ pub fn settlePromise(self: *Interpreter, p: JSValue, state: zvalue.PromiseState,
 /// the queue, never inline).
 pub fn subscribePromise(self: *Interpreter, p: JSValue, on_fulfilled: ?JSValue, on_rejected: ?JSValue, derived: ?JSValue) anyerror!void {
     const arena = self.gc_allocator;
-    const settled = try p.asPromise().value.subscribe(arena, .{
-        .on_fulfilled = if (on_fulfilled) |h| h.retain() else null,
-        .on_rejected = if (on_rejected) |h| h.retain() else null,
-        .derived = if (derived) |d| d.retain() else null,
-    }) orelse return;
-    try self.pending_jobs.append(arena, .{
-        .handler = if (settled.state == .fulfilled) (if (on_fulfilled) |h| h.retain() else null) else (if (on_rejected) |h| h.retain() else null),
-        .argument = settled.result.retain(),
-        .rejected = settled.state == .rejected,
-        // Same double-ownership shape as the pending branch above
-        // (which already retains): `derived` is also promiseThen's own
-        // return value, so this job needs its own copy too.
-        .derived = if (derived) |d| d.retain() else null,
+    const prom = &p.asPromise().value;
+    if (prom.state != .pending) {
+        const chosen = if (prom.state == .fulfilled) on_fulfilled else on_rejected;
+        const retained_handler = if (chosen) |h| h.retain() else null;
+        errdefer if (retained_handler) |h| h.deinit();
+        const retained_arg = prom.result.?.retain();
+        errdefer retained_arg.deinit();
+        const retained_derived = if (derived) |d| d.retain() else null;
+        errdefer if (retained_derived) |d| d.deinit();
+        try self.pending_jobs.append(arena, .{
+            .handler = retained_handler,
+            .argument = retained_arg,
+            .rejected = prom.state == .rejected,
+            .derived = retained_derived,
+        });
+        return;
+    }
+    const rf = if (on_fulfilled) |h| h.retain() else null;
+    errdefer if (rf) |h| h.deinit();
+    const rr = if (on_rejected) |h| h.retain() else null;
+    errdefer if (rr) |h| h.deinit();
+    const rd = if (derived) |d| d.retain() else null;
+    errdefer if (rd) |d| d.deinit();
+    _ = try prom.subscribe(arena, .{
+        .on_fulfilled = rf,
+        .on_rejected = rr,
+        .derived = rd,
     });
 }
 
@@ -5079,6 +5110,7 @@ fn fromAsyncFiberEntry(arg: *anyopaque) void {
         if (err == error.JsThrow) {
             const ex = self.pending_exception.?;
             self.pending_exception = null;
+            defer ex.deinit();
             self.rejectPromiseValue(fs.promise.?, ex) catch |e2| {
                 fs.fatal_error = e2;
             };
@@ -5087,6 +5119,7 @@ fn fromAsyncFiberEntry(arg: *anyopaque) void {
         }
         return;
     };
+    defer result.deinit();
     self.resolvePromise(fs.promise.?, result) catch |e2| {
         fs.fatal_error = e2;
     };

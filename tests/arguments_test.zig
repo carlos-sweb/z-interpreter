@@ -49,13 +49,11 @@ test "lazy arguments avoid per-callback snapshots under array iteration pressure
     );
     defer result.deinit();
     try std.testing.expect(result.isObject());
-    // call environments are freed on return for non-escaping functions. The callback
-    // uses `arguments` in its body, so functionMayEscape treats the environment as
-    // escaping and keeps it live (documented gap, to be refined in a later optimization
-    // phase). `arguments` remains lazy — no per-callback snapshots — so the retained
-    // references are only one per invocation on the `value` slot. Total: probe (1) +
-    // array[0] (1) + array[100000] (1) + completion (1) + 4 callback envs (4) = 8.
-    try std.testing.expectEqual(@as(usize, 8), result.asObject().refCount());
+    // In the Bytecode VM, `callback` does not use `arguments` or closures, so its
+    // register frame is released on return, and `filter`/`forEach` release their
+    // temporary `arrayLikeElem` references. Live references: `probe` binding (1) +
+    // `array[0]` (1) + `array[100000]` (1) + script completion `result` (1) = 4.
+    try std.testing.expectEqual(@as(usize, 4), result.asObject().refCount());
 
     var arrays: usize = 0;
     var nodes = interpreter.gc_registry.iterator();

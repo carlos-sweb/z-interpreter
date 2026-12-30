@@ -186,8 +186,14 @@ fn aggregateErrorConstructor(ctx: *anyopaque, allocator: Allocator, this_value: 
     try installErrorCause(self, o, arg(args, 2));
     const items = try self.iterableItems(arg(args, 0));
     defer self.gc_allocator.free(items);
+    var moved: usize = 0;
+    errdefer for (items[moved..]) |e| e.deinit();
     var list = try self.gcNewArray();
-    for (items) |e| _ = try list.asArray().value.push(e.retain());
+    errdefer list.deinit();
+    for (items) |e| {
+        _ = try list.asArray().value.push(e);
+        moved += 1;
+    }
     try o.asObject().value.defineProperty("errors", list, hidden);
     return o;
 }
