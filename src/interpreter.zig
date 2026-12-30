@@ -376,11 +376,11 @@ pub const DeletedFnProps = struct {
 
 /// A user-defined closure's opaque Callable context: the parsed function's
 /// AST node, the environment it closed over at definition time, and a back
-/// pointer to the Interpreter so `closureCall` can recurse into
-/// `evalProgram`/`evalExpression`. Safe to store `*Interpreter` here
-/// because closures are only ever created from inside `evalExpression`
-/// (which already takes `self: *Interpreter`, i.e. the caller's own stable
-/// address) -- never during `Interpreter.init`.
+/// pointer to the Interpreter so `closureCall` can invoke bytecode VM
+/// execution. Safe to store `*Interpreter` here because closures are
+/// only ever created during active execution (which already takes
+/// `self: *Interpreter`, i.e. the caller's own stable address) -- never
+/// during `Interpreter.init`.
 // z-interpreter-refactor.md, Step 5 Phase C batch 1: `pub` here (struct +
 // traceChildren) because GcNode (now in interpreter_gc.zig) holds a
 // `*ClosureCtx`, and interpreter_gc.zig's traceValueChildren calls
@@ -966,9 +966,8 @@ pub const Interpreter = struct {
     /// while `error.JsThrow` is unwinding; every raiser (throwValue/
     /// throwError) sets it unconditionally immediately before returning
     /// `error.JsThrow`, and every catcher takes it (reads + nulls)
-    /// immediately. Never `catch` around evalExpression/evalStatement/
-    /// Callable.call except in the two sanctioned places (`runCapturing`
-    /// and `run()`), and those filter to exactly `error.JsThrow` --
+    /// immediately. Never `catch` around VM execution / Callable.call
+    /// except in sanctioned catch sites (`run()` and try/finally), and
     /// OutOfMemory/NotImplemented always propagate untouched. After an
     /// `error.UncaughtException` from run(), this field holds the
     /// uncaught value for the caller to inspect.

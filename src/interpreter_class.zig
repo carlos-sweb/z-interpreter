@@ -591,7 +591,7 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, class_h: *const 
     }
 
     var super_ctor: ?JSValue = null;
-    // Owned (evalExpression's): ClassCtx retains its own copy below.
+    // Owned: ClassCtx retains its own copy below.
     defer if (super_ctor) |sc| sc.deinit();
     var super_proto: ?JSValue = null;
     defer if (super_proto) |sp| sp.deinit();

@@ -8,7 +8,7 @@ pub const CompletionType = enum {
     continue_completion,
     // There is deliberately NO throw_completion variant: exceptions must
     // unwind through *expression* evaluation too (any call can throw), and
-    // evalExpression returns JSValue, not Completion -- a Completion-only
+    // VM/Callable expressions return JSValue, not Completion -- a Completion-only
     // channel can't cross expression frames or the Callable.call vtable
     // boundary (a published z-value interface). Throws travel as the
     // module-private `error.JsThrow` Zig error plus the Interpreter's

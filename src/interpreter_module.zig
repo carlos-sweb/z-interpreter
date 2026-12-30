@@ -516,11 +516,11 @@ fn parseAndLinkForDynamicImport(self: *Interpreter, specifier: []const u8, refer
     return root;
 }
 
-/// Shared script body executor for `--preload` and `--script`: runs the
-/// top-level statement list directly via `evalBody` (matching `evalLegacyScriptModule`
-/// while leaving `use_bytecode_vm` intact so nested functions & JIT keep running),
-/// validates strict-mode early errors according to the script's own `"use strict"`
-/// directive, and then runs in strict runtime mode (`strict_mode = true`).
+/// Shared script body executor for `--preload` and `--script`: compiles and
+/// executes the top-level statement list via `tryRunProgramBytecode` (matching
+/// `evalLegacyScriptModule`), validates strict-mode early errors according to the
+/// script's own `"use strict"` directive, and then runs in strict runtime mode
+/// (`strict_mode = true`).
 fn runScriptBody(self: *Interpreter, path_opt: ?[]const u8, source: []const u8) anyerror!JSValue {
     self.pending_exception = null;
     self.stack_limit = @frameAddress() -| Interpreter.main_stack_budget;
