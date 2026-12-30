@@ -320,12 +320,7 @@ fn liveFunctionBoxes(source: []const u8) !usize {
     defer interp.deinit();
     const value = try interp.run(source);
     value.deinit();
-    var n: usize = 0;
-    var it = interp.gc_registry.iterator();
-    while (it.next()) |entry| {
-        if (entry.value_ptr.* == .function) n += 1;
-    }
-    return n;
+    return interp.gcCountByTag(.function);
 }
 
 test "an object literal property holds exactly one reference to its value" {

@@ -44,6 +44,7 @@ pub fn proxyConstructor(ctx: *anyopaque, allocator: Allocator, this_value: JSVal
 /// A Proxy.revocable revoke function's [[RevocableProxy]] slot: the
 /// proxy until the first call, `null` afterwards.
 pub const RevokeCtx = struct {
+    gc_link: zvalue.GcLink = .{},
     interp: *Interpreter,
     proxy: JSValue,
 };
@@ -74,7 +75,7 @@ fn proxyRevocable(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, ar
     const c = try self.gc_allocator.create(RevokeCtx);
     c.* = .{ .interp = self, .proxy = proxy.retain() };
     try self.gcTrackRevokeCtx(c);
-    const revoke = try self.gcNewFunction(.{ .ctx = c, .name = "", .arity = 0, .call = proxyRevoke });
+    const revoke = try self.gcNewFunction(.{ .ctx = c, .ctx_kind = @backingInt(interpreter_mod.GcTag.revoke_ctx), .name = "", .arity = 0, .call = proxyRevoke });
     var result = try self.ordinaryObject();
     try result.asObject().value.set("proxy", proxy);
     try result.asObject().value.set("revoke", revoke);

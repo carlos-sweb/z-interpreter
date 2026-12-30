@@ -111,6 +111,7 @@ pub fn wrappedFunctionCreate(self: *Interpreter, caller_realm: *Realm, target: J
 
     const wf = try self.gcNewFunction(.{
         .ctx = wctx,
+        .ctx_kind = @backingInt(interpreter_mod.GcTag.wrapped_fn_ctx),
         .name = "",
         .arity = 0,
         .call = wrappedFnCall,

@@ -770,9 +770,9 @@ fn asyncIteratorSymbolDispose(ctx: *anyopaque, allocator: Allocator, this_value:
     const c = try self.gc_allocator.create(promise_builtins.FinallyCtx);
     c.* = .{ .interp = self, .handler = p.retain() };
     try self.gcTrackFinallyCtx(c);
-    const on_f = try self.gcNewFunction(.{ .ctx = c, .name = "", .arity = 1, .call = asyncIterDisposeFulfill });
+    const on_f = try self.gcNewFunction(.{ .ctx = c, .ctx_kind = @backingInt(interpreter_mod.GcTag.finally_ctx), .name = "", .arity = 1, .call = asyncIterDisposeFulfill });
     defer on_f.deinit();
-    const on_r = try self.gcNewFunction(.{ .ctx = c, .name = "", .arity = 1, .call = asyncIterDisposeReject });
+    const on_r = try self.gcNewFunction(.{ .ctx = c, .ctx_kind = @backingInt(interpreter_mod.GcTag.finally_ctx), .name = "", .arity = 1, .call = asyncIterDisposeReject });
     defer on_r.deinit();
     try self.subscribePromise(val_p, on_f, on_r, null);
     return p;

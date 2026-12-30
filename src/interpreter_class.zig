@@ -97,6 +97,7 @@ pub fn makeClosure(self: *Interpreter, env: *Environment, fn_h: *const abi_fe.Fe
     try self.gcTrackClosureCtx(ctx);
     const fn_value = try self.gcNewFunction(.{
         .ctx = ctx,
+        .ctx_kind = @backingInt(interpreter_mod.GcTag.closure_ctx),
         .name = info.name(),
         .arity = info.arity,
         .call = closureCall,
@@ -669,6 +670,7 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, class_h: *const 
     try self.gcTrackClassCtx(cctx);
     const class_fn = try self.gcNewFunction(.{
         .ctx = cctx,
+        .ctx_kind = @backingInt(interpreter_mod.GcTag.class_ctx),
         .name = class_name_opt orelse (inferred_name orelse ""),
         .arity = cdesc.ctor_arity,
         .call = classConstructorCall,

@@ -26,8 +26,7 @@
             .hash = "zfunctions-0.2.17-vB_Ir-dXAQC29iVgceu6jJSLg_14mAiGjNXdnGu3pWy0",
         },
         .zvalue = .{
-            .url = "https://github.com/carlos-sweb/z-value/archive/refs/tags/v0.1.16.tar.gz",
-            .hash = "zvalue-0.1.0-DI9AtXHMAQDJim72dFVJfYr4S9ZLV53DzU-7JE2RXFJo",
+            .path = "../z-value",
         },
         .zregex = .{
             .url = "https://github.com/carlos-sweb/z-regex/archive/refs/tags/v1.0.0.tar.gz",

@@ -265,6 +265,7 @@ pub const AsyncDisposeRunner = struct {
 /// FinalizationRegistry, Iterator helpers, Iterator.from's wrappers);
 /// keyed by the box address in `object_slots`.
 pub const WrappedFnCtx = struct {
+    gc_link: zvalue.GcLink = .{},
     interp: *Interpreter,
     caller_realm: *Realm,
     target: JSValue,
@@ -386,6 +387,7 @@ pub const DeletedFnProps = struct {
 // `*ClosureCtx`, and interpreter_gc.zig's traceValueChildren calls
 // `cc.traceChildren(visitor)` across the file boundary.
 pub const ClosureCtx = struct {
+    gc_link: zvalue.GcLink = .{},
     interp: *Interpreter,
     function_node: *const abi_fe.FeFn,
     closure_env: *Environment,
@@ -562,6 +564,7 @@ pub const AsyncGenRequest = struct {
 };
 
 pub const FiberState = struct {
+    gc_link: zvalue.GcLink = .{},
     /// Orthogonal: a plain generator has is_generator only, a plain async
     /// function has is_async only, and an async generator (`async
     /// function*`/`async *method(){}`) has BOTH -- yield and await both
@@ -661,6 +664,7 @@ pub const FiberState = struct {
 // classCtxFromOpaque (below, also now `pub`) is called from
 // interpreter_gc.zig's Marker.environment.
 pub const ClassCtx = struct {
+    gc_link: zvalue.GcLink = .{},
     interp: *Interpreter,
     ctor_fnode: ?*const abi_fe.FeFn,
     closure_env: *Environment,
@@ -861,7 +865,7 @@ test "FiberState.traceChildren visits closure_env, this, args, and every in-flig
 // `pub` now specifically so interpreter_gc.zig's GcNode/Marker can
 // reach them by pointer.
 const interpreter_gc = @import("interpreter_gc.zig");
-const GcRegistry = interpreter_gc.GcRegistry;
+pub const GcTag = interpreter_gc.GcTag;
 
 // z-interpreter-refactor.md, Step 5 Phase C batch 2: module loading
 // (setModuleLoader/runModule/loadModule/evalModuleBody/
@@ -922,9 +926,13 @@ pub const Interpreter = struct {
     tw_fallbacks: TreeWalkerFallbackStats = .{},
     /// Intrusive linked list head of active bytecode VM frame/register root sets.
     vm_roots_head: ?*@import("abi_rt").ZvmActiveRoots = null,
-    /// The "all live GC objects" registry (phase 4) -- see `GcNode`/
-    /// `GcRegistry`'s own doc comments.
-    gc_registry: GcRegistry = .empty,
+    /// Intrusive doubly-linked list of all live GC-tracked containers and
+    /// runtime contexts (Phase 5B: 0-allocation registration, O(1) unlink on
+    /// natural refcount teardown, epoch-based iterative mark-and-sweep).
+    gc_head: ?*zvalue.GcLink = null,
+    gc_count: usize = 0,
+    gc_mark_epoch: u8 = 1,
+    gc_worklist: std.ArrayListUnmanaged(*zvalue.GcLink) = .empty,
     /// Optional host hook fired from `gcOnBoxDestroyed` when a tracked box is
     /// destroyed mid-run (refcount -> 0 or `collectGarbage()`), never during
     /// `deinit()` (`self.tearing_down == true`). Receives only the box address
@@ -1681,7 +1689,6 @@ pub const Interpreter = struct {
 
     pub const init = interpreter_gc.init;
     pub const deinit = interpreter_gc.deinit;
-    pub const gcOnBoxDestroyed = interpreter_gc.gcOnBoxDestroyed;
     fn zintGcAllocFn(ctx: ?*anyopaque, len: usize, log2_align: u8) callconv(.c) ?[*]u8 {
         const a: *const Allocator = @ptrCast(@alignCast(ctx.?));
         return a.rawAlloc(len, @fromBackingInt(@intCast(log2_align)), @returnAddress());
@@ -1763,7 +1770,7 @@ pub const Interpreter = struct {
 
     pub const gcTrack = interpreter_gc.gcTrack;
     pub const gcAdoptTree = interpreter_gc.gcAdoptTree;
-    pub const gcTrackNode = interpreter_gc.gcTrackNode;
+    pub const gcTrackLink = interpreter_gc.gcTrackLink;
     pub const gcTrackEnvironment = interpreter_gc.gcTrackEnvironment;
     pub const gcTrackClosureCtx = interpreter_gc.gcTrackClosureCtx;
     pub const gcTrackFiberState = interpreter_gc.gcTrackFiberState;
@@ -1802,9 +1809,19 @@ pub const Interpreter = struct {
     pub const gcNewTypedArray = interpreter_gc.gcNewTypedArray;
     pub const traceValueChildren = interpreter_gc.traceValueChildren;
     pub const markRoots = interpreter_gc.markRoots;
-    pub const freeGarbageNode = interpreter_gc.freeGarbageNode;
+    pub const freeGarbageLink = interpreter_gc.freeGarbageLink;
     pub const collectGarbage = interpreter_gc.collectGarbage;
     pub const freeAllGcNodes = interpreter_gc.freeAllGcNodes;
+
+    pub fn gcCountByTag(self: *const Interpreter, tag: GcTag) usize {
+        const want = @backingInt(tag);
+        var n: usize = 0;
+        var cur = self.gc_head;
+        while (cur) |link| : (cur = link.next) {
+            if (link.tag == want) n += 1;
+        }
+        return n;
+    }
 
     pub fn setHostBoxDestroyHook(self: *Interpreter, ctx: ?*anyopaque, hook: ?HostBoxDestroyFn) void {
         self.host_box_destroy_ctx = ctx;
@@ -2034,25 +2051,26 @@ fn gcTestInterp(allocating: *std.Io.Writer.Allocating) !Interpreter {
 fn expectNoLeakOnAllocFailure(interp: *Interpreter, comptime make: fn (*Interpreter) anyerror!JSValue) !void {
     const testing = std.testing;
     const real_alloc = interp.gc_allocator;
-    const real_registry = interp.gc_registry;
+    const real_head = interp.gc_head;
+    const real_count = interp.gc_count;
     defer {
         interp.gc_allocator = real_alloc;
-        interp.gc_registry = real_registry;
+        interp.gc_head = real_head;
+        interp.gc_count = real_count;
     }
     var index: usize = 0;
     while (true) : (index += 1) {
         var failing = std.testing.FailingAllocator.init(real_alloc, .{ .fail_index = index });
         interp.gc_allocator = failing.allocator();
-        interp.gc_registry = .empty;
+        interp.gc_head = null;
+        interp.gc_count = 0;
         const result = make(interp);
         if (result) |v| {
             v.deinit();
-            interp.gc_registry.deinit(failing.allocator());
             try testing.expect(index > 0); // at least one failure was exercised
             return;
         } else |err| {
             try testing.expectEqual(error.OutOfMemory, err);
-            interp.gc_registry.deinit(failing.allocator());
             try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
         }
     }
@@ -2376,7 +2394,7 @@ test "collectGarbage frees an array whose cycle goes through its own array_props
     interp.collectGarbage(); // a clean baseline: nothing collectable left
     const arrays = interp.array_props.count();
     const wrappers = interp.primitive_wrapper_data.count();
-    const boxes = interp.gc_registry.count();
+    const boxes = interp.gc_count;
     // `r.self` lives in the array's array_props bag, `w.self` in the
     // wrapper's own properties: each box is reachable only through itself.
     _ = try interp.run(
@@ -2389,7 +2407,7 @@ test "collectGarbage frees an array whose cycle goes through its own array_props
     try testing.expectEqual(wrappers, interp.primitive_wrapper_data.count());
     // The bag, the wrapper and its string are gone, and so is the array,
     // which the baseline already counted (`let r = []`).
-    try testing.expectEqual(boxes - 1, interp.gc_registry.count());
+    try testing.expectEqual(boxes - 1, interp.gc_count);
 }
 
 test "Temporal own properties survive marking and cycles are collected" {
@@ -2521,24 +2539,22 @@ test "the first next(v), which the body never sees, does not leak its value" {
     try testing.expectEqual(@as(usize, 2), probe.asObject().refCount()); // binding + this
 }
 
-test "the shutdown snapshot of the GC registry never grows while it fills" {
+test "intrusive GC list tracks exact live count and sweeps with zero hash-map snapshot" {
     const testing = std.testing;
     var allocating = std.Io.Writer.Allocating.init(testing.allocator);
     defer allocating.deinit();
     var interp = try gcTestInterp(&allocating);
     defer interp.deinit();
     _ = try interp.run("var keep = []; for (var i = 0; i < 5000; i++) keep.push({ i: i });");
-    const n = interp.gc_registry.count();
+    const n = interp.gc_count;
     try testing.expect(n >= 5000);
-    var expected: std.AutoHashMapUnmanaged(usize, void) = .empty;
-    defer expected.deinit(testing.allocator);
-    try expected.ensureTotalCapacity(testing.allocator, n);
-    var snap = try interpreter_gc.registrySnapshot(&interp);
-    defer snap.deinit(interp.gc_allocator);
-    // Same capacity as a reservation for exactly n entries: the copy never
-    // rehashed (putAssumeCapacity would also assert this in safe builds).
-    try testing.expectEqual(expected.capacity(), snap.capacity());
-    try testing.expectEqual(n, snap.count());
+    var walked: usize = 0;
+    var cur = interp.gc_head;
+    while (cur) |link| : (cur = link.next) {
+        try testing.expect(link.isLinked());
+        walked += 1;
+    }
+    try testing.expectEqual(n, walked);
 }
 
 test "collectGarbage reclaims a plain object-object cycle" {
@@ -2549,7 +2565,7 @@ test "collectGarbage reclaims a plain object-object cycle" {
     defer interp.deinit();
 
     _ = try interp.run("1;");
-    const baseline = interp.gc_registry.count();
+    const baseline = interp.gc_count;
 
     _ = try interp.run(
         \\let a = {};
@@ -2559,9 +2575,9 @@ test "collectGarbage reclaims a plain object-object cycle" {
         \\a = null;
         \\b = null;
     );
-    try testing.expectEqual(baseline + 2, interp.gc_registry.count());
+    try testing.expectEqual(baseline + 2, interp.gc_count);
     interp.collectGarbage();
-    try testing.expectEqual(baseline, interp.gc_registry.count());
+    try testing.expectEqual(baseline, interp.gc_count);
 }
 
 test "host_box_destroy_fn fires on refcount->0 and collectGarbage, never during deinit" {
@@ -2627,7 +2643,7 @@ test "collectGarbage reclaims the function<->prototype cycle every ordinary func
     defer interp.deinit();
 
     _ = try interp.run("1;");
-    const baseline = interp.gc_registry.count();
+    const baseline = interp.gc_count;
 
     // Reading .prototype forces functionPrototype() to materialize the
     // F.prototype/P.constructor cycle; nothing else keeps F or P alive
@@ -2637,9 +2653,9 @@ test "collectGarbage reclaims the function<->prototype cycle every ordinary func
         \\f.prototype.constructor;
         \\f = null;
     );
-    try testing.expectEqual(baseline + 3, interp.gc_registry.count());
+    try testing.expectEqual(baseline + 3, interp.gc_count);
     interp.collectGarbage();
-    try testing.expectEqual(baseline, interp.gc_registry.count());
+    try testing.expectEqual(baseline, interp.gc_count);
 }
 
 test "collectGarbage reclaims a closure<->object<->environment cycle" {
@@ -2658,7 +2674,7 @@ test "collectGarbage reclaims a closure<->object<->environment cycle" {
         \\  return obj;
         \\}
     );
-    const baseline = interp.gc_registry.count();
+    const baseline = interp.gc_count;
 
     _ = try interp.run(
         \\let x = make();
@@ -2670,13 +2686,13 @@ test "collectGarbage reclaims a closure<->object<->environment cycle" {
     // under-retention issue in a shared-cache path was found while
     // pinning this down and is tracked as a follow-up rather than
     // chased further here).
-    const before_collect = interp.gc_registry.count();
+    const before_collect = interp.gc_count;
     try testing.expect(before_collect >= baseline + 4);
     interp.collectGarbage();
-    const after_collect = interp.gc_registry.count();
+    const after_collect = interp.gc_count;
     try testing.expect(after_collect < before_collect);
     interp.collectGarbage(); // idempotent: nothing left to reclaim
-    try testing.expectEqual(after_collect, interp.gc_registry.count());
+    try testing.expectEqual(after_collect, interp.gc_count);
 }
 
 test "collectGarbage reclaims an abandoned, never-driven generator (fiber stack included)" {
@@ -2687,7 +2703,7 @@ test "collectGarbage reclaims an abandoned, never-driven generator (fiber stack 
     defer interp.deinit();
 
     _ = try interp.run("function* gen() { yield 1; yield 2; }");
-    const baseline = interp.gc_registry.count();
+    const baseline = interp.gc_count;
 
     _ = try interp.run(
         \\let g = gen();
@@ -2698,13 +2714,13 @@ test "collectGarbage reclaims an abandoned, never-driven generator (fiber stack 
     // via Fiber.deinit() inside freeGarbageNode's .fiber_state case) has
     // no Rc and waits for the collector -- exact count intentionally not
     // asserted, see the closure<->object<->environment test's comment.
-    const before_collect = interp.gc_registry.count();
+    const before_collect = interp.gc_count;
     try testing.expect(before_collect >= baseline + 1);
     interp.collectGarbage();
-    const after_collect = interp.gc_registry.count();
+    const after_collect = interp.gc_count;
     try testing.expect(after_collect < before_collect);
     interp.collectGarbage(); // idempotent: nothing left to reclaim
-    try testing.expectEqual(after_collect, interp.gc_registry.count());
+    try testing.expectEqual(after_collect, interp.gc_count);
 }
 
 test "collectGarbage reclaims a promise captured by its own .then() callback" {
@@ -2715,7 +2731,7 @@ test "collectGarbage reclaims a promise captured by its own .then() callback" {
     defer interp.deinit();
 
     _ = try interp.run("1;");
-    const baseline = interp.gc_registry.count();
+    const baseline = interp.gc_count;
 
     // p's own .then() callback closes over `p` itself (via the shared
     // call_env) -- a real promise<->closure<->environment cycle. Never
@@ -2728,7 +2744,7 @@ test "collectGarbage reclaims a promise captured by its own .then() callback" {
         \\p = null;
     );
     interp.collectGarbage();
-    try testing.expectEqual(baseline, interp.gc_registry.count());
+    try testing.expectEqual(baseline, interp.gc_count);
 }
 
 test "collectGarbage keeps a reachable bound function context" {

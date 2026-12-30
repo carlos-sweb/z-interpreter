@@ -43,6 +43,7 @@ pub const DisposableResource = struct {
 /// outlive the call that created them; proper GC/refcounting of the
 /// environment graph is out of scope for a first interpreter).
 pub const Environment = struct {
+    gc_link: zvalue.GcLink = .{},
     parent: ?*Environment,
     bindings: std.ArrayListUnmanaged(Binding) = .empty,
     /// Retained call arguments for a function whose body has no syntactic

@@ -136,6 +136,7 @@ fn fnApply(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []c
 /// ctx for one bound function: the target, the fixed this, and any
 /// pre-applied arguments.
 pub const BoundCtx = struct {
+    gc_link: zvalue.GcLink = .{},
     interp: *Interpreter,
     target: JSValue,
     bound_this: JSValue,
@@ -214,6 +215,7 @@ fn fnBind(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []co
         @intFromFloat(@min(bound_len_f, @as(f64, @floatFromInt(std.math.maxInt(usize)))));
     const bound_fn = try self.gcNewFunction(.{
         .ctx = bc,
+        .ctx_kind = @backingInt(@import("interpreter.zig").GcTag.bound_ctx),
         .name = name,
         .arity = bound_arity,
         .call = boundCall,
