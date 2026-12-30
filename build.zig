@@ -443,6 +443,26 @@ pub fn build(b: *std.Build) void {
     const bench_vm_step = b.step("bench-vm", "Benchmark VM and AST walker on fib");
     bench_vm_step.dependOn(&run_vm_bench.step);
 
+    const mem_bench = b.addExecutable(.{
+        .name = "mem_compact_bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("bench/mem_compact_bench.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    mem_bench.root_module.addImport("zinterpreter", zinterpreter_module);
+    mem_bench.root_module.addImport("abi_rt", abi_rt_module);
+    mem_bench.root_module.addImport("zvalue", zvalue_module);
+    if (regex_lib_lp) |lp| mem_bench.root_module.addObjectFile(lp);
+    if (yaml_lib_lp) |lp| mem_bench.root_module.addObjectFile(lp);
+    if (yaml_stub_lib) |lib| mem_bench.root_module.linkLibrary(lib);
+    if (toml_lib_lp) |lp| mem_bench.root_module.addObjectFile(lp);
+    if (toml_stub_lib) |lib| mem_bench.root_module.linkLibrary(lib);
+    const run_mem_bench = b.addRunArtifact(mem_bench);
+    const bench_mem_step = b.step("bench-mem", "Benchmark compact memory engine (100k rows, 200k SSO strings, GC sweep)");
+    bench_mem_step.dependOn(&run_mem_bench.step);
+
     const test_step = b.step("test", "Run all tests (supports -Dfilter=...)");
 
     // Unified test runner (replaces 59 separate b.addTest binaries).

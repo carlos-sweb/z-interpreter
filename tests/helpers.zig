@@ -20,6 +20,7 @@ pub fn runAndCheck(source: []const u8, context: anytype, comptime check: fn (@Ty
     var interp = try zinterpreter.Interpreter.init(testing.allocator, &allocating.writer);
     defer interp.deinit();
     const value = try interp.run(source);
+    defer value.deinit();
     try check(context, .{ .value = value, .stdout = allocating.written() });
 }
 

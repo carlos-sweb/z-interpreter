@@ -41,21 +41,9 @@ pub fn isIntactArrayIterator(self: *Interpreter, value: JSValue) bool {
 /// and destructuring assignment: the same narrowed iterables as for-of
 /// (arrays by element, strings by code point); anything else is the
 /// real TypeError Node raises.
-/// Every branch returns a FRESH, caller-owned slice (the container
-/// only -- the `JSValue`s inside are the same already-alive
-/// references the source held, not retained here; callers `.retain()`
-/// individually wherever they actually store one). Callers must
-/// free the returned slice with `self.gc_allocator.free(...)` once
-/// done. The `.array` case dupes rather than returning
-/// `box.value.toSlice()`'s borrowed slice directly -- a single
-/// uniform contract across every branch, same reasoning as
-/// `ownEnumerableKeys`/`freeOwnedKeys`'s always-owned contract.
-///
-/// Ownership is mixed (pre-existing, not fixed): array and set sources
-/// hand back BORROWED elements, string, map and iterator sources OWNED
-/// ones (fresh strings, fresh pairs, drained values). Callers that
-/// retain every item are right for the borrowed case and leak for the
-/// owned one.
+/// Every branch returns a FRESH, caller-owned slice of OWNED (+1)
+/// `JSValue` elements. Callers must take ownership of (or `.deinit()`)
+/// each element AND free the slice with `self.gc_allocator.free(...)`.
 pub fn iterableItems(self: *Interpreter, value: JSValue) anyerror![]const JSValue {
     const arena = self.gc_allocator;
     return switch (value.unpack()) {
@@ -65,14 +53,20 @@ pub fn iterableItems(self: *Interpreter, value: JSValue) anyerror![]const JSValu
             }
             const src = box.value.toSlice();
             const out = try arena.alloc(JSValue, src.len);
-            @memcpy(out, src);
+            for (src, 0..) |v, i| out[i] = v.retain();
             break :blk out;
         },
         .string => |box| blk: {
             var cps: std.ArrayList(JSValue) = .empty;
+            errdefer {
+                for (cps.items) |cp| cp.deinit();
+                cps.deinit(arena);
+            }
             var it = std.unicode.Utf8Iterator{ .bytes = box.value.data, .i = 0 };
             while (it.nextCodepointSlice()) |cp| {
-                try cps.append(arena, try self.gcNewString(cp));
+                const s = try self.gcNewString(cp);
+                errdefer s.deinit();
+                try cps.append(arena, s);
             }
             break :blk try cps.toOwnedSlice(arena);
         },
@@ -84,15 +78,20 @@ pub fn iterableItems(self: *Interpreter, value: JSValue) anyerror![]const JSValu
         .set => |box| blk: {
             const vals = box.value.values();
             const out = try arena.alloc(JSValue, vals.len);
-            for (vals, 0..) |v, i| out[i] = v;
+            for (vals, 0..) |v, i| out[i] = v.retain();
             break :blk out;
         },
         .map => |box| blk: {
             const ks = box.value.keys();
             const vs = box.value.values();
             var out: std.ArrayList(JSValue) = .empty;
+            errdefer {
+                for (out.items) |p| p.deinit();
+                out.deinit(arena);
+            }
             for (ks, vs) |k, v| {
                 var pair = try self.gcNewArray();
+                errdefer pair.deinit();
                 _ = try pair.asArray().value.push(k.retain());
                 _ = try pair.asArray().value.push(v.retain());
                 try out.append(arena, pair);
@@ -111,6 +110,10 @@ pub fn iterableItems(self: *Interpreter, value: JSValue) anyerror![]const JSValu
             const ta_len = box.value.length();
             const out = try arena.alloc(JSValue, ta_len);
             var i: usize = 0;
+            errdefer {
+                for (out[0..i]) |v| v.deinit();
+                arena.free(out);
+            }
             while (i < ta_len) : (i += 1) {
                 out[i] = try builtins.typedElemGet(self, box.value.kind, &box.value.owner.asArrayBuffer().value, box.value.byte_offset, ta_len, i);
             }

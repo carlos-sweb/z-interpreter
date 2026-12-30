@@ -277,14 +277,33 @@ pub fn makeMatchArray(self: *Interpreter, allocator: Allocator, m: RegexMatch, i
 /// `makeMatchArray` with the match's UTF-16 index already known.
 pub fn makeMatchArrayAt(self: *Interpreter, allocator: Allocator, m: RegexMatch, index: usize, input: ?JSValue) anyerror!JSValue {
     var result = try self.gcNewArray();
+    errdefer result.deinit();
     const groups = try matchGroups(self, m);
     var g: usize = 0;
     while (g <= m.groupCount()) : (g += 1) {
-        _ = try result.asArray().value.push(try m.capture(self, g));
+        const cap = m.capture(self, g) catch |err| {
+            groups.deinit();
+            return err;
+        };
+        _ = result.asArray().value.push(cap) catch |err| {
+            cap.deinit();
+            groups.deinit();
+            return err;
+        };
     }
     // exec/match arrays carry extra own properties.
-    try setArrayOwn(self, result, "index", JSValue.fromNumber(@floatFromInt(index)));
-    try setArrayOwn(self, result, "input", if (input) |v| v.retain() else try self.gcNewString(m.data));
+    setArrayOwn(self, result, "index", JSValue.fromNumber(@floatFromInt(index))) catch |err| {
+        groups.deinit();
+        return err;
+    };
+    const in_val = if (input) |v| v.retain() else self.gcNewString(m.data) catch |err| {
+        groups.deinit();
+        return err;
+    };
+    setArrayOwn(self, result, "input", in_val) catch |err| {
+        groups.deinit();
+        return err;
+    };
     try setArrayOwn(self, result, "groups", groups);
     if (self.regexState(m.re).has_indices) try setArrayOwn(self, result, "indices", try matchIndices(self, m));
     _ = allocator;

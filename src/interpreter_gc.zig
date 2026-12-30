@@ -263,6 +263,7 @@ const Marker = struct {
     reached: std.AutoHashMapUnmanaged(usize, void) = .empty,
 
     pub fn value(self: *Marker, v: JSValue) void {
+        if (v.isString() or v.isSymbol() or v.isBigInt()) return;
         const addr = heapBoxAddress(v) orelse return;
         const gop = self.reached.getOrPut(self.interp.gc_allocator, addr) catch return;
         if (gop.found_existing) return;
@@ -574,6 +575,10 @@ fn markValue(marker: *Marker, v: JSValue) void {
     marker.value(v);
 }
 
+fn sweepValue(sweeper: *Sweeper, v: JSValue) void {
+    sweeper.value(v);
+}
+
 pub fn gcOnBoxDestroyed(ctx: *anyopaque, box: *anyopaque) void {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     _ = self.gc_registry.remove(@intFromPtr(box));
@@ -651,6 +656,9 @@ pub fn gcOnBoxDestroyed(ctx: *anyopaque, box: *anyopaque) void {
 pub fn gcTrack(self: *Interpreter, v: JSValue) !void {
     self.assertNotInNoGc();
     const node: GcNode = switch (v.unpack()) {
+        // Pure primitive leaves: never hold outgoing JSValue references,
+        // proto_refs, or side-tables, so they rely solely on Rc.
+        .string, .symbol, .bigint => return,
         .array => |box| .{ .array = box },
         .object => |box| .{ .object = box },
         .regex => |box| .{ .regex = box },
@@ -659,25 +667,13 @@ pub fn gcTrack(self: *Interpreter, v: JSValue) !void {
         .@"error" => |box| .{ .@"error" = box },
         .function => |box| .{ .function = box },
         .promise => |box| .{ .promise = box },
-        .symbol => |box| .{ .symbol = box },
-        .string => |box| .{ .string = box },
         .date => |box| .{ .date = box },
-        .bigint => |box| .{ .bigint = box },
         .proxy => |box| .{ .proxy = box },
         .array_buffer => |box| .{ .array_buffer = box },
         .data_view => |box| .{ .data_view = box },
         .typed_array => |box| .{ .typed_array = box },
         .temporal => |box| .{ .temporal = box },
         else => {
-            // heapBoxAddress is the source of truth for "does this
-            // variant need tracking at all" -- if it says yes but the
-            // switch above (which independently lists every boxed
-            // variant, since it builds a *typed* GcNode heapBoxAddress
-            // can't construct) has no case for it, that's exactly the
-            // silent-miss bug class that let `.temporal` leak
-            // permanently before this was caught (z-interpreter-refactor.md,
-            // Step 1c). Fail loud immediately instead of silently
-            // dropping the value from the GC registry.
             if (heapBoxAddress(v) != null) unreachable;
             return;
         },
@@ -714,7 +710,6 @@ pub fn gcAdoptTree(self: *Interpreter, v: JSValue) !void {
             }
             for (box.value.toSliceMut()) |child| try self.gcAdoptTree(child);
         },
-        .string => try self.gcTrack(v),
         else => {},
     }
 }
@@ -956,16 +951,10 @@ pub fn gcNewAggregateError(self: *Interpreter, message: []const u8, errs: []cons
     return v;
 }
 pub fn gcNewSymbol(self: *Interpreter, description: ?[]const u8) !JSValue {
-    const v = try JSValue.newSymbol(self.gc_allocator, description);
-    errdefer v.deinit();
-    try self.gcTrack(v);
-    return v;
+    return try JSValue.newSymbol(self.gc_allocator, description);
 }
 pub fn gcNewString(self: *Interpreter, content: []const u8) !JSValue {
-    const v = try JSValue.newString(self.gc_allocator, content);
-    errdefer v.deinit();
-    try self.gcTrack(v);
-    return v;
+    return try JSValue.newString(self.gc_allocator, content);
 }
 pub fn gcNewDate(self: *Interpreter, ms: i64) !JSValue {
     const v = try JSValue.newDate(self.gc_allocator, ms);
@@ -987,18 +976,12 @@ pub fn gcNewTemporal(self: *Interpreter, value: zvalue.TemporalValue) !JSValue {
     return v;
 }
 pub fn gcNewBigInt(self: *Interpreter, raw_digit_text: []const u8) !JSValue {
-    const v = try JSValue.newBigInt(self.gc_allocator, raw_digit_text);
-    errdefer v.deinit();
-    try self.gcTrack(v);
-    return v;
+    return try JSValue.newBigInt(self.gc_allocator, raw_digit_text);
 }
 /// For a `ZBigInt` already computed by an arithmetic op (`.add`/
 /// `.mul`/etc.), not parsed from literal digit text.
 pub fn gcNewBigIntValue(self: *Interpreter, v: zbigint.ZBigInt) !JSValue {
-    const jv = try JSValue.newBigIntFromValue(self.gc_allocator, v);
-    errdefer jv.deinit();
-    try self.gcTrack(jv);
-    return jv;
+    return try JSValue.newBigIntFromValue(self.gc_allocator, v);
 }
 pub fn gcNewProxy(self: *Interpreter, target: JSValue, handler: JSValue) !JSValue {
     const v = try JSValue.newProxy(self.gc_allocator, target, handler);
@@ -1765,6 +1748,21 @@ pub fn freeAllGcNodes(self: *Interpreter) void {
     var garbage = registrySnapshot(self) catch return;
     defer garbage.deinit(self.gc_allocator);
     var sweeper = Sweeper{ .garbage = &garbage };
+    // Side-tables whose values are skipped by gcOnBoxDestroyed during
+    // teardown and NOT fetchRemoved by freeGarbageNode MUST be swept
+    // before the loop below destroys their owner boxes.
+    var osit2 = self.object_slots.valueIterator();
+    while (osit2.next()) |slots| slots.eachValue(&sweeper, sweepValue);
+    var rsiit2 = self.regexp_string_iters.valueIterator();
+    while (rsiit2.next()) |st| {
+        sweeper.value(st.r);
+        sweeper.value(st.s);
+    }
+    var rsit2 = self.regex_state.valueIterator();
+    while (rsit2.next()) |st| {
+        sweeper.value(st.last_index);
+        if (st.props) |bag| sweeper.value(bag);
+    }
     var git = garbage.keyIterator();
     while (git.next()) |addr| {
         const node = self.gc_registry.get(addr.*) orelse continue;
@@ -1799,6 +1797,17 @@ pub fn freeAllGcNodes(self: *Interpreter) void {
     while (toit2.next()) |v| sweeper.value(v.*);
     var nmit2 = self.native_modules.valueIterator();
     while (nmit2.next()) |v| sweeper.value(v.*);
+    var prit2 = self.proto_refs.valueIterator();
+    while (prit2.next()) |v| sweeper.value(v.*);
+    var incit2 = self.iter_next_cache.valueIterator();
+    while (incit2.next()) |v| sweeper.value(v.*);
+    for (self.pending_jobs.items) |job| {
+        if (job.handler) |h| sweeper.value(h);
+        sweeper.value(job.argument);
+        if (job.derived) |d| sweeper.value(d);
+    }
+    for (self.timers.items) |timer| sweeper.value(timer.callback);
+    for (self.async_waiters.items) |aw| sweeper.value(aw.promise);
     if (self.pending_exception) |v| sweeper.value(v);
     if (self.pending_tail_call) |tc| {
         sweeper.value(tc.callee);

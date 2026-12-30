@@ -202,7 +202,7 @@ fn reflectIsExtensible(ctx: *anyopaque, allocator: Allocator, this_value: JSValu
 
 /// Installs the `Reflect` namespace (statics-only, no constructor).
 pub fn install(self: *Interpreter) !void {
-    const reflect_obj = try installBuiltin(self, .{ .name = "Reflect", .statics = &.{
+    _ = try installBuiltin(self, .{ .name = "Reflect", .statics = &.{
         .{ .name = "get", .value = .{ .method = .{ .call = reflectGet, .arity = 2 } } },
         .{ .name = "set", .value = .{ .method = .{ .call = reflectSet, .arity = 3 } } },
         .{ .name = "has", .value = .{ .method = .{ .call = reflectHas, .arity = 2 } } },
@@ -217,13 +217,4 @@ pub fn install(self: *Interpreter) !void {
         .{ .name = "apply", .value = .{ .method = .{ .call = reflectApply, .arity = 3 } } },
         .{ .name = "construct", .value = .{ .method = .{ .call = reflectConstruct, .arity = 2 } } },
     } });
-    if (self.symbol_to_string_tag) |tag_sym| {
-        const tag_key = try self.encodeKey(tag_sym);
-        defer self.gc_allocator.free(tag_key);
-        try reflect_obj.asObject().value.defineProperty(tag_key, try self.gcNewString("Reflect"), .{
-            .writable = false,
-            .enumerable = false,
-            .configurable = true,
-        });
-    }
 }

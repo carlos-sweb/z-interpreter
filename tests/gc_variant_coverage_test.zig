@@ -77,7 +77,52 @@ test "gcTrack covers every JSValue variant without leaking" {
     defer interp.deinit();
 
     inline for (std.enums.values(JSValue.Tag)) |tag| {
+        const before = interp.gc_registry.count();
         const v = try makeOneOf(&interp, tag);
+        const after = interp.gc_registry.count();
+        switch (tag) {
+            // Inline primitives and pure heap leaves (string, symbol, bigint)
+            // must NOT enter gc_registry.
+            .undefined, .null, .boolean, .number, .string, .symbol, .bigint => {
+                try testing.expectEqual(before, after);
+            },
+            // Containers and JS objects with side-tables/proto_refs (incl.
+            // regex, date, temporal) must remain tracked.
+            else => {
+                try testing.expect(after > before);
+            },
+        }
         v.deinit();
     }
+}
+
+test "pure leaves (string, symbol, bigint) are leak-free across multi-realm and GC sweep" {
+    var allocating = std.Io.Writer.Allocating.init(testing.allocator);
+    defer allocating.deinit();
+    var interp = try zinterpreter.Interpreter.init(testing.allocator, &allocating.writer);
+    defer interp.deinit();
+
+    const res = try interp.run(
+        \\const r = new ShadowRealm();
+        \\const s1 = Symbol.for("shared-leaf");
+        \\const s2 = Symbol("local-leaf");
+        \\const b1 = 123456789012345678901234567890n + 42n;
+        \\const arr = [];
+        \\for (let i = 0; i < 64; i++) {
+        \\    arr.push("leaf_" + i);
+        \\}
+        \\const fromRealm = r.evaluate(`
+        \\    const rs = Symbol.for("shared-leaf");
+        \\    const rb = 9999999999999999999999n + 1n;
+        \\    String(Symbol.iterator === Symbol.iterator) + ":" + String(rb > 0n);
+        \\`);
+        \\Symbol.keyFor(s1) === "shared-leaf" &&
+        \\    typeof s2 === "symbol" &&
+        \\    b1 > 0n &&
+        \\    arr.length === 64 &&
+        \\    fromRealm === "true:true";
+    );
+    defer res.deinit();
+    try testing.expect(res.isBool() and res.asBool());
+    interp.collectGarbage();
 }
