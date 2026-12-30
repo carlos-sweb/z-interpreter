@@ -562,6 +562,7 @@ inline fn setRegPrimitive(registers: []JSValue, index: u8, val: JSValue) !void {
 }
 
 inline fn gcTrackIfInterp(frame: *const CallFrame, v: JSValue) void {
+    if (v.isString() or v.isSymbol() or v.isBigInt()) return;
     if (frame.interp) |itp| {
         _ = abi_rt.zrt_gc_track(itp, v.bits);
     }
@@ -2202,7 +2203,7 @@ pub noinline fn jitCheckStringCharCodeAt(ctx: *codeblock.OsrContext) callconv(.c
 }
 
 pub noinline fn jitStringLength(box_addr: usize) callconv(.c) usize {
-    const box: *zvalue.Rc(zstring.ZString) = @ptrFromInt(box_addr);
+    const box: *zvalue.LeafRc(zstring.ZString) = @ptrFromInt(box_addr);
     return box.value.length();
 }
 
@@ -2224,7 +2225,7 @@ pub noinline fn jitPrepareWholeFnString(
 }
 
 pub noinline fn jitStringCharCodeAt(box_addr: usize, idx_bits: u64) callconv(.c) u64 {
-    const box: *zvalue.Rc(zstring.ZString) = @ptrFromInt(box_addr);
+    const box: *zvalue.LeafRc(zstring.ZString) = @ptrFromInt(box_addr);
     const clen = box.value.length();
     const num: f64 = @bitCast(idx_bits);
     var u_pos: usize = 0;

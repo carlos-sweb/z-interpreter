@@ -566,6 +566,7 @@ pub const IterProtoKind = enum { array, map, set, string };
 /// `interp.iter_slots`, inheriting `next` from `%ArrayIteratorPrototype%` /
 /// `%MapIteratorPrototype%` / `%SetIteratorPrototype%`.
 pub const ArrayIterCtx = struct {
+    gc_link: zvalue.GcLink = .{},
     interp: *Interpreter,
     proto_kind: IterProtoKind = .array,
     source: JSValue = JSValue.UNDEFINED,

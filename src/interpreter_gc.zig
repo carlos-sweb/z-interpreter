@@ -33,8 +33,6 @@ const zobject = @import("zobject");
 const zmap = @import("zmap");
 const zset = @import("zset");
 const zerror = @import("zerror");
-const zsymbol = @import("zsymbol");
-const zstring = @import("zstring");
 const zdate = @import("zdate");
 const zbigint = @import("zbigint");
 const zbuffer = @import("zbuffer");
@@ -54,6 +52,7 @@ pub const UPVALUE_TYPE_TAG: u64 = 0x5550_5641_4C55_4531;
 pub const VM_GEN_TYPE_TAG: u64 = 0x564D_4745_4E5F_4631;
 
 pub const UpvalueCell = struct {
+    gc_link: zvalue.GcLink = .{},
     val: JSValue = JSValue.UNDEFINED,
 };
 
@@ -65,6 +64,7 @@ pub const VmGenState = enum(u8) {
 };
 
 pub const VmGeneratorFrame = struct {
+    gc_link: zvalue.GcLink = .{},
     code_block_ptr: ?*anyopaque = null,
     env: ?*Environment = null,
     this_value: JSValue = JSValue.UNDEFINED,
@@ -81,6 +81,7 @@ pub const VmGeneratorFrame = struct {
 };
 
 pub const AsyncVmCtx = struct {
+    gc_link: zvalue.GcLink = .{},
     interp: *Interpreter,
     gen_obj: JSValue = JSValue.UNDEFINED,
     promise: JSValue = JSValue.UNDEFINED,
@@ -90,6 +91,7 @@ pub const AsyncVmCtx = struct {
 };
 
 pub const AsyncDisposeCtx = struct {
+    gc_link: zvalue.GcLink = .{},
     interp: *Interpreter,
     promise: JSValue = JSValue.UNDEFINED,
     has_err: bool = false,
@@ -101,6 +103,7 @@ pub const AsyncDisposeCtx = struct {
 };
 
 pub const AsyncFromSyncCtx = struct {
+    gc_link: zvalue.GcLink = .{},
     interp: *Interpreter,
     iter: JSValue = JSValue.UNDEFINED,
     next_fn: JSValue = JSValue.UNDEFINED,
@@ -121,6 +124,7 @@ pub const AsyncVmGenState = enum(u8) {
 };
 
 pub const AsyncVmGenCtx = struct {
+    gc_link: zvalue.GcLink = .{},
     interp: *Interpreter,
     gen_obj: JSValue = JSValue.UNDEFINED,
     block: *const @import("abi_rt").VmBlockHandle,
@@ -128,107 +132,55 @@ pub const AsyncVmGenCtx = struct {
     queue: std.ArrayListUnmanaged(AsyncVmGenReq) = .empty,
 };
 
-const GcNode = union(enum) {
-    array: *zvalue.Rc(zarray.ZArray(JSValue)),
-    object: *zvalue.Rc(zobject.ZObject(JSValue)),
-    regex: *zvalue.Rc(zregex.Regex),
-    map: *zvalue.Rc(zmap.ZMap(JSValue, JSValue)),
-    set: *zvalue.Rc(zset.ZSet(JSValue)),
-    @"error": *zvalue.Rc(zerror.ZError(JSValue)),
-    function: *zvalue.Rc(zvalue.Callable),
-    promise: *zvalue.Rc(zvalue.ZPromise(JSValue)),
-    /// NOT a leaf like symbol/string/date/bigint below -- holds
-    /// `target`/`handler` JSValues that can form real cycles (a handler
-    /// closing over the very proxy it traps), so it needs full
-    /// trace/sweep like array/object/map/set/error/function/promise
-    /// above.
-    proxy: *zvalue.Rc(zvalue.Proxy),
-    /// `.array_buffer` is a leaf like symbol/string/date/bigint below
-    /// (owns raw bytes, no JSValue children); `.data_view` is NOT --
-    /// it holds an `owner: JSValue` (the `.array_buffer` it reads/writes
-    /// through), same non-leaf category as proxy above.
-    array_buffer: *zvalue.Rc(zvalue.ArrayBuffer),
-    data_view: *zvalue.Rc(zvalue.DataViewBox),
-    /// Same non-leaf category as `.data_view` -- holds an `owner`
-    /// JSValue (the `.array_buffer` it reads/writes through).
-    typed_array: *zvalue.Rc(zvalue.TypedArrayBox),
-    /// Symbols and strings are leaves (hold no JSValue children, can't
-    /// cycle) but are STILL registered: a value that's created and
-    /// immediately retained for storage elsewhere (every well-known
-    /// symbol, `Symbol.for`'s registry, `Symbol.description`, ...) ends
-    /// up with a refcount one higher than what actually gets released
-    /// along its only reachable path (same "declaration leaves refcount
-    /// 2, not 1" quirk documented in refcount_test.zig) -- registering
-    /// it sidesteps that entirely, since a registered node is always
-    /// destroyed via its own registry entry regardless of what its
-    /// count says, exactly like containers already are.
-    symbol: *zvalue.Rc(zsymbol.ZSymbol),
-    string: *zvalue.Rc(zstring.ZString),
-    date: *zvalue.Rc(zdate.ZDate),
-    /// Same "leaf, but still registered" rationale as symbol/string above
-    /// -- a BigInt literal is created and often immediately retained for
-    /// storage elsewhere, hitting the same "declaration leaves refcount
-    /// 2, not 1" quirk.
-    bigint: *zvalue.Rc(zbigint.ZBigInt),
-    /// Same "leaf, but still registered" rationale as symbol/string/date/
-    /// bigint above -- every z-temporal type is a pure value with no
-    /// JSValue children.
-    temporal: *zvalue.Rc(zvalue.TemporalValue),
-    environment: *Environment,
-    closure_ctx: *ClosureCtx,
-    fiber_state: *FiberState,
-    class_ctx: *ClassCtx,
-    promise_cap_ctx: *builtins.PromiseCapCtx,
-    /// Native-function contexts (Callable.ctx) for `.bind()`, `.then().
-    /// finally()`, `Promise.all`, `Promise.race`, and array
-    /// `.keys()`/`.values()`/`.entries()` iterators -- discovered via the
-    /// same registry-lookup-on-ctx-address mechanism as
-    /// closure_ctx/class_ctx/promise_cap_ctx (see `traceValueChildren`'s
-    /// `.function` case). Added together (roadmap item 15 follow-up):
-    /// none of these had ANY teardown path before, native-forever leaks
-    /// for every bind()/finally()/all()/race()/array-iterator call.
-    bound_ctx: *builtins.BoundCtx,
-    finally_ctx: *builtins.FinallyCtx,
-    all_ctx: *builtins.AllCtx,
-    all_elem_ctx: *builtins.AllElemCtx,
-    race_ctx: *builtins.RaceCtx,
-    /// A Proxy.revocable revoke function's proxy (null once revoked).
-    revoke_ctx: *builtins.RevokeCtx,
-    upvalue_cell: *UpvalueCell,
-    vm_gen_frame: *VmGeneratorFrame,
-    async_vm_ctx: *AsyncVmCtx,
-    async_dispose_ctx: *AsyncDisposeCtx,
-    async_from_sync_ctx: *AsyncFromSyncCtx,
-    async_vm_gen_ctx: *AsyncVmGenCtx,
-    array_iter_ctx: *builtins.ArrayIterCtx,
-    wrapped_fn_ctx: *interpreter_mod.WrappedFnCtx,
+/// Sentinel `GcLink.mark` value assigned to condemned nodes during a sweep or
+/// shutdown teardown so `Sweeper.value` skips already-condemned containers in
+/// O(1) without allocating a `garbage` hash set. Live mark epochs cycle in
+/// `1..254` (`0` = never marked).
+pub const DEAD_MARK: u8 = 0xFF;
 
-    /// The registry key: the node's own address, regardless of kind.
-    fn address(self: GcNode) usize {
-        return switch (self) {
-            inline else => |ptr| @intFromPtr(ptr),
-        };
-    }
+/// Discriminator stored in `GcLink.tag` (for every intrusive GC node) and in
+/// `Callable.ctx_kind` (`0` = `.none` for untracked host/native contexts).
+pub const GcTag = enum(u8) {
+    none = 0,
+    // Tracked Rc(T) container boxes:
+    array = 1,
+    object = 2,
+    regex = 3,
+    map = 4,
+    set = 5,
+    @"error" = 6,
+    function = 7,
+    promise = 8,
+    date = 9,
+    proxy = 10,
+    array_buffer = 11,
+    data_view = 12,
+    typed_array = 13,
+    temporal = 14,
+    // Non-Rc tracked runtime nodes & Callable.ctx kinds:
+    environment = 15,
+    closure_ctx = 16,
+    fiber_state = 17,
+    class_ctx = 18,
+    promise_cap_ctx = 19,
+    bound_ctx = 20,
+    finally_ctx = 21,
+    all_ctx = 22,
+    all_elem_ctx = 23,
+    race_ctx = 24,
+    revoke_ctx = 25,
+    upvalue_cell = 26,
+    vm_gen_frame = 27,
+    async_vm_ctx = 28,
+    async_dispose_ctx = 29,
+    async_from_sync_ctx = 30,
+    async_vm_gen_ctx = 31,
+    array_iter_ctx = 32,
+    wrapped_fn_ctx = 33,
 };
 
-/// Keyed by `GcNode.address()` for O(1) average insert/remove/lookup --
-/// same side-table pattern as `regex_state`/`array_props`. Populated at
-/// every gc-tracked creation site (the `gcNew*`/`gcTrackEnvironment`/etc.
-/// methods below); entries are removed either by the GC hook firing
-/// (`Rc.destroy()` reached naturally mid-run, the common case for
-/// acyclic garbage) or by `collectGarbage()`'s sweep (a node mark()
-/// never reached from the roots -- a cycle, or one of the 4 non-Rc kinds
-/// that have no other teardown path at all).
-pub const GcRegistry = std.AutoHashMapUnmanaged(usize, GcNode);
-
 /// The box address of a heap-boxed JSValue, or null for the 4 inline/leaf
-/// variants (undefined/null/boolean/number) that never enter the GC
-/// registry at all. Shared by `Marker.value`/`Sweeper.value`, which
-/// otherwise independently re-enumerated the exact same 17-variant list
-/// (z-interpreter-refactor.md, Step 1b) -- `gcTrack` keeps its own
-/// separate switch (Step 1c uses this one as a gate on that one, rather
-/// than merging them, since gcTrack needs a typed `GcNode`, not just an
-/// address).
+/// variants (undefined/null/boolean/number).
 pub fn heapBoxAddress(v: JSValue) ?usize {
     return switch (v.unpack()) {
         .undefined, .null, .boolean, .number => null,
@@ -252,98 +204,236 @@ pub fn heapBoxAddress(v: JSValue) ?usize {
     };
 }
 
-/// The concrete mark-phase visitor (satisfies the `visitor: anytype`
-/// contract every `traceChildren` expects: `.value(JSValue)` and
-/// `.environment(*Environment)`, plus `.context(*anyopaque)` for callable nodes). `reached` records every address
-/// visited so a cycle terminates the walk (revisiting an already-marked
-/// node is a no-op) instead of looping forever, and so sweep() can tell
-/// "reachable" apart from "in the registry but never reached" (garbage).
+/// Returns a pointer to the intrusive `GcLink` embedded in a tracked `Rc(T)`
+/// container box, or `null` for inline primitives and `LeafRc` leaves
+/// (`.string`, `.symbol`, `.bigint`).
+pub inline fn boxGcLink(v: JSValue) ?*zvalue.GcLink {
+    return switch (v.unpack()) {
+        .undefined, .null, .boolean, .number, .string, .symbol, .bigint => null,
+        .array => |box| &box.gc_link,
+        .object => |box| &box.gc_link,
+        .regex => |box| &box.gc_link,
+        .map => |box| &box.gc_link,
+        .set => |box| &box.gc_link,
+        .@"error" => |box| &box.gc_link,
+        .function => |box| &box.gc_link,
+        .promise => |box| &box.gc_link,
+        .date => |box| &box.gc_link,
+        .proxy => |box| &box.gc_link,
+        .array_buffer => |box| &box.gc_link,
+        .data_view => |box| &box.gc_link,
+        .typed_array => |box| &box.gc_link,
+        .temporal => |box| &box.gc_link,
+    };
+}
+
+/// Iterative mark-phase visitor backed by `GcLink.mark` epochs and a reusable
+/// `gc_worklist` on `Interpreter` (zero `AutoHashMap` allocations or lookups).
 const Marker = struct {
     interp: *Interpreter,
-    reached: std.AutoHashMapUnmanaged(usize, void) = .empty,
+    epoch: u8,
 
-    pub fn value(self: *Marker, v: JSValue) void {
-        if (v.isString() or v.isSymbol() or v.isBigInt()) return;
-        const addr = heapBoxAddress(v) orelse return;
-        const gop = self.reached.getOrPut(self.interp.gc_allocator, addr) catch return;
-        if (gop.found_existing) return;
-        self.interp.traceValueChildren(v, self);
-        if (v.isObject()) {
-            if (self.interp.generator_fibers.get(@intFromPtr(v.asObject()))) |fs| self.context(fs);
-            if (v.asObject().value.native_external) |ext| {
-                if (ext.type_tag == UPVALUE_TYPE_TAG or ext.type_tag == VM_GEN_TYPE_TAG) {
-                    if (ext.ptr) |p| self.context(p);
-                }
-            }
+    inline fn pushLink(self: *Marker, link: *zvalue.GcLink) void {
+        if (link.tag == 0 or link.mark == self.epoch) return;
+        link.mark = self.epoch;
+        self.interp.gc_worklist.append(self.interp.gc_allocator, link) catch {
+            // OOM fallback: trace synchronously so live children are never mis-swept.
+            self.traceLink(link);
+        };
+    }
+
+    pub fn drain(self: *Marker) void {
+        while (self.interp.gc_worklist.pop()) |link| {
+            self.traceLink(link);
         }
     }
 
-    pub fn environment(self: *Marker, e: *Environment) void {
-        const addr = @intFromPtr(e);
-        const gop = self.reached.getOrPut(self.interp.gc_allocator, addr) catch return;
-        if (gop.found_existing) return;
-        e.traceChildren(self);
-        // Environment.traceChildren skips opaque private_ctx. Mark the
-        // registered class context itself before traversing its children.
-        if (e.private_ctx) |pc| self.context(pc);
+    pub fn value(self: *Marker, v: JSValue) void {
+        if (!v.needsDeinit() or v.isString() or v.isSymbol() or v.isBigInt()) return;
+        const link = boxGcLink(v) orelse return;
+        self.pushLink(link);
     }
 
-    /// Marks the context itself, not just the values it references.
-    pub fn context(self: *Marker, ptr: *anyopaque) void {
-        const addr = @intFromPtr(ptr);
-        const node = self.interp.gc_registry.get(addr) orelse return;
-        const gop = self.reached.getOrPut(self.interp.gc_allocator, addr) catch return;
-        if (gop.found_existing) return;
-        switch (node) {
-            .closure_ctx => |cc| {
+    pub fn environment(self: *Marker, e: *Environment) void {
+        self.pushLink(&e.gc_link);
+    }
+
+    pub fn arrayIterCtx(self: *Marker, ic: *builtins.ArrayIterCtx) void {
+        self.pushLink(&ic.gc_link);
+    }
+
+    pub fn contextKind(self: *Marker, kind: u8, ptr: *anyopaque) void {
+        if (kind == 0) return;
+        switch (@as(GcTag, @fromBackingInt(@intCast(kind)))) {
+            .closure_ctx => self.pushLink(&@as(*ClosureCtx, @ptrCast(@alignCast(ptr))).gc_link),
+            .fiber_state => self.pushLink(&@as(*FiberState, @ptrCast(@alignCast(ptr))).gc_link),
+            .class_ctx => self.pushLink(&@as(*ClassCtx, @ptrCast(@alignCast(ptr))).gc_link),
+            .promise_cap_ctx => self.pushLink(&@as(*builtins.PromiseCapCtx, @ptrCast(@alignCast(ptr))).gc_link),
+            .bound_ctx => self.pushLink(&@as(*builtins.BoundCtx, @ptrCast(@alignCast(ptr))).gc_link),
+            .finally_ctx => self.pushLink(&@as(*builtins.FinallyCtx, @ptrCast(@alignCast(ptr))).gc_link),
+            .all_ctx => self.pushLink(&@as(*builtins.AllCtx, @ptrCast(@alignCast(ptr))).gc_link),
+            .all_elem_ctx => self.pushLink(&@as(*builtins.AllElemCtx, @ptrCast(@alignCast(ptr))).gc_link),
+            .race_ctx => self.pushLink(&@as(*builtins.RaceCtx, @ptrCast(@alignCast(ptr))).gc_link),
+            .revoke_ctx => self.pushLink(&@as(*builtins.RevokeCtx, @ptrCast(@alignCast(ptr))).gc_link),
+            .upvalue_cell => self.pushLink(&@as(*UpvalueCell, @ptrCast(@alignCast(ptr))).gc_link),
+            .vm_gen_frame => self.pushLink(&@as(*VmGeneratorFrame, @ptrCast(@alignCast(ptr))).gc_link),
+            .async_vm_ctx => self.pushLink(&@as(*AsyncVmCtx, @ptrCast(@alignCast(ptr))).gc_link),
+            .async_dispose_ctx => self.pushLink(&@as(*AsyncDisposeCtx, @ptrCast(@alignCast(ptr))).gc_link),
+            .async_from_sync_ctx => self.pushLink(&@as(*AsyncFromSyncCtx, @ptrCast(@alignCast(ptr))).gc_link),
+            .async_vm_gen_ctx => self.pushLink(&@as(*AsyncVmGenCtx, @ptrCast(@alignCast(ptr))).gc_link),
+            .array_iter_ctx => self.pushLink(&@as(*builtins.ArrayIterCtx, @ptrCast(@alignCast(ptr))).gc_link),
+            .wrapped_fn_ctx => self.pushLink(&@as(*interpreter_mod.WrappedFnCtx, @ptrCast(@alignCast(ptr))).gc_link),
+            else => {},
+        }
+    }
+
+    fn markFiberState(self: *Marker, fs: *FiberState) void {
+        self.pushLink(&fs.gc_link);
+    }
+
+    fn traceLink(self: *Marker, link: *zvalue.GcLink) void {
+        switch (@as(GcTag, @fromBackingInt(@intCast(link.tag)))) {
+            .none => {},
+            .array => {
+                const box: *zvalue.Rc(zarray.ZArray(JSValue)) = @fieldParentPtr("gc_link", link);
+                self.interp.traceValueChildren(JSValue.fromArray(box), self);
+            },
+            .object => {
+                const box: *zvalue.Rc(zobject.ZObject(JSValue)) = @fieldParentPtr("gc_link", link);
+                self.interp.traceValueChildren(JSValue.fromObject(box), self);
+                if (self.interp.generator_fibers.get(@intFromPtr(box))) |fs| self.pushLink(&fs.gc_link);
+                if (box.value.native_external) |ext| {
+                    if (ext.type_tag == UPVALUE_TYPE_TAG) {
+                        if (ext.ptr) |p| self.pushLink(&@as(*UpvalueCell, @ptrCast(@alignCast(p))).gc_link);
+                    } else if (ext.type_tag == VM_GEN_TYPE_TAG) {
+                        if (ext.ptr) |p| self.pushLink(&@as(*VmGeneratorFrame, @ptrCast(@alignCast(p))).gc_link);
+                    }
+                }
+            },
+            .regex => {
+                const box: *zvalue.Rc(zregex.Regex) = @fieldParentPtr("gc_link", link);
+                self.interp.traceValueChildren(JSValue.fromRegexBox(box), self);
+            },
+            .map => {
+                const box: *zvalue.Rc(zmap.ZMap(JSValue, JSValue)) = @fieldParentPtr("gc_link", link);
+                self.interp.traceValueChildren(JSValue.fromMap(box), self);
+            },
+            .set => {
+                const box: *zvalue.Rc(zset.ZSet(JSValue)) = @fieldParentPtr("gc_link", link);
+                self.interp.traceValueChildren(JSValue.fromSet(box), self);
+            },
+            .@"error" => {
+                const box: *zvalue.Rc(zerror.ZError(JSValue)) = @fieldParentPtr("gc_link", link);
+                self.interp.traceValueChildren(JSValue.fromError(box), self);
+            },
+            .function => {
+                const box: *zvalue.Rc(zvalue.Callable) = @fieldParentPtr("gc_link", link);
+                self.interp.traceValueChildren(JSValue.fromFunction(box), self);
+            },
+            .promise => {
+                const box: *zvalue.Rc(zvalue.ZPromise(JSValue)) = @fieldParentPtr("gc_link", link);
+                self.interp.traceValueChildren(JSValue.fromPromise(box), self);
+            },
+            .date => {
+                const box: *zvalue.Rc(zdate.ZDate) = @fieldParentPtr("gc_link", link);
+                self.interp.traceValueChildren(JSValue.fromDate(box), self);
+            },
+            .proxy => {
+                const box: *zvalue.Rc(zvalue.Proxy) = @fieldParentPtr("gc_link", link);
+                self.interp.traceValueChildren(JSValue.fromProxy(box), self);
+            },
+            .array_buffer => {
+                const box: *zvalue.Rc(zvalue.ArrayBuffer) = @fieldParentPtr("gc_link", link);
+                self.interp.traceValueChildren(JSValue.fromArrayBuffer(box), self);
+            },
+            .data_view => {
+                const box: *zvalue.Rc(zvalue.DataViewBox) = @fieldParentPtr("gc_link", link);
+                self.interp.traceValueChildren(JSValue.fromDataView(box), self);
+            },
+            .typed_array => {
+                const box: *zvalue.Rc(zvalue.TypedArrayBox) = @fieldParentPtr("gc_link", link);
+                self.interp.traceValueChildren(JSValue.fromTypedArray(box), self);
+            },
+            .temporal => {
+                const box: *zvalue.Rc(zvalue.TemporalValue) = @alignCast(@fieldParentPtr("gc_link", link));
+                self.interp.traceValueChildren(JSValue.fromTemporal(box), self);
+            },
+            .environment => {
+                const e: *Environment = @fieldParentPtr("gc_link", link);
+                e.traceChildren(self);
+                if (e.private_ctx) |pc| self.pushLink(&interpreter_mod.classCtxFromOpaque(pc).gc_link);
+            },
+            .closure_ctx => {
+                const cc: *ClosureCtx = @fieldParentPtr("gc_link", link);
                 cc.traceChildren(self);
-                if (cc.private_ctx) |pc| self.context(pc);
+                if (cc.private_ctx) |pc| self.pushLink(&interpreter_mod.classCtxFromOpaque(pc).gc_link);
             },
-            .fiber_state => |fs| {
+            .fiber_state => {
+                const fs: *FiberState = @fieldParentPtr("gc_link", link);
                 fs.traceChildren(self);
-                if (fs.private_ctx) |pc| self.context(pc);
+                if (fs.private_ctx) |pc| self.pushLink(&interpreter_mod.classCtxFromOpaque(pc).gc_link);
             },
-            .class_ctx => |cx| {
+            .class_ctx => {
+                const cx: *ClassCtx = @fieldParentPtr("gc_link", link);
                 cx.traceChildren(self);
-                if (cx.outer_private_ctx) |opc| self.context(opc);
+                if (cx.outer_private_ctx) |opc| self.pushLink(&opc.gc_link);
             },
-            .promise_cap_ctx => |cap| self.value(cap.promise),
-            .bound_ctx => |bc| {
+            .promise_cap_ctx => {
+                const cap: *builtins.PromiseCapCtx = @fieldParentPtr("gc_link", link);
+                self.value(cap.promise);
+            },
+            .bound_ctx => {
+                const bc: *builtins.BoundCtx = @fieldParentPtr("gc_link", link);
                 self.value(bc.target);
                 self.value(bc.bound_this);
                 for (bc.pre_args) |a| self.value(a);
             },
-            .finally_ctx => |c| {
+            .finally_ctx => {
+                const c: *builtins.FinallyCtx = @fieldParentPtr("gc_link", link);
                 self.value(c.handler);
                 self.value(c.aux);
             },
-            .all_ctx => |c| {
+            .all_ctx => {
+                const c: *builtins.AllCtx = @fieldParentPtr("gc_link", link);
                 for (c.results) |r| self.value(r);
                 self.value(c.derived);
                 self.value(c.resolve_fn);
                 self.value(c.reject_fn);
             },
-            // The element callback keeps its shared AllCtx reachable.
-            .all_elem_ctx => |c| self.context(c.all),
-            .race_ctx => |c| {
+            .all_elem_ctx => {
+                const c: *builtins.AllElemCtx = @fieldParentPtr("gc_link", link);
+                self.pushLink(&c.all.gc_link);
+            },
+            .race_ctx => {
+                const c: *builtins.RaceCtx = @fieldParentPtr("gc_link", link);
                 self.value(c.derived);
                 self.value(c.resolve_fn);
                 self.value(c.reject_fn);
             },
-            .revoke_ctx => |c| self.value(c.proxy),
-            .upvalue_cell => |c| self.value(c.val),
-            .vm_gen_frame => |f| {
+            .revoke_ctx => {
+                const c: *builtins.RevokeCtx = @fieldParentPtr("gc_link", link);
+                self.value(c.proxy);
+            },
+            .upvalue_cell => {
+                const c: *UpvalueCell = @fieldParentPtr("gc_link", link);
+                self.value(c.val);
+            },
+            .vm_gen_frame => {
+                const f: *VmGeneratorFrame = @fieldParentPtr("gc_link", link);
                 if (f.env) |e| self.environment(e);
+                if (f.async_gen_ctx) |ag| self.pushLink(&ag.gc_link);
                 self.value(f.this_value);
                 self.value(f.pending_val);
                 for (f.regs) |r| self.value(r);
                 for (f.args) |a| self.value(a);
             },
-            .async_vm_ctx => |c| {
+            .async_vm_ctx => {
+                const c: *AsyncVmCtx = @fieldParentPtr("gc_link", link);
                 self.value(c.gen_obj);
                 self.value(c.promise);
             },
-            .async_dispose_ctx => |c| {
+            .async_dispose_ctx => {
+                const c: *AsyncDisposeCtx = @fieldParentPtr("gc_link", link);
                 self.value(c.promise);
                 self.value(c.err_val);
                 for (c.items.items) |entry| {
@@ -351,44 +441,43 @@ const Marker = struct {
                     self.value(entry.method);
                 }
             },
-            .async_from_sync_ctx => |c| {
+            .async_from_sync_ctx => {
+                const c: *AsyncFromSyncCtx = @fieldParentPtr("gc_link", link);
                 self.value(c.iter);
                 self.value(c.next_fn);
             },
-            .async_vm_gen_ctx => |c| {
+            .async_vm_gen_ctx => {
+                const c: *AsyncVmGenCtx = @fieldParentPtr("gc_link", link);
                 self.value(c.gen_obj);
                 for (c.queue.items) |req| {
                     self.value(req.val);
                     self.value(req.promise);
                 }
             },
-            .array_iter_ctx => |c| {
+            .array_iter_ctx => {
+                const c: *builtins.ArrayIterCtx = @fieldParentPtr("gc_link", link);
                 self.value(c.source);
                 for (c.items) |item| self.value(item);
             },
-            .wrapped_fn_ctx => |c| self.value(c.target),
-            else => {},
+            .wrapped_fn_ctx => {
+                const c: *interpreter_mod.WrappedFnCtx = @fieldParentPtr("gc_link", link);
+                self.value(c.target);
+            },
         }
-    }
-
-    fn markFiberState(self: *Marker, fs: *FiberState) void {
-        self.context(fs);
     }
 };
 
-/// The sweep-phase visitor: for each JSValue a garbage node directly
-/// held, releases the reference (`.deinit()`) UNLESS the child is
-/// itself also garbage in this same pass (then it's left alone --
-/// freeGarbageNode will tear it down on its own turn, and touching it
-/// here would race/double-free against that). Environment links carry
-/// no ownership (see `freeGarbageNode`'s `.environment` case), so
-/// `environment()` is a no-op.
+/// O(1) sweep-phase visitor: checks `boxGcLink(v).mark == DEAD_MARK` directly
+/// on the child box's intrusive `GcLink` instead of looking up a `garbage`
+/// hash set. Pure `LeafRc` values (`.string`, `.symbol`, `.bigint`) have no
+/// `GcLink` and are always released via `v.deinit()`.
 const Sweeper = struct {
-    garbage: *const std.AutoHashMapUnmanaged(usize, void),
-
     pub fn value(self: *Sweeper, v: JSValue) void {
-        const addr = heapBoxAddress(v) orelse return;
-        if (self.garbage.contains(addr)) return;
+        _ = self;
+        if (!v.needsDeinit()) return;
+        if (boxGcLink(v)) |link| {
+            if (link.mark == DEAD_MARK) return;
+        }
         v.deinit();
     }
 
@@ -473,7 +562,7 @@ pub fn deinit(self: *Interpreter) void {
     self.host_fast_fns.deinit(self.gc_allocator);
 
     self.freeAllGcNodes();
-    self.gc_registry.deinit(self.gc_allocator);
+    self.gc_worklist.deinit(self.gc_allocator);
 
     if (self.realms.items.len > 0) {
         for (self.realms.items) |r| {
@@ -579,16 +668,14 @@ fn sweepValue(sweeper: *Sweeper, v: JSValue) void {
     sweeper.value(v);
 }
 
-pub fn gcOnBoxDestroyed(ctx: *anyopaque, box: *anyopaque) void {
-    const self: *Interpreter = @ptrCast(@alignCast(ctx));
-    _ = self.gc_registry.remove(@intFromPtr(box));
-    _ = self.iter_slots.remove(@intFromPtr(box));
+fn gcCleanupBoxSideTables(self: *Interpreter, addr: usize) void {
+    _ = self.iter_slots.remove(addr);
     // A destroyed box might be a `.regex` with its own entry in
     // regex_state (source/flags duped separately from whatever the
     // Regex engine itself owns, for `.source`/`.flags` reflection --
     // see makeRegex) -- a no-op lookup for every other box kind,
     // real cleanup only for regex boxes.
-    if (self.regex_state.fetchRemove(@intFromPtr(box))) |kv| {
+    if (self.regex_state.fetchRemove(addr)) |kv| {
         self.gc_allocator.free(kv.value.source);
         self.gc_allocator.free(kv.value.flags);
         // During deinit's freeAllGcNodes every registered box (these
@@ -599,41 +686,41 @@ pub fn gcOnBoxDestroyed(ctx: *anyopaque, box: *anyopaque) void {
         }
     }
     // The reference an object held to a JS-supplied prototype.
-    if (self.proto_refs.fetchRemove(@intFromPtr(box))) |kv| {
+    if (self.proto_refs.fetchRemove(addr)) |kv| {
         if (!self.tearing_down) kv.value.deinit();
     }
     // Per-address side tables: an entry left behind would leak its value
     // and be inherited by the next box allocated at the same address.
-    if (self.array_props.fetchRemove(@intFromPtr(box))) |kv| {
+    if (self.array_props.fetchRemove(addr)) |kv| {
         if (!self.tearing_down) kv.value.deinit();
     }
-    if (self.temporal_props.fetchRemove(@intFromPtr(box))) |kv| {
+    if (self.temporal_props.fetchRemove(addr)) |kv| {
         if (!self.tearing_down) kv.value.deinit();
     }
-    if (self.temporal_protos.fetchRemove(@intFromPtr(box))) |kv| {
+    if (self.temporal_protos.fetchRemove(addr)) |kv| {
         if (!self.tearing_down) kv.value.deinit();
     }
-    if (self.primitive_wrapper_data.fetchRemove(@intFromPtr(box))) |kv| {
+    if (self.primitive_wrapper_data.fetchRemove(addr)) |kv| {
         if (!self.tearing_down) kv.value.deinit();
     }
-    if (self.iter_next_cache.fetchRemove(@intFromPtr(box))) |kv| {
+    if (self.iter_next_cache.fetchRemove(addr)) |kv| {
         if (!self.tearing_down) kv.value.deinit();
     }
-    _ = self.deleted_fn_props.remove(@intFromPtr(box));
-    _ = self.fn_realms.remove(@intFromPtr(box));
-    _ = self.ctor_intrinsics.remove(@intFromPtr(box));
-    _ = self.global_object_realms.remove(@intFromPtr(box));
-    _ = self.generator_fibers.remove(@intFromPtr(box));
-    _ = self.raw_json_objects.remove(@intFromPtr(box));
-    _ = self.immutable_array_buffers.remove(@intFromPtr(box));
+    _ = self.deleted_fn_props.remove(addr);
+    _ = self.fn_realms.remove(addr);
+    _ = self.ctor_intrinsics.remove(addr);
+    _ = self.global_object_realms.remove(addr);
+    _ = self.generator_fibers.remove(addr);
+    _ = self.raw_json_objects.remove(addr);
+    _ = self.immutable_array_buffers.remove(addr);
     // A builtin instance's internal slots (WeakMap & co., Iterator helpers).
-    if (self.object_slots.fetchRemove(@intFromPtr(box))) |kv| {
+    if (self.object_slots.fetchRemove(addr)) |kv| {
         var slots = kv.value;
         if (!self.tearing_down) slots.eachValue({}, releaseValue);
         slots.freeStorage(self.gc_allocator);
     }
     // Same for a %RegExpStringIterator%'s slots.
-    if (self.regexp_string_iters.fetchRemove(@intFromPtr(box))) |kv| {
+    if (self.regexp_string_iters.fetchRemove(addr)) |kv| {
         if (!self.tearing_down) {
             kv.value.r.deinit();
             kv.value.s.deinit();
@@ -642,44 +729,66 @@ pub fn gcOnBoxDestroyed(ctx: *anyopaque, box: *anyopaque) void {
     if (!self.tearing_down) {
         if (self.host_box_destroy_fn) |hook| {
             if (self.host_box_destroy_ctx) |hctx| {
-                hook(hctx, @intFromPtr(box));
+                hook(hctx, addr);
             }
         }
     }
 }
 
-/// Registers a container-shaped JSValue (leaves are silently ignored --
-/// see `GcNode`'s doc comment) into the registry and wires the GC hook
-/// so natural Rc teardown keeps the registry accurate. Every
-/// `gcNew*`/other container-producing site should route through this
-/// exactly once, right after creation.
+fn makeBoxDestroyHook(comptime BoxType: type) *const fn (ctx: *anyopaque, box: *anyopaque) void {
+    return &struct {
+        fn onDestroy(ctx: *anyopaque, raw_box: *anyopaque) void {
+            const self: *Interpreter = @ptrCast(@alignCast(ctx));
+            const typed_box: *BoxType = @ptrCast(@alignCast(raw_box));
+            if (typed_box.gc_link.isLinked()) {
+                typed_box.gc_link.unlink(&self.gc_head);
+                self.gc_count -= 1;
+            }
+            gcCleanupBoxSideTables(self, @intFromPtr(raw_box));
+        }
+    }.onDestroy;
+}
+
+inline fn gcRegisterLink(self: *Interpreter, link: *zvalue.GcLink, tag: GcTag) void {
+    link.tag = @backingInt(tag);
+    if (!link.isLinked()) {
+        link.link(&self.gc_head);
+        self.gc_count += 1;
+    }
+}
+
+inline fn gcRegisterBox(self: *Interpreter, box: anytype, comptime tag: GcTag) void {
+    const BoxType = @TypeOf(box.*);
+    if (box.gc_hook == null) {
+        _ = box.setGcHook(self, makeBoxDestroyHook(BoxType));
+    }
+    gcRegisterLink(self, &box.gc_link, tag);
+}
+
+/// Registers a container-shaped JSValue (leaves are silently ignored) into
+/// the intrusive GC list in O(1) with 0 allocations, wiring the typed GC
+/// hook so natural Rc teardown unlinks `box.gc_link` in O(1).
 pub fn gcTrack(self: *Interpreter, v: JSValue) !void {
     self.assertNotInNoGc();
-    const node: GcNode = switch (v.unpack()) {
+    switch (v.unpack()) {
         // Pure primitive leaves: never hold outgoing JSValue references,
-        // proto_refs, or side-tables, so they rely solely on Rc.
-        .string, .symbol, .bigint => return,
-        .array => |box| .{ .array = box },
-        .object => |box| .{ .object = box },
-        .regex => |box| .{ .regex = box },
-        .map => |box| .{ .map = box },
-        .set => |box| .{ .set = box },
-        .@"error" => |box| .{ .@"error" = box },
-        .function => |box| .{ .function = box },
-        .promise => |box| .{ .promise = box },
-        .date => |box| .{ .date = box },
-        .proxy => |box| .{ .proxy = box },
-        .array_buffer => |box| .{ .array_buffer = box },
-        .data_view => |box| .{ .data_view = box },
-        .typed_array => |box| .{ .typed_array = box },
-        .temporal => |box| .{ .temporal = box },
-        else => {
-            if (heapBoxAddress(v) != null) unreachable;
-            return;
-        },
-    };
-    v.setGcHook(self, gcOnBoxDestroyed);
-    try self.gc_registry.put(self.gc_allocator, node.address(), node);
+        // proto_refs, or side-tables, so they rely solely on LeafRc.
+        .undefined, .null, .boolean, .number, .string, .symbol, .bigint => return,
+        .array => |box| gcRegisterBox(self, box, .array),
+        .object => |box| gcRegisterBox(self, box, .object),
+        .regex => |box| gcRegisterBox(self, box, .regex),
+        .map => |box| gcRegisterBox(self, box, .map),
+        .set => |box| gcRegisterBox(self, box, .set),
+        .@"error" => |box| gcRegisterBox(self, box, .@"error"),
+        .function => |box| gcRegisterBox(self, box, .function),
+        .promise => |box| gcRegisterBox(self, box, .promise),
+        .date => |box| gcRegisterBox(self, box, .date),
+        .proxy => |box| gcRegisterBox(self, box, .proxy),
+        .array_buffer => |box| gcRegisterBox(self, box, .array_buffer),
+        .data_view => |box| gcRegisterBox(self, box, .data_view),
+        .typed_array => |box| gcRegisterBox(self, box, .typed_array),
+        .temporal => |box| gcRegisterBox(self, box, .temporal),
+    }
 }
 
 /// Registers every container node of a JSValue tree built OUTSIDE the
@@ -714,55 +823,48 @@ pub fn gcAdoptTree(self: *Interpreter, v: JSValue) !void {
     }
 }
 
-/// Registers a non-Rc GC node (Environment/ClosureCtx/FiberState/
-/// ClassCtx) -- these have no `Rc.destroy()` teardown path of their
-/// own at all, so the registry entry is the ONLY thing standing
-/// between them and leaking forever; only `collectGarbage`'s sweep
-/// (or `freeAllGcNodes` at shutdown) ever removes them.
-pub fn gcTrackNode(self: *Interpreter, node: GcNode) !void {
-    try self.gc_registry.put(self.gc_allocator, node.address(), node);
+/// Registers a non-Rc GC node (Environment/ClosureCtx/FiberState/ClassCtx/etc.)
+/// into the intrusive doubly-linked list in O(1) with 0 allocations.
+pub fn gcTrackLink(self: *Interpreter, link: *zvalue.GcLink, tag: GcTag) !void {
+    gcRegisterLink(self, link, tag);
 }
 pub fn gcTrackEnvironment(self: *Interpreter, e: *Environment) !void {
-    try self.gcTrackNode(.{ .environment = e });
+    gcRegisterLink(self, &e.gc_link, .environment);
 }
 pub fn gcTrackClosureCtx(self: *Interpreter, cc: *ClosureCtx) !void {
-    try self.gcTrackNode(.{ .closure_ctx = cc });
+    gcRegisterLink(self, &cc.gc_link, .closure_ctx);
 }
 pub fn gcTrackFiberState(self: *Interpreter, fs: *FiberState) !void {
-    try self.gcTrackNode(.{ .fiber_state = fs });
+    gcRegisterLink(self, &fs.gc_link, .fiber_state);
 }
 pub fn gcTrackClassCtx(self: *Interpreter, cx: *ClassCtx) !void {
-    try self.gcTrackNode(.{ .class_ctx = cx });
+    gcRegisterLink(self, &cx.gc_link, .class_ctx);
 }
 pub fn gcTrackPromiseCapCtx(self: *Interpreter, cap: *builtins.PromiseCapCtx) !void {
-    try self.gcTrackNode(.{ .promise_cap_ctx = cap });
+    gcRegisterLink(self, &cap.gc_link, .promise_cap_ctx);
 }
 pub fn gcTrackBoundCtx(self: *Interpreter, bc: *builtins.BoundCtx) !void {
-    try self.gcTrackNode(.{ .bound_ctx = bc });
+    gcRegisterLink(self, &bc.gc_link, .bound_ctx);
 }
 pub fn gcTrackFinallyCtx(self: *Interpreter, c: *builtins.FinallyCtx) !void {
-    try self.gcTrackNode(.{ .finally_ctx = c });
+    gcRegisterLink(self, &c.gc_link, .finally_ctx);
 }
 pub fn gcTrackAllCtx(self: *Interpreter, c: *builtins.AllCtx) !void {
-    try self.gcTrackNode(.{ .all_ctx = c });
+    gcRegisterLink(self, &c.gc_link, .all_ctx);
 }
 pub fn gcTrackAllElemCtx(self: *Interpreter, c: *builtins.AllElemCtx) !void {
-    try self.gcTrackNode(.{ .all_elem_ctx = c });
+    gcRegisterLink(self, &c.gc_link, .all_elem_ctx);
 }
 pub fn gcTrackRaceCtx(self: *Interpreter, c: *builtins.RaceCtx) !void {
-    try self.gcTrackNode(.{ .race_ctx = c });
+    gcRegisterLink(self, &c.gc_link, .race_ctx);
 }
 pub fn gcTrackRevokeCtx(self: *Interpreter, c: *builtins.RevokeCtx) !void {
-    try self.gcTrackNode(.{ .revoke_ctx = c });
+    gcRegisterLink(self, &c.gc_link, .revoke_ctx);
 }
 pub fn gcNewUpvalueCell(self: *Interpreter, init_val: JSValue) !*UpvalueCell {
     const cell = try self.gc_allocator.create(UpvalueCell);
     cell.* = .{ .val = init_val.retain() };
-    errdefer {
-        cell.val.deinit();
-        self.gc_allocator.destroy(cell);
-    }
-    try self.gcTrackNode(.{ .upvalue_cell = cell });
+    gcRegisterLink(self, &cell.gc_link, .upvalue_cell);
     return cell;
 }
 pub fn gcNewVmGenFrame(self: *Interpreter, reg_count: usize, env: ?*Environment, this_val: JSValue, code_block_ptr: ?*anyopaque, is_async: bool) !*VmGeneratorFrame {
@@ -781,8 +883,7 @@ pub fn gcNewVmGenFrame(self: *Interpreter, reg_count: usize, env: ?*Environment,
         .state = .suspended_start,
         .is_async = is_async,
     };
-    errdefer f.this_value.deinit();
-    try self.gcTrackNode(.{ .vm_gen_frame = f });
+    gcRegisterLink(self, &f.gc_link, .vm_gen_frame);
     return f;
 }
 pub fn gcNewAsyncVmCtx(
@@ -800,11 +901,7 @@ pub fn gcNewAsyncVmCtx(
         .block = block,
         .settled = false,
     };
-    errdefer {
-        c.gen_obj.deinit();
-        c.promise.deinit();
-    }
-    try self.gcTrackNode(.{ .async_vm_ctx = c });
+    gcRegisterLink(self, &c.gc_link, .async_vm_ctx);
     return c;
 }
 pub fn gcNewAsyncDisposeCtx(
@@ -823,11 +920,7 @@ pub fn gcNewAsyncDisposeCtx(
         .err_val = if (has_err) err_val.retain() else JSValue.UNDEFINED,
         .items = items,
     };
-    errdefer {
-        c.promise.deinit();
-        c.err_val.deinit();
-    }
-    try self.gcTrackNode(.{ .async_dispose_ctx = c });
+    gcRegisterLink(self, &c.gc_link, .async_dispose_ctx);
     return c;
 }
 pub fn gcNewAsyncFromSyncCtx(
@@ -842,11 +935,7 @@ pub fn gcNewAsyncFromSyncCtx(
         .iter = iter.retain(),
         .next_fn = next_fn.retain(),
     };
-    errdefer {
-        c.iter.deinit();
-        c.next_fn.deinit();
-    }
-    try self.gcTrackNode(.{ .async_from_sync_ctx = c });
+    gcRegisterLink(self, &c.gc_link, .async_from_sync_ctx);
     return c;
 }
 pub fn gcNewAsyncVmGenCtx(
@@ -859,14 +948,14 @@ pub fn gcNewAsyncVmGenCtx(
         .interp = self,
         .block = block,
     };
-    try self.gcTrackNode(.{ .async_vm_gen_ctx = c });
+    gcRegisterLink(self, &c.gc_link, .async_vm_gen_ctx);
     return c;
 }
 pub fn gcTrackArrayIterCtx(self: *Interpreter, c: *builtins.ArrayIterCtx) !void {
-    try self.gcTrackNode(.{ .array_iter_ctx = c });
+    gcRegisterLink(self, &c.gc_link, .array_iter_ctx);
 }
 pub fn gcTrackWrappedFnCtx(self: *Interpreter, c: *interpreter_mod.WrappedFnCtx) !void {
-    try self.gcTrackNode(.{ .wrapped_fn_ctx = c });
+    gcRegisterLink(self, &c.gc_link, .wrapped_fn_ctx);
 }
 
 /// `Environment.child()` over `gc_allocator`, tracked. Every call site
@@ -1125,7 +1214,7 @@ pub fn traceValueChildren(self: *Interpreter, v: JSValue, visitor: anytype) void
             if (self.primitive_wrapper_data.get(@intFromPtr(box))) |prim| visitor.value(prim);
             if (self.iter_next_cache.get(@intFromPtr(box))) |nf| visitor.value(nf);
             if (self.iter_slots.get(@intFromPtr(box))) |ic| {
-                if (@hasDecl(@TypeOf(visitor.*), "context")) visitor.context(ic);
+                if (@hasDecl(@TypeOf(visitor.*), "arrayIterCtx")) visitor.arrayIterCtx(ic);
             }
         },
         .map => |box| {
@@ -1148,7 +1237,11 @@ pub fn traceValueChildren(self: *Interpreter, v: JSValue, visitor: anytype) void
             if (box.value.prototype) |p| visitor.value(p);
             if (box.value.statics) |s| visitor.value(s);
             if (self.proto_refs.get(@intFromPtr(box))) |p| visitor.value(p);
-            visitor.context(box.value.ctx);
+            if (box.value.ctx_kind != 0) {
+                if (@hasDecl(@TypeOf(visitor.*), "contextKind")) {
+                    visitor.contextKind(box.value.ctx_kind, box.value.ctx);
+                }
+            }
         },
         .promise => |box| {
             if (box.value.result) |r| visitor.value(r);
@@ -1287,49 +1380,54 @@ pub fn markRoots(self: *Interpreter, marker: *Marker) void {
     }
 }
 
-/// GC prep (phase 4): tears down one node already determined to be
-/// garbage (unreachable from any root). `sweeper` decides, for each
-/// JSValue this node directly held, whether to actually release it
-/// (`.deinit()`, if it's still alive via some other path) or leave it
-/// alone (also garbage in this same pass -- it gets torn down on its
-/// own turn instead, avoiding a double-free race between the two).
-/// Container-shaped boxes are freed directly (`box.destroy()`, NOT
-/// the normal `JSValue.deinit()` path -- sweep already knows this box
-/// is garbage regardless of its current refcount, so it skips the
-/// decref entirely and fires the GC hook to deregister immediately).
-pub fn freeGarbageNode(self: *Interpreter, node: GcNode, sweeper: *Sweeper) void {
-    switch (node) {
-        .array => |box| {
+/// Pass A of garbage teardown: sweeps all outgoing `JSValue` references via
+/// `sweeper` and releases internal payload buffers (`box.value.deinit()`, etc.)
+/// WITHOUT freeing the `Rc(T)` box or context struct memory itself yet.
+/// Keeping all condemned nodes allocated until Pass B guarantees that
+/// `boxGcLink(v).mark == DEAD_MARK` never reads freed/poisoned memory when two
+/// condemned nodes reference each other in a cycle.
+pub fn sweepGarbagePayload(self: *Interpreter, link: *zvalue.GcLink, sweeper: *Sweeper) void {
+    switch (@as(GcTag, @fromBackingInt(@intCast(link.tag)))) {
+        .none => {},
+        .array => {
+            const box: *zvalue.Rc(zarray.ZArray(JSValue)) = @fieldParentPtr("gc_link", link);
             for (box.value.toSliceMut()) |*child| sweeper.value(child.*);
             if (box.value.getSparse()) |sp| {
                 var spit = sp.valueIterator();
                 while (spit.next()) |child| sweeper.value(child.*);
             }
-            // Out of the table before destroy(), as with proto_refs below.
             if (self.array_props.fetchRemove(@intFromPtr(box))) |kv| sweeper.value(kv.value);
             _ = self.arguments_arrays.remove(@intFromPtr(box));
             _ = self.deleted_arguments_length.remove(@intFromPtr(box));
             if (self.proto_refs.fetchRemove(@intFromPtr(box))) |kv| sweeper.value(kv.value);
             box.value.deinit();
-            box.destroy();
         },
-        .object => |box| {
+        .object => {
+            const box: *zvalue.Rc(zobject.ZObject(JSValue)) = @fieldParentPtr("gc_link", link);
             for (box.value.properties.values()) |prop| {
                 sweeper.value(prop.value);
                 if (prop.getter) |g| sweeper.value(g);
                 if (prop.setter) |s| sweeper.value(s);
             }
-            // Through the sweeper (a prototype collected in this same
-            // sweep is skipped), and out of the table before destroy() so
-            // the hook doesn't release it a second time.
             if (self.proto_refs.fetchRemove(@intFromPtr(box))) |kv| sweeper.value(kv.value);
             if (self.primitive_wrapper_data.fetchRemove(@intFromPtr(box))) |kv| sweeper.value(kv.value);
             if (self.iter_next_cache.fetchRemove(@intFromPtr(box))) |kv| sweeper.value(kv.value);
+            if (!self.tearing_down) {
+                if (self.object_slots.fetchRemove(@intFromPtr(box))) |kv| {
+                    var slots = kv.value;
+                    slots.eachValue(sweeper, sweepValue);
+                    slots.freeStorage(self.gc_allocator);
+                }
+                if (self.regexp_string_iters.fetchRemove(@intFromPtr(box))) |kv| {
+                    sweeper.value(kv.value.r);
+                    sweeper.value(kv.value.s);
+                }
+            }
             _ = self.global_object_realms.remove(@intFromPtr(box));
             box.value.deinit();
-            box.destroy();
         },
-        .map => |box| {
+        .map => {
+            const box: *zvalue.Rc(zmap.ZMap(JSValue, JSValue)) = @fieldParentPtr("gc_link", link);
             for (box.value.keys()) |*key| sweeper.value(key.*);
             for (box.value.values()) |*val| sweeper.value(val.*);
             if (self.array_props.fetchRemove(@intFromPtr(box))) |kv| sweeper.value(kv.value);
@@ -1337,34 +1435,27 @@ pub fn freeGarbageNode(self: *Interpreter, node: GcNode, sweeper: *Sweeper) void
             _ = self.deleted_arguments_length.remove(@intFromPtr(box));
             if (self.proto_refs.fetchRemove(@intFromPtr(box))) |kv| sweeper.value(kv.value);
             box.value.deinit();
-            box.destroy();
         },
-        .set => |box| {
+        .set => {
+            const box: *zvalue.Rc(zset.ZSet(JSValue)) = @fieldParentPtr("gc_link", link);
             for (box.value.values()) |*val| sweeper.value(val.*);
             if (self.array_props.fetchRemove(@intFromPtr(box))) |kv| sweeper.value(kv.value);
             _ = self.arguments_arrays.remove(@intFromPtr(box));
             _ = self.deleted_arguments_length.remove(@intFromPtr(box));
             if (self.proto_refs.fetchRemove(@intFromPtr(box))) |kv| sweeper.value(kv.value);
             box.value.deinit();
-            box.destroy();
         },
-        .@"error" => |box| {
+        .@"error" => {
+            const box: *zvalue.Rc(zerror.ZError(JSValue)) = @fieldParentPtr("gc_link", link);
             if (box.value.errors) |errs| for (errs) |*e| sweeper.value(e.*);
             if (self.array_props.fetchRemove(@intFromPtr(box))) |kv| sweeper.value(kv.value);
             _ = self.arguments_arrays.remove(@intFromPtr(box));
             _ = self.deleted_arguments_length.remove(@intFromPtr(box));
             if (self.proto_refs.fetchRemove(@intFromPtr(box))) |kv| sweeper.value(kv.value);
             box.value.deinit();
-            box.destroy();
         },
-        .function => |box| {
-            // Deliberately NOT box.value.deinit() (Callable.deinit()):
-            // it releases prototype/statics itself via a plain,
-            // garbage-UNAWARE .deinit() call, which would double-free
-            // against sweeper.value() below if that same prototype
-            // object is ALSO garbage in this same pass (the function
-            // <-> prototype cycle every ordinary function has). Do the
-            // equivalent release by hand instead, garbage-aware.
+        .function => {
+            const box: *zvalue.Rc(zvalue.Callable) = @fieldParentPtr("gc_link", link);
             if (box.value.prototype) |p| sweeper.value(p);
             if (box.value.statics) |s| sweeper.value(s);
             if (self.proto_refs.fetchRemove(@intFromPtr(box))) |kv| sweeper.value(kv.value);
@@ -1374,12 +1465,9 @@ pub fn freeGarbageNode(self: *Interpreter, node: GcNode, sweeper: *Sweeper) void
             _ = self.generator_fibers.remove(@intFromPtr(box));
             _ = self.raw_json_objects.remove(@intFromPtr(box));
             _ = self.immutable_array_buffers.remove(@intFromPtr(box));
-            // A ClosureCtx/FiberState/ClassCtx `ctx` is its OWN
-            // registry entry, torn down on its own turn in this same
-            // sweep pass -- nothing further to do with it here.
-            box.destroy();
         },
-        .promise => |box| {
+        .promise => {
+            const box: *zvalue.Rc(zvalue.ZPromise(JSValue)) = @fieldParentPtr("gc_link", link);
             if (box.value.result) |r| sweeper.value(r);
             for (box.value.reactions.items) |reaction| {
                 if (reaction.on_fulfilled) |h| sweeper.value(h);
@@ -1391,74 +1479,67 @@ pub fn freeGarbageNode(self: *Interpreter, node: GcNode, sweeper: *Sweeper) void
             _ = self.deleted_arguments_length.remove(@intFromPtr(box));
             if (self.proto_refs.fetchRemove(@intFromPtr(box))) |kv| sweeper.value(kv.value);
             box.value.deinit(box.allocator);
-            box.destroy();
         },
-        .symbol => |box| {
-            box.value.deinit();
-            box.destroy();
-        },
-        .regex => |box| {
+        .regex => {
+            const box: *zvalue.Rc(zregex.Regex) = @fieldParentPtr("gc_link", link);
             if (self.array_props.fetchRemove(@intFromPtr(box))) |kv| sweeper.value(kv.value);
             _ = self.arguments_arrays.remove(@intFromPtr(box));
             _ = self.deleted_arguments_length.remove(@intFromPtr(box));
             if (self.proto_refs.fetchRemove(@intFromPtr(box))) |kv| sweeper.value(kv.value);
+            if (!self.tearing_down) {
+                if (self.regex_state.fetchRemove(@intFromPtr(box))) |kv| {
+                    self.gc_allocator.free(kv.value.source);
+                    self.gc_allocator.free(kv.value.flags);
+                    sweeper.value(kv.value.last_index);
+                    if (kv.value.props) |bag| sweeper.value(bag);
+                }
+            }
             box.value.deinit();
-            box.destroy();
         },
-        .string => |box| {
-            box.value.deinit();
-            box.destroy();
-        },
-        .date => |box| {
-            // ZDate is a pure value with no allocator of its own --
-            // only the box itself needs freeing (matches
-            // JSValue.deinit()'s own `.date` arm).
+        .date => {
+            const box: *zvalue.Rc(zdate.ZDate) = @fieldParentPtr("gc_link", link);
             if (self.array_props.fetchRemove(@intFromPtr(box))) |kv| sweeper.value(kv.value);
             _ = self.arguments_arrays.remove(@intFromPtr(box));
             _ = self.deleted_arguments_length.remove(@intFromPtr(box));
             if (self.proto_refs.fetchRemove(@intFromPtr(box))) |kv| sweeper.value(kv.value);
-            box.destroy();
         },
-        .temporal => |box| {
+        .temporal => {
+            const box: *zvalue.Rc(zvalue.TemporalValue) = @alignCast(@fieldParentPtr("gc_link", link));
             if (self.temporal_props.fetchRemove(@intFromPtr(box))) |kv| sweeper.value(kv.value);
             if (self.temporal_protos.fetchRemove(@intFromPtr(box))) |kv| sweeper.value(kv.value);
-            box.destroy();
         },
-        .bigint => |box| {
-            box.value.deinit();
-            box.destroy();
-        },
-        .proxy => |box| {
+        .proxy => {
+            const box: *zvalue.Rc(zvalue.Proxy) = @fieldParentPtr("gc_link", link);
             sweeper.value(box.value.target);
             sweeper.value(box.value.handler);
-            box.destroy();
         },
-        .array_buffer => |box| {
+        .array_buffer => {
+            const box: *zvalue.Rc(zvalue.ArrayBuffer) = @fieldParentPtr("gc_link", link);
             if (self.array_props.fetchRemove(@intFromPtr(box))) |kv| sweeper.value(kv.value);
             _ = self.arguments_arrays.remove(@intFromPtr(box));
             _ = self.deleted_arguments_length.remove(@intFromPtr(box));
             _ = self.immutable_array_buffers.remove(@intFromPtr(box));
             if (self.proto_refs.fetchRemove(@intFromPtr(box))) |kv| sweeper.value(kv.value);
             box.value.deinit();
-            box.destroy();
         },
-        .data_view => |box| {
+        .data_view => {
+            const box: *zvalue.Rc(zvalue.DataViewBox) = @fieldParentPtr("gc_link", link);
             sweeper.value(box.value.owner);
             if (self.array_props.fetchRemove(@intFromPtr(box))) |kv| sweeper.value(kv.value);
             _ = self.arguments_arrays.remove(@intFromPtr(box));
             _ = self.deleted_arguments_length.remove(@intFromPtr(box));
             if (self.proto_refs.fetchRemove(@intFromPtr(box))) |kv| sweeper.value(kv.value);
-            box.destroy();
         },
-        .typed_array => |box| {
+        .typed_array => {
+            const box: *zvalue.Rc(zvalue.TypedArrayBox) = @fieldParentPtr("gc_link", link);
             sweeper.value(box.value.owner);
             if (self.array_props.fetchRemove(@intFromPtr(box))) |kv| sweeper.value(kv.value);
             _ = self.arguments_arrays.remove(@intFromPtr(box));
             _ = self.deleted_arguments_length.remove(@intFromPtr(box));
             if (self.proto_refs.fetchRemove(@intFromPtr(box))) |kv| sweeper.value(kv.value);
-            box.destroy();
         },
-        .environment => |e| {
+        .environment => {
+            const e: *Environment = @fieldParentPtr("gc_link", link);
             for (e.bindings.items) |binding| sweeper.value(binding.value);
             if (e.lazy_arguments) |args| {
                 for (args) |arg| sweeper.value(arg);
@@ -1467,6 +1548,7 @@ pub fn freeGarbageNode(self: *Interpreter, node: GcNode, sweeper: *Sweeper) void
             if (e.this_value) |v| sweeper.value(v);
             if (e.super_proto) |v| sweeper.value(v);
             if (e.super_ctor) |v| sweeper.value(v);
+            if (e.new_target) |v| sweeper.value(v);
             if (e.home_object) |v| sweeper.value(v);
             for (e.disposables.items) |d| {
                 sweeper.value(d.value);
@@ -1474,19 +1556,17 @@ pub fn freeGarbageNode(self: *Interpreter, node: GcNode, sweeper: *Sweeper) void
             }
             e.disposables.deinit(self.gc_allocator);
             e.indirect_bindings.deinit(self.gc_allocator);
-            // parent/private_ctx are unowned traversal links (see
-            // Sweeper.environment's doc comment) -- nothing to release.
             e.bindings.deinit(self.gc_allocator);
             e.tdz.deinit(self.gc_allocator);
             e.consts.deinit(self.gc_allocator);
-            self.gc_allocator.destroy(e);
         },
-        .closure_ctx => |cc| {
+        .closure_ctx => {
+            const cc: *ClosureCtx = @fieldParentPtr("gc_link", link);
             if (cc.super_proto) |v| sweeper.value(v);
             if (cc.home_object) |v| sweeper.value(v);
-            self.gc_allocator.destroy(cc);
         },
-        .fiber_state => |fs| {
+        .fiber_state => {
+            const fs: *FiberState = @fieldParentPtr("gc_link", link);
             if (fs.this_value) |v| sweeper.value(v);
             if (fs.super_proto) |v| sweeper.value(v);
             if (fs.home_object) |v| sweeper.value(v);
@@ -1504,9 +1584,9 @@ pub fn freeGarbageNode(self: *Interpreter, node: GcNode, sweeper: *Sweeper) void
             fs.async_queue.deinit(self.gc_allocator);
             self.gc_allocator.free(fs.args);
             fs.fiber.deinit(self.gc_allocator);
-            self.gc_allocator.destroy(fs);
         },
-        .class_ctx => |cx| {
+        .class_ctx => {
+            const cx: *ClassCtx = @fieldParentPtr("gc_link", link);
             if (cx.super_ctor) |v| sweeper.value(v);
             if (cx.super_proto) |v| sweeper.value(v);
             if (cx.private_methods) |v| sweeper.value(v);
@@ -1517,26 +1597,26 @@ pub fn freeGarbageNode(self: *Interpreter, node: GcNode, sweeper: *Sweeper) void
             for (cx.instance_extra_initializers) |init_fn| sweeper.value(init_fn);
             if (cx.instance_extra_initializers.len > 0) self.gc_allocator.free(cx.instance_extra_initializers);
             self.gc_allocator.free(cx.instance_fields);
-            self.gc_allocator.destroy(cx);
         },
-        .promise_cap_ctx => |cap| {
+        .promise_cap_ctx => {
+            const cap: *builtins.PromiseCapCtx = @fieldParentPtr("gc_link", link);
             sweeper.value(cap.promise);
-            self.gc_allocator.destroy(cap);
         },
-        .bound_ctx => |bc| {
+        .bound_ctx => {
+            const bc: *builtins.BoundCtx = @fieldParentPtr("gc_link", link);
             sweeper.value(bc.target);
             sweeper.value(bc.bound_this);
             for (bc.pre_args) |a| sweeper.value(a);
             self.gc_allocator.free(bc.pre_args);
             self.gc_allocator.free(bc.name);
-            self.gc_allocator.destroy(bc);
         },
-        .finally_ctx => |c| {
+        .finally_ctx => {
+            const c: *builtins.FinallyCtx = @fieldParentPtr("gc_link", link);
             sweeper.value(c.handler);
             sweeper.value(c.aux);
-            self.gc_allocator.destroy(c);
         },
-        .all_ctx => |c| {
+        .all_ctx => {
+            const c: *builtins.AllCtx = @fieldParentPtr("gc_link", link);
             for (c.results) |r| sweeper.value(r);
             sweeper.value(c.derived);
             sweeper.value(c.resolve_fn);
@@ -1544,28 +1624,26 @@ pub fn freeGarbageNode(self: *Interpreter, node: GcNode, sweeper: *Sweeper) void
             self.gc_allocator.free(c.results);
             for (c.keys) |k| self.gc_allocator.free(k);
             if (c.keys.len > 0) self.gc_allocator.free(c.keys);
-            self.gc_allocator.destroy(c);
         },
-        // AllElemCtx doesn't own `all` (see traceValueChildren) --
-        // just the struct itself.
-        .all_elem_ctx => |c| self.gc_allocator.destroy(c),
-        .race_ctx => |c| {
+        .all_elem_ctx => {},
+        .race_ctx => {
+            const c: *builtins.RaceCtx = @fieldParentPtr("gc_link", link);
             sweeper.value(c.derived);
             sweeper.value(c.resolve_fn);
             sweeper.value(c.reject_fn);
-            self.gc_allocator.destroy(c);
         },
-        .revoke_ctx => |c| {
+        .revoke_ctx => {
+            const c: *builtins.RevokeCtx = @fieldParentPtr("gc_link", link);
             sweeper.value(c.proxy);
-            self.gc_allocator.destroy(c);
         },
-        .upvalue_cell => |c| {
+        .upvalue_cell => {
+            const c: *UpvalueCell = @fieldParentPtr("gc_link", link);
             const old = c.val;
             c.val = JSValue.UNDEFINED;
             sweeper.value(old);
-            self.gc_allocator.destroy(c);
         },
-        .vm_gen_frame => |f| {
+        .vm_gen_frame => {
+            const f: *VmGeneratorFrame = @fieldParentPtr("gc_link", link);
             const old_this = f.this_value;
             const old_pending = f.pending_val;
             f.this_value = JSValue.UNDEFINED;
@@ -1585,9 +1663,9 @@ pub fn freeGarbageNode(self: *Interpreter, node: GcNode, sweeper: *Sweeper) void
                 sweeper.value(av);
             }
             if (f.args.len > 0) self.gc_allocator.free(f.args);
-            self.gc_allocator.destroy(f);
         },
-        .async_vm_ctx => |c| {
+        .async_vm_ctx => {
+            const c: *AsyncVmCtx = @fieldParentPtr("gc_link", link);
             const old_gen = c.gen_obj;
             const old_p = c.promise;
             c.gen_obj = JSValue.UNDEFINED;
@@ -1598,9 +1676,9 @@ pub fn freeGarbageNode(self: *Interpreter, node: GcNode, sweeper: *Sweeper) void
                 c.owns_block = false;
                 @import("abi_rt").zvm_block_deinit(self.gcZIntAlloc(), @constCast(c.block));
             }
-            self.gc_allocator.destroy(c);
         },
-        .async_dispose_ctx => |c| {
+        .async_dispose_ctx => {
+            const c: *AsyncDisposeCtx = @fieldParentPtr("gc_link", link);
             const old_p = c.promise;
             const old_e = c.err_val;
             c.promise = JSValue.UNDEFINED;
@@ -1612,18 +1690,18 @@ pub fn freeGarbageNode(self: *Interpreter, node: GcNode, sweeper: *Sweeper) void
                 sweeper.value(entry.method);
             }
             c.items.deinit(self.gc_allocator);
-            self.gc_allocator.destroy(c);
         },
-        .async_from_sync_ctx => |c| {
+        .async_from_sync_ctx => {
+            const c: *AsyncFromSyncCtx = @fieldParentPtr("gc_link", link);
             const old_i = c.iter;
             const old_n = c.next_fn;
             c.iter = JSValue.UNDEFINED;
             c.next_fn = JSValue.UNDEFINED;
             sweeper.value(old_i);
             sweeper.value(old_n);
-            self.gc_allocator.destroy(c);
         },
-        .async_vm_gen_ctx => |c| {
+        .async_vm_gen_ctx => {
+            const c: *AsyncVmGenCtx = @fieldParentPtr("gc_link", link);
             const old_g = c.gen_obj;
             c.gen_obj = JSValue.UNDEFINED;
             sweeper.value(old_g);
@@ -1632,27 +1710,72 @@ pub fn freeGarbageNode(self: *Interpreter, node: GcNode, sweeper: *Sweeper) void
                 sweeper.value(req.promise);
             }
             c.queue.deinit(self.gc_allocator);
-            self.gc_allocator.destroy(c);
         },
-        .array_iter_ctx => |c| {
+        .array_iter_ctx => {
+            const c: *builtins.ArrayIterCtx = @fieldParentPtr("gc_link", link);
             sweeper.value(c.source);
             for (c.items) |v| sweeper.value(v);
             if (c.items.len > 0) self.gc_allocator.free(c.items);
-            self.gc_allocator.destroy(c);
         },
-        .wrapped_fn_ctx => |c| {
+        .wrapped_fn_ctx => {
+            const c: *interpreter_mod.WrappedFnCtx = @fieldParentPtr("gc_link", link);
             sweeper.value(c.target);
-            self.gc_allocator.destroy(c);
         },
     }
 }
 
-/// GC prep (phase 4): the collector's public entry point. Stop-the-
-/// world mark-and-sweep, meant to be called at safe points (between
-/// top-level statements -- see `run`/`runModule`) or explicitly. Marks
-/// everything reachable from the roots, then frees every registered
-/// node NOT reached: real cycles (the whole reason this exists) and
-/// any node with no reachable path at all, regardless of refcount.
+/// Pass B of garbage teardown: frees the `Rc(T)` box or runtime context struct
+/// memory after all `Sweeper.value` inspections across `dead_head` have finished.
+pub fn destroyGarbageMemory(self: *Interpreter, link: *zvalue.GcLink) void {
+    switch (@as(GcTag, @fromBackingInt(@intCast(link.tag)))) {
+        .none => {},
+        .array => @as(*zvalue.Rc(zarray.ZArray(JSValue)), @fieldParentPtr("gc_link", link)).destroy(),
+        .object => @as(*zvalue.Rc(zobject.ZObject(JSValue)), @fieldParentPtr("gc_link", link)).destroy(),
+        .map => @as(*zvalue.Rc(zmap.ZMap(JSValue, JSValue)), @fieldParentPtr("gc_link", link)).destroy(),
+        .set => @as(*zvalue.Rc(zset.ZSet(JSValue)), @fieldParentPtr("gc_link", link)).destroy(),
+        .@"error" => @as(*zvalue.Rc(zerror.ZError(JSValue)), @fieldParentPtr("gc_link", link)).destroy(),
+        .function => @as(*zvalue.Rc(zvalue.Callable), @fieldParentPtr("gc_link", link)).destroy(),
+        .promise => @as(*zvalue.Rc(zvalue.ZPromise(JSValue)), @fieldParentPtr("gc_link", link)).destroy(),
+        .regex => @as(*zvalue.Rc(zregex.Regex), @fieldParentPtr("gc_link", link)).destroy(),
+        .date => @as(*zvalue.Rc(zdate.ZDate), @fieldParentPtr("gc_link", link)).destroy(),
+        .temporal => @as(*zvalue.Rc(zvalue.TemporalValue), @alignCast(@fieldParentPtr("gc_link", link))).destroy(),
+        .proxy => @as(*zvalue.Rc(zvalue.Proxy), @fieldParentPtr("gc_link", link)).destroy(),
+        .array_buffer => @as(*zvalue.Rc(zvalue.ArrayBuffer), @fieldParentPtr("gc_link", link)).destroy(),
+        .data_view => @as(*zvalue.Rc(zvalue.DataViewBox), @fieldParentPtr("gc_link", link)).destroy(),
+        .typed_array => @as(*zvalue.Rc(zvalue.TypedArrayBox), @fieldParentPtr("gc_link", link)).destroy(),
+        .environment => self.gc_allocator.destroy(@as(*Environment, @fieldParentPtr("gc_link", link))),
+        .closure_ctx => self.gc_allocator.destroy(@as(*ClosureCtx, @fieldParentPtr("gc_link", link))),
+        .fiber_state => self.gc_allocator.destroy(@as(*FiberState, @fieldParentPtr("gc_link", link))),
+        .class_ctx => self.gc_allocator.destroy(@as(*ClassCtx, @fieldParentPtr("gc_link", link))),
+        .promise_cap_ctx => self.gc_allocator.destroy(@as(*builtins.PromiseCapCtx, @fieldParentPtr("gc_link", link))),
+        .bound_ctx => self.gc_allocator.destroy(@as(*builtins.BoundCtx, @fieldParentPtr("gc_link", link))),
+        .finally_ctx => self.gc_allocator.destroy(@as(*builtins.FinallyCtx, @fieldParentPtr("gc_link", link))),
+        .all_ctx => self.gc_allocator.destroy(@as(*builtins.AllCtx, @fieldParentPtr("gc_link", link))),
+        .all_elem_ctx => self.gc_allocator.destroy(@as(*builtins.AllElemCtx, @fieldParentPtr("gc_link", link))),
+        .race_ctx => self.gc_allocator.destroy(@as(*builtins.RaceCtx, @fieldParentPtr("gc_link", link))),
+        .revoke_ctx => self.gc_allocator.destroy(@as(*builtins.RevokeCtx, @fieldParentPtr("gc_link", link))),
+        .upvalue_cell => self.gc_allocator.destroy(@as(*UpvalueCell, @fieldParentPtr("gc_link", link))),
+        .vm_gen_frame => self.gc_allocator.destroy(@as(*VmGeneratorFrame, @fieldParentPtr("gc_link", link))),
+        .async_vm_ctx => self.gc_allocator.destroy(@as(*AsyncVmCtx, @fieldParentPtr("gc_link", link))),
+        .async_dispose_ctx => self.gc_allocator.destroy(@as(*AsyncDisposeCtx, @fieldParentPtr("gc_link", link))),
+        .async_from_sync_ctx => self.gc_allocator.destroy(@as(*AsyncFromSyncCtx, @fieldParentPtr("gc_link", link))),
+        .async_vm_gen_ctx => self.gc_allocator.destroy(@as(*AsyncVmGenCtx, @fieldParentPtr("gc_link", link))),
+        .array_iter_ctx => self.gc_allocator.destroy(@as(*builtins.ArrayIterCtx, @fieldParentPtr("gc_link", link))),
+        .wrapped_fn_ctx => self.gc_allocator.destroy(@as(*interpreter_mod.WrappedFnCtx, @fieldParentPtr("gc_link", link))),
+    }
+}
+
+pub fn freeGarbageLink(self: *Interpreter, link: *zvalue.GcLink, sweeper: *Sweeper) void {
+    sweepGarbagePayload(self, link, sweeper);
+    destroyGarbageMemory(self, link);
+}
+
+/// Intrusive stop-the-world mark-and-sweep cycle collector (0 `AutoHashMap`
+/// allocations in mark and sweep). Marks reachable nodes iteratively using a
+/// rolling `gc_mark_epoch` (`1..254`) and reusable `gc_worklist`, then walks
+/// `gc_head` linearly to unlink unreachable nodes in O(1) into a local
+/// `dead_head` list (`mark = DEAD_MARK`) and tears them down in two passes
+/// (payload sweep first, box memory destruction second).
 pub fn collectGarbage(self: *Interpreter) void {
     self.assertNotInNoGc();
     if (self.vm_roots_head == null) {
@@ -1664,45 +1787,48 @@ pub fn collectGarbage(self: *Interpreter) void {
             }
         }
     }
-    var marker = Marker{ .interp = self };
-    defer marker.reached.deinit(self.gc_allocator);
-    self.markRoots(&marker);
 
-    var garbage: std.AutoHashMapUnmanaged(usize, void) = .empty;
-    defer garbage.deinit(self.gc_allocator);
-    var it = self.gc_registry.iterator();
-    while (it.next()) |entry| {
-        if (!marker.reached.contains(entry.key_ptr.*)) {
-            garbage.put(self.gc_allocator, entry.key_ptr.*, {}) catch return;
+    self.gc_mark_epoch += 1;
+    if (self.gc_mark_epoch == DEAD_MARK) {
+        var cur_reset = self.gc_head;
+        while (cur_reset) |link| : (cur_reset = link.next) {
+            link.mark = 0;
         }
+        self.gc_mark_epoch = 1;
+    }
+    const epoch = self.gc_mark_epoch;
+
+    self.gc_worklist.clearRetainingCapacity();
+    var marker = Marker{ .interp = self, .epoch = epoch };
+    self.markRoots(&marker);
+    marker.drain();
+
+    var dead_head: ?*zvalue.GcLink = null;
+    var cur = self.gc_head;
+    while (cur) |link| {
+        const next = link.next;
+        if (link.mark != epoch) {
+            link.unlink(&self.gc_head);
+            self.gc_count -= 1;
+            link.mark = DEAD_MARK;
+            link.next = dead_head;
+            dead_head = link;
+        }
+        cur = next;
     }
 
-    var sweeper = Sweeper{ .garbage = &garbage };
-    var git = garbage.keyIterator();
-    while (git.next()) |addr| {
-        const node = self.gc_registry.get(addr.*) orelse continue;
-        self.freeGarbageNode(node, &sweeper);
-        _ = self.gc_registry.remove(addr.*);
+    var sweeper = Sweeper{};
+    var pass_a = dead_head;
+    while (pass_a) |link| : (pass_a = link.next) {
+        sweepGarbagePayload(self, link, &sweeper);
     }
-}
-
-/// Unconditionally frees the WHOLE registry, live or not -- only safe
-/// to call when the interpreter itself is going away (`deinit`),
-/// unlike `collectGarbage`'s normal reachability-respecting sweep.
-/// Still routes every node through the same `Sweeper`-guarded
-/// `freeGarbageNode` (with `garbage` = "every currently registered
-/// address") so two nodes that reference each other don't race to
-/// free one another mid-teardown.
-/// The set of every registered node's address, sized up front. Filling a
-/// map that grows as it goes, in the registry's own slot (hash) order, is
-/// quadratic: each growth leaves the next keys landing in long runs of
-/// taken slots. Reserving first means no growth while it fills.
-pub fn registrySnapshot(self: *Interpreter) !std.AutoHashMapUnmanaged(usize, void) {
-    var set: std.AutoHashMapUnmanaged(usize, void) = .empty;
-    try set.ensureTotalCapacity(self.gc_allocator, self.gc_registry.count());
-    var it = self.gc_registry.keyIterator();
-    while (it.next()) |addr| set.putAssumeCapacity(addr.*, {});
-    return set;
+    var pass_b = dead_head;
+    while (pass_b) |link| {
+        const next_dead = link.next;
+        link.next = null;
+        destroyGarbageMemory(self, link);
+        pass_b = next_dead;
+    }
 }
 
 /// [[SetPrototypeOf]] with an owned reference (`proto` is an `.object`
@@ -1745,12 +1871,21 @@ pub fn setOwnedPrototype(self: *Interpreter, obj: JSValue, proto: JSValue) !void
 }
 
 pub fn freeAllGcNodes(self: *Interpreter) void {
-    var garbage = registrySnapshot(self) catch return;
-    defer garbage.deinit(self.gc_allocator);
-    var sweeper = Sweeper{ .garbage = &garbage };
-    // Side-tables whose values are skipped by gcOnBoxDestroyed during
-    // teardown and NOT fetchRemoved by freeGarbageNode MUST be swept
-    // before the loop below destroys their owner boxes.
+    // Detach all currently registered nodes and mark every one `DEAD_MARK`
+    // up front (0 allocations!) so `Sweeper.value` skips already-condemned
+    // containers and only `.deinit()`s pure `LeafRc` values.
+    var dead_head: ?*zvalue.GcLink = null;
+    while (self.gc_head) |link| {
+        link.unlink(&self.gc_head);
+        self.gc_count -= 1;
+        link.mark = DEAD_MARK;
+        link.next = dead_head;
+        dead_head = link;
+    }
+
+    var sweeper = Sweeper{};
+    // Pass A1: sweep side-tables whose values are skipped by
+    // gcCleanupBoxSideTables during teardown.
     var osit2 = self.object_slots.valueIterator();
     while (osit2.next()) |slots| slots.eachValue(&sweeper, sweepValue);
     var rsiit2 = self.regexp_string_iters.valueIterator();
@@ -1763,24 +1898,18 @@ pub fn freeAllGcNodes(self: *Interpreter) void {
         sweeper.value(st.last_index);
         if (st.props) |bag| sweeper.value(bag);
     }
-    var git = garbage.keyIterator();
-    while (git.next()) |addr| {
-        const node = self.gc_registry.get(addr.*) orelse continue;
-        self.freeGarbageNode(node, &sweeper);
-    }
-    self.gc_registry.clearAndFree(self.gc_allocator);
 
-    // Every registered (container-shaped) node this interpreter ever
-    // held is gone now -- but leaf values (symbols, strings, ...) are
-    // deliberately never registered (they can't cycle), so a leaf
-    // reachable ONLY through one of these direct Interpreter fields
-    // (not nested inside any container) would otherwise never get
-    // its final release. sweeper.value() is safe to call on
-    // anything here regardless: for a value that WAS registered (an
-    // object/array/function/...), its address is already in
-    // `garbage` and this is a no-op; for a genuinely-unregistered
-    // leaf, this is its real (and only) release. Mirrors the same
-    // field list `markRoots` treats as roots.
+    // Pass A2: sweep all condemned payloads while every box header in
+    // `dead_head` remains allocated with `mark == DEAD_MARK`.
+    var pass_a = dead_head;
+    while (pass_a) |link| : (pass_a = link.next) {
+        sweepGarbagePayload(self, link, &sweeper);
+    }
+
+    // Pass A3: release pure `LeafRc` values (symbols, strings, bigints)
+    // reachable directly from `Interpreter` root tables BEFORE Pass B frees
+    // any container `Rc` boxes, so `sweeper.value` never inspects freed box
+    // memory.
     var skit2 = self.symbol_keys.valueIterator();
     while (skit2.next()) |v| sweeper.value(v.*);
     var srit2 = self.symbol_registry.valueIterator();
@@ -1847,6 +1976,15 @@ pub fn freeAllGcNodes(self: *Interpreter) void {
     if (self.symbol_has_instance) |v| sweeper.value(v);
     if (self.symbol_dispose) |v| sweeper.value(v);
     if (self.symbol_async_dispose) |v| sweeper.value(v);
+
+    // Pass B: destroy every condemned `Rc(T)` box and context struct memory.
+    var pass_b = dead_head;
+    while (pass_b) |link| {
+        const next_dead = link.next;
+        link.next = null;
+        destroyGarbageMemory(self, link);
+        pass_b = next_dead;
+    }
 }
 
 // ===== Exception machinery =====

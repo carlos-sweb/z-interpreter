@@ -36,6 +36,7 @@ pub const promise_methods = std.StaticStringMap(MethodSpec).initComptime(.{
 
 /// The pair of capabilities `new Promise(executor)` hands the executor.
 pub const PromiseCapCtx = struct {
+    gc_link: zvalue.GcLink = .{},
     interp: *Interpreter,
     promise: JSValue,
     already_resolved: bool = false,
@@ -91,8 +92,8 @@ fn promiseConstructor(ctx: *anyopaque, allocator: Allocator, this_value: JSValue
     const cap = try allocator.create(PromiseCapCtx);
     cap.* = .{ .interp = self, .promise = p.retain() };
     try self.gcTrackPromiseCapCtx(cap);
-    const resolve_fn = try interp(ctx).gcNewFunction(.{ .ctx = cap, .name = "", .arity = 1, .call = capResolve });
-    const reject_fn = try interp(ctx).gcNewFunction(.{ .ctx = cap, .name = "", .arity = 1, .call = capReject });
+    const resolve_fn = try interp(ctx).gcNewFunction(.{ .ctx = cap, .ctx_kind = @backingInt(interpreter_mod.GcTag.promise_cap_ctx), .name = "", .arity = 1, .call = capResolve });
+    const reject_fn = try interp(ctx).gcNewFunction(.{ .ctx = cap, .ctx_kind = @backingInt(interpreter_mod.GcTag.promise_cap_ctx), .name = "", .arity = 1, .call = capReject });
 
     if (self.invokeFunctionAlloc(executor, allocator, JSValue.UNDEFINED, &.{ resolve_fn, reject_fn })) |exec_res| {
         exec_res.deinit();
@@ -160,7 +161,7 @@ fn capabilityForwarder(self: *Interpreter, allocator: Allocator, target: JSValue
     const c = try allocator.create(FinallyCtx);
     c.* = .{ .interp = self, .handler = target.retain() };
     try self.gcTrackFinallyCtx(c);
-    return self.gcNewFunction(.{ .ctx = c, .name = name, .arity = 1, .call = capabilityForwardCall });
+    return self.gcNewFunction(.{ .ctx = c, .ctx_kind = @backingInt(interpreter_mod.GcTag.finally_ctx), .name = name, .arity = 1, .call = capabilityForwardCall });
 }
 
 fn capabilityForwardCall(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
@@ -183,6 +184,7 @@ fn promiseCatch(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args
 /// finally(f) = then(thenFinally, catchFinally) using SpeciesConstructor
 /// and PromiseResolve per ECMA-262 27.2.5.3.
 pub const FinallyCtx = struct {
+    gc_link: zvalue.GcLink = .{},
     interp: *Interpreter,
     handler: JSValue,
     aux: JSValue = JSValue.UNDEFINED,
@@ -233,7 +235,7 @@ fn finallyOnFulfilled(ctx: *anyopaque, allocator: Allocator, this_value: JSValue
     const tc = try allocator.create(FinallyCtx);
     tc.* = .{ .interp = self, .handler = arg(args, 0).retain() };
     try self.gcTrackFinallyCtx(tc);
-    const thunk = try self.gcNewFunction(.{ .ctx = tc, .name = "", .arity = 0, .call = finallyValueThunk });
+    const thunk = try self.gcNewFunction(.{ .ctx = tc, .ctx_kind = @backingInt(interpreter_mod.GcTag.finally_ctx), .name = "", .arity = 0, .call = finallyValueThunk });
     defer thunk.deinit();
     const then_fn = try self.getProperty(p, "then");
     defer then_fn.deinit();
@@ -251,7 +253,7 @@ fn finallyOnRejected(ctx: *anyopaque, allocator: Allocator, this_value: JSValue,
     const tc = try allocator.create(FinallyCtx);
     tc.* = .{ .interp = self, .handler = arg(args, 0).retain() };
     try self.gcTrackFinallyCtx(tc);
-    const thrower = try self.gcNewFunction(.{ .ctx = tc, .name = "", .arity = 0, .call = finallyThrower });
+    const thrower = try self.gcNewFunction(.{ .ctx = tc, .ctx_kind = @backingInt(interpreter_mod.GcTag.finally_ctx), .name = "", .arity = 0, .call = finallyThrower });
     defer thrower.deinit();
     const then_fn = try self.getProperty(p, "then");
     defer then_fn.deinit();
@@ -296,9 +298,9 @@ fn promiseFinally(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, ar
     const c = try allocator.create(FinallyCtx);
     c.* = .{ .interp = self, .handler = on_finally.retain(), .aux = ctor.retain() };
     try self.gcTrackFinallyCtx(c);
-    const on_f = try self.gcNewFunction(.{ .ctx = c, .name = "", .arity = 1, .call = finallyOnFulfilled });
+    const on_f = try self.gcNewFunction(.{ .ctx = c, .ctx_kind = @backingInt(interpreter_mod.GcTag.finally_ctx), .name = "", .arity = 1, .call = finallyOnFulfilled });
     defer on_f.deinit();
-    const on_r = try self.gcNewFunction(.{ .ctx = c, .name = "", .arity = 1, .call = finallyOnRejected });
+    const on_r = try self.gcNewFunction(.{ .ctx = c, .ctx_kind = @backingInt(interpreter_mod.GcTag.finally_ctx), .name = "", .arity = 1, .call = finallyOnRejected });
     defer on_r.deinit();
     return self.callValue(then_fn, this_value, &.{ on_f, on_r }, "then");
 }
@@ -336,8 +338,8 @@ fn newPromiseCapability(self: *Interpreter, allocator: Allocator, ctor: JSValue)
         const cap = try allocator.create(PromiseCapCtx);
         cap.* = .{ .interp = self, .promise = p.retain() };
         try self.gcTrackPromiseCapCtx(cap);
-        const resolve_fn = try self.gcNewFunction(.{ .ctx = cap, .name = "", .arity = 1, .call = capResolve });
-        const reject_fn = try self.gcNewFunction(.{ .ctx = cap, .name = "", .arity = 1, .call = capReject });
+        const resolve_fn = try self.gcNewFunction(.{ .ctx = cap, .ctx_kind = @backingInt(interpreter_mod.GcTag.promise_cap_ctx), .name = "", .arity = 1, .call = capResolve });
+        const reject_fn = try self.gcNewFunction(.{ .ctx = cap, .ctx_kind = @backingInt(interpreter_mod.GcTag.promise_cap_ctx), .name = "", .arity = 1, .call = capReject });
         return .{ .promise = p, .resolve = resolve_fn, .reject = reject_fn, .is_native = true };
     }
     if (!self.isConstructor(ctor)) {
@@ -346,7 +348,7 @@ fn newPromiseCapability(self: *Interpreter, allocator: Allocator, ctor: JSValue)
     const c = try allocator.create(FinallyCtx);
     c.* = .{ .interp = self, .handler = JSValue.UNDEFINED, .aux = JSValue.UNDEFINED };
     try self.gcTrackFinallyCtx(c);
-    const exec_fn = try self.gcNewFunction(.{ .ctx = c, .name = "", .arity = 2, .call = customCapExecutor });
+    const exec_fn = try self.gcNewFunction(.{ .ctx = c, .ctx_kind = @backingInt(interpreter_mod.GcTag.finally_ctx), .name = "", .arity = 2, .call = customCapExecutor });
     const promise = try self.constructValue(ctor, &.{exec_fn}, "");
     errdefer promise.deinit();
     if (!property_desc.isCallable(c.handler)) {
@@ -441,6 +443,7 @@ fn promiseTryStatic(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, 
 
 /// Shared bookkeeping for one Promise.all / allSettled / any call.
 pub const AllCtx = struct {
+    gc_link: zvalue.GcLink = .{},
     interp: *Interpreter,
     remaining: usize,
     /// Fulfillment values (all), settlement records (allSettled) or
@@ -493,6 +496,7 @@ pub const AllCtx = struct {
 /// Per-element handler state: its index, and [[AlreadyCalled]] (an
 /// element's resolve/reject functions settle its slot at most once).
 pub const AllElemCtx = struct {
+    gc_link: zvalue.GcLink = .{},
     all: *AllCtx,
     index: usize,
     called: bool = false,
@@ -572,6 +576,7 @@ fn anyFulfilled(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args
 /// Per-race resolution handler: first settle of ANY element settles the
 /// derived promise; the rest are silent no-ops via settle idempotence.
 pub const RaceCtx = struct {
+    gc_link: zvalue.GcLink = .{},
     interp: *Interpreter,
     derived: JSValue,
     resolve_fn: JSValue = JSValue.UNDEFINED,
@@ -685,11 +690,11 @@ fn performCombinatorInner(
         };
         try self.gcTrackRaceCtx(rc);
         const on_f = if (cap.is_native)
-            try self.gcNewFunction(.{ .ctx = rc, .name = "", .arity = 1, .call = raceFulfilled })
+            try self.gcNewFunction(.{ .ctx = rc, .ctx_kind = @backingInt(interpreter_mod.GcTag.race_ctx), .name = "", .arity = 1, .call = raceFulfilled })
         else
             cap.resolve;
         const on_r = if (cap.is_native)
-            try self.gcNewFunction(.{ .ctx = rc, .name = "", .arity = 1, .call = raceRejected })
+            try self.gcNewFunction(.{ .ctx = rc, .ctx_kind = @backingInt(interpreter_mod.GcTag.race_ctx), .name = "", .arity = 1, .call = raceRejected })
         else
             cap.reject;
 
@@ -739,11 +744,11 @@ fn performCombinatorInner(
     try self.gcTrackAllCtx(all);
 
     const shared_on_r: ?JSValue = if (mode == .all)
-        (if (cap.is_native) try self.gcNewFunction(.{ .ctx = all, .name = "", .arity = 1, .call = allRejected }) else cap.reject)
+        (if (cap.is_native) try self.gcNewFunction(.{ .ctx = all, .ctx_kind = @backingInt(interpreter_mod.GcTag.all_ctx), .name = "", .arity = 1, .call = allRejected }) else cap.reject)
     else
         null;
     const shared_on_f: ?JSValue = if (mode == .any)
-        (if (cap.is_native) try self.gcNewFunction(.{ .ctx = all, .name = "", .arity = 1, .call = anyFulfilled }) else cap.resolve)
+        (if (cap.is_native) try self.gcNewFunction(.{ .ctx = all, .ctx_kind = @backingInt(interpreter_mod.GcTag.all_ctx), .name = "", .arity = 1, .call = anyFulfilled }) else cap.resolve)
     else
         null;
 
@@ -781,12 +786,14 @@ fn performCombinatorInner(
 
         const on_f = shared_on_f orelse try self.gcNewFunction(.{
             .ctx = elem,
+            .ctx_kind = @backingInt(interpreter_mod.GcTag.all_elem_ctx),
             .name = "",
             .arity = 1,
             .call = if (mode == .all) allElemFulfilled else settleElem(true),
         });
         const on_r = shared_on_r orelse try self.gcNewFunction(.{
             .ctx = elem,
+            .ctx_kind = @backingInt(interpreter_mod.GcTag.all_elem_ctx),
             .name = "",
             .arity = 1,
             .call = settleElem(false),
@@ -857,7 +864,7 @@ fn performKeyedCombinatorInner(
     try self.gcTrackAllCtx(all);
 
     const shared_on_r: ?JSValue = if (all_mode == .all_keyed)
-        (if (cap.is_native) try self.gcNewFunction(.{ .ctx = all, .name = "", .arity = 1, .call = allRejected }) else cap.reject)
+        (if (cap.is_native) try self.gcNewFunction(.{ .ctx = all, .ctx_kind = @backingInt(interpreter_mod.GcTag.all_ctx), .name = "", .arity = 1, .call = allRejected }) else cap.reject)
     else
         null;
 
@@ -890,12 +897,14 @@ fn performKeyedCombinatorInner(
 
         const on_f = try self.gcNewFunction(.{
             .ctx = elem,
+            .ctx_kind = @backingInt(interpreter_mod.GcTag.all_elem_ctx),
             .name = "",
             .arity = 1,
             .call = if (all_mode == .all_keyed) allElemFulfilled else settleElem(true),
         });
         const on_r = shared_on_r orelse try self.gcNewFunction(.{
             .ctx = elem,
+            .ctx_kind = @backingInt(interpreter_mod.GcTag.all_elem_ctx),
             .name = "",
             .arity = 1,
             .call = settleElem(false),

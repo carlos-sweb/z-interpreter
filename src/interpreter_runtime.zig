@@ -1070,7 +1070,7 @@ fn asyncFromSyncNextNative(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, args: 
     const step_p = try binding.asyncFromSyncNextPromise(self, ctx.iter, ctx.next_fn, call_args, &close_on_reject);
     if (close_on_reject) {
         errdefer step_p.deinit();
-        const on_r = try self.gcNewFunction(.{ .ctx = ctx, .name = "", .call = asyncFromSyncRejectClose });
+        const on_r = try self.gcNewFunction(.{ .ctx = ctx, .ctx_kind = @backingInt(interpreter_mod.GcTag.async_from_sync_ctx), .name = "", .call = asyncFromSyncRejectClose });
         defer on_r.deinit();
         try self.subscribePromise(step_p, null, on_r, null);
     }
@@ -1295,7 +1295,7 @@ fn asyncFromSyncThrowNative(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, args:
     errdefer out_p.deinit();
     const on_f = try self.gcNewFunction(.{ .ctx = self, .name = "", .call = if (done) asyncFromSyncWrapDoneTrue else asyncFromSyncWrapDoneFalse });
     defer on_f.deinit();
-    const on_r = if (!done) try self.gcNewFunction(.{ .ctx = ctx, .name = "", .call = asyncFromSyncRejectCloseRethrow }) else null;
+    const on_r = if (!done) try self.gcNewFunction(.{ .ctx = ctx, .ctx_kind = @backingInt(interpreter_mod.GcTag.async_from_sync_ctx), .name = "", .call = asyncFromSyncRejectCloseRethrow }) else null;
     defer if (on_r) |rf| rf.deinit();
     try self.subscribePromise(inner_p, on_f, on_r, out_p);
     return out_p;
@@ -1308,11 +1308,11 @@ fn wrapAsyncFromSyncIterator(it: *Interpreter, sync_iter: JSValue) !JSValue {
     const ctx = try gc.gcNewAsyncFromSyncCtx(it, sync_iter, next_fn);
     var wrapper = try it.ordinaryObject();
     errdefer wrapper.deinit();
-    const nf = try it.gcNewFunction(.{ .ctx = ctx, .name = "next", .call = asyncFromSyncNextNative });
+    const nf = try it.gcNewFunction(.{ .ctx = ctx, .ctx_kind = @backingInt(interpreter_mod.GcTag.async_from_sync_ctx), .name = "next", .call = asyncFromSyncNextNative });
     errdefer nf.deinit();
-    const rf = try it.gcNewFunction(.{ .ctx = ctx, .name = "return", .call = asyncFromSyncReturnNative });
+    const rf = try it.gcNewFunction(.{ .ctx = ctx, .ctx_kind = @backingInt(interpreter_mod.GcTag.async_from_sync_ctx), .name = "return", .call = asyncFromSyncReturnNative });
     errdefer rf.deinit();
-    const tf = try it.gcNewFunction(.{ .ctx = ctx, .name = "throw", .call = asyncFromSyncThrowNative });
+    const tf = try it.gcNewFunction(.{ .ctx = ctx, .ctx_kind = @backingInt(interpreter_mod.GcTag.async_from_sync_ctx), .name = "throw", .call = asyncFromSyncThrowNative });
     errdefer tf.deinit();
     try wrapper.asObject().value.set("next", nf);
     try wrapper.asObject().value.set("return", rf);
@@ -2378,9 +2378,9 @@ fn stepAsyncVm(ctx: *@import("interpreter_gc.zig").AsyncVmCtx, resume_kind: u8, 
         break :blk fresh;
     };
     defer awaited_p.deinit();
-    const on_f = try self.gcNewFunction(.{ .ctx = ctx, .name = "", .call = asyncVmOnFulfilled });
+    const on_f = try self.gcNewFunction(.{ .ctx = ctx, .ctx_kind = @backingInt(interpreter_mod.GcTag.async_vm_ctx), .name = "", .call = asyncVmOnFulfilled });
     defer on_f.deinit();
-    const on_r = try self.gcNewFunction(.{ .ctx = ctx, .name = "", .call = asyncVmOnRejected });
+    const on_r = try self.gcNewFunction(.{ .ctx = ctx, .ctx_kind = @backingInt(interpreter_mod.GcTag.async_vm_ctx), .name = "", .call = asyncVmOnRejected });
     defer on_r.deinit();
     try self.subscribePromise(awaited_p, on_f, on_r, null);
 }
@@ -2611,9 +2611,9 @@ fn subscribeAsyncDisposeValue(ctx: *@import("interpreter_gc.zig").AsyncDisposeCt
         break :blk fresh;
     };
     defer awaited_p.deinit();
-    const on_f = try self.gcNewFunction(.{ .ctx = ctx, .name = "", .call = asyncDisposeOnFulfilled });
+    const on_f = try self.gcNewFunction(.{ .ctx = ctx, .ctx_kind = @backingInt(interpreter_mod.GcTag.async_dispose_ctx), .name = "", .call = asyncDisposeOnFulfilled });
     defer on_f.deinit();
-    const on_r = try self.gcNewFunction(.{ .ctx = ctx, .name = "", .call = asyncDisposeOnRejected });
+    const on_r = try self.gcNewFunction(.{ .ctx = ctx, .ctx_kind = @backingInt(interpreter_mod.GcTag.async_dispose_ctx), .name = "", .call = asyncDisposeOnRejected });
     defer on_r.deinit();
     try self.subscribePromise(awaited_p, on_f, on_r, null);
 }
@@ -2837,7 +2837,7 @@ pub export fn zrt_global_object_box_ptr(rt: *const abi_rt.RtHandle) callconv(.c)
 /// `Environment`, `CallFrame`, or `CodeBlock`.
 pub export fn zrt_fill_jit_layout(out: *abi_jit.JitLayoutTable) callconv(.c) void {
     const zstring = @import("zstring");
-    const StringBox = zvalue.Rc(zstring.ZString);
+    const StringBox = zvalue.LeafRc(zstring.ZString);
     const ZStr = zstring.ZString;
     const ObjectBox = zvalue.Rc(zvalue.ZObject(JSValue));
     const ZObj = zvalue.ZObject(JSValue);
@@ -3112,8 +3112,8 @@ fn awaitReturnForClosedAsyncGen(self: *Interpreter, fs: *FiberState, req_promise
         try self.resolvePromise(fresh, val);
         break :blk fresh;
     };
-    const on_f = try self.gcNewFunction(.{ .ctx = fs, .name = "", .call = asyncGenReturnOnFulfilled });
-    const on_r = try self.gcNewFunction(.{ .ctx = fs, .name = "", .call = asyncGenReturnOnRejected });
+    const on_f = try self.gcNewFunction(.{ .ctx = fs, .ctx_kind = @backingInt(interpreter_mod.GcTag.fiber_state), .name = "", .call = asyncGenReturnOnFulfilled });
+    const on_r = try self.gcNewFunction(.{ .ctx = fs, .ctx_kind = @backingInt(interpreter_mod.GcTag.fiber_state), .name = "", .call = asyncGenReturnOnRejected });
     try self.subscribePromise(awaited_p, on_f, on_r, null);
 }
 
@@ -4067,8 +4067,8 @@ fn thenableJobCall(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, a
     const cap = try allocator.create(builtins.PromiseCapCtx);
     cap.* = .{ .interp = self, .promise = c.aux.retain() };
     try self.gcTrackPromiseCapCtx(cap);
-    const resolve_fn = try self.gcNewFunction(.{ .ctx = cap, .name = "", .arity = 1, .call = builtins.capResolve });
-    const reject_fn = try self.gcNewFunction(.{ .ctx = cap, .name = "", .arity = 1, .call = builtins.capReject });
+    const resolve_fn = try self.gcNewFunction(.{ .ctx = cap, .ctx_kind = @backingInt(interpreter_mod.GcTag.promise_cap_ctx), .name = "", .arity = 1, .call = builtins.capResolve });
+    const reject_fn = try self.gcNewFunction(.{ .ctx = cap, .ctx_kind = @backingInt(interpreter_mod.GcTag.promise_cap_ctx), .name = "", .arity = 1, .call = builtins.capReject });
     const res = self.invokeFunctionAlloc(c.handler, allocator, thenable, &.{ resolve_fn, reject_fn }) catch |err0| {
         const err = self.throwIfGap(err0);
         if (err != error.JsThrow) return err;
@@ -4112,7 +4112,7 @@ pub fn resolvePromise(self: *Interpreter, p: JSValue, value: JSValue) anyerror!v
             const c = try self.gc_allocator.create(builtins.FinallyCtx);
             c.* = .{ .interp = self, .handler = then_val, .aux = p.retain() };
             try self.gcTrackFinallyCtx(c);
-            const job_fn = try self.gcNewFunction(.{ .ctx = c, .name = "", .call = thenableJobCall });
+            const job_fn = try self.gcNewFunction(.{ .ctx = c, .ctx_kind = @backingInt(interpreter_mod.GcTag.finally_ctx), .name = "", .call = thenableJobCall });
             try self.pending_jobs.append(self.gc_allocator, .{
                 .handler = job_fn,
                 .argument = value.retain(),
@@ -4291,8 +4291,8 @@ pub fn awaitValue(self: *Interpreter, fs: *FiberState, operand: JSValue) anyerro
         try self.resolvePromise(fresh, operand);
         break :blk fresh;
     };
-    const on_f = try self.gcNewFunction(.{ .ctx = fs, .name = "", .call = awaitOnFulfilled });
-    const on_r = try self.gcNewFunction(.{ .ctx = fs, .name = "", .call = awaitOnRejected });
+    const on_f = try self.gcNewFunction(.{ .ctx = fs, .ctx_kind = @backingInt(interpreter_mod.GcTag.fiber_state), .name = "", .call = awaitOnFulfilled });
+    const on_r = try self.gcNewFunction(.{ .ctx = fs, .ctx_kind = @backingInt(interpreter_mod.GcTag.fiber_state), .name = "", .call = awaitOnRejected });
     try self.subscribePromise(p, on_f, on_r, null);
     fs.fiber.suspendSelf();
     if (fs.resume_is_throw) {
@@ -4584,9 +4584,9 @@ fn asyncVmGenPromiseResolve(
         break :blk fresh;
     };
     defer awaited_p.deinit();
-    const on_f = try self.gcNewFunction(.{ .ctx = ctx, .name = "", .call = on_f_fn });
+    const on_f = try self.gcNewFunction(.{ .ctx = ctx, .ctx_kind = @backingInt(interpreter_mod.GcTag.async_vm_gen_ctx), .name = "", .call = on_f_fn });
     defer on_f.deinit();
-    const on_r = try self.gcNewFunction(.{ .ctx = ctx, .name = "", .call = on_r_fn });
+    const on_r = try self.gcNewFunction(.{ .ctx = ctx, .ctx_kind = @backingInt(interpreter_mod.GcTag.async_vm_gen_ctx), .name = "", .call = on_r_fn });
     defer on_r.deinit();
     try self.subscribePromise(awaited_p, on_f, on_r, null);
 }

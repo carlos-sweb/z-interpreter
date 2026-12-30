@@ -427,9 +427,9 @@ fn subscribeRunnerStep(self: *Interpreter, runner_obj: JSValue, awaited_val: JSV
     const c = try self.gc_allocator.create(promise_builtins.FinallyCtx);
     c.* = .{ .interp = self, .handler = runner_obj.retain() };
     try self.gcTrackFinallyCtx(c);
-    const on_f = try self.gcNewFunction(.{ .ctx = c, .name = "", .arity = 1, .call = asyncDisposeOnFulfilled });
+    const on_f = try self.gcNewFunction(.{ .ctx = c, .ctx_kind = @backingInt(interpreter_mod.GcTag.finally_ctx), .name = "", .arity = 1, .call = asyncDisposeOnFulfilled });
     defer on_f.deinit();
-    const on_r = try self.gcNewFunction(.{ .ctx = c, .name = "", .arity = 1, .call = asyncDisposeOnRejected });
+    const on_r = try self.gcNewFunction(.{ .ctx = c, .ctx_kind = @backingInt(interpreter_mod.GcTag.finally_ctx), .name = "", .arity = 1, .call = asyncDisposeOnRejected });
     defer on_r.deinit();
     try self.subscribePromise(p, on_f, on_r, null);
 }

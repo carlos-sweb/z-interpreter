@@ -55,11 +55,7 @@ test "lazy arguments avoid per-callback snapshots under array iteration pressure
     // `array[0]` (1) + `array[100000]` (1) + script completion `result` (1) = 4.
     try std.testing.expectEqual(@as(usize, 4), result.asObject().refCount());
 
-    var arrays: usize = 0;
-    var nodes = interpreter.gc_registry.iterator();
-    while (nodes.next()) |entry| {
-        if (entry.value_ptr.* == .array) arrays += 1;
-    }
+    const arrays = interpreter.gcCountByTag(.array);
     try std.testing.expect(arrays <= 2);
 }
 

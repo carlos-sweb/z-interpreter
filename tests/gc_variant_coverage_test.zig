@@ -77,12 +77,12 @@ test "gcTrack covers every JSValue variant without leaking" {
     defer interp.deinit();
 
     inline for (std.enums.values(JSValue.Tag)) |tag| {
-        const before = interp.gc_registry.count();
+        const before = interp.gc_count;
         const v = try makeOneOf(&interp, tag);
-        const after = interp.gc_registry.count();
+        const after = interp.gc_count;
         switch (tag) {
             // Inline primitives and pure heap leaves (string, symbol, bigint)
-            // must NOT enter gc_registry.
+            // must NOT enter the intrusive GC list.
             .undefined, .null, .boolean, .number, .string, .symbol, .bigint => {
                 try testing.expectEqual(before, after);
             },
