@@ -29,6 +29,7 @@ const zbigint = @import("zbigint");
 const zbuffer = @import("zbuffer");
 const abi_rt = @import("abi_rt");
 const abi_value = @import("abi_value");
+const abi_fe = @import("abi_fe");
 const realm_mod = @import("realm.zig");
 pub const Realm = realm_mod.Realm;
 pub const IntrinsicProto = realm_mod.IntrinsicProto;
@@ -389,7 +390,7 @@ pub const DeletedFnProps = struct {
 // `cc.traceChildren(visitor)` across the file boundary.
 pub const ClosureCtx = struct {
     interp: *Interpreter,
-    function_node: *zfunctions.FunctionNode,
+    function_node: *const abi_fe.FeFn,
     closure_env: *Environment,
     /// Non-null only for class method closures: the parent class's
     /// prototype, so `super.m()` resolves inside the body (copied onto
@@ -408,6 +409,9 @@ pub const ClosureCtx = struct {
     source_full: ?[]const u8 = null,
     /// True when the function was defined in strict code or contains a `"use strict"` directive.
     is_strict: bool = false,
+    is_generator: bool = false,
+    is_async: bool = false,
+    is_arrow: bool = false,
     /// Unretained pointer to the owning Function RcBox (used by generator calls to look up `F.prototype`).
     fn_box: ?*anyopaque = null,
 
@@ -496,9 +500,11 @@ pub const ExportTarget = union(enum) {
     ambiguous,
 };
 
+pub const ImportPhase = enum(u8) { evaluation, source, defer_phase };
+
 pub const ModuleDep = struct {
     module: *ModuleRecord,
-    phase: zstatements.ImportPhase = .evaluation,
+    phase: ImportPhase = .evaluation,
 };
 
 pub const ModuleState = enum { parsed, linking, linked, evaluating, evaluating_async, evaluated };
@@ -565,7 +571,6 @@ pub const FiberState = struct {
     is_async: bool,
     interp: *Interpreter,
     fiber: *fiber_mod.Fiber,
-    fnode: *zfunctions.FunctionNode,
     closure_env: *Environment,
     this_value: ?JSValue,
     super_proto: ?JSValue = null,
@@ -627,7 +632,7 @@ pub const FiberState = struct {
     }
 
     /// GC prep (roadmap item 15, phase 2): see Environment.traceChildren
-    /// for the visitor contract. `interp`/`fiber`/`fnode` aren't
+    /// for the visitor contract. `interp`/`fiber` aren't
     /// JSValue/Environment -- fiber stacks get their own GC handling in a
     /// later phase (they're not part of this value graph). `is_generator`/
     /// `is_async`/`resume_is_throw`/`fatal_error` carry no values.
@@ -658,7 +663,7 @@ pub const FiberState = struct {
 // interpreter_gc.zig's Marker.environment.
 pub const ClassCtx = struct {
     interp: *Interpreter,
-    ctor_fnode: ?*zfunctions.FunctionNode,
+    ctor_fnode: ?*const abi_fe.FeFn,
     closure_env: *Environment,
     name: []const u8,
     super_ctor: ?JSValue,
@@ -817,7 +822,6 @@ test "FiberState.traceChildren visits closure_env, this, args, and every in-flig
         .is_async = true,
         .interp = undefined,
         .fiber = undefined,
-        .fnode = undefined,
         .closure_env = &env,
         .this_value = JSValue.fromNumber(3),
         .private_ctx = null,
@@ -1230,17 +1234,20 @@ pub const Interpreter = struct {
     /// intrinsic prototype selected by the TemporalValue tag; an eventual
     /// `.null` entry represents an explicitly cleared prototype.
     temporal_protos: std.AutoHashMapUnmanaged(usize, JSValue) = .empty,
-    /// Per-FunctionNode conservative `arguments` usage analysis. AST nodes
-    /// outlive the interpreter, so their addresses are stable cache keys.
-    function_needs_arguments: std.AutoHashMapUnmanaged(usize, bool) = .empty,
-    /// Cached compiled bytecode per FunctionNode to avoid recompilation across calls.
-    compiled_bytecode: std.AutoHashMapUnmanaged(*const zfunctions.FunctionNode, ?*abi_rt.VmBlockHandle) = .empty,
+    /// Cached compiled bytecode per `FeFn` handle to avoid recompilation across calls.
+    compiled_bytecode: std.AutoHashMapUnmanaged(*const abi_fe.FeFn, ?*abi_rt.VmBlockHandle) = .empty,
     /// Stable `ZIntAlloc` storage so `bytecode.o` never stores a dangling stack pointer
     /// inside allocated `ZString`/`ZObject`/`ZArray` values.
     zint_gc_alloc: abi_value.ZIntAlloc = .{
         .ctx = null,
         .alloc = zintGcAllocFn,
         .free = zintGcFreeFn,
+    },
+    /// Stable `ZIntAlloc` backed by `arena_state` for persistent AST handles (`FeFn`, `owned_src`).
+    zint_ast_alloc: abi_value.ZIntAlloc = .{
+        .ctx = null,
+        .alloc = zintAstAllocFn,
+        .free = zintAstFreeFn,
     },
     /// Explicit C-ABI persistent GC roots owned by `host_api.zig` (`ZIntHostApi`).
     host_roots: std.AutoHashMapUnmanaged(*HostRootSlot, void) = .empty,
@@ -1585,13 +1592,13 @@ pub const Interpreter = struct {
         }
         if (box.value.call == interpreter_class.closureCall) {
             const cctx: *ClosureCtx = @ptrCast(@alignCast(box.value.ctx));
-            if (cctx.function_node.is_generator and cctx.function_node.is_async and r_protos.async_generator_function_proto.isObject()) {
+            if (cctx.is_generator and cctx.is_async and r_protos.async_generator_function_proto.isObject()) {
                 return r_protos.async_generator_function_proto;
             }
-            if (cctx.function_node.is_generator and !cctx.function_node.is_async and r_protos.generator_function_proto.isObject()) {
+            if (cctx.is_generator and !cctx.is_async and r_protos.generator_function_proto.isObject()) {
                 return r_protos.generator_function_proto;
             }
-            if (!cctx.function_node.is_generator and cctx.function_node.is_async and r_protos.async_function_proto.isObject()) {
+            if (!cctx.is_generator and cctx.is_async and r_protos.async_function_proto.isObject()) {
                 return r_protos.async_function_proto;
             }
         }
@@ -1685,6 +1692,18 @@ pub const Interpreter = struct {
         a.rawFree(ptr[0..len], @fromBackingInt(@intCast(log2_align)), @returnAddress());
     }
 
+    fn zintAstAllocFn(ctx: ?*anyopaque, len: usize, log2_align: u8) callconv(.c) ?[*]u8 {
+        const arena: *std.heap.ArenaAllocator = @ptrCast(@alignCast(ctx.?));
+        const a = arena.allocator();
+        return a.rawAlloc(len, @fromBackingInt(@intCast(log2_align)), @returnAddress());
+    }
+
+    fn zintAstFreeFn(ctx: ?*anyopaque, ptr: [*]u8, len: usize, log2_align: u8) callconv(.c) void {
+        const arena: *std.heap.ArenaAllocator = @ptrCast(@alignCast(ctx.?));
+        const a = arena.allocator();
+        a.rawFree(ptr[0..len], @fromBackingInt(@intCast(log2_align)), @returnAddress());
+    }
+
     pub const HostRootSlot = struct {
         val: JSValue,
     };
@@ -1725,6 +1744,11 @@ pub const Interpreter = struct {
     pub inline fn gcZIntAlloc(self: *Interpreter) *const abi_value.ZIntAlloc {
         self.zint_gc_alloc.ctx = @ptrCast(&self.gc_allocator);
         return &self.zint_gc_alloc;
+    }
+
+    pub inline fn astZIntAlloc(self: *Interpreter) *const abi_value.ZIntAlloc {
+        self.zint_ast_alloc.ctx = @ptrCast(&self.arena_state);
+        return &self.zint_ast_alloc;
     }
 
     pub const gcTrack = interpreter_gc.gcTrack;

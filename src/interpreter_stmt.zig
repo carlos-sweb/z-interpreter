@@ -427,7 +427,7 @@ pub fn hoistLexical(self: *Interpreter, env: *Environment, stmts: []const *zstat
                 if (env.tdz.contains(name) or env.indirect_bindings.contains(name)) {
                     return self.throwError(.syntax_error, "Identifier '{s}' has already been declared", .{name});
                 }
-                const value = try self.makeClosure(env, fnode);
+                const value = try self.makeClosure(env, @ptrCast(fnode));
                 if (self.global_var_env == env) {
                     if (self.global_object) |go| {
                         const go_obj = &go.asObject().value;

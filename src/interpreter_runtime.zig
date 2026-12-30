@@ -30,6 +30,7 @@ const zvalue = @import("zvalue");
 const JSValue = zvalue.JSValue;
 const coercion = @import("coercion.zig");
 const abi_rt = @import("abi_rt");
+const abi_fe = @import("abi_fe");
 const fiber_mod = @import("fiber.zig");
 
 const interpreter_mod = @import("interpreter.zig");
@@ -37,7 +38,6 @@ const Interpreter = interpreter_mod.Interpreter;
 const Environment = interpreter_mod.Environment;
 const Completion = interpreter_mod.Completion;
 const FiberState = interpreter_mod.FiberState;
-const invokeFunctionNode = interpreter_mod.invokeFunctionNode;
 const native_helpers = @import("native_helpers.zig");
 const interp = native_helpers.interp;
 const abi_jit = @import("abi_jit");
@@ -390,7 +390,7 @@ pub export fn zrt_inspect_closure(
     if (!callee.isFunction()) return 0;
     if (callee.asFunction().value.call != interpreter_class.closureCall) return 0;
     const cc: *interpreter_mod.ClosureCtx = @ptrCast(@alignCast(callee.asFunction().value.ctx));
-    if (cc.function_node.is_generator or cc.function_node.is_async) return 0;
+    if (cc.is_generator or cc.is_async) return 0;
     if (cc.private_ctx != null or cc.super_proto != null or cc.home_object != null or cc.closure_env.resolvePrivateCtx() != null) return 0;
     if (cc.interp.realms.items.len > 1) return 0;
     // Sloppy closures (e.g. `Function("return this;")`) called from strict/module
@@ -414,7 +414,7 @@ pub export fn zrt_make_closure(
     const interpreter_class = @import("interpreter_class.zig");
     const vm_interp: *Interpreter = @ptrCast(@alignCast(rt));
     const env: *Environment = @ptrCast(@alignCast(env_h));
-    const closure = interpreter_class.makeClosure(vm_interp, env, @ptrCast(@alignCast(fn_node))) catch |err| {
+    const closure = interpreter_class.makeClosure(vm_interp, env, @ptrCast(fn_node)) catch |err| {
         return .{ .err_code = @backingInt(zrtErrCode(err)) };
     };
     return .{ .val = closure.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
@@ -2430,14 +2430,6 @@ fn storeVmGenArgs(self: *Interpreter, gen_obj: JSValue, args: []const JSValue) !
     f.args = copy;
 }
 
-fn genHasComplexParams(fnode: *zfunctions.FunctionNode) bool {
-    if (fnode.params.rest != null) return true;
-    for (fnode.params.items) |p| {
-        if (p.default != null or p.pattern.* != .identifier) return true;
-    }
-    return false;
-}
-
 fn runGeneratorPrologueBytecode(self: *Interpreter, gen_obj: JSValue, cb: *const abi_rt.VmBlockHandle) anyerror!void {
     const za = self.gcZIntAlloc();
     var out_status: u8 = 0;
@@ -2485,7 +2477,7 @@ fn prepareBytecodeClassEnv(
 
 pub fn runAsyncFunctionBytecode(
     self: *Interpreter,
-    fnode: *zfunctions.FunctionNode,
+    fn_h: *const abi_fe.FeFn,
     closure_env: *Environment,
     this_value: ?JSValue,
     super_proto: ?JSValue,
@@ -2493,9 +2485,11 @@ pub fn runAsyncFunctionBytecode(
     args: []const JSValue,
     home_object: ?JSValue,
 ) anyerror!?JSValue {
-    if (fnode.is_generator) return null;
+    var info: abi_fe.FeFnInfo = .{};
+    abi_fe.zfe_fn_info(fn_h, &info);
+    if (info.flags().is_generator) return null;
     const iclass = @import("interpreter_class.zig");
-    const cb = iclass.getOrCompileBytecode(self, fnode) orelse return null;
+    const cb = iclass.getOrCompileBytecode(self, fn_h) orelse return null;
     var resolved_this = false;
     const actual_this = if (this_value) |tv| tv else blk: {
         resolved_this = true;
@@ -2759,7 +2753,7 @@ pub export fn zrt_eval_import_meta(rt: *abi_rt.RtHandle, env_h: *abi_rt.EnvHandl
 pub export fn zrt_eval_import_call(rt: *abi_rt.RtHandle, env_h: *abi_rt.EnvHandle, spec_bits: abi_rt.JsBits, opts_bits: abi_rt.JsBits, phase_raw: u8) callconv(.c) abi_rt.CallResult {
     const it: *Interpreter = @ptrCast(@alignCast(rt));
     const env: *Environment = @ptrCast(@alignCast(env_h));
-    const phase: zparser.ImportPhase = switch (phase_raw) {
+    const phase: interpreter_mod.ImportPhase = switch (phase_raw) {
         0 => .evaluation,
         1 => .defer_phase,
         2 => .source,
@@ -3814,7 +3808,7 @@ fn evalIndirectParsed(self: *Interpreter, scope: *Environment, program: []const 
             if (stmt.data == .function_declaration) {
                 const fnode = zfunctions.asFunctionNode(stmt.data.function_declaration);
                 const name = fnode.kind.function_decl.name;
-                const value = try self.makeClosure(var_env, fnode);
+                const value = try self.makeClosure(var_env, @ptrCast(fnode));
                 try evalCreateGlobalFunctionBinding(self, var_env, name, value);
             }
         }
@@ -5172,7 +5166,7 @@ fn asyncVmGenEnqueue(
 
 pub fn makeAsyncGeneratorObjectBytecode(
     self: *Interpreter,
-    fnode: *zfunctions.FunctionNode,
+    fn_h: *const abi_fe.FeFn,
     closure_env: *Environment,
     this_value: ?JSValue,
     super_proto: ?JSValue,
@@ -5181,9 +5175,12 @@ pub fn makeAsyncGeneratorObjectBytecode(
     home_object: ?JSValue,
     generator_fn: ?JSValue,
 ) anyerror!?JSValue {
-    if (!fnode.is_async or !fnode.is_generator) return null;
+    var info: abi_fe.FeFnInfo = .{};
+    abi_fe.zfe_fn_info(fn_h, &info);
+    const fflags = info.flags();
+    if (!fflags.is_async or !fflags.is_generator) return null;
     const iclass = @import("interpreter_class.zig");
-    const cb = iclass.getOrCompileBytecode(self, fnode) orelse return null;
+    const cb = iclass.getOrCompileBytecode(self, fn_h) orelse return null;
     var resolved_this = false;
     const actual_this = if (this_value) |tv| tv else blk: {
         resolved_this = true;
@@ -5201,7 +5198,7 @@ pub fn makeAsyncGeneratorObjectBytecode(
         const save_ec = zrt_vm_gen_save(gen_obj.bits, 0, 0, JSValue.UNDEFINED.bits, @ptrCast(vm_env), 0, 0, regs_bits, init_n);
         if (save_ec != @backingInt(abi_rt.ErrCode.ok)) return error.OutOfMemory;
     }
-    if (genHasComplexParams(fnode)) {
+    if (fflags.has_complex_params) {
         try runGeneratorPrologueBytecode(self, gen_obj, cb);
     }
     var instance_proto: ?JSValue = null;
@@ -5232,7 +5229,7 @@ pub fn makeAsyncGeneratorObjectBytecode(
 /// the body runs nothing until the first next().
 pub fn makeGeneratorObjectBytecode(
     self: *Interpreter,
-    fnode: *zfunctions.FunctionNode,
+    fn_h: *const abi_fe.FeFn,
     closure_env: *Environment,
     this_value: ?JSValue,
     super_proto: ?JSValue,
@@ -5241,9 +5238,12 @@ pub fn makeGeneratorObjectBytecode(
     home_object: ?JSValue,
     generator_fn: ?JSValue,
 ) anyerror!?JSValue {
-    if (fnode.is_async) return null;
+    var info: abi_fe.FeFnInfo = .{};
+    abi_fe.zfe_fn_info(fn_h, &info);
+    const fflags = info.flags();
+    if (fflags.is_async) return null;
     const iclass = @import("interpreter_class.zig");
-    const cb = iclass.getOrCompileBytecode(self, fnode) orelse return null;
+    const cb = iclass.getOrCompileBytecode(self, fn_h) orelse return null;
     var resolved_this = false;
     const actual_this = if (this_value) |tv| tv else blk: {
         resolved_this = true;
@@ -5261,7 +5261,7 @@ pub fn makeGeneratorObjectBytecode(
         const save_ec = zrt_vm_gen_save(gen_obj.bits, 0, 0, JSValue.UNDEFINED.bits, @ptrCast(vm_env), 0, 0, regs_bits, init_n);
         if (save_ec != @backingInt(abi_rt.ErrCode.ok)) return error.OutOfMemory;
     }
-    if (genHasComplexParams(fnode)) {
+    if (fflags.has_complex_params) {
         try runGeneratorPrologueBytecode(self, gen_obj, cb);
     }
     var instance_proto: ?JSValue = null;
@@ -5546,7 +5546,6 @@ pub fn runFromAsync(self: *Interpreter, this_value: JSValue, args: []const JSVal
         .is_async = true,
         .interp = self,
         .fiber = undefined,
-        .fnode = undefined,
         .closure_env = self.global_env,
         .this_value = this_value.retain(),
         .private_ctx = null,

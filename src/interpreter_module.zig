@@ -19,6 +19,7 @@ const Completion = interpreter_mod.Completion;
 const ModuleLoader = interpreter_mod.ModuleLoader;
 const ModuleRecord = interpreter_mod.ModuleRecord;
 const ExportTarget = interpreter_mod.ExportTarget;
+const ImportPhase = interpreter_mod.ImportPhase;
 const LoadedModule = interpreter_mod.LoadedModule;
 const builtins = @import("builtins.zig");
 const module_namespace = @import("module_namespace.zig");
@@ -111,27 +112,11 @@ const DynamicImportCtx = struct {
     specifier: []const u8,
     referrer: ?[]const u8,
     attr_type: ImportAttrType,
-    phase: zparser.ImportPhase,
+    phase: ImportPhase,
 };
 
 /// Evaluates `import(specifier[, options])` (ECMA-262 13.3.10.1 EvaluateImportCall).
-pub fn evalImportCall(self: *Interpreter, env: *Environment, ic: anytype) anyerror!JSValue {
-    // Steps 2-5: Evaluate specifier & optional options synchronously.
-    // Abrupt completions here propagate synchronously, NOT as a rejected Promise.
-    const rt = @import("interpreter_runtime.zig");
-    const cur_this = env.resolveThis();
-    defer cur_this.deinit();
-    const spec_val = try rt.evalExprBytecode(self, env, ic.specifier, cur_this, false, false);
-    defer spec_val.deinit();
-    const opts_val: JSValue = if (ic.options) |opt_node|
-        try rt.evalExprBytecode(self, env, opt_node, cur_this, false, false)
-    else
-        JSValue.UNDEFINED;
-    defer opts_val.deinit();
-    return evalImportCallValues(self, env, spec_val, opts_val, ic.phase);
-}
-
-pub fn evalImportCallValues(self: *Interpreter, env: *Environment, spec_val: JSValue, opts_val: JSValue, phase: zparser.ImportPhase) anyerror!JSValue {
+pub fn evalImportCallValues(self: *Interpreter, env: *Environment, spec_val: JSValue, opts_val: JSValue, phase: ImportPhase) anyerror!JSValue {
     // Step 1: GetActiveScriptOrModule() — prefer lexical ModuleRecord so
     // closures defined in module A invoked from module B resolve against A.
     const referrer: ?[]const u8 = blk: {
@@ -830,12 +815,20 @@ fn parseModuleGraph(self: *Interpreter, specifier: []const u8, referrer: ?[]cons
     // Collect static module requests in source order and parse dependencies.
     const StaticReq = struct {
         spec: []const u8,
-        phase: zstatements.ImportPhase,
+        phase: ImportPhase,
         attrs: []const zstatements.ImportAttribute,
     };
     for (program) |stmt| {
         const maybe_req: ?StaticReq = switch (stmt.data) {
-            .import_decl => |imp| .{ .spec = imp.source, .phase = imp.phase, .attrs = imp.attributes },
+            .import_decl => |imp| .{
+                .spec = imp.source,
+                .phase = switch (imp.phase) {
+                    .evaluation => .evaluation,
+                    .source => .source,
+                    .defer_phase => .defer_phase,
+                },
+                .attrs = imp.attributes,
+            },
             .export_decl => |e| switch (e) {
                 .named => |n| if (n.source) |s| .{ .spec = s, .phase = .evaluation, .attrs = n.attributes } else null,
                 .all => |a| .{ .spec = a.source, .phase = .evaluation, .attrs = a.attributes },
@@ -1537,7 +1530,7 @@ fn linkModuleGraph(self: *Interpreter, root: *ModuleRecord) anyerror!void {
                         fnode.kind = .{ .function_decl = .{ .name = fname } };
                     }
                 }
-                const fn_val = try self.makeClosure(env, fnode);
+                const fn_val = try self.makeClosure(env, @ptrCast(fnode));
                 try self.maybeNameAnonymousValue(expr, fn_val, "default");
                 try env.define(gc, local_name, fn_val);
             } else {

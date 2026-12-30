@@ -6,7 +6,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const zvalue = @import("zvalue");
 const zbigint = @import("zbigint");
-const zfunctions = @import("zfunctions");
+const abi_fe = @import("abi_fe");
 const JSValue = zvalue.JSValue;
 
 const interpreter_mod = @import("interpreter.zig");
@@ -57,120 +57,6 @@ fn formatNativeFn(self: *Interpreter, allocator: Allocator, name: []const u8) an
     return self.gcNewString("function () { [native code] }");
 }
 
-fn skipWsCommentsBackward(src: []const u8, pos_in: usize) usize {
-    var p = pos_in;
-    while (p > 0) {
-        const c = src[p - 1];
-        if (c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 0x0B or c == 0x0C) {
-            p -= 1;
-            continue;
-        }
-        if (p >= 2 and src[p - 2] == '*' and src[p - 1] == '/') {
-            var q = p - 2;
-            while (q >= 2) : (q -= 1) {
-                if (src[q - 2] == '/' and src[q - 1] == '*') {
-                    p = q - 2;
-                    break;
-                }
-            } else break;
-            continue;
-        }
-        break;
-    }
-    return p;
-}
-
-fn isIdentOrNumByte(c: u8) bool {
-    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or
-        c == '_' or c == '$' or c == '#' or c == '.' or c >= 0x80;
-}
-
-fn hasWordBefore(src: []const u8, end_pos: usize, word: []const u8) bool {
-    if (end_pos < word.len) return false;
-    const start_pos = end_pos - word.len;
-    if (!std.mem.eql(u8, src[start_pos..end_pos], word)) return false;
-    if (start_pos > 0 and isIdentOrNumByte(src[start_pos - 1])) return false;
-    return true;
-}
-
-fn findMethodStart(src: []const u8, paren_pos: usize, fnode: *const zfunctions.FunctionNode, fn_name: []const u8) usize {
-    var p = skipWsCommentsBackward(src, paren_pos);
-    if (p == 0) return paren_pos;
-    if (src[p - 1] == ']') {
-        var depth: i32 = 1;
-        p -= 1;
-        while (p > 0 and depth > 0) {
-            p -= 1;
-            const c = src[p];
-            if (c == '"' or c == '\'') {
-                const quote = c;
-                while (p > 0) {
-                    p -= 1;
-                    if (src[p] == quote) {
-                        var bs: usize = 0;
-                        var k = p;
-                        while (k > 0 and src[k - 1] == '\\') {
-                            bs += 1;
-                            k -= 1;
-                        }
-                        if (bs % 2 == 0) break;
-                    }
-                }
-            } else if (c == '/' and p > 0 and src[p - 1] == '*') {
-                p -= 1;
-                while (p >= 2) : (p -= 1) {
-                    if (src[p - 2] == '/' and src[p - 1] == '*') {
-                        p -= 2;
-                        break;
-                    }
-                }
-            } else if (c == ']') {
-                depth += 1;
-            } else if (c == '[') {
-                depth -= 1;
-            }
-        }
-    } else if (src[p - 1] == '"' or src[p - 1] == '\'') {
-        const quote = src[p - 1];
-        p -= 1;
-        while (p > 0) {
-            p -= 1;
-            if (src[p] == quote) {
-                var bs: usize = 0;
-                var k = p;
-                while (k > 0 and src[k - 1] == '\\') {
-                    bs += 1;
-                    k -= 1;
-                }
-                if (bs % 2 == 0) break;
-            }
-        }
-    } else {
-        while (p > 0 and isIdentOrNumByte(src[p - 1])) {
-            p -= 1;
-        }
-    }
-
-    if (fnode.is_generator) {
-        const q = skipWsCommentsBackward(src, p);
-        if (q > 0 and src[q - 1] == '*') p = q - 1;
-    }
-    if (fnode.is_async) {
-        const q = skipWsCommentsBackward(src, p);
-        if (hasWordBefore(src, q, "async")) p = q - 5;
-    }
-    if (!fnode.is_generator and !fnode.is_async) {
-        if (std.mem.startsWith(u8, fn_name, "get ")) {
-            const q = skipWsCommentsBackward(src, p);
-            if (hasWordBefore(src, q, "get")) p = q - 3;
-        } else if (std.mem.startsWith(u8, fn_name, "set ")) {
-            const q = skipWsCommentsBackward(src, p);
-            if (hasWordBefore(src, q, "set")) p = q - 3;
-        }
-    }
-    return p;
-}
-
 fn fnToString(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
     _ = args;
     const self = interp(ctx);
@@ -190,15 +76,15 @@ fn fnToString(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: 
     if (fn_val.call == interpreter_class.closureCall) {
         const cc: *const interpreter_mod.ClosureCtx = @ptrCast(@alignCast(fn_val.ctx));
         if (cc.source_full) |src| {
-            if (cc.function_node.end <= src.len and cc.function_node.start <= cc.function_node.end) {
-                var start_pos = cc.function_node.start;
-                if (cc.function_node.kind == .method and start_pos < src.len and src[start_pos] == '(') {
-                    start_pos = findMethodStart(src, start_pos, cc.function_node, fn_val.name);
-                } else if (cc.function_node.is_async and !std.mem.startsWith(u8, src[start_pos..], "async")) {
-                    const q = skipWsCommentsBackward(src, start_pos);
-                    if (hasWordBefore(src, q, "async")) start_pos = q - 5;
-                }
-                return self.gcNewString(src[start_pos..cc.function_node.end]);
+            const span = abi_fe.zfe_fn_source_span(
+                cc.function_node,
+                if (src.len > 0) src.ptr else null,
+                src.len,
+                if (fn_val.name.len > 0) fn_val.name.ptr else null,
+                fn_val.name.len,
+            );
+            if (span.valid != 0) {
+                return self.gcNewString(src[span.start..span.end]);
             }
         }
     } else if (fn_val.call == interpreter_class.classConstructorCall) {
@@ -408,27 +294,29 @@ fn createDynamicFunction(ctx: *anyopaque, allocator: Allocator, args: []const JS
     }
     try src.appendSlice(ast_allocator, "\n})");
 
-    const parser = zfunctions.Parser.init(ast_allocator, src.items) catch {
-        return self.throwError(.syntax_error, "Invalid function source", .{});
-    };
-    const node = parser.parseExpression() catch |err| {
-        return self.throwError(.syntax_error, "Function constructor: {s}", .{@errorName(err)});
-    };
-    interpreter_mod.normalizePrivateInNode(ast_allocator, src.items, node) catch |err| switch (err) {
-        error.InvalidOctalLiteral => return self.throwError(.syntax_error, "Octal literals are not allowed in strict mode", .{}),
-        error.InvalidStrictAssignment => return self.throwError(.syntax_error, "Unexpected eval or arguments in strict mode", .{}),
-        else => return err,
-    };
-    const fnode_ptr = switch (node.data) {
-        .paren => |inner| switch (inner.data) {
-            .function_like => |ptr| ptr,
-            else => return self.throwError(.syntax_error, "Invalid function source", .{}),
+    var fn_handle: ?*const abi_fe.FeFn = null;
+    var err_ptr: ?[*]const u8 = null;
+    var err_len: usize = 0;
+    const status = abi_fe.zfe_parse_dynamic_function(
+        self.astZIntAlloc(),
+        self.gcZIntAlloc(),
+        src.items.ptr,
+        src.items.len,
+        &fn_handle,
+        &err_ptr,
+        &err_len,
+    );
+    switch (status) {
+        .ok => {},
+        .out_of_memory => return error.OutOfMemory,
+        .invalid_source => return self.throwError(.syntax_error, "Invalid function source", .{}),
+        .parse_error => {
+            const err_name = if (err_ptr) |p| p[0..err_len] else "SyntaxError";
+            return self.throwError(.syntax_error, "Function constructor: {s}", .{err_name});
         },
-        else => return self.throwError(.syntax_error, "Invalid function source", .{}),
-    };
-    const fnode = zfunctions.asFunctionNode(fnode_ptr);
-    if (!try interpreter_class.validatePrivateIdentifiersInFunction(ast_allocator, fnode)) {
-        return self.throwError(.syntax_error, "Private field must be declared in an enclosing class", .{});
+        .octal_literal => return self.throwError(.syntax_error, "Octal literals are not allowed in strict mode", .{}),
+        .strict_assignment => return self.throwError(.syntax_error, "Unexpected eval or arguments in strict mode", .{}),
+        .invalid_private => return self.throwError(.syntax_error, "Private field must be declared in an enclosing class", .{}),
     }
     const prev_source = self.current_source;
     const prev_strict = self.strict_mode;
@@ -439,7 +327,7 @@ fn createDynamicFunction(ctx: *anyopaque, allocator: Allocator, args: []const JS
         self.strict_mode = prev_strict;
     }
     const closure_scope = self.global_var_env orelse self.script_env orelse self.global_env;
-    const fn_val = try self.makeClosure(closure_scope, fnode);
+    const fn_val = try self.makeClosure(closure_scope, fn_handle.?);
     const is_construct = if (self.construct_target) |ct| ct == ctx else false;
     if (is_construct) {
         if (self.construct_proto) |cp| {
