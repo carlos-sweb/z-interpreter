@@ -542,7 +542,6 @@ pub fn deinit(self: *Interpreter) void {
     self.interned_prop_keys.deinit(self.gc_allocator);
     self.temporal_props.deinit(self.gc_allocator);
     self.temporal_protos.deinit(self.gc_allocator);
-    self.function_needs_arguments.deinit(self.gc_allocator);
     self.primitive_wrapper_data.deinit(self.gc_allocator);
     self.iter_next_cache.deinit(self.gc_allocator);
     self.deleted_fn_props.deinit(self.gc_allocator);

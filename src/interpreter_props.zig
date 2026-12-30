@@ -1484,12 +1484,12 @@ pub fn functionPrototype(self: *Interpreter, fn_val: JSValue) anyerror!JSValue {
     const iclass = @import("interpreter_class.zig");
     if (fn_val.asFunction().value.call == iclass.closureCall) {
         const cctx: *interpreter_mod.ClosureCtx = @ptrCast(@alignCast(fn_val.asFunction().value.ctx));
-        if (cctx.function_node.is_generator and cctx.function_node.is_async and fn_protos.async_generator_proto.isObject()) {
+        if (cctx.is_generator and cctx.is_async and fn_protos.async_generator_proto.isObject()) {
             try proto.asObject().value.setPrototype(&fn_protos.async_generator_proto.asObject().value);
             fn_val.asFunction().value.prototype = proto;
             return proto;
         }
-        if (cctx.function_node.is_generator and !cctx.function_node.is_async and fn_protos.generator_proto.isObject()) {
+        if (cctx.is_generator and !cctx.is_async and fn_protos.generator_proto.isObject()) {
             try proto.asObject().value.setPrototype(&fn_protos.generator_proto.asObject().value);
             fn_val.asFunction().value.prototype = proto;
             return proto;

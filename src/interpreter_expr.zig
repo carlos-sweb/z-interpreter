@@ -1,7 +1,5 @@
-//! Step 5 Phase C batch 9 (FINAL): the expr+propkey cluster --
-//! evalExpression and its whole family (unary/assignment/call/new
-//! dispatch), plus property-key encoding (mutually coupled with expr).
-//! Split out of interpreter.zig; see z-interpreter-refactor.md.
+//! Step 5 Phase C batch 9 (FINAL): runtime binary/call/construct/instanceof/in
+//! helpers and property-key encoding (split out of interpreter.zig).
 //!
 //! NOTE: this cluster's original line range in interpreter.zig was NOT
 //! purely this cluster -- batches 5/6's alias blocks for interpreter_props

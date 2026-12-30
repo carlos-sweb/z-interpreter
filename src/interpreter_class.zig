@@ -4,14 +4,12 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const zparser = @import("zparser");
-const zfunctions = @import("zfunctions");
-const zstatements = @import("zstatements");
 const zvalue = @import("zvalue");
 const JSValue = zvalue.JSValue;
 
 const coercion = @import("coercion.zig");
 const abi_rt = @import("abi_rt");
+const abi_fe = @import("abi_fe");
 
 const interpreter_mod = @import("interpreter.zig");
 const Interpreter = interpreter_mod.Interpreter;
@@ -20,75 +18,13 @@ const ClassCtx = interpreter_mod.ClassCtx;
 const ClosureCtx = interpreter_mod.ClosureCtx;
 const FieldDef = interpreter_mod.FieldDef;
 
-/// ECMA-262 15.1.3 ExpectedArgumentCount: leading parameters up to (not
-/// including) the first one with a default -- NOT `params.items.len`,
-/// which counts every declared parameter regardless of defaults. A rest
-/// parameter (`params.rest`, tracked separately from `.items` in this
-/// AST) never adds to the count either way, so it needs no special
-/// case here.
-fn expectedArgumentCount(params: zfunctions.Params) usize {
-    var count: usize = 0;
-    for (params.items) |p| {
-        if (p.default != null) break;
-        count += 1;
-    }
-    return count;
-}
-
-/// Unwraps `(expr)` nodes -- real spec's `IsAnonymousFunctionDefinition`
-/// looks through parenthesization (`let x = (() => {})` still names `x`,
-/// confirmed against real Node), but this AST keeps `paren` as its own
-/// node (semantically load-bearing elsewhere, e.g. `(-2) ** 2`), so
-/// every syntactic check below has to see past it explicitly.
-fn unwrapParen(node: *const zparser.Node) *const zparser.Node {
-    var n = node;
-    while (n.data == .paren) n = n.data.paren;
-    return n;
-}
-
-/// ECMA-262 `IsAnonymousFunctionDefinition`: true only for a
-/// FunctionExpression/GeneratorExpression/AsyncFunctionExpression/
-/// AsyncGeneratorExpression with no BindingIdentifier, or an
-/// ArrowFunction/AsyncArrowFunction (always anonymous by grammar) --
-/// NOT "any expression that happens to evaluate to a function" (e.g.
-/// `let x = make()` never triggers this, even if `make()` returns an
-/// anonymous arrow). Generator/async-ness is an orthogonal flag on the
-/// same `FunctionNode`, so no separate check is needed for those.
-fn isAnonFnNode(node: *const zparser.Node) bool {
-    const n = unwrapParen(node);
-    if (n.data != .function_like) return false;
-    const fnode = zfunctions.asFunctionNode(n.data.function_like);
-    return switch (fnode.kind) {
-        .arrow => true,
-        .function_expr => |e| e.name == null,
-        .function_decl, .method => false,
-    };
-}
-
-/// Same idea as `isAnonFnNode`, for `ClassExpression` with no
-/// `BindingIdentifier`.
-pub fn isAnonClassNode(node: *const zparser.Node) bool {
-    const n = unwrapParen(node);
-    if (n.data != .class_like) return false;
-    return zfunctions.asClassNode(n.data.class_like).name == null;
-}
-
-/// ECMA-262 NamedEvaluation: if `init_node` is syntactically one of the
+/// ECMA-262 NamedEvaluation: if `init_expr` is syntactically one of the
 /// anonymous-function-definition productions above, and the value it
 /// evaluated to is a nameless `.function`, gives it `name` -- the
 /// SetFunctionName step every named binding/assignment/property-value/
 /// default/class-field context has to run. `name` is always dupe'd
-/// rather than trusted to outlive the call (some callers -- e.g. a
-/// computed object-literal property key -- free their copy before this
-/// returns) -- onto `arena_state`, NOT `gc_allocator`: `Callable.name`
-/// is never freed by `Callable.deinit()` (every existing name is an
-/// AST-borrowed slice, permanent for the parse tree's lifetime), so a
-/// `gc_allocator` dupe here would leak on every rename (confirmed: it
-/// did, before this fix, showing up as a real leaked-allocation in
-/// nearly every test that declares a named const/let arrow). `arena_
-/// state` is the same "AST-adjacent, freed once at shutdown, never
-/// individually freed" category this codebase already uses for exactly
-/// this kind of permanent-but-not-GC-traced string.
+/// onto `arena_state`, NOT `gc_allocator`: `Callable.name` is never freed
+/// by `Callable.deinit()`.
 pub fn setFunctionName(self: *Interpreter, value: JSValue, key_str: []const u8, prefix: ?[]const u8) anyerror!void {
     if (!value.isFunction()) return;
     const alloc = self.arena_state.allocator();
@@ -113,8 +49,8 @@ pub fn setFunctionName(self: *Interpreter, value: JSValue, key_str: []const u8, 
     }
 }
 
-pub fn maybeNameAnonymousValue(self: *Interpreter, init_node: *const zparser.Node, value: JSValue, name: []const u8) anyerror!void {
-    if (!isAnonFnNode(init_node) and !isAnonClassNode(init_node)) return;
+pub fn maybeNameAnonymousValue(self: *Interpreter, init_expr: *const abi_fe.FeExpr, value: JSValue, name: []const u8) anyerror!void {
+    if (abi_fe.zfe_expr_is_anon_fn_def(init_expr) == 0) return;
     if (!value.isFunction() or value.asFunction().value.name.len != 0) return;
     if (value.asFunction().value.statics) |bag| {
         if (bag.asObject().value.hasOwnProperty("name")) return;
@@ -133,274 +69,43 @@ fn fieldDisplayName(key: []const u8) []const u8 {
     return key;
 }
 
-/// A deliberately conservative lexical scan. Returning true for syntax we do
-/// not traverse preserves the old eager behavior; only a proven absence of an
-/// `arguments` identifier skips allocation. Nested ordinary functions own
-/// their arguments, while nested arrows inherit the enclosing binding.
-fn functionNeedsArguments(self: *Interpreter, fnode: *zfunctions.FunctionNode) bool {
-    if (fnode.kind == .arrow) return false;
-    const key = @intFromPtr(fnode);
-    if (self.function_needs_arguments.get(key)) |cached| return cached;
-    const needs = functionBodyUsesArguments(fnode);
-    self.function_needs_arguments.put(self.gc_allocator, key, needs) catch return true;
-    return needs;
-}
-
-fn functionBodyUsesArguments(fnode: *const zfunctions.FunctionNode) bool {
-    for (fnode.params.items) |param| {
-        if (bindingPatternBindsName(param.pattern, "arguments")) return false;
-    }
-    if (fnode.params.rest) |rest| {
-        if (bindingPatternBindsName(rest, "arguments")) return false;
-    }
-    for (fnode.params.items) |param| {
-        if (bindingPatternUsesArguments(param.pattern)) return true;
-        if (param.default) |default_value| if (nodeUsesArguments(default_value)) return true;
-    }
-    if (fnode.params.rest) |rest| if (bindingPatternUsesArguments(rest)) return true;
-    return switch (fnode.body) {
-        .block => |body| statementUsesArguments(body),
-        .expression => |body| nodeUsesArguments(body),
-    };
-}
-
-fn bindingPatternBindsName(pattern: *const zstatements.BindingPattern, target: []const u8) bool {
-    return switch (pattern.*) {
-        .identifier => |id| std.mem.eql(u8, id.name, target),
-        .array => |array| blk: {
-            for (array.elements) |element| if (element) |item| {
-                if (bindingPatternBindsName(item.pattern, target)) break :blk true;
-            };
-            if (array.rest) |rest| if (bindingPatternBindsName(rest, target)) break :blk true;
-            break :blk false;
-        },
-        .object => |object| blk: {
-            for (object.properties) |property| {
-                if (bindingPatternBindsName(property.value, target)) break :blk true;
-            }
-            if (object.rest) |rest| if (std.mem.eql(u8, rest.name, target)) break :blk true;
-            break :blk false;
-        },
-    };
-}
-
-fn markParamPatternTDZ(env: *Environment, allocator: Allocator, pattern: *const zstatements.BindingPattern) !void {
-    switch (pattern.*) {
-        .identifier => |id| if (!env.containsBinding(id.name)) try env.markTDZ(allocator, id.name),
-        .array => |array| {
-            for (array.elements) |element| if (element) |item| {
-                try markParamPatternTDZ(env, allocator, item.pattern);
-            };
-            if (array.rest) |rest| try markParamPatternTDZ(env, allocator, rest);
-        },
-        .object => |object| {
-            for (object.properties) |property| {
-                try markParamPatternTDZ(env, allocator, property.value);
-            }
-            if (object.rest) |rest| if (!env.containsBinding(rest.name)) try env.markTDZ(allocator, rest.name);
-        },
-    }
-}
-
-fn bindingPatternUsesArguments(pattern: *const zstatements.BindingPattern) bool {
-    return switch (pattern.*) {
-        .identifier => false,
-        .array => |array| blk: {
-            for (array.elements) |element| if (element) |item| {
-                if (bindingPatternUsesArguments(item.pattern)) break :blk true;
-                if (item.default) |default_value| if (nodeUsesArguments(default_value)) break :blk true;
-            };
-            if (array.rest) |rest| if (bindingPatternUsesArguments(rest)) break :blk true;
-            break :blk false;
-        },
-        .object => |object| blk: {
-            for (object.properties) |property| {
-                if (property.computed_key) |ck| if (nodeUsesArguments(ck)) break :blk true;
-                if (bindingPatternUsesArguments(property.value)) break :blk true;
-                if (property.default) |default_value| if (nodeUsesArguments(default_value)) break :blk true;
-            }
-            break :blk false;
-        },
-    };
-}
-
-fn nodeUsesArguments(node: *const zparser.Node) bool {
-    return switch (node.data) {
-        .identifier => |name| std.mem.eql(u8, name, "arguments"),
-        .template_literal => |template| blk: {
-            for (template.expressions) |expression| if (nodeUsesArguments(expression)) break :blk true;
-            break :blk false;
-        },
-        .tagged_template => |template| blk: {
-            if (nodeUsesArguments(template.tag)) break :blk true;
-            for (template.expressions) |expression| if (nodeUsesArguments(expression)) break :blk true;
-            break :blk false;
-        },
-        .array_literal => |items| blk: {
-            for (items) |item| if (item) |expression| if (nodeUsesArguments(expression)) break :blk true;
-            break :blk false;
-        },
-        .object_literal => |items| blk: {
-            for (items) |item| switch (item) {
-                .spread => |expression| if (nodeUsesArguments(expression)) break :blk true,
-                .property => |property| {
-                    if (property.computed and nodeUsesArguments(property.key)) break :blk true;
-                    if (nodeUsesArguments(property.value)) break :blk true;
-                },
-            };
-            break :blk false;
-        },
-        .spread, .paren, .await_expr => |operand| nodeUsesArguments(operand),
-        .unary => |unary| nodeUsesArguments(unary.operand),
-        .binary => |binary| nodeUsesArguments(binary.left) or nodeUsesArguments(binary.right),
-        .logical => |logical| nodeUsesArguments(logical.left) or nodeUsesArguments(logical.right),
-        .assignment => |assignment| nodeUsesArguments(assignment.target) or nodeUsesArguments(assignment.value),
-        .conditional => |conditional| nodeUsesArguments(conditional.test_expr) or nodeUsesArguments(conditional.consequent) or nodeUsesArguments(conditional.alternate),
-        .sequence => |items| blk: {
-            for (items) |item| if (nodeUsesArguments(item)) break :blk true;
-            break :blk false;
-        },
-        .call => |call| blk: {
-            if (nodeUsesArguments(call.callee)) break :blk true;
-            for (call.args) |argument| if (nodeUsesArguments(argument)) break :blk true;
-            break :blk false;
-        },
-        .new_expr => |new_expr| blk: {
-            if (nodeUsesArguments(new_expr.callee)) break :blk true;
-            if (new_expr.args) |args| for (args) |argument| if (nodeUsesArguments(argument)) break :blk true;
-            break :blk false;
-        },
-        .member => |member| nodeUsesArguments(member.object) or (member.computed and nodeUsesArguments(member.property)),
-        .function_like => |function_ptr| blk: {
-            const nested = zfunctions.asFunctionNode(function_ptr);
-            break :blk nested.kind == .arrow and functionBodyUsesArguments(nested);
-        },
-        // A class can evaluate an outer lexical `arguments` in heritage,
-        // computed names, or field initializers. Keep the eager path until
-        // that AST has a dedicated scanner.
-        .class_like => true,
-        .yield_expr => |yield_expr| if (yield_expr.argument) |argument| nodeUsesArguments(argument) else false,
-        .import_call => |ic| nodeUsesArguments(ic.specifier) or (ic.options != null and nodeUsesArguments(ic.options.?)),
-        .number_literal, .bigint_literal, .string_literal, .boolean_literal, .null_literal, .regex_literal, .this_expr, .super_expr, .new_target, .import_meta => false,
-    };
-}
-
-fn statementUsesArguments(statement: *const zstatements.Statement) bool {
-    return switch (statement.data) {
-        .empty, .continue_stmt, .break_stmt, .debugger, .import_decl, .function_declaration => false,
-        .expr_stmt, .throw_stmt => |expression| nodeUsesArguments(expression),
-        .block => |statements| blk: {
-            for (statements) |child| if (statementUsesArguments(child)) break :blk true;
-            break :blk false;
-        },
-        .variable => |variable| blk: {
-            for (variable.declarators) |declarator| {
-                if (bindingPatternUsesArguments(declarator.pattern)) break :blk true;
-                if (declarator.init) |init| if (nodeUsesArguments(init)) break :blk true;
-            }
-            break :blk false;
-        },
-        .if_stmt => |if_stmt| nodeUsesArguments(if_stmt.test_expr) or statementUsesArguments(if_stmt.consequent) or (if_stmt.alternate != null and statementUsesArguments(if_stmt.alternate.?)),
-        .while_stmt => |loop| nodeUsesArguments(loop.test_expr) or statementUsesArguments(loop.body),
-        .do_while => |loop| statementUsesArguments(loop.body) or nodeUsesArguments(loop.test_expr),
-        .for_stmt, .try_stmt, .switch_stmt, .labelled, .with_stmt, .class_declaration, .export_decl => true,
-        .return_stmt => |value| if (value) |expression| nodeUsesArguments(expression) else false,
-    };
-}
-
-fn functionMayEscape(fnode: *const zfunctions.FunctionNode) bool {
-    if (fnode.is_generator or fnode.is_async) return true;
-    if (fnode.params.rest != null) return true;
-    for (fnode.params.items) |param| {
-        if (param.default != null) return true;
-        if (param.pattern.* != .identifier) return true;
-    }
-    return switch (fnode.body) {
-        .block => |body| statementMayEscape(body),
-        .expression => |body| nodeMayEscape(body),
-    };
-}
-
-fn nodeMayEscape(node: *const zparser.Node) bool {
-    return switch (node.data) {
-        .function_like, .class_like, .yield_expr, .await_expr => true,
-        .identifier => |name| std.mem.eql(u8, name, "eval") or std.mem.eql(u8, name, "arguments"),
-        .unary => |u| nodeMayEscape(u.operand),
-        .binary => |b| nodeMayEscape(b.left) or nodeMayEscape(b.right),
-        .logical => |l| nodeMayEscape(l.left) or nodeMayEscape(l.right),
-        .assignment => |a| nodeMayEscape(a.target) or nodeMayEscape(a.value),
-        .conditional => |c| nodeMayEscape(c.test_expr) or nodeMayEscape(c.consequent) or nodeMayEscape(c.alternate),
-        .paren, .spread => |op| nodeMayEscape(op),
-        .call => |c| blk: {
-            if (nodeMayEscape(c.callee)) break :blk true;
-            for (c.args) |arg| if (nodeMayEscape(arg)) break :blk true;
-            break :blk false;
-        },
-        .member => |m| nodeMayEscape(m.object) or (m.computed and nodeMayEscape(m.property)),
-        else => false,
-    };
-}
-
-fn statementMayEscape(stmt: *const zstatements.Statement) bool {
-    return switch (stmt.data) {
-        .function_declaration, .class_declaration => true,
-        .expr_stmt, .throw_stmt => |e| nodeMayEscape(e),
-        .return_stmt => |v| if (v) |e| nodeMayEscape(e) else false,
-        .block => |stmts| blk: {
-            for (stmts) |s| if (statementMayEscape(s)) break :blk true;
-            break :blk false;
-        },
-        .if_stmt => |s| nodeMayEscape(s.test_expr) or statementMayEscape(s.consequent) or (s.alternate != null and statementMayEscape(s.alternate.?)),
-        .while_stmt => |s| nodeMayEscape(s.test_expr) or statementMayEscape(s.body),
-        .do_while => |s| statementMayEscape(s.body) or nodeMayEscape(s.test_expr),
-        else => true,
-    };
-}
-
-pub fn makeClosure(self: *Interpreter, env: *Environment, fnode: *zfunctions.FunctionNode) anyerror!JSValue {
+pub fn makeClosure(self: *Interpreter, env: *Environment, fn_h: *const abi_fe.FeFn) anyerror!JSValue {
     const arena = self.gc_allocator;
+    var info: abi_fe.FeFnInfo = .{};
+    abi_fe.zfe_fn_info(fn_h, &info);
+    const fflags = info.flags();
     // A named function expression's own name is visible inside its own
     // body (for self-recursion) even though it isn't bound in the
     // enclosing scope -- bind it in a thin wrapper env between `env`
     // and the closure's actual defining environment.
-    const self_name: ?[]const u8 = switch (fnode.kind) {
-        .function_expr => |e| e.name,
-        else => null,
-    };
+    const self_name = info.selfExprName();
     const closure_env = if (self_name != null) try self.gcChildEnv(env) else env;
     closure_env.escaping = true;
     try self.gcTrackEnvironment(closure_env);
 
-    const body_strict = fnode.body == .block and @import("interpreter_runtime.zig").hasUseStrict(fnode.body.block.data.block);
     const ctx = try arena.create(ClosureCtx);
     ctx.* = .{
         .interp = self,
-        .function_node = fnode,
+        .function_node = fn_h,
         .closure_env = closure_env,
         .source_full = self.current_source,
-        .is_strict = self.strict_mode or body_strict,
+        .is_strict = self.strict_mode or fflags.body_is_strict,
+        .is_generator = fflags.is_generator,
+        .is_async = fflags.is_async,
+        .is_arrow = fflags.is_arrow,
     };
     try self.gcTrackClosureCtx(ctx);
-    const name: []const u8 = switch (fnode.kind) {
-        .function_decl => |d| d.name,
-        .function_expr => |e| e.name orelse "",
-        .method => |m| m.name,
-        .arrow => "",
-    };
     const fn_value = try self.gcNewFunction(.{
         .ctx = ctx,
-        .name = name,
-        .arity = expectedArgumentCount(fnode.params),
+        .name = info.name(),
+        .arity = info.arity,
         .call = closureCall,
         // Arrows and object-literal methods are not constructors
         // (spec); natives keep the default false via their own
         // newFunction call sites.
-        .constructable = switch (fnode.kind) {
-            .arrow, .method => false,
-            .function_decl, .function_expr => !fnode.is_generator and !fnode.is_async,
-        },
+        .constructable = !fflags.is_arrow and !fflags.is_method and !fflags.is_generator and !fflags.is_async,
     });
-    if (fnode.is_generator) {
+    if (fflags.is_generator) {
         _ = try self.functionPrototype(fn_value);
     }
     ctx.fn_box = fn_value.asFunction();
@@ -420,8 +125,8 @@ pub fn makeClosure(self: *Interpreter, env: *Environment, fnode: *zfunctions.Fun
 /// resolves inside the body) and the declaring class's private identity
 /// (so `this.#x` resolves). Safe cast: makeClosure always installs a
 /// ClosureCtx as the ctx of the closures it creates.
-pub fn makeMethodClosure(self: *Interpreter, env: *Environment, fnode: *zfunctions.FunctionNode, super_proto: ?JSValue, private_ctx: ?*anyopaque, home_object: ?JSValue) anyerror!JSValue {
-    const v = try self.makeClosure(env, fnode);
+pub fn makeMethodClosure(self: *Interpreter, env: *Environment, fn_h: *const abi_fe.FeFn, super_proto: ?JSValue, private_ctx: ?*anyopaque, home_object: ?JSValue) anyerror!JSValue {
+    const v = try self.makeClosure(env, fn_h);
     const cc: *ClosureCtx = @ptrCast(@alignCast(v.asFunction().value.ctx));
     // Etapa 2 de uniform-ownership-contract.md: ClosureCtx lives as
     // long as the function value itself, same "no dedicated release"
@@ -441,8 +146,8 @@ pub fn makeMethodClosure(self: *Interpreter, env: *Environment, fnode: *zfunctio
 /// super_proto -- dynamic prototype lookup vs. a class's fixed
 /// snapshot). `home` must be the `.object` JSValue being built by the
 /// enclosing object-literal evaluation.
-pub fn makeObjectMethodClosure(self: *Interpreter, env: *Environment, fnode: *zfunctions.FunctionNode, home: JSValue) anyerror!JSValue {
-    const v = try self.makeClosure(env, fnode);
+pub fn makeObjectMethodClosure(self: *Interpreter, env: *Environment, fn_h: *const abi_fe.FeFn, home: JSValue) anyerror!JSValue {
+    const v = try self.makeClosure(env, fn_h);
     const cc: *ClosureCtx = @ptrCast(@alignCast(v.asFunction().value.ctx));
     cc.home_object = home.retain();
     return v;
@@ -463,697 +168,6 @@ pub fn makeObjectMethodClosure(self: *Interpreter, env: *Environment, fnode: *zf
 pub fn encodePrivateKey(self: *Interpreter, class_id: *anyopaque, name: []const u8) ![]const u8 {
     const bare = if (name.len > 0 and name[0] == '#') name[1..] else name;
     return std.fmt.allocPrint(self.gc_allocator, "\x00P{x}|#{s}", .{ @intFromPtr(class_id), bare });
-}
-
-pub fn normalizePrivateInProgram(allocator: Allocator, source: []const u8, stmts: []const *zstatements.Statement) anyerror!void {
-    const strict = @import("interpreter_runtime.zig").hasUseStrict(stmts);
-    return normalizePrivateInProgramMode(allocator, source, stmts, strict);
-}
-
-fn isStrictReservedWord(name: []const u8) bool {
-    return std.mem.eql(u8, name, "implements") or
-        std.mem.eql(u8, name, "interface") or
-        std.mem.eql(u8, name, "let") or
-        std.mem.eql(u8, name, "package") or
-        std.mem.eql(u8, name, "private") or
-        std.mem.eql(u8, name, "protected") or
-        std.mem.eql(u8, name, "public") or
-        std.mem.eql(u8, name, "static") or
-        std.mem.eql(u8, name, "yield");
-}
-
-pub fn normalizePrivateInProgramMode(allocator: Allocator, source: []const u8, stmts: []const *zstatements.Statement, strict: bool) anyerror!void {
-    for (stmts) |stmt| try normalizePrivateInStatementMode(allocator, source, stmt, strict);
-}
-
-fn normalizePrivateInPattern(allocator: Allocator, source: []const u8, pattern: *const zstatements.BindingPattern, strict: bool) anyerror!void {
-    switch (pattern.*) {
-        .identifier => |id| {
-            if (strict and (isStrictReservedWord(id.name) or std.mem.eql(u8, id.name, "eval") or std.mem.eql(u8, id.name, "arguments"))) {
-                return error.InvalidStrictAssignment;
-            }
-        },
-        .array => |arr| {
-            for (arr.elements) |maybe_el| if (maybe_el) |el| {
-                try normalizePrivateInPattern(allocator, source, el.pattern, strict);
-                if (el.default) |d| try normalizePrivateInNodeMode(allocator, source, d, strict);
-            };
-            if (arr.rest) |r| try normalizePrivateInPattern(allocator, source, r, strict);
-        },
-        .object => |obj| {
-            for (obj.properties) |p| {
-                if (p.computed_key) |ck| try normalizePrivateInNodeMode(allocator, source, ck, strict);
-                try normalizePrivateInPattern(allocator, source, p.value, strict);
-                if (p.default) |d| try normalizePrivateInNodeMode(allocator, source, d, strict);
-            }
-            if (obj.rest) |r| {
-                if (strict and (isStrictReservedWord(r.name) or std.mem.eql(u8, r.name, "eval") or std.mem.eql(u8, r.name, "arguments"))) {
-                    return error.InvalidStrictAssignment;
-                }
-            }
-        },
-    }
-}
-
-fn normalizePrivateInFunction(allocator: Allocator, source: []const u8, fnode: *zfunctions.FunctionNode, outer_strict: bool) anyerror!void {
-    const body_strict = fnode.body == .block and @import("interpreter_runtime.zig").hasUseStrict(fnode.body.block.data.block);
-    const strict = outer_strict or body_strict;
-    if (strict) {
-        const fn_name: ?[]const u8 = switch (fnode.kind) {
-            .function_decl => |d| d.name,
-            .function_expr => |e| e.name,
-            else => null,
-        };
-        if (fn_name) |n| {
-            if (isStrictReservedWord(n) or std.mem.eql(u8, n, "eval") or std.mem.eql(u8, n, "arguments")) {
-                return error.InvalidStrictAssignment;
-            }
-        }
-    }
-    for (fnode.params.items) |param| {
-        try normalizePrivateInPattern(allocator, source, param.pattern, strict);
-        if (param.default) |d| try normalizePrivateInNodeMode(allocator, source, d, strict);
-    }
-    if (fnode.params.rest) |r| try normalizePrivateInPattern(allocator, source, r, strict);
-    switch (fnode.body) {
-        .block => |b| try normalizePrivateInStatementMode(allocator, source, b, strict),
-        .expression => |e| try normalizePrivateInNodeMode(allocator, source, e, strict),
-    }
-}
-
-fn normalizePrivateInClass(allocator: Allocator, source: []const u8, cnode: *zfunctions.ClassNode) anyerror!void {
-    for (cnode.decorators) |dec| try normalizePrivateInNodeMode(allocator, source, dec, true);
-    if (cnode.superclass) |sc| try normalizePrivateInNodeMode(allocator, source, sc, true);
-    for (cnode.elements) |el| {
-        for (el.decorators) |dec| try normalizePrivateInNodeMode(allocator, source, dec, true);
-        switch (el.key) {
-            .private => |n| {
-                if ((n.len == 0 or n[0] != '#') and el.function != null) {
-                    const fn_node = el.function.?;
-                    if (fn_node.kind == .method) {
-                        fn_node.kind = .{ .method = .{ .name = try std.fmt.allocPrint(allocator, "#{s}", .{n}) } };
-                    }
-                }
-            },
-            .computed => |expr| try normalizePrivateInNodeMode(allocator, source, expr, true),
-            .ident => {},
-        }
-        if (el.function) |fn_node| try normalizePrivateInFunction(allocator, source, fn_node, true);
-        if (el.value) |vexpr| try normalizePrivateInNodeMode(allocator, source, vexpr, true);
-    }
-}
-
-fn normalizePrivateInStatementMode(allocator: Allocator, source: []const u8, stmt: *const zstatements.Statement, strict: bool) anyerror!void {
-    switch (stmt.data) {
-        .continue_stmt, .break_stmt => |label_opt| {
-            if (strict) {
-                if (label_opt) |lbl| {
-                    if (isStrictReservedWord(lbl)) return error.InvalidStrictAssignment;
-                }
-            }
-        },
-        .empty, .debugger, .import_decl => {},
-        .expr_stmt, .throw_stmt => |e| try normalizePrivateInNodeMode(allocator, source, e, strict),
-        .return_stmt => |maybe_e| if (maybe_e) |e| try normalizePrivateInNodeMode(allocator, source, e, strict),
-        .block => |stmts| try normalizePrivateInProgramMode(allocator, source, stmts, strict),
-        .variable => |v| for (v.declarators) |decl| {
-            try normalizePrivateInPattern(allocator, source, decl.pattern, strict);
-            if (decl.init) |init| try normalizePrivateInNodeMode(allocator, source, init, strict);
-        },
-        .if_stmt => |s| {
-            try normalizePrivateInNodeMode(allocator, source, s.test_expr, strict);
-            try normalizePrivateInStatementMode(allocator, source, s.consequent, strict);
-            if (s.alternate) |alt| try normalizePrivateInStatementMode(allocator, source, alt, strict);
-        },
-        .while_stmt => |s| {
-            try normalizePrivateInNodeMode(allocator, source, s.test_expr, strict);
-            try normalizePrivateInStatementMode(allocator, source, s.body, strict);
-        },
-        .do_while => |s| {
-            try normalizePrivateInStatementMode(allocator, source, s.body, strict);
-            try normalizePrivateInNodeMode(allocator, source, s.test_expr, strict);
-        },
-        .for_stmt => |s| {
-            switch (s.head) {
-                .c_style => |h| {
-                    if (h.init) |ic| switch (ic) {
-                        .decl => |d| for (d.declarators) |decl| {
-                            try normalizePrivateInPattern(allocator, source, decl.pattern, strict);
-                            if (decl.init) |init| try normalizePrivateInNodeMode(allocator, source, init, strict);
-                        },
-                        .expr => |e| try normalizePrivateInNodeMode(allocator, source, e, strict),
-                    };
-                    if (h.test_expr) |te| try normalizePrivateInNodeMode(allocator, source, te, strict);
-                    if (h.update) |up| try normalizePrivateInNodeMode(allocator, source, up, strict);
-                },
-                .for_in => |h| {
-                    switch (h.binding) {
-                        .declared => |d| try normalizePrivateInPattern(allocator, source, d.pattern, strict),
-                        .existing => |bn| if (strict and (isStrictReservedWord(bn.name) or std.mem.eql(u8, bn.name, "eval") or std.mem.eql(u8, bn.name, "arguments"))) return error.InvalidStrictAssignment,
-                        .existing_pattern => |e| try normalizePrivateInNodeMode(allocator, source, e, strict),
-                    }
-                    try normalizePrivateInNodeMode(allocator, source, h.object, strict);
-                },
-                .for_of => |h| {
-                    switch (h.binding) {
-                        .declared => |d| try normalizePrivateInPattern(allocator, source, d.pattern, strict),
-                        .existing => |bn| if (strict and (isStrictReservedWord(bn.name) or std.mem.eql(u8, bn.name, "eval") or std.mem.eql(u8, bn.name, "arguments"))) return error.InvalidStrictAssignment,
-                        .existing_pattern => |e| try normalizePrivateInNodeMode(allocator, source, e, strict),
-                    }
-                    try normalizePrivateInNodeMode(allocator, source, h.iterable, strict);
-                },
-            }
-            try normalizePrivateInStatementMode(allocator, source, s.body, strict);
-        },
-        .labelled => |s| {
-            if (strict and isStrictReservedWord(s.label)) return error.InvalidStrictAssignment;
-            try normalizePrivateInStatementMode(allocator, source, s.body, strict);
-        },
-        .try_stmt => |s| {
-            try normalizePrivateInStatementMode(allocator, source, s.block, strict);
-            if (s.handler) |h| {
-                if (h.param) |p| try normalizePrivateInPattern(allocator, source, p, strict);
-                try normalizePrivateInStatementMode(allocator, source, h.body, strict);
-            }
-            if (s.finalizer) |fin| try normalizePrivateInStatementMode(allocator, source, fin, strict);
-        },
-        .switch_stmt => |s| {
-            try normalizePrivateInNodeMode(allocator, source, s.discriminant, strict);
-            for (s.cases) |c| {
-                if (c.test_expr) |te| try normalizePrivateInNodeMode(allocator, source, te, strict);
-                try normalizePrivateInProgramMode(allocator, source, c.consequent, strict);
-            }
-        },
-        .with_stmt => |s| {
-            if (strict) return error.InvalidStrictAssignment;
-            try normalizePrivateInNodeMode(allocator, source, s.object, strict);
-            try normalizePrivateInStatementMode(allocator, source, s.body, strict);
-        },
-        .function_declaration => |ptr| try normalizePrivateInFunction(allocator, source, zfunctions.asFunctionNode(ptr), strict),
-        .class_declaration => |ptr| try normalizePrivateInClass(allocator, source, zfunctions.asClassNode(ptr)),
-        .export_decl => |e| switch (e) {
-            .declaration => |inner| try normalizePrivateInStatementMode(allocator, source, inner, strict),
-            .default => |expr| try normalizePrivateInNodeMode(allocator, source, expr, strict),
-            .named, .all => {},
-        },
-    }
-}
-
-pub fn validatePrivateIdentifiersInFunction(allocator: Allocator, fnode: *const zfunctions.FunctionNode) anyerror!bool {
-    var declared: std.StringHashMapUnmanaged(void) = .empty;
-    defer declared.deinit(allocator);
-    for (fnode.params.items) |param| {
-        if (!try validatePrivateInPattern(allocator, param.pattern, &declared)) return false;
-        if (param.default) |d| if (!try validatePrivateInNode(allocator, d, &declared)) return false;
-    }
-    if (fnode.params.rest) |r| if (!try validatePrivateInPattern(allocator, r, &declared)) return false;
-    return switch (fnode.body) {
-        .block => |b| validatePrivateInStatement(allocator, b, &declared),
-        .expression => |e| validatePrivateInNode(allocator, e, &declared),
-    };
-}
-
-fn validatePrivateInPattern(allocator: Allocator, pattern: *const zstatements.BindingPattern, declared: *const std.StringHashMapUnmanaged(void)) anyerror!bool {
-    switch (pattern.*) {
-        .identifier => return true,
-        .array => |arr| {
-            for (arr.elements) |maybe_el| if (maybe_el) |el| {
-                if (!try validatePrivateInPattern(allocator, el.pattern, declared)) return false;
-                if (el.default) |d| if (!try validatePrivateInNode(allocator, d, declared)) return false;
-            };
-            if (arr.rest) |r| if (!try validatePrivateInPattern(allocator, r, declared)) return false;
-            return true;
-        },
-        .object => |obj| {
-            for (obj.properties) |p| {
-                if (p.computed_key) |ck| if (!try validatePrivateInNode(allocator, ck, declared)) return false;
-                if (!try validatePrivateInPattern(allocator, p.value, declared)) return false;
-                if (p.default) |d| if (!try validatePrivateInNode(allocator, d, declared)) return false;
-            }
-            return true;
-        },
-    }
-}
-
-fn validatePrivateInClass(allocator: Allocator, cnode: *const zfunctions.ClassNode, outer_declared: *const std.StringHashMapUnmanaged(void)) anyerror!bool {
-    for (cnode.decorators) |dec| if (!try validatePrivateInNode(allocator, dec, outer_declared)) return false;
-    if (cnode.superclass) |sc| if (!try validatePrivateInNode(allocator, sc, outer_declared)) return false;
-    var inner_declared = try outer_declared.clone(allocator);
-    defer inner_declared.deinit(allocator);
-    for (cnode.elements) |el| {
-        if (el.key == .private) {
-            const raw = el.key.private;
-            const with_hash = if (raw.len > 0 and raw[0] == '#') raw else try std.fmt.allocPrint(allocator, "#{s}", .{raw});
-            try inner_declared.put(allocator, with_hash, {});
-        }
-    }
-    for (cnode.elements) |el| {
-        for (el.decorators) |dec| if (!try validatePrivateInNode(allocator, dec, &inner_declared)) return false;
-        if (el.key == .computed) {
-            if (!try validatePrivateInNode(allocator, el.key.computed, &inner_declared)) return false;
-        }
-        if (el.function) |fn_node| {
-            for (fn_node.params.items) |param| {
-                if (!try validatePrivateInPattern(allocator, param.pattern, &inner_declared)) return false;
-                if (param.default) |d| if (!try validatePrivateInNode(allocator, d, &inner_declared)) return false;
-            }
-            if (fn_node.params.rest) |r| if (!try validatePrivateInPattern(allocator, r, &inner_declared)) return false;
-            switch (fn_node.body) {
-                .block => |b| if (!try validatePrivateInStatement(allocator, b, &inner_declared)) return false,
-                .expression => |e| if (!try validatePrivateInNode(allocator, e, &inner_declared)) return false,
-            }
-        }
-        if (el.value) |vexpr| if (!try validatePrivateInNode(allocator, vexpr, &inner_declared)) return false;
-    }
-    return true;
-}
-
-pub fn validatePrivateInStatement(allocator: Allocator, stmt: *const zstatements.Statement, declared: *const std.StringHashMapUnmanaged(void)) anyerror!bool {
-    switch (stmt.data) {
-        .empty, .continue_stmt, .break_stmt, .debugger, .import_decl => return true,
-        .expr_stmt, .throw_stmt => |e| return validatePrivateInNode(allocator, e, declared),
-        .return_stmt => |maybe_e| return if (maybe_e) |e| validatePrivateInNode(allocator, e, declared) else true,
-        .block => |stmts| {
-            for (stmts) |s| if (!try validatePrivateInStatement(allocator, s, declared)) return false;
-            return true;
-        },
-        .variable => |v| {
-            for (v.declarators) |decl| {
-                if (!try validatePrivateInPattern(allocator, decl.pattern, declared)) return false;
-                if (decl.init) |init| if (!try validatePrivateInNode(allocator, init, declared)) return false;
-            }
-            return true;
-        },
-        .if_stmt => |s| {
-            if (!try validatePrivateInNode(allocator, s.test_expr, declared)) return false;
-            if (!try validatePrivateInStatement(allocator, s.consequent, declared)) return false;
-            if (s.alternate) |alt| if (!try validatePrivateInStatement(allocator, alt, declared)) return false;
-            return true;
-        },
-        .while_stmt => |s| return (try validatePrivateInNode(allocator, s.test_expr, declared)) and (try validatePrivateInStatement(allocator, s.body, declared)),
-        .do_while => |s| return (try validatePrivateInStatement(allocator, s.body, declared)) and (try validatePrivateInNode(allocator, s.test_expr, declared)),
-        .for_stmt => |s| {
-            switch (s.head) {
-                .c_style => |h| {
-                    if (h.init) |ic| switch (ic) {
-                        .decl => |d| for (d.declarators) |decl| {
-                            if (!try validatePrivateInPattern(allocator, decl.pattern, declared)) return false;
-                            if (decl.init) |init| if (!try validatePrivateInNode(allocator, init, declared)) return false;
-                        },
-                        .expr => |e| if (!try validatePrivateInNode(allocator, e, declared)) return false,
-                    };
-                    if (h.test_expr) |te| if (!try validatePrivateInNode(allocator, te, declared)) return false;
-                    if (h.update) |up| if (!try validatePrivateInNode(allocator, up, declared)) return false;
-                },
-                .for_in => |h| {
-                    switch (h.binding) {
-                        .declared => |d| if (!try validatePrivateInPattern(allocator, d.pattern, declared)) return false,
-                        .existing => {},
-                        .existing_pattern => |e| if (!try validatePrivateInNode(allocator, e, declared)) return false,
-                    }
-                    if (!try validatePrivateInNode(allocator, h.object, declared)) return false;
-                },
-                .for_of => |h| {
-                    switch (h.binding) {
-                        .declared => |d| if (!try validatePrivateInPattern(allocator, d.pattern, declared)) return false,
-                        .existing => {},
-                        .existing_pattern => |e| if (!try validatePrivateInNode(allocator, e, declared)) return false,
-                    }
-                    if (!try validatePrivateInNode(allocator, h.iterable, declared)) return false;
-                },
-            }
-            return validatePrivateInStatement(allocator, s.body, declared);
-        },
-        .labelled => |s| return validatePrivateInStatement(allocator, s.body, declared),
-        .try_stmt => |s| {
-            if (!try validatePrivateInStatement(allocator, s.block, declared)) return false;
-            if (s.handler) |h| {
-                if (h.param) |p| if (!try validatePrivateInPattern(allocator, p, declared)) return false;
-                if (!try validatePrivateInStatement(allocator, h.body, declared)) return false;
-            }
-            if (s.finalizer) |fin| if (!try validatePrivateInStatement(allocator, fin, declared)) return false;
-            return true;
-        },
-        .switch_stmt => |s| {
-            if (!try validatePrivateInNode(allocator, s.discriminant, declared)) return false;
-            for (s.cases) |c| {
-                if (c.test_expr) |te| if (!try validatePrivateInNode(allocator, te, declared)) return false;
-                for (c.consequent) |cs| if (!try validatePrivateInStatement(allocator, cs, declared)) return false;
-            }
-            return true;
-        },
-        .with_stmt => |s| return (try validatePrivateInNode(allocator, s.object, declared)) and (try validatePrivateInStatement(allocator, s.body, declared)),
-        .function_declaration => |ptr| {
-            const fn_node = zfunctions.asFunctionNode(ptr);
-            for (fn_node.params.items) |param| {
-                if (!try validatePrivateInPattern(allocator, param.pattern, declared)) return false;
-                if (param.default) |d| if (!try validatePrivateInNode(allocator, d, declared)) return false;
-            }
-            if (fn_node.params.rest) |r| if (!try validatePrivateInPattern(allocator, r, declared)) return false;
-            return switch (fn_node.body) {
-                .block => |b| validatePrivateInStatement(allocator, b, declared),
-                .expression => |e| validatePrivateInNode(allocator, e, declared),
-            };
-        },
-        .class_declaration => |ptr| return validatePrivateInClass(allocator, zfunctions.asClassNode(ptr), declared),
-        .export_decl => |e| return switch (e) {
-            .declaration => |inner| validatePrivateInStatement(allocator, inner, declared),
-            .default => |expr| validatePrivateInNode(allocator, expr, declared),
-            .named, .all => true,
-        },
-    }
-}
-
-fn validatePrivateInNode(allocator: Allocator, node: *const zparser.Node, declared: *const std.StringHashMapUnmanaged(void)) anyerror!bool {
-    switch (node.data) {
-        .identifier => |name| {
-            if (name.len > 0 and name[0] == '#') {
-                return declared.contains(name);
-            }
-            return true;
-        },
-        .template_literal => |t| {
-            for (t.expressions) |e| if (!try validatePrivateInNode(allocator, e, declared)) return false;
-            return true;
-        },
-        .tagged_template => |t| {
-            if (!try validatePrivateInNode(allocator, t.tag, declared)) return false;
-            for (t.expressions) |e| if (!try validatePrivateInNode(allocator, e, declared)) return false;
-            return true;
-        },
-        .array_literal => |items| {
-            for (items) |maybe_e| if (maybe_e) |e| if (!try validatePrivateInNode(allocator, e, declared)) return false;
-            return true;
-        },
-        .object_literal => |items| {
-            for (items) |item| switch (item) {
-                .spread => |e| if (!try validatePrivateInNode(allocator, e, declared)) return false,
-                .property => |p| {
-                    if (p.computed) if (!try validatePrivateInNode(allocator, p.key, declared)) return false;
-                    if (!try validatePrivateInNode(allocator, p.value, declared)) return false;
-                },
-            };
-            return true;
-        },
-        .spread, .paren, .await_expr => |op| return validatePrivateInNode(allocator, op, declared),
-        .unary => |u| return validatePrivateInNode(allocator, u.operand, declared),
-        .binary => |b| return (try validatePrivateInNode(allocator, b.left, declared)) and (try validatePrivateInNode(allocator, b.right, declared)),
-        .logical => |l| return (try validatePrivateInNode(allocator, l.left, declared)) and (try validatePrivateInNode(allocator, l.right, declared)),
-        .assignment => |a| return (try validatePrivateInNode(allocator, a.target, declared)) and (try validatePrivateInNode(allocator, a.value, declared)),
-        .conditional => |c| return (try validatePrivateInNode(allocator, c.test_expr, declared)) and (try validatePrivateInNode(allocator, c.consequent, declared)) and (try validatePrivateInNode(allocator, c.alternate, declared)),
-        .sequence => |items| {
-            for (items) |e| if (!try validatePrivateInNode(allocator, e, declared)) return false;
-            return true;
-        },
-        .call => |c| {
-            if (!try validatePrivateInNode(allocator, c.callee, declared)) return false;
-            for (c.args) |a| if (!try validatePrivateInNode(allocator, a, declared)) return false;
-            return true;
-        },
-        .new_expr => |n| {
-            if (!try validatePrivateInNode(allocator, n.callee, declared)) return false;
-            if (n.args) |args| for (args) |a| if (!try validatePrivateInNode(allocator, a, declared)) return false;
-            return true;
-        },
-        .member => |m| {
-            if (!try validatePrivateInNode(allocator, m.object, declared)) return false;
-            return validatePrivateInNode(allocator, m.property, declared);
-        },
-        .function_like => |ptr| {
-            const fn_node = zfunctions.asFunctionNode(ptr);
-            for (fn_node.params.items) |param| {
-                if (!try validatePrivateInPattern(allocator, param.pattern, declared)) return false;
-                if (param.default) |d| if (!try validatePrivateInNode(allocator, d, declared)) return false;
-            }
-            if (fn_node.params.rest) |r| if (!try validatePrivateInPattern(allocator, r, declared)) return false;
-            return switch (fn_node.body) {
-                .block => |b| validatePrivateInStatement(allocator, b, declared),
-                .expression => |e| validatePrivateInNode(allocator, e, declared),
-            };
-        },
-        .class_like => |ptr| return validatePrivateInClass(allocator, zfunctions.asClassNode(ptr), declared),
-        .yield_expr => |y| return if (y.argument) |a| validatePrivateInNode(allocator, a, declared) else true,
-        .import_call => |ic| return (try validatePrivateInNode(allocator, ic.specifier, declared)) and (if (ic.options) |o| try validatePrivateInNode(allocator, o, declared) else true),
-        .number_literal, .bigint_literal, .string_literal, .boolean_literal, .null_literal, .regex_literal, .this_expr, .super_expr, .new_target, .import_meta => return true,
-    }
-}
-
-pub fn normalizePrivateInNode(allocator: Allocator, source: []const u8, node: *zparser.Node) anyerror!void {
-    return normalizePrivateInNodeMode(allocator, source, node, false);
-}
-
-pub fn normalizePrivateInNodeMode(allocator: Allocator, source: []const u8, node: *zparser.Node, strict: bool) anyerror!void {
-    switch (node.data) {
-        .identifier => |*name| {
-            if (node.start < source.len and source[node.start] == '#' and (name.len == 0 or name.*[0] != '#')) {
-                name.* = try std.fmt.allocPrint(allocator, "#{s}", .{name.*});
-            } else if (strict and isStrictReservedWord(name.*)) {
-                return error.InvalidStrictAssignment;
-            }
-        },
-        .template_literal => |t| for (t.expressions) |e| try normalizePrivateInNodeMode(allocator, source, e, strict),
-        .tagged_template => |t| {
-            try normalizePrivateInNodeMode(allocator, source, t.tag, strict);
-            for (t.expressions) |e| try normalizePrivateInNodeMode(allocator, source, e, strict);
-        },
-        .array_literal => |items| for (items) |maybe_e| if (maybe_e) |e| try normalizePrivateInNodeMode(allocator, source, e, strict),
-        .object_literal => |items| for (items) |item| switch (item) {
-            .spread => |e| try normalizePrivateInNodeMode(allocator, source, e, strict),
-            .property => |p| {
-                if (p.computed) try normalizePrivateInNodeMode(allocator, source, p.key, strict);
-                try normalizePrivateInNodeMode(allocator, source, p.value, strict);
-            },
-        },
-        .spread, .paren, .await_expr => |op| try normalizePrivateInNodeMode(allocator, source, op, strict),
-        .unary => |u| {
-            if (strict and (u.op == .pre_inc or u.op == .pre_dec or u.op == .post_inc or u.op == .post_dec)) {
-                var t = u.operand;
-                while (t.data == .paren) t = t.data.paren;
-                if (t.data == .identifier and (std.mem.eql(u8, t.data.identifier, "arguments") or std.mem.eql(u8, t.data.identifier, "eval"))) {
-                    return error.InvalidStrictAssignment;
-                }
-            }
-            try normalizePrivateInNodeMode(allocator, source, u.operand, strict);
-        },
-        .binary => |b| {
-            try normalizePrivateInNodeMode(allocator, source, b.left, strict);
-            try normalizePrivateInNodeMode(allocator, source, b.right, strict);
-        },
-        .logical => |l| {
-            try normalizePrivateInNodeMode(allocator, source, l.left, strict);
-            try normalizePrivateInNodeMode(allocator, source, l.right, strict);
-        },
-        .assignment => |a| {
-            if (strict) {
-                var t = a.target;
-                while (t.data == .paren) t = t.data.paren;
-                if (t.data == .identifier and (std.mem.eql(u8, t.data.identifier, "arguments") or std.mem.eql(u8, t.data.identifier, "eval"))) {
-                    return error.InvalidStrictAssignment;
-                }
-            }
-            try normalizePrivateInNodeMode(allocator, source, a.target, strict);
-            try normalizePrivateInNodeMode(allocator, source, a.value, strict);
-        },
-        .conditional => |c| {
-            try normalizePrivateInNodeMode(allocator, source, c.test_expr, strict);
-            try normalizePrivateInNodeMode(allocator, source, c.consequent, strict);
-            try normalizePrivateInNodeMode(allocator, source, c.alternate, strict);
-        },
-        .sequence => |items| for (items) |e| try normalizePrivateInNodeMode(allocator, source, e, strict),
-        .call => |c| {
-            try normalizePrivateInNodeMode(allocator, source, c.callee, strict);
-            for (c.args) |a| try normalizePrivateInNodeMode(allocator, source, a, strict);
-        },
-        .new_expr => |n| {
-            try normalizePrivateInNodeMode(allocator, source, n.callee, strict);
-            if (n.args) |args| for (args) |a| try normalizePrivateInNodeMode(allocator, source, a, strict);
-        },
-        .member => |m| {
-            try normalizePrivateInNodeMode(allocator, source, m.object, strict);
-            if (m.computed) {
-                try normalizePrivateInNodeMode(allocator, source, m.property, strict);
-            } else {
-                try normalizePrivateInNodeMode(allocator, source, m.property, false);
-            }
-        },
-        .function_like => |ptr| try normalizePrivateInFunction(allocator, source, zfunctions.asFunctionNode(ptr), strict),
-        .class_like => |ptr| try normalizePrivateInClass(allocator, source, zfunctions.asClassNode(ptr)),
-        .yield_expr => |y| if (y.argument) |a| try normalizePrivateInNodeMode(allocator, source, a, strict),
-        .import_call => |ic| {
-            try normalizePrivateInNodeMode(allocator, source, ic.specifier, strict);
-            if (ic.options) |o| try normalizePrivateInNodeMode(allocator, source, o, strict);
-        },
-        .number_literal => {
-            if (node.end > node.start + 1 and node.end <= source.len and
-                source[node.start] == '0' and source[node.start + 1] >= '0' and source[node.start + 1] <= '9')
-            {
-                return error.InvalidOctalLiteral;
-            }
-        },
-        .bigint_literal, .string_literal, .boolean_literal, .null_literal, .regex_literal, .this_expr, .super_expr, .new_target, .import_meta => {},
-    }
-}
-
-/// Pre-normalizes source text for two ECMAScript lexical/ASI rules that the
-/// upstream pinned z-lexer/z-statements releases do not handle natively:
-///   1. Single-line `//` comments terminated by U+2028 (LS) or U+2029 (PS).
-///   2. Same-line ASI after `do ... while (expr) stmt` (ECMA-262 12.10.1).
-pub fn preprocessSource(allocator: Allocator, source: []const u8) ![]const u8 {
-    if (std.mem.indexOf(u8, source, "\u{2028}") == null and std.mem.indexOf(u8, source, "\u{2029}") == null) {
-        return source;
-    }
-    const out = try allocator.dupe(u8, source);
-    var i: usize = 0;
-    var state: enum { normal, single_quote, double_quote, template, line_comment, block_comment } = .normal;
-    if (out.len >= 2 and out[0] == '#' and out[1] == '!') {
-        state = .line_comment;
-        i = 2;
-    }
-    while (i < out.len) {
-        const c = out[i];
-        switch (state) {
-            .normal => {
-                if (c == '\'') {
-                    state = .single_quote;
-                    i += 1;
-                } else if (c == '"') {
-                    state = .double_quote;
-                    i += 1;
-                } else if (c == '`') {
-                    state = .template;
-                    i += 1;
-                } else if (c == '/' and i + 1 < out.len and out[i + 1] == '/') {
-                    state = .line_comment;
-                    i += 2;
-                } else if (c == '/' and i + 1 < out.len and out[i + 1] == '*') {
-                    state = .block_comment;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            },
-            .single_quote => {
-                if (c == '\\' and i + 1 < out.len) {
-                    i += 2;
-                } else if (c == '\'') {
-                    state = .normal;
-                    i += 1;
-                } else {
-                    i += 1;
-                }
-            },
-            .double_quote => {
-                if (c == '\\' and i + 1 < out.len) {
-                    i += 2;
-                } else if (c == '"') {
-                    state = .normal;
-                    i += 1;
-                } else {
-                    i += 1;
-                }
-            },
-            .template => {
-                if (c == '\\' and i + 1 < out.len) {
-                    i += 2;
-                } else if (c == '`') {
-                    state = .normal;
-                    i += 1;
-                } else {
-                    i += 1;
-                }
-            },
-            .line_comment => {
-                if (c == '\n' or c == '\r') {
-                    state = .normal;
-                    i += 1;
-                } else if (c == 0xE2 and i + 2 < out.len and out[i + 1] == 0x80 and (out[i + 2] == 0xA8 or out[i + 2] == 0xA9)) {
-                    out[i] = '\n';
-                    out[i + 1] = ' ';
-                    out[i + 2] = ' ';
-                    state = .normal;
-                    i += 3;
-                } else {
-                    i += 1;
-                }
-            },
-            .block_comment => {
-                if (c == '*' and i + 1 < out.len and out[i + 1] == '/') {
-                    state = .normal;
-                    i += 2;
-                } else if (c == 0xE2 and i + 2 < out.len and out[i + 1] == 0x80 and (out[i + 2] == 0xA8 or out[i + 2] == 0xA9)) {
-                    out[i] = '\n';
-                    out[i + 1] = ' ';
-                    out[i + 2] = ' ';
-                    i += 3;
-                } else {
-                    i += 1;
-                }
-            },
-        }
-    }
-    return out;
-}
-
-/// If `parseProgram` failed with `error.MissingSemicolon` right after a
-/// `do ... while (expr)` closing `)` on the same line (ECMA-262 12.10.1 third
-/// bullet), inserts `;` after that `)` and returns the updated source slice.
-pub fn tryInsertDoWhileAsi(allocator: Allocator, source: []const u8, offending_start: usize) !?[]const u8 {
-    if (offending_start == 0 or offending_start > source.len) return null;
-    if (std.mem.indexOf(u8, source[0..offending_start], "do") == null) return null;
-    var p = offending_start;
-    while (p > 0 and (source[p - 1] == ' ' or source[p - 1] == '\t' or source[p - 1] == 0x0B or source[p - 1] == 0x0C)) : (p -= 1) {}
-    if (p == 0 or source[p - 1] != ')') return null;
-    const rparen_idx = p - 1;
-    // Walk backwards to matching '('
-    var depth: usize = 1;
-    var q = rparen_idx;
-    while (q > 0 and depth > 0) {
-        q -= 1;
-        if (source[q] == ')') depth += 1 else if (source[q] == '(') depth -= 1;
-    }
-    if (depth != 0) return null;
-    while (q > 0 and (source[q - 1] == ' ' or source[q - 1] == '\t' or source[q - 1] == '\n' or source[q - 1] == '\r')) : (q -= 1) {}
-    if (q < 5 or !std.mem.eql(u8, source[q - 5 .. q], "while")) return null;
-    if (q > 5) {
-        const prev = source[q - 6];
-        if (std.ascii.isAlphanumeric(prev) or prev == '_' or prev == '$' or prev == '.') return null;
-    }
-    var buf = try allocator.alloc(u8, source.len + 1);
-    @memcpy(buf[0 .. rparen_idx + 1], source[0 .. rparen_idx + 1]);
-    buf[rparen_idx + 1] = ';';
-    @memcpy(buf[rparen_idx + 2 ..], source[rparen_idx + 1 ..]);
-    return buf;
-}
-
-pub const ParsedProgram = struct {
-    source: []const u8,
-    program: []const *zstatements.Statement,
-};
-
-pub fn parseProgramWithAsi(allocator: Allocator, source_in: []const u8, stack_limit: usize, new_target_allowed: ?bool) !ParsedProgram {
-    return parseProgramWithOptions(allocator, source_in, stack_limit, new_target_allowed, false);
-}
-
-pub fn parseProgramWithOptions(allocator: Allocator, source_in: []const u8, stack_limit: usize, new_target_allowed: ?bool, is_module: bool) !ParsedProgram {
-    var cur_src = try preprocessSource(allocator, source_in);
-    var attempts: usize = 0;
-    while (true) : (attempts += 1) {
-        var parser = try zfunctions.Parser.init(allocator, cur_src);
-        parser.setStackLimit(stack_limit);
-        if (is_module) parser.setModuleMode(true);
-        if (new_target_allowed) |nta| parser.stmt_parser.expr_parser.new_target_allowed = nta;
-        const program = parser.parseProgram() catch |err| {
-            if (err == error.MissingSemicolon and attempts < 16) {
-                const off = parser.stmt_parser.expr_parser.current.start;
-                if (try tryInsertDoWhileAsi(allocator, cur_src, off)) |patched| {
-                    cur_src = patched;
-                    continue;
-                }
-            }
-            return err;
-        };
-        return .{ .source = cur_src, .program = program };
-    }
 }
 
 /// The object that actually stores a receiver's private members:
@@ -1267,11 +281,11 @@ pub fn privateHas(self: *Interpreter, env: *Environment, obj: JSValue, name: []c
 fn evalClassExprBytecode(
     self: *Interpreter,
     env: *Environment,
-    expr: *zparser.Node,
+    expr_h: *const abi_fe.FeExpr,
     this_val: JSValue,
     reset_new_target: bool,
 ) anyerror!JSValue {
-    return @import("interpreter_runtime.zig").evalExprBytecode(self, env, expr, this_val, true, reset_new_target);
+    return @import("interpreter_runtime.zig").evalExprBytecode(self, env, expr_h, this_val, true, reset_new_target);
 }
 
 pub fn runInstanceFields(self: *Interpreter, cctx: *ClassCtx, instance: JSValue) anyerror!void {
@@ -1293,7 +307,12 @@ pub fn runInstanceFields(self: *Interpreter, cctx: *ClassCtx, instance: JSValue)
             var v = if (fd.value) |vexpr| try evalClassExprBytecode(self, field_env, vexpr, instance, true) else JSValue.UNDEFINED;
             {
                 errdefer v.deinit();
-                if (fd.value) |vexpr| try self.maybeNameAnonymousValue(vexpr, v, fieldDisplayName(fd.key));
+                if (fd.is_anon_fn_def) {
+                    if (v.isFunction() and v.asFunction().value.name.len == 0) {
+                        const has_own_name = if (v.asFunction().value.statics) |bag| bag.asObject().value.hasOwnProperty("name") else false;
+                        if (!has_own_name) try setFunctionName(self, v, fieldDisplayName(fd.key), null);
+                    }
+                }
                 for (fd.initializers) |init_fn| {
                     const next_v = try self.invokeFunction(init_fn, instance, &.{v});
                     v.deinit();
@@ -1420,17 +439,17 @@ fn decoratorAddInitializerCall(ctx: *anyopaque, _: Allocator, _: JSValue, args: 
     return JSValue.UNDEFINED;
 }
 
-fn evalDecoratorList(self: *Interpreter, eval_env: *Environment, nodes: []const *zparser.Node) anyerror!std.ArrayList(JSValue) {
+fn evalDecoratorList(self: *Interpreter, eval_env: *Environment, exprs: []const *const abi_fe.FeExpr) anyerror!std.ArrayList(JSValue) {
     var out: std.ArrayList(JSValue) = .empty;
     errdefer {
         for (out.items) |v| v.deinit();
         out.deinit(self.gc_allocator);
     }
     const pdesc = @import("property_desc.zig");
-    for (nodes) |node| {
+    for (exprs) |expr_h| {
         const cur_this = eval_env.resolveThis();
         defer cur_this.deinit();
-        const v = try evalClassExprBytecode(self, eval_env, node, cur_this, false);
+        const v = try evalClassExprBytecode(self, eval_env, expr_h, cur_this, false);
         if (!pdesc.isCallableWithInterp(self, v)) {
             v.deinit();
             return self.throwError(.type_error, "Decorator expression did not evaluate to a function", .{});
@@ -1480,10 +499,11 @@ const StaticInit = union(enum) {
     field: struct {
         key: []const u8,
         is_private: bool,
-        value: ?*zparser.Node,
+        value: ?*const abi_fe.FeExpr,
+        is_anon_fn_def: bool = false,
         initializers: []const JSValue = &.{},
     },
-    block: *zfunctions.FunctionNode,
+    block: *const abi_fe.FeFn,
 };
 
 fn deinitValueList(alloc: Allocator, list: *std.ArrayList(JSValue)) void {
@@ -1520,25 +540,33 @@ fn finishInitList(opt_list: ?*DecoratorInitList) void {
 /// a constructable function (classConstructorCall) whose prototype object
 /// holds the instance methods/accessors and chains to the parent's prototype;
 /// statics live in the function's bag, chained to the parent's bag.
-pub fn evalClass(self: *Interpreter, env: *Environment, cnode: *zfunctions.ClassNode) anyerror!JSValue {
-    return evalClassWithVals(self, env, cnode, null);
+pub fn evalClass(self: *Interpreter, env: *Environment, class_h: *const abi_fe.FeClass) anyerror!JSValue {
+    return evalClassWithVals(self, env, class_h, null);
 }
 
-pub fn evalClassWithVals(self: *Interpreter, env: *Environment, cnode: *zfunctions.ClassNode, pre_evaled: ?[]const JSValue) anyerror!JSValue {
+pub fn evalClassWithVals(self: *Interpreter, env: *Environment, class_h: *const abi_fe.FeClass, pre_evaled: ?[]const JSValue) anyerror!JSValue {
+    const za = self.gcZIntAlloc();
+    var cdesc: abi_fe.FeClassDesc = .{};
+    if (abi_fe.zfe_inspect_class(za, class_h, &cdesc) == 0) return error.OutOfMemory;
+    defer abi_fe.zfe_free_class_desc(za, &cdesc);
+
     const arena = self.gc_allocator;
     const pdesc = @import("property_desc.zig");
     const inferred_name = self.pending_class_name;
     self.pending_class_name = null;
     var pre_idx: usize = 0;
+    const class_name_opt = cdesc.name();
+    const class_decs_fe = cdesc.decorators();
+    const class_elems_fe = cdesc.elements();
 
     // Evaluate Stage 3 class decorators in the enclosing scope before
     // entering the class body's own scope.
     var class_decs: std.ArrayList(JSValue) = blk: {
-        if (cnode.decorators.len == 0) break :blk .empty;
+        if (class_decs_fe.len == 0) break :blk .empty;
         if (pre_evaled) |pe| {
             var out: std.ArrayList(JSValue) = .empty;
             errdefer deinitValueList(arena, &out);
-            for (cnode.decorators) |_| {
+            for (class_decs_fe) |_| {
                 const v = (if (pre_idx < pe.len) pe[pre_idx] else JSValue.UNDEFINED).retain();
                 pre_idx += 1;
                 if (!pdesc.isCallableWithInterp(self, v)) {
@@ -1549,7 +577,7 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, cnode: *zfunctio
             }
             break :blk out;
         }
-        break :blk try evalDecoratorList(self, env, cnode.decorators);
+        break :blk try evalDecoratorList(self, env, class_decs_fe);
     };
     defer deinitValueList(arena, &class_decs);
 
@@ -1557,18 +585,18 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, cnode: *zfunctio
     // environment so className is in TDZ + immutable and private_ctx is visible
     // inside computed property keys and method bodies.
     const closure_env = try self.gcChildEnv(env);
-    if (cnode.name) |n| {
+    if (class_name_opt) |n| {
         try closure_env.markTDZ(arena, n);
         try closure_env.markConst(arena, n);
     }
 
     var super_ctor: ?JSValue = null;
-    // Owned (evalExpression's): ClassCtx retains its own copy below.
+    // Owned: ClassCtx retains its own copy below.
     defer if (super_ctor) |sc| sc.deinit();
     var super_proto: ?JSValue = null;
     defer if (super_proto) |sp| sp.deinit();
-    const is_derived = cnode.superclass != null;
-    if (cnode.superclass) |sc_expr| {
+    const is_derived = cdesc.super_expr != null;
+    if (cdesc.super_expr) |sc_expr| {
         const sc = if (pre_evaled) |pe| sc_blk: {
             const v = (if (pre_idx < pe.len) pe[pre_idx] else JSValue.UNDEFINED).retain();
             pre_idx += 1;
@@ -1612,40 +640,24 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, cnode: *zfunctio
         try proto.asObject().value.setPrototype(&self.protos.object.asObject().value);
     }
 
-    var ctor_fnode: ?*zfunctions.FunctionNode = null;
-    for (cnode.elements) |el| {
-        if (!el.is_static and el.kind == .method and el.key == .ident and std.mem.eql(u8, el.key.ident, "constructor")) {
-            ctor_fnode = el.function;
-        }
-    }
+    const ctor_fnode = cdesc.ctor_fn;
 
     var private_names_list: std.ArrayList([]const u8) = .empty;
-    for (cnode.elements) |el| {
-        if (el.key == .private) {
-            const raw = el.key.private;
-            const bare = if (raw.len > 0 and raw[0] == '#') raw[1..] else raw;
-            var dup = false;
-            for (private_names_list.items) |existing| {
-                if (std.mem.eql(u8, existing, bare)) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (!dup) try private_names_list.append(self.arena_state.allocator(), try self.arena_state.allocator().dupe(u8, bare));
-        }
+    for (cdesc.privateNames()) |pn_slice| {
+        try private_names_list.append(self.arena_state.allocator(), try self.arena_state.allocator().dupe(u8, pn_slice.slice()));
     }
     const outer_private_ctx: ?*ClassCtx = if (env.resolvePrivateCtx()) |p| interpreter_mod.classCtxFromOpaque(p) else null;
 
     const cctx = try arena.create(ClassCtx);
     const class_src_text: ?[]const u8 = if (self.current_source) |s|
-        if (cnode.end <= s.len and cnode.start <= cnode.end) s[cnode.start..cnode.end] else null
+        if (cdesc.source_end <= s.len and cdesc.source_start <= cdesc.source_end) s[cdesc.source_start..cdesc.source_end] else null
     else
         null;
     cctx.* = .{
         .interp = self,
         .ctor_fnode = ctor_fnode,
         .closure_env = closure_env,
-        .name = cnode.name orelse (inferred_name orelse ""),
+        .name = class_name_opt orelse (inferred_name orelse ""),
         .super_ctor = if (super_ctor) |sc| sc.retain() else null,
         .super_proto = if (super_proto) |sp| sp.retain() else null,
         .is_derived = is_derived,
@@ -1657,8 +669,8 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, cnode: *zfunctio
     try self.gcTrackClassCtx(cctx);
     const class_fn = try self.gcNewFunction(.{
         .ctx = cctx,
-        .name = cnode.name orelse (inferred_name orelse ""),
-        .arity = if (ctor_fnode) |f| expectedArgumentCount(f.params) else 0,
+        .name = class_name_opt orelse (inferred_name orelse ""),
+        .arity = cdesc.ctor_arity,
         .call = classConstructorCall,
         .constructable = true,
     });
@@ -1681,17 +693,8 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, cnode: *zfunctio
         }
     }
 
-    // The class's own name binds BEFORE static elements run (spec:
-    // ClassDefinitionEvaluation initializes the inner binding before
-    // static fields/blocks execute, so `static { C.x = 1 }` works).
-    // immutable-bindings.md: this binds ONLY the class's internal
-    // self-reference (visible inside the class body) as immutable --
-    // NOT the outer binding a `class C {}` DECLARATION creates in the
-    // enclosing scope (interpreter_stmt.zig's `.class_declaration`
-    // case, untouched): confirmed against Node that `class C {} C =
-    // 5;` does NOT throw (IsConstantDeclaration is false for
-    // ClassDeclaration), only the inner self-reference does.
-    if (cnode.name) |n| {
+    // The class's own name binds BEFORE static elements run.
+    if (class_name_opt) |n| {
         try closure_env.define(arena, n, class_fn.retain());
         try closure_env.markConst(arena, n);
     }
@@ -1713,19 +716,20 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, cnode: *zfunctio
     defer finishInitList(static_extra_inits);
     var private_method_keys: std.ArrayList([]const u8) = .empty;
     var private_static_method_keys: std.ArrayList([]const u8) = .empty;
-    for (cnode.elements) |el| {
+    for (class_elems_fe) |el| {
         if (el.kind == .static_block) {
-            try static_inits.append(arena, .{ .block = el.function.? });
+            try static_inits.append(arena, .{ .block = el.fn_handle.? });
             continue;
         }
 
         // Stage 3: element decorators evaluate before computed property keys.
+        const el_decs_fe = el.decorators();
         var el_decs: std.ArrayList(JSValue) = blk: {
-            if (el.decorators.len == 0) break :blk .empty;
+            if (el_decs_fe.len == 0) break :blk .empty;
             if (pre_evaled) |pe| {
                 var out: std.ArrayList(JSValue) = .empty;
                 errdefer deinitValueList(arena, &out);
-                for (el.decorators) |_| {
+                for (el_decs_fe) |_| {
                     const v = (if (pre_idx < pe.len) pe[pre_idx] else JSValue.UNDEFINED).retain();
                     pre_idx += 1;
                     if (!pdesc.isCallableWithInterp(self, v)) {
@@ -1736,14 +740,17 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, cnode: *zfunctio
                 }
                 break :blk out;
             }
-            break :blk try evalDecoratorList(self, closure_env, el.decorators);
+            break :blk try evalDecoratorList(self, closure_env, el_decs_fe);
         };
         defer deinitValueList(arena, &el_decs);
 
         // Computed/private keys are temporary; property storage copies them.
         var key_owned = false;
-        const key: []const u8 = switch (el.key) {
-            .ident => |n| blk: {
+        const key_is_private = el.key_kind == .private;
+        const el_is_static = el.is_static != 0;
+        const key: []const u8 = switch (el.key_kind) {
+            .ident => blk: {
+                const n = el.keyName();
                 if (n.len > 0 and ((n[0] >= '0' and n[0] <= '9') or (n.len > 1 and n[0] == '.' and n[1] >= '0' and n[1] <= '9'))) {
                     if (std.fmt.parseFloat(f64, n)) |num| {
                         key_owned = true;
@@ -1752,11 +759,11 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, cnode: *zfunctio
                 }
                 break :blk n;
             },
-            .private => |n| blk: {
+            .private => blk: {
                 key_owned = true;
-                break :blk try self.encodePrivateKey(cctx, n);
+                break :blk try self.encodePrivateKey(cctx, el.keyName());
             },
-            .computed => |expr| blk: {
+            .computed => blk: {
                 const kv = if (pre_evaled) |pe| kv_blk: {
                     const v = (if (pre_idx < pe.len) pe[pre_idx] else JSValue.UNDEFINED).retain();
                     pre_idx += 1;
@@ -1764,7 +771,7 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, cnode: *zfunctio
                 } else kv_blk: {
                     const cur_this = closure_env.resolveThis();
                     defer cur_this.deinit();
-                    break :kv_blk try evalClassExprBytecode(self, closure_env, expr, cur_this, false);
+                    break :kv_blk try evalClassExprBytecode(self, closure_env, el.key_expr.?, cur_this, false);
                 };
                 defer kv.deinit();
                 key_owned = true;
@@ -1773,7 +780,7 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, cnode: *zfunctio
         };
         defer if (key_owned) self.gc_allocator.free(key);
 
-        if (el.is_static and std.mem.eql(u8, key, "prototype")) {
+        if (el_is_static and std.mem.eql(u8, key, "prototype")) {
             return self.throwError(.type_error, "Classes may not have a static property named 'prototype'", .{});
         }
 
@@ -1781,7 +788,7 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, cnode: *zfunctio
             const dup_key = try self.arena_state.allocator().dupe(u8, key);
             var field_inits_slice: []const JSValue = &.{};
             if (el_decs.items.len > 0) {
-                const list_ptr = if (el.is_static) blk: {
+                const list_ptr = if (el_is_static) blk: {
                     if (static_extra_inits == null) {
                         const l = try self.arena_state.allocator().create(DecoratorInitList);
                         l.* = .{ .interp = self };
@@ -1803,7 +810,7 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, cnode: *zfunctio
                 var di: usize = el_decs.items.len;
                 while (di > 0) {
                     di -= 1;
-                    const ctx_obj = try makeDecoratorContext(self, "field", name_val, false, el.is_static, el.key == .private, list_ptr);
+                    const ctx_obj = try makeDecoratorContext(self, "field", name_val, false, el_is_static, key_is_private, list_ptr);
                     defer ctx_obj.deinit();
                     const ret = try self.invokeFunction(el_decs.items[di], JSValue.UNDEFINED, &.{ JSValue.UNDEFINED, ctx_obj });
                     if (ret.isUndefined()) continue;
@@ -1815,24 +822,30 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, cnode: *zfunctio
                 }
                 field_inits_slice = try field_inits.toOwnedSlice(arena);
             }
-            if (el.is_static) {
+            if (el_is_static) {
                 try static_inits.append(arena, .{ .field = .{
                     .key = dup_key,
-                    .is_private = el.key == .private,
-                    .value = el.value,
+                    .is_private = key_is_private,
+                    .value = el.init_expr,
+                    .is_anon_fn_def = el.init_is_anon_fn_def != 0,
                     .initializers = field_inits_slice,
                 } });
             } else {
-                try instance_fields.append(arena, .{ .key = dup_key, .value = el.value, .initializers = field_inits_slice });
+                try instance_fields.append(arena, .{
+                    .key = dup_key,
+                    .value = el.init_expr,
+                    .is_anon_fn_def = el.init_is_anon_fn_def != 0,
+                    .initializers = field_inits_slice,
+                });
             }
             continue;
         }
 
         // Methods / accessors.
-        if (!el.is_static and el.kind == .method and el.key == .ident and std.mem.eql(u8, el.key.ident, "constructor")) continue;
-        const m_super = if (el.is_static) static_super_proto else inst_super_proto;
-        const m_home = if (el.is_static) try self.functionStatics(class_fn) else proto;
-        var m = try self.makeMethodClosure(closure_env, el.function.?, m_super, cctx, m_home);
+        if (!el_is_static and el.kind == .method and el.key_kind == .ident and std.mem.eql(u8, el.keyName(), "constructor")) continue;
+        const m_super = if (el_is_static) static_super_proto else inst_super_proto;
+        const m_home = if (el_is_static) try self.functionStatics(class_fn) else proto;
+        var m = try self.makeMethodClosure(closure_env, el.fn_handle.?, m_super, cctx, m_home);
         const name_prefix: ?[]const u8 = switch (el.kind) {
             .method => null,
             .get => "get",
@@ -1843,7 +856,7 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, cnode: *zfunctio
             errdefer m.deinit();
             try setFunctionName(self, m, key, name_prefix);
             if (el_decs.items.len > 0) {
-                const list_ptr = if (el.is_static) blk: {
+                const list_ptr = if (el_is_static) blk: {
                     if (static_extra_inits == null) {
                         const l = try self.arena_state.allocator().create(DecoratorInitList);
                         l.* = .{ .interp = self };
@@ -1869,7 +882,7 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, cnode: *zfunctio
                 var di: usize = el_decs.items.len;
                 while (di > 0) {
                     di -= 1;
-                    const ctx_obj = try makeDecoratorContext(self, kind_str, name_val, false, el.is_static, el.key == .private, list_ptr);
+                    const ctx_obj = try makeDecoratorContext(self, kind_str, name_val, false, el_is_static, key_is_private, list_ptr);
                     defer ctx_obj.deinit();
                     const ret = try self.invokeFunction(el_decs.items[di], JSValue.UNDEFINED, &.{ m, ctx_obj });
                     if (ret.isUndefined()) continue;
@@ -1882,14 +895,13 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, cnode: *zfunctio
                 }
             }
         }
-        const is_private = el.key == .private;
-        if (is_private and el.is_static and el.kind == .method) {
+        if (key_is_private and el_is_static and el.kind == .method) {
             errdefer m.deinit();
             try private_static_method_keys.append(self.arena_state.allocator(), try self.arena_state.allocator().dupe(u8, key));
         }
-        const target = if (el.is_static)
+        const target = if (el_is_static)
             try self.functionStatics(class_fn)
-        else if (is_private) blk: {
+        else if (key_is_private) blk: {
             errdefer m.deinit();
             if (cctx.private_methods == null) cctx.private_methods = try self.gcNewObject();
             var seen = false;
@@ -1902,7 +914,7 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, cnode: *zfunctio
             if (!seen) try private_method_keys.append(self.arena_state.allocator(), try self.arena_state.allocator().dupe(u8, key));
             break :blk cctx.private_methods.?;
         } else proto;
-        const method_attrs = zvalue.PropertyDescriptor{ .writable = !is_private, .enumerable = false, .configurable = true };
+        const method_attrs = zvalue.PropertyDescriptor{ .writable = !key_is_private, .enumerable = false, .configurable = true };
         switch (el.kind) {
             .method => {
                 try target.objectDefine(key, m, method_attrs);
@@ -1938,7 +950,7 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, cnode: *zfunctio
         const l = try self.arena_state.allocator().create(DecoratorInitList);
         l.* = .{ .interp = self };
         class_extra_inits = l;
-        const class_name_val: JSValue = if (cnode.name orelse inferred_name) |cn|
+        const class_name_val: JSValue = if (class_name_opt orelse inferred_name) |cn|
             try self.gcNewString(cn)
         else
             JSValue.UNDEFINED;
@@ -1956,7 +968,7 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, cnode: *zfunctio
             }
             cur_class.deinit();
             cur_class = ret;
-            if (cnode.name) |n| {
+            if (class_name_opt) |n| {
                 if (closure_env.bindingIndex(n)) |idx| {
                     closure_env.bindings.items[idx].value.deinit();
                     closure_env.bindings.items[idx].value = cur_class.retain();
@@ -1995,7 +1007,6 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, cnode: *zfunctio
                     self.construct_new_target = prev_cnt;
                     self.pending_call_new_target = prev_pcnt;
                 }
-                const za = self.gcZIntAlloc();
                 const cr = abi_rt.zvm_call(za, cb, @ptrCast(sb_env), cur_class.bits, null, 0, @ptrCast(self));
                 if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) {
                     return switch (@as(abi_rt.ErrCode, @fromBackingInt(cr.err_code))) {
@@ -2021,7 +1032,12 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, cnode: *zfunctio
                 field_env.new_target = JSValue.UNDEFINED;
                 var v = if (sf.value) |vexpr| try evalClassExprBytecode(self, field_env, vexpr, cur_class, true) else JSValue.UNDEFINED;
                 defer v.deinit();
-                if (sf.value) |vexpr| try self.maybeNameAnonymousValue(vexpr, v, fieldDisplayName(sf.key));
+                if (sf.is_anon_fn_def) {
+                    if (v.isFunction() and v.asFunction().value.name.len == 0) {
+                        const has_own_name = if (v.asFunction().value.statics) |bag| bag.asObject().value.hasOwnProperty("name") else false;
+                        if (!has_own_name) try setFunctionName(self, v, fieldDisplayName(sf.key), null);
+                    }
+                }
                 for (sf.initializers) |init_fn| {
                     const next_v = try self.invokeFunction(init_fn, cur_class, &.{v});
                     v.deinit();
@@ -2060,25 +1076,25 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, cnode: *zfunctio
     return cur_class;
 }
 
-pub fn getOrCompileBytecode(self: *Interpreter, fnode: *const zfunctions.FunctionNode) ?*abi_rt.VmBlockHandle {
-    return getOrCompileBytecodeWithStrict(self, fnode, self.strict_mode);
+pub fn getOrCompileBytecode(self: *Interpreter, fn_h: *const abi_fe.FeFn) ?*abi_rt.VmBlockHandle {
+    return getOrCompileBytecodeWithStrict(self, fn_h, self.strict_mode);
 }
 
-pub fn getOrCompileBytecodeWithStrict(self: *Interpreter, fnode: *const zfunctions.FunctionNode, is_strict: bool) ?*abi_rt.VmBlockHandle {
-    if (self.compiled_bytecode.get(fnode)) |cached| {
+pub fn getOrCompileBytecodeWithStrict(self: *Interpreter, fn_h: *const abi_fe.FeFn, is_strict: bool) ?*abi_rt.VmBlockHandle {
+    if (self.compiled_bytecode.get(fn_h)) |cached| {
         return cached;
     }
     const za = self.gcZIntAlloc();
     var compiled: ?*abi_rt.VmBlockHandle = null;
-    const fn_ptr: *const anyopaque = @ptrFromInt(@intFromPtr(fnode) | @as(usize, @intFromBool(is_strict)));
+    const fn_ptr: *const anyopaque = @ptrFromInt(@intFromPtr(fn_h) | @as(usize, @intFromBool(is_strict)));
     const status = abi_rt.zvm_compile_fn_ast(za, fn_ptr, &compiled);
     if (status != .ok) {
         if (status == .unsupported_syntax) {
             self.tw_fallbacks.unsupported_syntax += 1;
-            self.compiled_bytecode.put(self.gc_allocator, fnode, null) catch {};
+            self.compiled_bytecode.put(self.gc_allocator, fn_h, null) catch {};
         } else if (status == .unknown_local) {
             self.tw_fallbacks.unknown_local += 1;
-            self.compiled_bytecode.put(self.gc_allocator, fnode, null) catch {};
+            self.compiled_bytecode.put(self.gc_allocator, fn_h, null) catch {};
         }
         return null;
     }
@@ -2094,22 +1110,8 @@ pub fn getOrCompileBytecodeWithStrict(self: *Interpreter, fnode: *const zfunctio
             }
         }
     }
-    self.compiled_bytecode.put(self.gc_allocator, fnode, cb) catch {};
+    self.compiled_bytecode.put(self.gc_allocator, fn_h, cb) catch {};
     return cb;
-}
-
-/// True when the formal parameter list contains expressions (default
-/// initializers or destructuring patterns, which may hold defaults or
-/// computed keys) -- the spec's `hasParameterExpressions`.
-fn hasParameterExpressions(fnode: *zfunctions.FunctionNode) bool {
-    for (fnode.params.items) |param| {
-        if (param.default != null) return true;
-        if (param.pattern.* != .identifier) return true;
-    }
-    if (fnode.params.rest) |rest| {
-        if (rest.* != .identifier) return true;
-    }
-    return false;
 }
 
 /// The shared body of every user-code invocation: fresh call env off the
@@ -2118,7 +1120,7 @@ fn hasParameterExpressions(fnode: *zfunctions.FunctionNode) bool {
 /// don't bind (arrows -- resolveThis walks up instead).
 pub fn invokeFunctionNode(
     self: *Interpreter,
-    fnode: *zfunctions.FunctionNode,
+    fn_h: *const abi_fe.FeFn,
     closure_env: *Environment,
     allocator: Allocator,
     this_value: ?JSValue,
@@ -2137,9 +1139,12 @@ pub fn invokeFunctionNode(
     const prev_source = self.current_source;
     defer self.current_source = prev_source;
 
+    var info: abi_fe.FeFnInfo = .{};
+    abi_fe.zfe_fn_info(fn_h, &info);
+    const fflags = info.flags();
     const has_class_ctx = private_ctx != null or super_proto != null or super_ctor != null or home_object != null or closure_env.resolvePrivateCtx() != null;
-    if (fnode.is_async or fnode.is_generator) return error.UnsupportedSyntax;
-    const cb = getOrCompileBytecode(self, fnode) orelse return error.UnsupportedSyntax;
+    if (fflags.is_async or fflags.is_generator) return error.UnsupportedSyntax;
+    const cb = getOrCompileBytecode(self, fn_h) orelse return error.UnsupportedSyntax;
     var resolved_this = false;
     const actual_this = if (this_value) |tv| tv else blk: {
         resolved_this = true;
@@ -2199,13 +1204,13 @@ pub fn closureCall(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, a
     const prev_source = closure_ctx.interp.current_source;
     if (closure_ctx.source_full) |sf| closure_ctx.interp.current_source = sf;
     defer closure_ctx.interp.current_source = prev_source;
-    const fnode = closure_ctx.function_node;
+    const fn_h = closure_ctx.function_node;
     // Arrows have no own `this` binding -- passing null makes
     // `resolveThis()` walk up to closure_env's, matching real lexical
     // `this` inheritance.
     var coerced_this: ?JSValue = null;
     defer if (coerced_this) |ct| ct.deinit();
-    const this: ?JSValue = if (fnode.kind != .arrow) blk_this: {
+    const this: ?JSValue = if (!closure_ctx.is_arrow) blk_this: {
         if (!closure_ctx.is_strict) {
             if (this_value.isUndefined() or this_value.isNull()) {
                 if (closure_ctx.interp.global_object) |go| break :blk_this go;
@@ -2220,7 +1225,7 @@ pub fn closureCall(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, a
     const prev_cnt = closure_ctx.interp.construct_new_target;
     const prev_pse = closure_ctx.interp.pending_script_env;
     closure_ctx.interp.pending_script_env = false;
-    if (fnode.kind != .arrow) {
+    if (!closure_ctx.is_arrow) {
         if (closure_ctx.interp.construct_target == ctx) {
             closure_ctx.interp.construct_target = null;
             closure_ctx.interp.pending_call_new_target = closure_ctx.interp.construct_new_target orelse JSValue.UNDEFINED;
@@ -2234,21 +1239,21 @@ pub fn closureCall(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, a
         closure_ctx.interp.construct_new_target = prev_cnt;
         closure_ctx.interp.pending_script_env = prev_pse;
     }
-    if (!fnode.is_generator and !fnode.is_async) {
-        _ = getOrCompileBytecodeWithStrict(closure_ctx.interp, fnode, closure_ctx.is_strict);
+    if (!closure_ctx.is_generator and !closure_ctx.is_async) {
+        _ = getOrCompileBytecodeWithStrict(closure_ctx.interp, fn_h, closure_ctx.is_strict);
     }
-    if (fnode.is_generator and fnode.is_async) {
+    if (closure_ctx.is_generator and closure_ctx.is_async) {
         const gen_fn: ?JSValue = if (closure_ctx.fn_box) |b| JSValue.fromFunction(@ptrCast(@alignCast(b))) else null;
-        return (try @import("interpreter_runtime.zig").makeAsyncGeneratorObjectBytecode(closure_ctx.interp, fnode, closure_ctx.closure_env, this, closure_ctx.super_proto, closure_ctx.private_ctx, args, closure_ctx.home_object, gen_fn)) orelse error.UnsupportedSyntax;
+        return (try @import("interpreter_runtime.zig").makeAsyncGeneratorObjectBytecode(closure_ctx.interp, fn_h, closure_ctx.closure_env, this, closure_ctx.super_proto, closure_ctx.private_ctx, args, closure_ctx.home_object, gen_fn)) orelse error.UnsupportedSyntax;
     }
-    if (fnode.is_generator) {
+    if (closure_ctx.is_generator) {
         const gen_fn: ?JSValue = if (closure_ctx.fn_box) |b| JSValue.fromFunction(@ptrCast(@alignCast(b))) else null;
-        return (try @import("interpreter_runtime.zig").makeGeneratorObjectBytecode(closure_ctx.interp, fnode, closure_ctx.closure_env, this, closure_ctx.super_proto, closure_ctx.private_ctx, args, closure_ctx.home_object, gen_fn)) orelse error.UnsupportedSyntax;
+        return (try @import("interpreter_runtime.zig").makeGeneratorObjectBytecode(closure_ctx.interp, fn_h, closure_ctx.closure_env, this, closure_ctx.super_proto, closure_ctx.private_ctx, args, closure_ctx.home_object, gen_fn)) orelse error.UnsupportedSyntax;
     }
-    if (fnode.is_async) {
-        return (try @import("interpreter_runtime.zig").runAsyncFunctionBytecode(closure_ctx.interp, fnode, closure_ctx.closure_env, this, closure_ctx.super_proto, closure_ctx.private_ctx, args, closure_ctx.home_object)) orelse error.UnsupportedSyntax;
+    if (closure_ctx.is_async) {
+        return (try @import("interpreter_runtime.zig").runAsyncFunctionBytecode(closure_ctx.interp, fn_h, closure_ctx.closure_env, this, closure_ctx.super_proto, closure_ctx.private_ctx, args, closure_ctx.home_object)) orelse error.UnsupportedSyntax;
     }
-    return invokeFunctionNode(closure_ctx.interp, fnode, closure_ctx.closure_env, allocator, this, closure_ctx.super_proto, null, closure_ctx.private_ctx, args, closure_ctx.home_object);
+    return invokeFunctionNode(closure_ctx.interp, fn_h, closure_ctx.closure_env, allocator, this, closure_ctx.super_proto, null, closure_ctx.private_ctx, args, closure_ctx.home_object);
 }
 
 pub fn classConstructorCall(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {

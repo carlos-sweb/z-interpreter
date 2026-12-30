@@ -94,6 +94,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{.{ .name = "abi_value", .module = abi_value_module }},
     });
+    const abi_fe_module = b.addModule("abi_fe", .{
+        .root_source_file = b.path("src/abi/frontend_abi.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "abi_value", .module = abi_value_module }},
+    });
 
     // Standalone JIT object (`jit.o`): imports ONLY abi_value and abi_jit.
     const jit_obj_module = b.createModule(.{
@@ -123,7 +129,7 @@ pub fn build(b: *std.Build) void {
     const zfunctions_module = zfunctions_dep.module("zfunctions");
 
     // Standalone AST compiler object (`ast_compiler.o`):
-    // imports ONLY abi_value, abi_ir, zparser, zstatements, zfunctions.
+    // imports ONLY abi_value, abi_ir, abi_fe, zparser, zstatements, zfunctions.
     const ast_compiler_obj_module = b.createModule(.{
         .root_source_file = b.path("src/ast_compiler/root.zig"),
         .target = target,
@@ -131,6 +137,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "abi_value", .module = abi_value_module },
             .{ .name = "abi_ir", .module = abi_ir_module },
+            .{ .name = "abi_fe", .module = abi_fe_module },
             .{ .name = "zparser", .module = zparser_module },
             .{ .name = "zstatements", .module = zstatements_module },
             .{ .name = "zfunctions", .module = zfunctions_module },
@@ -297,6 +304,7 @@ pub fn build(b: *std.Build) void {
     zinterpreter_module.addImport("abi_value", abi_value_module);
     zinterpreter_module.addImport("abi_rt", abi_rt_module);
     zinterpreter_module.addImport("abi_jit", abi_jit_module);
+    zinterpreter_module.addImport("abi_fe", abi_fe_module);
     zinterpreter_module.addObject(jit_obj);
     zinterpreter_module.addObject(ast_compiler_obj);
     zinterpreter_module.addObject(bytecode_obj);
@@ -306,9 +314,6 @@ pub fn build(b: *std.Build) void {
     if (zvoca_module) |m| zinterpreter_module.addImport("zvoca", m);
     if (zuuid_module) |m| zinterpreter_module.addImport("zuuid", m);
     if (zcrypto_module) |m| zinterpreter_module.addImport("zcrypto", m);
-    zinterpreter_module.addImport("zparser", zparser_module);
-    zinterpreter_module.addImport("zstatements", zstatements_module);
-    zinterpreter_module.addImport("zfunctions", zfunctions_module);
     zinterpreter_module.addImport("zvalue", zvalue_module);
     zinterpreter_module.addImport("znumber", znumber_module);
     zinterpreter_module.addImport("zmath", zmath_module);
@@ -337,15 +342,13 @@ pub fn build(b: *std.Build) void {
     temporal_builtin_mod.addImport("abi_value", abi_value_module);
     temporal_builtin_mod.addImport("abi_rt", abi_rt_module);
     temporal_builtin_mod.addImport("abi_jit", abi_jit_module);
+    temporal_builtin_mod.addImport("abi_fe", abi_fe_module);
     if (ztoml_module) |m| temporal_builtin_mod.addImport("ztoml", m);
     if (zyaml_module) |m| temporal_builtin_mod.addImport("zyaml", m);
     if (zargs_module) |m| temporal_builtin_mod.addImport("zargs", m);
     if (zvoca_module) |m| temporal_builtin_mod.addImport("zvoca", m);
     if (zuuid_module) |m| temporal_builtin_mod.addImport("zuuid", m);
     if (zcrypto_module) |m| temporal_builtin_mod.addImport("zcrypto", m);
-    temporal_builtin_mod.addImport("zparser", zparser_module);
-    temporal_builtin_mod.addImport("zstatements", zstatements_module);
-    temporal_builtin_mod.addImport("zfunctions", zfunctions_module);
     temporal_builtin_mod.addImport("zvalue", zvalue_module);
     temporal_builtin_mod.addImport("znumber", znumber_module);
     temporal_builtin_mod.addImport("zmath", zmath_module);
@@ -462,9 +465,6 @@ pub fn build(b: *std.Build) void {
     if (zvoca_module) |m| all_tests.root_module.addImport("zvoca", m);
     if (zuuid_module) |m| all_tests.root_module.addImport("zuuid", m);
     if (zcrypto_module) |m| all_tests.root_module.addImport("zcrypto", m);
-    all_tests.root_module.addImport("zparser", zparser_module);
-    all_tests.root_module.addImport("zstatements", zstatements_module);
-    all_tests.root_module.addImport("zfunctions", zfunctions_module);
     all_tests.root_module.addImport("zvalue", zvalue_module);
     all_tests.root_module.addImport("znumber", znumber_module);
     all_tests.root_module.addImport("zmath", zmath_module);
@@ -494,6 +494,7 @@ pub fn build(b: *std.Build) void {
     src_tests.root_module.addImport("abi_value", abi_value_module);
     src_tests.root_module.addImport("abi_rt", abi_rt_module);
     src_tests.root_module.addImport("abi_jit", abi_jit_module);
+    src_tests.root_module.addImport("abi_fe", abi_fe_module);
     src_tests.root_module.addObject(jit_obj);
     src_tests.root_module.addObject(ast_compiler_obj);
     src_tests.root_module.addObject(bytecode_obj);
@@ -503,9 +504,6 @@ pub fn build(b: *std.Build) void {
     if (zvoca_module) |m| src_tests.root_module.addImport("zvoca", m);
     if (zuuid_module) |m| src_tests.root_module.addImport("zuuid", m);
     if (zcrypto_module) |m| src_tests.root_module.addImport("zcrypto", m);
-    src_tests.root_module.addImport("zparser", zparser_module);
-    src_tests.root_module.addImport("zstatements", zstatements_module);
-    src_tests.root_module.addImport("zfunctions", zfunctions_module);
     src_tests.root_module.addImport("zvalue", zvalue_module);
     src_tests.root_module.addImport("znumber", znumber_module);
     src_tests.root_module.addImport("zmath", zmath_module);
@@ -562,6 +560,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "abi_value", .module = abi_value_module },
                 .{ .name = "abi_ir", .module = abi_ir_module },
+                .{ .name = "abi_fe", .module = abi_fe_module },
                 .{ .name = "zparser", .module = zparser_module },
                 .{ .name = "zstatements", .module = zstatements_module },
                 .{ .name = "zfunctions", .module = zfunctions_module },
@@ -598,12 +597,13 @@ pub fn build(b: *std.Build) void {
     test_bytecode_step.dependOn(&run_bytecode_tests.step);
     test_step.dependOn(&run_bytecode_tests.step);
 
-    const test_abi_step = b.step("test-abi", "Compile and validate the 4 isolated ABI modules (abi_value, abi_rt, abi_ir, abi_jit)");
+    const test_abi_step = b.step("test-abi", "Compile and validate the isolated ABI modules (abi_value, abi_rt, abi_ir, abi_jit, abi_fe)");
     const abi_test_specs = [_]struct { name: []const u8, mod: *std.Build.Module }{
         .{ .name = "abi_value", .mod = abi_value_module },
         .{ .name = "abi_rt", .mod = abi_rt_module },
         .{ .name = "abi_ir", .mod = abi_ir_module },
         .{ .name = "abi_jit", .mod = abi_jit_module },
+        .{ .name = "abi_fe", .mod = abi_fe_module },
     };
     for (abi_test_specs) |spec| {
         const abi_test = b.addTest(.{

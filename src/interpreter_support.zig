@@ -457,14 +457,9 @@ pub fn ordinaryToPrimitive(self: *Interpreter, v: JSValue, hint: OrdinaryHint) a
         // closure, causing a real Rc.decref-underflow crash -- see the
         // Fase 4 note in toprimitive-coercion.md and
         // ordinarytoprimitive-method-leak.md for the full history).
-        // Fixed for free by uniform-ownership-contract.md's Etapa 1:
-        // evalExpression's `.identifier` (the leaf that produced the
-        // borrowed reference in the crashing case) now always retains,
-        // so every `return` from an interpreted getter is genuinely
-        // owned. Re-verified: the exact regression test that crashed
-        // before (removed-symbol-wrapper-ordinary-toprimitive.js)
-        // passes clean, and the full suite stays at 533/543 (same
-        // known leak groups), 0 crashes.
+        // Fixed by uniform-ownership-contract.md's Etapa 1: identifier
+        // reads always retain, so every `return` from an interpreted getter
+        // is genuinely owned.
         defer method.deinit();
         if (!method.isFunction() and !method.isProxy()) continue;
         const result = try self.callValue(method, v, &.{}, method_name);
