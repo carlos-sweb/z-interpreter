@@ -882,7 +882,6 @@ const interpreter_expr = @import("interpreter_expr.zig");
 
 pub const CompileOptions = struct {
     /// Enabled by default (Phase 4): bytecode VM is the primary execution engine.
-    use_bytecode_vm: bool = true,
     disasm: bool = false,
 };
 
@@ -1863,9 +1862,6 @@ pub const Interpreter = struct {
     // ===== Fibers (generators / async functions) =====
     pub const resumeFiber = interpreter_runtime.resumeFiber;
     pub const awaitValue = interpreter_runtime.awaitValue;
-    pub const makeGeneratorObject = interpreter_runtime.makeGeneratorObject;
-    pub const runAsyncFunction = interpreter_runtime.runAsyncFunction;
-    pub const makeAsyncGeneratorObject = interpreter_runtime.makeAsyncGeneratorObject;
     pub const runFromAsync = interpreter_runtime.runFromAsync;
     // ===== Timers (setTimeout macrotasks) =====
     pub const addTimer = interpreter_runtime.addTimer;
@@ -1886,11 +1882,6 @@ pub const Interpreter = struct {
 
     // z-interpreter-refactor.md, Step 5 Phase C batch 8: statement/
     // hoisting/loop cluster, split into interpreter_stmt.zig.
-    pub const runCapturing = interpreter_stmt.runCapturing;
-    pub const deliver = interpreter_stmt.deliver;
-    pub const evalProgram = interpreter_stmt.evalProgram;
-    pub const evalBody = interpreter_stmt.evalBody;
-    pub const evalStatementList = interpreter_stmt.evalStatementList;
     pub const hoistVarScope = interpreter_stmt.hoistVarScope;
     pub const hoistVarsInStatement = interpreter_stmt.hoistVarsInStatement;
     pub const hoistVarForBinding = interpreter_stmt.hoistVarForBinding;
@@ -1898,12 +1889,6 @@ pub const Interpreter = struct {
     pub const hoistLexical = interpreter_stmt.hoistLexical;
     pub const markPatternTDZ = interpreter_stmt.markPatternTDZ;
     pub const markPatternConst = interpreter_stmt.markPatternConst;
-    pub const checkVarNotShadowingLexical = interpreter_stmt.checkVarNotShadowingLexical;
-    pub const evalStatement = interpreter_stmt.evalStatement;
-    pub const loopOwns = interpreter_stmt.loopOwns;
-    pub const evalWhile = interpreter_stmt.evalWhile;
-    pub const evalDoWhile = interpreter_stmt.evalDoWhile;
-    pub const evalForStatement = interpreter_stmt.evalForStatement;
 
     // z-interpreter-refactor.md, Step 5 Phase C batch 7: binding+iter
     // cluster, split into interpreter_binding.zig.
@@ -1911,39 +1896,19 @@ pub const Interpreter = struct {
     pub const resolveIterator = interpreter_binding.resolveIterator;
     pub const resolveAsyncIterator = interpreter_binding.resolveAsyncIterator;
     pub const drainIterator = interpreter_binding.drainIterator;
-    pub const evalYieldDelegate = interpreter_binding.evalYieldDelegate;
-    pub const bindPattern = interpreter_binding.bindPattern;
-    pub const getDestructureItems = interpreter_binding.getDestructureItems;
     pub const closeIterator = interpreter_binding.closeIterator;
-    pub const destructuringAssign = interpreter_binding.destructuringAssign;
-    pub const destructuringAssignTarget = interpreter_binding.destructuringAssignTarget;
-    pub const bindForIteration = interpreter_binding.bindForIteration;
-    pub const forIterationStep = interpreter_binding.forIterationStep;
-    pub const evalForOf = interpreter_binding.evalForOf;
-    pub const evalForIn = interpreter_binding.evalForIn;
 
     // ===== Expressions =====
 
     // z-interpreter-refactor.md, Step 5 Phase C batch 9 (FINAL): expr+
     // propkey cluster, split into interpreter_expr.zig.
-    pub const evalExpression = interpreter_expr.evalExpression;
-    pub const evalTailExpression = interpreter_expr.evalTailExpression;
     pub const applyBinaryOp = interpreter_expr.applyBinaryOp;
     pub const encodeKey = interpreter_expr.encodeKey;
     pub const isSymbolKey = interpreter_expr.isSymbolKey;
     pub const PropKey = interpreter_expr.PropKey;
-    pub const memberKeyString = interpreter_expr.memberKeyString;
-    pub const propertyKeyString = interpreter_expr.propertyKeyString;
     pub const evalInstanceof = interpreter_expr.evalInstanceof;
     pub const evalIn = interpreter_expr.evalIn;
-    pub const evalUnary = interpreter_expr.evalUnary;
-    pub const evalAssignment = interpreter_expr.evalAssignment;
-    pub const assignTo = interpreter_expr.assignTo;
-    pub const evalCall = interpreter_expr.evalCall;
     pub const callValue = interpreter_expr.callValue;
-    pub const evalArgs = interpreter_expr.evalArgs;
-    pub const evalArgsInline = interpreter_expr.evalArgsInline;
-    pub const evalNew = interpreter_expr.evalNew;
     pub const isConstructor = interpreter_expr.isConstructor;
     pub const constructValue = interpreter_expr.constructValue;
     pub const constructValueWithNewTarget = interpreter_expr.constructValueWithNewTarget;
@@ -2019,8 +1984,6 @@ pub const Interpreter = struct {
 };
 
 pub const invokeFunctionNode = interpreter_class.invokeFunctionNode;
-pub const prepareCallEnv = interpreter_class.prepareCallEnv;
-pub const evalPreparedFunctionBody = interpreter_class.evalPreparedFunctionBody;
 pub const normalizePrivateInProgram = interpreter_class.normalizePrivateInProgram;
 pub const normalizePrivateInProgramMode = interpreter_class.normalizePrivateInProgramMode;
 pub const normalizePrivateInNode = interpreter_class.normalizePrivateInNode;
@@ -2890,7 +2853,6 @@ test "bytecode lexical block shadowing falls back to ast and preserves outer let
     defer allocating.deinit();
     var interp = try gcTestInterp(&allocating);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
     const result = try interp.run(
         \\let x = "outside";
         \\{
@@ -2908,7 +2870,6 @@ test "bytecode use strict throws ReferenceError on undeclared global write" {
     defer allocating.deinit();
     var interp = try gcTestInterp(&allocating);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
     const err = interp.run(
         \\"use strict";
         \\noExiste = 1;
@@ -2922,7 +2883,6 @@ test "bytecode arrow function resolves lexical this" {
     defer allocating.deinit();
     var interp = try gcTestInterp(&allocating);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
     const result = try interp.run(
         \\const o = { v: 42, f() { return (() => this.v)(); } };
         \\o.f();
@@ -2938,7 +2898,6 @@ test "bytecode direct eval and arguments fall back cleanly to AST without error"
     defer allocating.deinit();
     var interp = try gcTestInterp(&allocating);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
     const result = try interp.run(
         \\function testEval() {
         \\  var a = 0;
@@ -2960,7 +2919,6 @@ test "bytecode function with branching return falling off end returns undefined"
     defer allocating.deinit();
     var interp = try gcTestInterp(&allocating);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
     const result = try interp.run(
         \\function f(c) {
         \\  if (c) { return 1; }
@@ -2977,7 +2935,6 @@ test "class with private fields falls back cleanly from bytecode without crash" 
     defer allocating.deinit();
     var interp = try gcTestInterp(&allocating);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
     const result = try interp.run(
         \\class C {
         \\  #x = 42;
@@ -2999,7 +2956,6 @@ test "TDZ lexical variable access throws UncaughtException" {
     defer allocating.deinit();
     var interp = try gcTestInterp(&allocating);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
     const err = interp.run(
         \\function f() {
         \\  return x;
@@ -3016,7 +2972,6 @@ test "captured local variable does not overwrite outer variable with same name" 
     defer allocating.deinit();
     var interp = try gcTestInterp(&allocating);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
     const result = try interp.run(
         \\var x = "outside";
         \\function f() {
@@ -3036,7 +2991,6 @@ test "setting proto cycle on object throws TypeError" {
     defer allocating.deinit();
     var interp = try gcTestInterp(&allocating);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
     const err = interp.run(
         \\const o = {};
         \\o.__proto__ = o;
@@ -3050,7 +3004,6 @@ test "hoisting of inner function called before declaration works in bytecode" {
     defer allocating.deinit();
     var interp = try gcTestInterp(&allocating);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
     const result = try interp.run(
         \\function f() {
         \\  var g = inner();
@@ -3070,7 +3023,6 @@ test "G1: throw from bytecode function without local catch propagates pending_ex
     defer allocating.deinit();
     var interp = try gcTestInterp(&allocating);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
     const result = try interp.run(
         \\function thrower() { throw "err_payload"; }
         \\var caught = null;
@@ -3087,7 +3039,6 @@ test "G2: generator return() marks generator finished" {
     defer allocating.deinit();
     var interp = try gcTestInterp(&allocating);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
     const result = try interp.run(
         \\const iter = (function* () { yield 1; yield 2; })();
         \\for (const [,] of [iter]) { break; }
@@ -3103,7 +3054,6 @@ test "G3: calling undefined global function throws ReferenceError" {
     defer allocating.deinit();
     var interp = try gcTestInterp(&allocating);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
     const result = try interp.run(
         \\var ok = false;
         \\try { { noExiste(); } } catch (e) { ok = e instanceof ReferenceError; }
@@ -3119,7 +3069,6 @@ test "G4: TDZ on captured lexical variable throws ReferenceError before initiali
     defer allocating.deinit();
     var interp = try gcTestInterp(&allocating);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
     const result = try interp.run(
         \\(function() {
         \\  function f() { return x + 1; }
@@ -3139,7 +3088,6 @@ test "G6: object literal with __proto__ falls back cleanly to AST" {
     defer allocating.deinit();
     var interp = try gcTestInterp(&allocating);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
     const result = try interp.run(
         \\Reflect.setPrototypeOf(Object.prototype, { __proto__: null }) === false;
     );
@@ -3153,7 +3101,6 @@ test "generator return() from executing state throws TypeError and marks complet
     defer allocating.deinit();
     var interp = try gcTestInterp(&allocating);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
     const result = try interp.run(
         \\var iter;
         \\function* g() { iter.return(42); }
@@ -3173,7 +3120,6 @@ test "bytecode new_array tracked by GC avoids double-release on teardown with AS
     defer allocating.deinit();
     var interp = try gcTestInterp(&allocating);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
     const result = try interp.run(
         \\function runWithCtors(f, ctors) {
         \\  switch (ctors.length) {
@@ -3206,7 +3152,6 @@ test "JIT and OSR compile numeric loose_eq/loose_ne and bail out cleanly on mixe
     defer allocating.deinit();
     var interp = try gcTestInterp(&allocating);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
     const result = try interp.run(
         \\function fib(n) {
         \\  if (n == 0) return 0;
@@ -3239,7 +3184,6 @@ test "OSR caches numeric registers in Xmm across get_prop and set_prop without l
     defer allocating.deinit();
     var interp = try gcTestInterp(&allocating);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
     const result = try interp.run(
         \\function runPropLoop() {
         \\  var o = { x: 1, y: 2, z: 3 };
@@ -3262,7 +3206,6 @@ test "OSR inline set_prop_transition handles recycled objects with primitive and
     defer allocating.deinit();
     var interp = try gcTestInterp(&allocating);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
     const result = try interp.run(
         \\function runRecycled() {
         \\  var acc = 0;
@@ -3289,7 +3232,6 @@ test "emitter and OSR handle add_local_const/sub_local_const on general register
     defer allocating.deinit();
     var interp = try gcTestInterp(&allocating);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
     const result = try interp.run(
         \\function step(o) {
         \\  for (var i = 0; i < 250; i++) {
@@ -3309,7 +3251,6 @@ test "OSR inline new_array recycles primitive arrays and falls back safely for h
     defer allocating.deinit();
     var interp = try gcTestInterp(&allocating);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
     const result = try interp.run(
         \\function runArrLoops() {
         \\  var sum = 0;
@@ -3335,7 +3276,6 @@ test "OSR specialized PropIC falls back cleanly when object shape changes mid-lo
     defer allocating.deinit();
     var interp = try gcTestInterp(&allocating);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
     const result = try interp.run(
         \\function runShapeChange() {
         \\  var o1 = { x: 1, y: 2 };
@@ -3360,7 +3300,6 @@ test "OSR scalar property promotion writes back on normal exit, mid-loop bailout
     defer allocating.deinit();
     var interp = try gcTestInterp(&allocating);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
     const result = try interp.run(
         \\function runPromoted(o) {
         \\  for (var i = 0; i < 200; i++) {
@@ -3400,7 +3339,6 @@ test "OSR bitwise and arithmetic constant specialization handles overflow, NaN, 
     defer allocating.deinit();
     var interp = try gcTestInterp(&allocating);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
     const result = try interp.run(
         \\function runBitwiseEdgeCases() {
         \\  var acc = 0;
@@ -3426,7 +3364,6 @@ test "OSR hoisted invariant array bails out cleanly on out-of-bounds set_elem co
     defer allocating.deinit();
     var interp = try gcTestInterp(&allocating);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
     const result = try interp.run(
         \\function runHoistedArr() {
         \\  var arr = [1, 2, 3, 4, 5, 6, 7, 8];

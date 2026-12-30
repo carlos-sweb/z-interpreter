@@ -1601,9 +1601,6 @@ pub const BytecodeEmitter = struct {
     }
 
     fn emitStore(self: *BytecodeEmitter, name: []const u8, reg: u8) !void {
-        if (!self.is_script and std.mem.eql(u8, name, "arguments") and self.resolveBinding("arguments") == null) {
-            return error.UnsupportedSyntax;
-        }
         if (self.resolveBinding(name)) |b| {
             if (!b.initialized) {
                 const dummy = try self.emitTdzRefError(name);
@@ -4139,6 +4136,7 @@ pub const BytecodeEmitter = struct {
             switch (cur.data) {
                 .paren => |inner| cur = inner,
                 .member => |m| {
+                    if (unwrapParen(m.object).data == .super_expr) break;
                     try steps.append(self.allocator, cur);
                     cur = m.object;
                 },
@@ -4156,7 +4154,11 @@ pub const BytecodeEmitter = struct {
         defer short_jumps.deinit(self.allocator);
 
         var val_reg = try self.emitExpression(cur);
-        var this_reg: ?u8 = null;
+        var this_reg: ?u8 = if (unwrapParen(cur).data == .member and unwrapParen(unwrapParen(cur).data.member.object).data == .super_expr) blk_this: {
+            const tr = try self.allocRegister();
+            try self.emitOp(.{ .opcode = .load_this, .a = tr });
+            break :blk_this tr;
+        } else null;
         if (val_reg < self.scope.local_count) {
             const tmp = try self.allocRegister();
             try self.emitOp(.{ .opcode = .load_local, .a = tmp, .b = val_reg });
@@ -4311,9 +4313,6 @@ pub const BytecodeEmitter = struct {
                 if (assignment.op == .assign) {
                     if (target_unwrapped.data == .identifier) {
                         const name = target_unwrapped.data.identifier;
-                        if (!self.is_script and std.mem.eql(u8, name, "arguments") and self.resolveBinding("arguments") == null) {
-                            return error.UnsupportedSyntax;
-                        }
                         if (self.resolveBinding(name)) |b| {
                             if (!b.initialized) return self.emitTdzRefError(name);
                         } else if (unwrapParen(assignment.value).data == .assignment) {

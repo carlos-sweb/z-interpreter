@@ -37,8 +37,6 @@ const Environment = interpreter_mod.Environment;
 const Completion = interpreter_mod.Completion;
 const FiberState = interpreter_mod.FiberState;
 const invokeFunctionNode = interpreter_mod.invokeFunctionNode;
-const prepareCallEnv = interpreter_mod.prepareCallEnv;
-const evalPreparedFunctionBody = interpreter_mod.evalPreparedFunctionBody;
 const native_helpers = @import("native_helpers.zig");
 const interp = native_helpers.interp;
 const abi_jit = @import("abi_jit");
@@ -393,7 +391,6 @@ pub export fn zrt_inspect_closure(
     const cc: *interpreter_mod.ClosureCtx = @ptrCast(@alignCast(callee.asFunction().value.ctx));
     if (cc.function_node.is_generator or cc.function_node.is_async) return 0;
     if (cc.private_ctx != null or cc.super_proto != null or cc.home_object != null or cc.closure_env.resolvePrivateCtx() != null) return 0;
-    if (!cc.interp.compile_options.use_bytecode_vm) return 0;
     if (cc.interp.realms.items.len > 1) return 0;
     // Sloppy closures (e.g. `Function("return this;")`) called from strict/module
     // code must route through `closureCall` for ECMA-262 `this` coercion to `global_object`.
@@ -2495,7 +2492,6 @@ pub fn runAsyncFunctionBytecode(
     args: []const JSValue,
     home_object: ?JSValue,
 ) anyerror!?JSValue {
-    if (!self.compile_options.use_bytecode_vm) return null;
     if (fnode.is_generator) return null;
     const iclass = @import("interpreter_class.zig");
     const cb = iclass.getOrCompileBytecode(self, fnode) orelse return null;
@@ -2968,57 +2964,6 @@ pub export fn zrt_fill_jit_layout(out: *abi_jit.JitLayoutTable) callconv(.c) voi
 const builtins = @import("builtins.zig");
 
 /// Runs the whole function body on the fiber's stack. A generator (sync or
-/// async) records its outcome for whoever reads it next (generatorNext
-/// synchronously, or resumeFiber's post-switch check for async generators);
-/// a plain async function settles its one-shot promise directly here
-/// (resolvePromise/rejectPromiseValue only enqueue jobs, never switch, so
-/// calling them from ON the fiber is safe).
-fn fiberEntry(arg: *anyopaque) void {
-    const fs: *FiberState = @ptrCast(@alignCast(arg));
-    const self = fs.interp;
-    const arena = self.gc_allocator;
-    const res_or_err = if (fs.is_generator)
-        evalPreparedFunctionBody(self, fs.fnode, fs.closure_env)
-    else
-        invokeFunctionNode(self, fs.fnode, fs.closure_env, arena, fs.this_value, fs.super_proto, null, fs.private_ctx, fs.args, fs.home_object);
-    const result = res_or_err catch |err0| {
-        if (err0 == error.JsReturn) {
-            const rv = self.pending_return orelse JSValue.UNDEFINED;
-            self.pending_return = null;
-            if (fs.is_generator) {
-                fs.completion = rv;
-            } else {
-                self.resolvePromise(fs.promise.?, rv) catch |e2| {
-                    fs.fatal_error = e2;
-                };
-            }
-            return;
-        }
-        const err = self.throwIfGap(err0);
-        if (err == error.JsThrow) {
-            const ex = self.pending_exception.?;
-            self.pending_exception = null;
-            if (fs.is_generator) {
-                fs.completed_throw = ex;
-            } else {
-                self.rejectPromiseValue(fs.promise.?, ex) catch |e2| {
-                    fs.fatal_error = e2;
-                };
-            }
-        } else {
-            fs.fatal_error = err;
-        }
-        return;
-    };
-    if (fs.is_generator) {
-        fs.completion = result;
-    } else {
-        self.resolvePromise(fs.promise.?, result) catch |e2| {
-            fs.fatal_error = e2;
-        };
-    }
-}
-
 /// A `[Symbol.iterator]()` method that returns the receiver (generator
 /// objects are their own iterators).
 fn iteratorSelf(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
@@ -3331,33 +3276,30 @@ pub fn evalExprBytecode(
     force_strict: bool,
     reset_new_target: bool,
 ) anyerror!JSValue {
-    if (self.compile_options.use_bytecode_vm) {
-        var stmt: zstatements.Statement = .{
-            .start = expr.start,
-            .end = expr.end,
-            .data = .{ .expr_stmt = expr },
-        };
-        const prev_strict = self.strict_mode;
-        if (force_strict) self.strict_mode = true;
-        defer if (force_strict) {
-            self.strict_mode = prev_strict;
-        };
-        const prev_cnt = if (reset_new_target) self.construct_new_target else null;
-        const prev_pcnt = if (reset_new_target) self.pending_call_new_target else null;
-        if (reset_new_target) {
-            self.construct_new_target = null;
-            self.pending_call_new_target = null;
-        }
-        defer if (reset_new_target) {
-            self.construct_new_target = prev_cnt;
-            self.pending_call_new_target = prev_pcnt;
-        };
-        if (try tryRunProgramBytecode(self, env, &.{&stmt}, this_val, false, false)) |val| {
-            return val;
-        }
-        return error.UnsupportedSyntax;
+    var stmt: zstatements.Statement = .{
+        .start = expr.start,
+        .end = expr.end,
+        .data = .{ .expr_stmt = expr },
+    };
+    const prev_strict = self.strict_mode;
+    if (force_strict) self.strict_mode = true;
+    defer if (force_strict) {
+        self.strict_mode = prev_strict;
+    };
+    const prev_cnt = if (reset_new_target) self.construct_new_target else null;
+    const prev_pcnt = if (reset_new_target) self.pending_call_new_target else null;
+    if (reset_new_target) {
+        self.construct_new_target = null;
+        self.pending_call_new_target = null;
     }
-    return self.evalExpression(env, expr);
+    defer if (reset_new_target) {
+        self.construct_new_target = prev_cnt;
+        self.pending_call_new_target = prev_pcnt;
+    };
+    if (try tryRunProgramBytecode(self, env, &.{&stmt}, this_val, false, false)) |val| {
+        return val;
+    }
+    return error.UnsupportedSyntax;
 }
 
 /// Compiles and executes a top-level statement list on `env` via the bytecode VM
@@ -3373,7 +3315,6 @@ pub fn tryRunProgramBytecode(
     validate_global_decls: bool,
     hoist_env: bool,
 ) anyerror!?JSValue {
-    if (!self.compile_options.use_bytecode_vm) return null;
     if (validate_global_decls) {
         try globalValidateScriptDecls(self, env, program);
     }
@@ -3450,7 +3391,6 @@ pub fn tryRunAsyncModuleBytecode(
     program: []const *zstatements.Statement,
     capability: JSValue,
 ) anyerror!bool {
-    if (!self.compile_options.use_bytecode_vm) return false;
     const za = self.gcZIntAlloc();
     var compiled: ?*abi_rt.VmBlockHandle = null;
     const status = abi_rt.zvm_compile_module_ast(za, @ptrCast(program.ptr), program.len, &compiled);
@@ -3491,7 +3431,6 @@ pub fn tryRunModuleBytecode(
     env: *Environment,
     program: []const *zstatements.Statement,
 ) anyerror!bool {
-    if (!self.compile_options.use_bytecode_vm) return false;
     const za = self.gcZIntAlloc();
     var compiled: ?*abi_rt.VmBlockHandle = null;
     const status = abi_rt.zvm_compile_module_ast(za, @ptrCast(program.ptr), program.len, &compiled);
@@ -3599,22 +3538,7 @@ pub fn run(self: *Interpreter, source: []const u8) anyerror!JSValue {
         try self.runEventLoop();
         return value;
     }
-    if (self.compile_options.use_bytecode_vm) return error.UnsupportedSyntax;
-    globalValidateScriptDecls(self, self.script_env.?, program) catch |err0| {
-        const err = self.throwIfGap(err0);
-        if (err != error.JsThrow) return err;
-        return error.UncaughtException;
-    };
-    const c = self.evalBody(self.script_env.?, program) catch |err0| {
-        const err = self.throwIfGap(err0);
-        if (err != error.JsThrow) return err;
-        return error.UncaughtException;
-    };
-    // Script done -> drain the queues (microtasks, then timers), the
-    // js_std_loop shape. Hosts that own their loop drive
-    // hasPendingJobs/runPendingJob themselves instead.
-    try self.runEventLoop();
-    return c.value;
+    return error.UnsupportedSyntax;
 }
 
 const EvalValidFlags = struct {
@@ -3928,18 +3852,7 @@ fn evalIndirectParsed(self: *Interpreter, scope: *Environment, program: []const 
                 }
                 continue;
             }
-            if (self.compile_options.use_bytecode_vm) return error.UnsupportedSyntax;
-            const c = try self.evalStatement(lex_scope, stmt);
-            if (c.type != .normal) {
-                last.deinit();
-                return c.value;
-            }
-            if (!c.empty and stmt.data != .variable and stmt.data != .empty and stmt.data != .class_declaration) {
-                last.deinit();
-                last = c.value;
-            } else {
-                c.value.deinit();
-            }
+            return error.UnsupportedSyntax;
         }
         return last;
     }
@@ -3948,9 +3861,7 @@ fn evalIndirectParsed(self: *Interpreter, scope: *Environment, program: []const 
     if (try tryRunProgramBytecode(self, eval_scope, program, this_val, false, true)) |val| {
         return val;
     }
-    if (self.compile_options.use_bytecode_vm) return error.UnsupportedSyntax;
-    const c = try self.evalBody(eval_scope, program);
-    return c.value;
+    return error.UnsupportedSyntax;
 }
 
 /// PerformShadowRealmEval (ECMA-262 ShadowRealm Stage 3):
@@ -4112,9 +4023,7 @@ fn evalSourceImpl(self: *Interpreter, scope: *Environment, src: []const u8, is_d
     if (try tryRunProgramBytecode(self, eval_scope, program, this_val, false, true)) |val| {
         return val;
     }
-    if (self.compile_options.use_bytecode_vm) return error.UnsupportedSyntax;
-    const c = try self.evalBody(eval_scope, program);
-    return c.value;
+    return error.UnsupportedSyntax;
 }
 
 fn validateTopLevelFlow(stmt: *const zstatements.Statement, in_loop: bool, in_switch: bool) error{InvalidFlow}!void {
@@ -4450,9 +4359,7 @@ pub fn evalScriptSource(self: *Interpreter, src: []const u8) anyerror!JSValue {
     if (try tryRunProgramBytecode(self, var_env, program, this_val, true, true)) |val| {
         return val;
     }
-    if (self.compile_options.use_bytecode_vm) return error.UnsupportedSyntax;
-    const c = try self.evalBody(var_env, program);
-    return c.value;
+    return error.UnsupportedSyntax;
 }
 
 fn evalCheckGlobalBinding(self: *Interpreter, var_env: *Environment, name: []const u8, is_func: bool) anyerror!void {
@@ -5273,7 +5180,6 @@ pub fn makeAsyncGeneratorObjectBytecode(
     home_object: ?JSValue,
     generator_fn: ?JSValue,
 ) anyerror!?JSValue {
-    if (!self.compile_options.use_bytecode_vm) return null;
     if (!fnode.is_async or !fnode.is_generator) return null;
     const iclass = @import("interpreter_class.zig");
     const cb = iclass.getOrCompileBytecode(self, fnode) orelse return null;
@@ -5334,7 +5240,6 @@ pub fn makeGeneratorObjectBytecode(
     home_object: ?JSValue,
     generator_fn: ?JSValue,
 ) anyerror!?JSValue {
-    if (!self.compile_options.use_bytecode_vm) return null;
     if (fnode.is_async) return null;
     const iclass = @import("interpreter_class.zig");
     const cb = iclass.getOrCompileBytecode(self, fnode) orelse return null;
@@ -5375,140 +5280,6 @@ pub fn makeGeneratorObjectBytecode(
         try gen_obj.asObject().value.setPrototype(&p.asObject().value);
     }
     return gen_obj;
-}
-
-pub fn makeGeneratorObject(
-    self: *Interpreter,
-    fnode: *zfunctions.FunctionNode,
-    closure_env: *Environment,
-    this_value: ?JSValue,
-    super_proto: ?JSValue,
-    private_ctx: ?*anyopaque,
-    args: []const JSValue,
-    home_object: ?JSValue,
-    generator_fn: ?JSValue,
-) anyerror!JSValue {
-    const arena = self.gc_allocator;
-    const call_env = try prepareCallEnv(self, fnode, closure_env, arena, this_value, super_proto, null, private_ctx, args, home_object, true);
-    var instance_proto: ?JSValue = null;
-    defer if (instance_proto) |ip| ip.deinit();
-    if (generator_fn) |fn_val| {
-        instance_proto = try self.getProperty(fn_val, "prototype");
-    }
-    const fs = try arena.create(FiberState);
-    fs.* = .{
-        .is_generator = true,
-        .is_async = false,
-        .interp = self,
-        .fiber = undefined,
-        .fnode = fnode,
-        .closure_env = call_env,
-        .this_value = null,
-        .private_ctx = private_ctx,
-        .args = try arena.alloc(JSValue, 0),
-    };
-    fs.fiber = try fiber_mod.Fiber.init(arena, fiberEntry, fs);
-    try self.gcTrackFiberState(fs);
-    var obj = try self.gcNewObject();
-    if (instance_proto) |ip| {
-        if (builtins.isObjectLike(ip)) {
-            try self.setOwnedPrototype(obj, ip);
-        } else if (self.protos.generator_proto.isObject()) {
-            try obj.asObject().value.setPrototype(&self.protos.generator_proto.asObject().value);
-        }
-    } else if (self.protos.generator_proto.isObject()) {
-        try obj.asObject().value.setPrototype(&self.protos.generator_proto.asObject().value);
-    } else if (self.iterator_prototype) |p| {
-        try obj.asObject().value.setPrototype(&p.asObject().value);
-    }
-    try self.generator_fibers.put(self.gc_allocator, @intFromPtr(obj.asObject()), fs);
-    return obj;
-}
-
-/// Calling `async function` starts the body IMMEDIATELY on its fiber
-/// (synchronous until the first await -- real semantics) and returns
-/// the promise; completion settles it from inside the entry.
-pub fn runAsyncFunction(self: *Interpreter, fnode: *zfunctions.FunctionNode, closure_env: *Environment, this_value: ?JSValue, super_proto: ?JSValue, private_ctx: ?*anyopaque, args: []const JSValue, home_object: ?JSValue) anyerror!JSValue {
-    const arena = self.gc_allocator;
-    const fs = try arena.create(FiberState);
-    fs.* = .{
-        .is_generator = false,
-        .is_async = true,
-        .interp = self,
-        .fiber = undefined,
-        .fnode = fnode,
-        .closure_env = closure_env,
-        .this_value = if (this_value) |tv| tv.retain() else null,
-        .super_proto = if (super_proto) |sp| sp.retain() else null,
-        .home_object = if (home_object) |ho| ho.retain() else null,
-        .private_ctx = private_ctx,
-        .args = try retainedCopy(arena, args),
-        .promise = try self.gcNewPromise(),
-    };
-    fs.fiber = try fiber_mod.Fiber.init(arena, fiberEntry, fs);
-    try self.gcTrackFiberState(fs);
-    try self.resumeFiber(fs);
-    // `fs` keeps its own reference (used later by resolvePromise/
-    // rejectPromiseValue when the body settles) -- the caller gets an
-    // independent one. Before uniform-ownership-contract.md's Etapa 1,
-    // this call's result was implicitly borrowed by convention (nobody
-    // freed a discarded call result), so aliasing the same box was
-    // invisible; now that discarded values are freed, this needs its
-    // own copy like every other "producer" in the migration.
-    return fs.promise.?.retain();
-}
-
-/// Calling `async function*`/`async *method(){}` builds an async
-/// generator object: like makeGeneratorObject, but `next` is
-/// asyncGeneratorNext (returns a promise per call) and the
-/// self-iterator hook is keyed by Symbol.asyncIterator, not
-/// Symbol.iterator (spec: AsyncGenerator.prototype[Symbol.asyncIterator]
-/// returns `this`). Parameter binding runs synchronously at call time;
-/// the body runs nothing until the first next(), same as a sync generator.
-pub fn makeAsyncGeneratorObject(
-    self: *Interpreter,
-    fnode: *zfunctions.FunctionNode,
-    closure_env: *Environment,
-    this_value: ?JSValue,
-    super_proto: ?JSValue,
-    private_ctx: ?*anyopaque,
-    args: []const JSValue,
-    home_object: ?JSValue,
-    generator_fn: ?JSValue,
-) anyerror!JSValue {
-    const arena = self.gc_allocator;
-    const call_env = try prepareCallEnv(self, fnode, closure_env, arena, this_value, super_proto, null, private_ctx, args, home_object, true);
-    var instance_proto: ?JSValue = null;
-    defer if (instance_proto) |ip| ip.deinit();
-    if (generator_fn) |fn_val| {
-        instance_proto = try self.getProperty(fn_val, "prototype");
-    }
-    const fs = try arena.create(FiberState);
-    fs.* = .{
-        .is_generator = true,
-        .is_async = true,
-        .interp = self,
-        .fiber = undefined,
-        .fnode = fnode,
-        .closure_env = call_env,
-        .this_value = null,
-        .private_ctx = private_ctx,
-        .args = try arena.alloc(JSValue, 0),
-    };
-    fs.fiber = try fiber_mod.Fiber.init(arena, fiberEntry, fs);
-    try self.gcTrackFiberState(fs);
-    var obj = try self.gcNewObject();
-    if (instance_proto) |ip| {
-        if (builtins.isObjectLike(ip)) {
-            try self.setOwnedPrototype(obj, ip);
-        } else if (self.protos.async_generator_proto.isObject()) {
-            try obj.asObject().value.setPrototype(&self.protos.async_generator_proto.asObject().value);
-        }
-    } else if (self.protos.async_generator_proto.isObject()) {
-        try obj.asObject().value.setPrototype(&self.protos.async_generator_proto.asObject().value);
-    }
-    try self.generator_fibers.put(self.gc_allocator, @intFromPtr(obj.asObject()), fs);
-    return obj;
 }
 
 fn asyncCloseOnError(self: *Interpreter, fs: *FiberState, iter: JSValue) void {

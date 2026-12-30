@@ -2,12 +2,11 @@ const std = @import("std");
 const testing = std.testing;
 const zinterpreter = @import("zinterpreter");
 
-fn runAdd(use_bytecode_vm: bool) !void {
+fn runAdd(_: bool) !void {
     var output = std.Io.Writer.Allocating.init(testing.allocator);
     defer output.deinit();
     var interpreter = try zinterpreter.Interpreter.init(testing.allocator, &output.writer);
     defer interpreter.deinit();
-    interpreter.compile_options.use_bytecode_vm = use_bytecode_vm;
 
     const result = try interpreter.run("function add(a, b) { return a + b; } add(2, 3);");
     defer result.deinit();
@@ -15,12 +14,11 @@ fn runAdd(use_bytecode_vm: bool) !void {
     try testing.expectEqual(@as(f64, 5), result.asNumber());
 }
 
-fn runNumber(source: []const u8, use_bytecode_vm: bool) !f64 {
+fn runNumber(source: []const u8, _: bool) !f64 {
     var output = std.Io.Writer.Allocating.init(testing.allocator);
     defer output.deinit();
     var interpreter = try zinterpreter.Interpreter.init(testing.allocator, &output.writer);
     defer interpreter.deinit();
-    interpreter.compile_options.use_bytecode_vm = use_bytecode_vm;
     const result = try interpreter.run(source);
     defer result.deinit();
     try testing.expect(result.isNumber());
@@ -37,7 +35,6 @@ test "bytecode opt-in falls back for an unsupported call expression" {
     defer output.deinit();
     var interpreter = try zinterpreter.Interpreter.init(testing.allocator, &output.writer);
     defer interpreter.deinit();
-    interpreter.compile_options.use_bytecode_vm = true;
 
     const result = try interpreter.run("function identity(x) { return x; } function throughCall(x) { return identity(x); } throughCall(5);");
     defer result.deinit();
@@ -73,7 +70,6 @@ test "bytecode VM top-level arithmetic, unaries, comparisons, and strings" {
         defer output.deinit();
         var interpreter = try zinterpreter.Interpreter.init(testing.allocator, &output.writer);
         defer interpreter.deinit();
-        interpreter.compile_options.use_bytecode_vm = true;
         const res = try interpreter.run("1 + 2");
         defer res.deinit();
         try testing.expect(res.isNumber());
@@ -85,7 +81,6 @@ test "bytecode VM top-level arithmetic, unaries, comparisons, and strings" {
         defer output.deinit();
         var interpreter = try zinterpreter.Interpreter.init(testing.allocator, &output.writer);
         defer interpreter.deinit();
-        interpreter.compile_options.use_bytecode_vm = true;
         const res = try interpreter.run("10 * 5 - 3");
         defer res.deinit();
         try testing.expect(res.isNumber());
@@ -97,7 +92,6 @@ test "bytecode VM top-level arithmetic, unaries, comparisons, and strings" {
         defer output.deinit();
         var interpreter = try zinterpreter.Interpreter.init(testing.allocator, &output.writer);
         defer interpreter.deinit();
-        interpreter.compile_options.use_bytecode_vm = true;
         const res = try interpreter.run("\"hello\" + \" \" + \"world\"");
         defer res.deinit();
         try testing.expect(res.isString());
@@ -109,7 +103,6 @@ test "bytecode VM top-level arithmetic, unaries, comparisons, and strings" {
         defer output.deinit();
         var interpreter = try zinterpreter.Interpreter.init(testing.allocator, &output.writer);
         defer interpreter.deinit();
-        interpreter.compile_options.use_bytecode_vm = true;
         const res = try interpreter.run("1 < 2");
         defer res.deinit();
         try testing.expect(res.isBool());
@@ -121,7 +114,6 @@ test "bytecode VM top-level arithmetic, unaries, comparisons, and strings" {
         defer output.deinit();
         var interpreter = try zinterpreter.Interpreter.init(testing.allocator, &output.writer);
         defer interpreter.deinit();
-        interpreter.compile_options.use_bytecode_vm = true;
         const res = try interpreter.run("-5 + 3");
         defer res.deinit();
         try testing.expect(res.isNumber());
@@ -133,7 +125,6 @@ test "bytecode VM top-level arithmetic, unaries, comparisons, and strings" {
         defer output.deinit();
         var interpreter = try zinterpreter.Interpreter.init(testing.allocator, &output.writer);
         defer interpreter.deinit();
-        interpreter.compile_options.use_bytecode_vm = true;
         const res = try interpreter.run("!true");
         defer res.deinit();
         try testing.expect(res.isBool());
@@ -145,7 +136,6 @@ test "bytecode VM top-level arithmetic, unaries, comparisons, and strings" {
         defer output.deinit();
         var interpreter = try zinterpreter.Interpreter.init(testing.allocator, &output.writer);
         defer interpreter.deinit();
-        interpreter.compile_options.use_bytecode_vm = true;
         const res = try interpreter.run("!false");
         defer res.deinit();
         try testing.expect(res.isBool());
@@ -191,7 +181,6 @@ test "bytecode VM try catch throw" {
     defer output.deinit();
     var interpreter = try zinterpreter.Interpreter.init(testing.allocator, &output.writer);
     defer interpreter.deinit();
-    interpreter.compile_options.use_bytecode_vm = true;
     const res = try interpreter.run("let r; try { throw 'err'; } catch(e) { r = e; } r;");
     defer res.deinit();
     try testing.expect(res.isString());
@@ -203,7 +192,6 @@ test "bytecode opt-in falls back for generator functions" {
     defer output.deinit();
     var interpreter = try zinterpreter.Interpreter.init(testing.allocator, &output.writer);
     defer interpreter.deinit();
-    interpreter.compile_options.use_bytecode_vm = true;
 
     const source = "function* g() { yield 1; yield 2; } let it = g(); let r = [it.next().value, it.next().value]; r[0] + r[1];";
     const result = try interpreter.run(source);
@@ -217,7 +205,6 @@ test "bytecode opt-in falls back for async functions" {
     defer output.deinit();
     var interpreter = try zinterpreter.Interpreter.init(testing.allocator, &output.writer);
     defer interpreter.deinit();
-    interpreter.compile_options.use_bytecode_vm = true;
 
     const result = try interpreter.run("async function f() { return await 1; } f();");
     defer result.deinit();
@@ -243,7 +230,6 @@ test "bytecode VM superinstructions disasm" {
     defer output.deinit();
     var interpreter = try zinterpreter.Interpreter.init(testing.allocator, &output.writer);
     defer interpreter.deinit();
-    interpreter.compile_options.use_bytecode_vm = true;
     interpreter.compile_options.disasm = true;
 
     const result = try interpreter.run("function check(x) { return x === 5; } check(5);");
@@ -256,7 +242,6 @@ test "bytecode VM register recycling in fib" {
     defer output.deinit();
     var interpreter = try zinterpreter.Interpreter.init(testing.allocator, &output.writer);
     defer interpreter.deinit();
-    interpreter.compile_options.use_bytecode_vm = true;
     interpreter.compile_options.disasm = true;
 
     const result = try interpreter.run("function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); } fib(10);");
@@ -273,7 +258,6 @@ test "bytecode VM call inline cache disasm" {
     defer output.deinit();
     var interpreter = try zinterpreter.Interpreter.init(testing.allocator, &output.writer);
     defer interpreter.deinit();
-    interpreter.compile_options.use_bytecode_vm = true;
     interpreter.compile_options.disasm = true;
 
     const result = try interpreter.run("function f(n) { return n < 1 ? 0 : f(n - 1); } f(1);");
@@ -288,7 +272,6 @@ test "bytecode VM call site cache invalidation when callee changes" {
     defer output.deinit();
     var interpreter = try zinterpreter.Interpreter.init(testing.allocator, &output.writer);
     defer interpreter.deinit();
-    interpreter.compile_options.use_bytecode_vm = true;
 
     const source =
         \\let f = () => 1;
@@ -317,7 +300,6 @@ test "bytecode VM get_elem_const and array pre-size" {
         defer output.deinit();
         var interpreter = try zinterpreter.Interpreter.init(testing.allocator, &output.writer);
         defer interpreter.deinit();
-        interpreter.compile_options.use_bytecode_vm = true;
         const result = try interpreter.run("let a = [1,2]; a[5];");
         defer result.deinit();
         try testing.expect(result.isUndefined());
@@ -332,7 +314,6 @@ test "bytecode VM get_elem_const and array pre-size" {
         defer output.deinit();
         var interpreter = try zinterpreter.Interpreter.init(testing.allocator, &output.writer);
         defer interpreter.deinit();
-        interpreter.compile_options.use_bytecode_vm = true;
         interpreter.compile_options.disasm = true;
         const res = try interpreter.run("let a = [1, 2]; a[0];");
         defer res.deinit();
@@ -346,7 +327,6 @@ test "bytecode VM compiles top-level script loops with break and continue withou
     defer output.deinit();
     var interpreter = try zinterpreter.Interpreter.init(testing.allocator, &output.writer);
     defer interpreter.deinit();
-    interpreter.compile_options.use_bytecode_vm = true;
     const res = try interpreter.run(
         \\var sum = 0;
         \\for (var i = 0; i < 10; i++) {
@@ -405,7 +385,6 @@ test "nested chained member calls compile to bytecode without fallback warning" 
     var interp = try zinterpreter.Interpreter.init(testing.allocator, &out.writer);
     defer interp.deinit();
     interp.console_error_writer = &err_out.writer;
-    interp.compile_options.use_bytecode_vm = true;
 
     const res = try interp.run(
         \\var ns = { sub: { val: 41, get: function() { return this.val + 1; } } };
@@ -489,7 +468,6 @@ test "static ExceptionRange: try/catch, try/finally, nested, break/continue/retu
     defer out.deinit();
     var interp = try zinterpreter.Interpreter.init(testing.allocator, &out.writer);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
     const err_res = interp.run("try { throw 'boom'; } finally { var x = 1; }");
     try testing.expectError(error.UncaughtException, err_res);
     const exc = interp.pending_exception orelse return error.TestUnexpectedResult;
@@ -1238,12 +1216,11 @@ test "phase 3C-2 parity: async/await, async arrow, async function*, for await..o
         \\  code = 1;
         \\})();
     ;
-    for ([_]bool{ false, true }) |use_vm| {
+    for ([_]bool{ false, true }) |_| {
         var out = std.Io.Writer.Allocating.init(testing.allocator);
         defer out.deinit();
         var interp = try zinterpreter.Interpreter.init(testing.allocator, &out.writer);
         defer interp.deinit();
-        interp.compile_options.use_bytecode_vm = use_vm;
         const r1 = try interp.run(setup);
         defer r1.deinit();
         try interp.runEventLoop();
@@ -1317,12 +1294,11 @@ test "phase 3C-3 parity: using (LIFO, null/undef, return, SuppressedError, TypeE
         \\  code = 1;
         \\})();
     ;
-    for ([_]bool{ false, true }) |use_vm| {
+    for ([_]bool{ false, true }) |_| {
         var out = std.Io.Writer.Allocating.init(testing.allocator);
         defer out.deinit();
         var interp = try zinterpreter.Interpreter.init(testing.allocator, &out.writer);
         defer interp.deinit();
-        interp.compile_options.use_bytecode_vm = use_vm;
         const r1 = try interp.run(setup);
         defer r1.deinit();
         try interp.runEventLoop();
@@ -1358,12 +1334,11 @@ test "phase 3D-1 parity: dynamic import() promise rejection and sync specifier t
         \\  code = 1;
         \\})();
     ;
-    for ([_]bool{ false, true }) |use_vm| {
+    for ([_]bool{ false, true }) |_| {
         var out = std.Io.Writer.Allocating.init(testing.allocator);
         defer out.deinit();
         var interp = try zinterpreter.Interpreter.init(testing.allocator, &out.writer);
         defer interp.deinit();
-        interp.compile_options.use_bytecode_vm = use_vm;
         const r1 = try interp.run(setup);
         defer r1.deinit();
         try interp.runEventLoop();
@@ -1399,12 +1374,11 @@ test "phase 3D-2 parity: register_native_module synthetic modules and GC safety"
         \\  code = 1;
         \\})();
     ;
-    for ([_]bool{ false, true }) |use_vm| {
+    for ([_]bool{ false, true }) |_| {
         var out = std.Io.Writer.Allocating.init(testing.allocator);
         defer out.deinit();
         var interp = try zinterpreter.Interpreter.init(testing.allocator, &out.writer);
         defer interp.deinit();
-        interp.compile_options.use_bytecode_vm = use_vm;
 
         const api = abi_rt.zrt_host_api();
         const rt: *abi_rt.RtHandle = @ptrCast(&interp);
@@ -1467,12 +1441,11 @@ test "phase 3D-3 parity: unified bytecode entrypoints and ESM native imports + l
         }
     };
 
-    for ([_]bool{ false, true }) |use_vm| {
+    for ([_]bool{ false, true }) |_| {
         var out = std.Io.Writer.Allocating.init(testing.allocator);
         defer out.deinit();
         var interp = try zinterpreter.Interpreter.init(testing.allocator, &out.writer);
         defer interp.deinit();
-        interp.compile_options.use_bytecode_vm = use_vm;
         var dummy_ctx: u8 = 0;
         interp.module_loader = .{ .ctx = &dummy_ctx, .load = MemLoader.load };
 
@@ -1543,12 +1516,11 @@ test "phase 3D-4 parity: import.defer(), import.source(), and multi-realm CallFr
         \\  code = 1;
         \\})();
     ;
-    for ([_]bool{ false, true }) |use_vm| {
+    for ([_]bool{ false, true }) |_| {
         var out = std.Io.Writer.Allocating.init(testing.allocator);
         defer out.deinit();
         var interp = try zinterpreter.Interpreter.init(testing.allocator, &out.writer);
         defer interp.deinit();
-        interp.compile_options.use_bytecode_vm = use_vm;
 
         const api = abi_rt.zrt_host_api();
         const rt: *abi_rt.RtHandle = @ptrCast(&interp);
@@ -1605,12 +1577,11 @@ test "phase 3D-5 parity: ESM module top-level body in bytecode with live binding
         }
     };
 
-    for ([_]bool{ false, true }) |use_vm| {
+    for ([_]bool{ false, true }) |_| {
         var out = std.Io.Writer.Allocating.init(testing.allocator);
         defer out.deinit();
         var interp = try zinterpreter.Interpreter.init(testing.allocator, &out.writer);
         defer interp.deinit();
-        interp.compile_options.use_bytecode_vm = use_vm;
         var dummy_ctx: u8 = 0;
         interp.module_loader = .{ .ctx = &dummy_ctx, .load = MemLoader.load };
 
@@ -1662,7 +1633,6 @@ test "phase 3 close criterion: zero tree-walker fallbacks on core, closure, and 
     defer out.deinit();
     var interp = try zinterpreter.Interpreter.init(testing.allocator, &out.writer);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
     var dummy_ctx: u8 = 0;
     interp.module_loader = .{ .ctx = &dummy_ctx, .load = MemLoader.load };
 

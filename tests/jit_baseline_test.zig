@@ -39,7 +39,6 @@ test "baseline JIT compiles and executes fib(20), NaN arithmetic, string bailout
         defer allocating.deinit();
         var interp = try Interpreter.init(std.testing.allocator, &allocating.writer);
         defer interp.deinit();
-        interp.compile_options.use_bytecode_vm = true;
 
         const res = try interp.run(
             \\function fib(n) {
@@ -64,7 +63,6 @@ test "baseline JIT compiles and executes fib(20), NaN arithmetic, string bailout
         defer allocating.deinit();
         var interp = try Interpreter.init(std.testing.allocator, &allocating.writer);
         defer interp.deinit();
-        interp.compile_options.use_bytecode_vm = true;
 
         const res = try interp.run(
             \\function calc(a, b) {
@@ -95,7 +93,6 @@ test "baseline JIT compiles and executes fib(20), NaN arithmetic, string bailout
         defer allocating.deinit();
         var interp = try Interpreter.init(std.testing.allocator, &allocating.writer);
         defer interp.deinit();
-        interp.compile_options.use_bytecode_vm = true;
 
         try std.testing.expectError(
             error.UncaughtException,
@@ -121,7 +118,6 @@ test "baseline JIT compiles closures with load_global/store_global, multiple clo
         defer allocating.deinit();
         var interp = try Interpreter.init(std.testing.allocator, &allocating.writer);
         defer interp.deinit();
-        interp.compile_options.use_bytecode_vm = true;
 
         const res = try interp.run(
             \\function makeCounter() {
@@ -152,7 +148,6 @@ test "baseline JIT compiles closures with load_global/store_global, multiple clo
         defer allocating.deinit();
         var interp = try Interpreter.init(std.testing.allocator, &allocating.writer);
         defer interp.deinit();
-        interp.compile_options.use_bytecode_vm = true;
 
         const res = try interp.run(
             \\let g = 0;
@@ -185,7 +180,6 @@ test "baseline JIT OSR compiles hot array loops, handles mid-loop type bailout w
         defer allocating.deinit();
         var interp = try Interpreter.init(std.testing.allocator, &allocating.writer);
         defer interp.deinit();
-        interp.compile_options.use_bytecode_vm = true;
 
         const res = try interp.run(
             \\function arrayLoop(n) {
@@ -210,7 +204,6 @@ test "baseline JIT OSR compiles hot array loops, handles mid-loop type bailout w
         defer allocating.deinit();
         var interp = try Interpreter.init(std.testing.allocator, &allocating.writer);
         defer interp.deinit();
-        interp.compile_options.use_bytecode_vm = true;
 
         const res = try interp.run(
             \\function mixedArrayLoop() {
@@ -238,7 +231,6 @@ test "baseline JIT OSR compiles hot array loops, handles mid-loop type bailout w
         defer allocating.deinit();
         var interp = try Interpreter.init(std.testing.allocator, &allocating.writer);
         defer interp.deinit();
-        interp.compile_options.use_bytecode_vm = true;
 
         const res = try interp.run(
             \\function twoLoops() {
@@ -268,7 +260,6 @@ test "baseline JIT OSR compiles hot array loops, handles mid-loop type bailout w
         defer allocating.deinit();
         var interp = try Interpreter.init(std.testing.allocator, &allocating.writer);
         defer interp.deinit();
-        interp.compile_options.use_bytecode_vm = true;
 
         const res = try interp.run(
             \\function objLoop(n) {
@@ -306,7 +297,6 @@ test "baseline JIT OSR compiles hot array loops, handles mid-loop type bailout w
         defer allocating.deinit();
         var interp = try Interpreter.init(std.testing.allocator, &allocating.writer);
         defer interp.deinit();
-        interp.compile_options.use_bytecode_vm = true;
 
         const res = try interp.run(
             \\function overwriteAndHeapElemLoop() {
@@ -340,7 +330,6 @@ test "baseline JIT Phase 3B executes div_num, mod_num, neg, bitwise, comparisons
         defer allocating.deinit();
         var interp = try Interpreter.init(std.testing.allocator, &allocating.writer);
         defer interp.deinit();
-        interp.compile_options.use_bytecode_vm = true;
 
         const res = try interp.run(
             \\function isPrime(n) {
@@ -380,7 +369,6 @@ test "baseline JIT Phase 3B executes div_num, mod_num, neg, bitwise, comparisons
         defer allocating.deinit();
         var interp = try Interpreter.init(std.testing.allocator, &allocating.writer);
         defer interp.deinit();
-        interp.compile_options.use_bytecode_vm = true;
 
         const res = try interp.run(
             \\function bitOps(a, b) {
@@ -410,7 +398,6 @@ test "baseline JIT Phase 3B executes div_num, mod_num, neg, bitwise, comparisons
         defer allocating.deinit();
         var interp = try Interpreter.init(std.testing.allocator, &allocating.writer);
         defer interp.deinit();
-        interp.compile_options.use_bytecode_vm = true;
 
         const res = try interp.run(
             \\function dynamicElemLoop(n) {
@@ -435,7 +422,6 @@ test "baseline JIT Phase 3B executes div_num, mod_num, neg, bitwise, comparisons
         defer allocating.deinit();
         var interp = try Interpreter.init(std.testing.allocator, &allocating.writer);
         defer interp.deinit();
-        interp.compile_options.use_bytecode_vm = true;
 
         const res = try interp.run(
             \\function ieeeCheck(a, b) {
@@ -471,7 +457,6 @@ test "baseline JIT OSR compiles direct calls to closures and helper functions, h
         defer allocating.deinit();
         var interp = try Interpreter.init(std.testing.allocator, &allocating.writer);
         defer interp.deinit();
-        interp.compile_options.use_bytecode_vm = true;
 
         const res = try interp.run(
             \\function makeCounter() {
@@ -504,7 +489,6 @@ test "baseline JIT OSR compiles direct calls to closures and helper functions, h
         defer allocating.deinit();
         var interp = try Interpreter.init(std.testing.allocator, &allocating.writer);
         defer interp.deinit();
-        interp.compile_options.use_bytecode_vm = true;
 
         // 2a. Callee reassignment (.call)
         {
@@ -558,7 +542,6 @@ test "baseline JIT OSR compiles direct calls to closures and helper functions, h
         defer allocating.deinit();
         var interp = try Interpreter.init(std.testing.allocator, &allocating.writer);
         defer interp.deinit();
-        interp.compile_options.use_bytecode_vm = true;
 
         const res = try interp.run(
             \\function helper(x) { return x; }
@@ -591,7 +574,6 @@ test "baseline JIT Phase 4B fast self-recursion executes fib(20), handles deep r
         defer allocating.deinit();
         var interp = try Interpreter.init(std.testing.allocator, &allocating.writer);
         defer interp.deinit();
-        interp.compile_options.use_bytecode_vm = true;
 
         const res = try interp.run(
             \\function fib(n) {
@@ -612,7 +594,6 @@ test "baseline JIT Phase 4B fast self-recursion executes fib(20), handles deep r
         defer allocating.deinit();
         var interp = try Interpreter.init(std.testing.allocator, &allocating.writer);
         defer interp.deinit();
-        interp.compile_options.use_bytecode_vm = true;
 
         try std.testing.expectError(
             error.UncaughtException,
@@ -631,7 +612,6 @@ test "baseline JIT Phase 4B fast self-recursion executes fib(20), handles deep r
         defer allocating.deinit();
         var interp = try Interpreter.init(std.testing.allocator, &allocating.writer);
         defer interp.deinit();
-        interp.compile_options.use_bytecode_vm = true;
 
         const res = try interp.run(
             \\function fib(n) {
@@ -661,7 +641,6 @@ test "baseline JIT Phase 4C caches hot numeric locals in xmm4..xmm15, handles Na
         defer allocating.deinit();
         var interp = try Interpreter.init(std.testing.allocator, &allocating.writer);
         defer interp.deinit();
-        interp.compile_options.use_bytecode_vm = true;
 
         const res = try interp.run(
             \\var sum = 0;
@@ -681,7 +660,6 @@ test "baseline JIT Phase 4C caches hot numeric locals in xmm4..xmm15, handles Na
         defer allocating.deinit();
         var interp = try Interpreter.init(std.testing.allocator, &allocating.writer);
         defer interp.deinit();
-        interp.compile_options.use_bytecode_vm = true;
 
         const res = try interp.run(
             \\var acc = 10;
@@ -701,7 +679,6 @@ test "baseline JIT Phase 4C caches hot numeric locals in xmm4..xmm15, handles Na
         defer allocating.deinit();
         var interp = try Interpreter.init(std.testing.allocator, &allocating.writer);
         defer interp.deinit();
-        interp.compile_options.use_bytecode_vm = true;
 
         const res = try interp.run(
             \\var arr = [10, 20, 30, 40, 50];
@@ -729,7 +706,6 @@ test "baseline JIT Phase 4D eliminates bailouts in bitwise sieve with array, mod
     defer allocating.deinit();
     var interp = try Interpreter.init(std.testing.allocator, &allocating.writer);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
 
     const res = try interp.run(
         \\function runSieveBitwise(n) {
@@ -765,7 +741,6 @@ test "baseline JIT Phase 5A hot loop reading and writing object properties (IC h
     defer allocating.deinit();
     var interp = try Interpreter.init(std.testing.allocator, &allocating.writer);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
 
     const res = try interp.run(
         \\function runHotProps(n) {
@@ -795,7 +770,6 @@ test "baseline JIT Phase 5A polymorphic loop alternating 2 shapes fallback" {
     defer allocating.deinit();
     var interp = try Interpreter.init(std.testing.allocator, &allocating.writer);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
 
     const res = try interp.run(
         \\function runPoly(n) {
@@ -825,7 +799,6 @@ test "baseline JIT Phase 5A frozen object and accessor fall back to slow path" {
     defer allocating.deinit();
     var interp = try Interpreter.init(std.testing.allocator, &allocating.writer);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
 
     const res = try interp.run(
         \\function runFrozenAndAccessor() {
@@ -861,7 +834,6 @@ test "baseline JIT OSR preserves non-hoisted ArrayBox across uncached index load
     defer writer.deinit();
     var interp = try Interpreter.init(allocator, &writer.writer);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
 
     const res = try interp.run(
         \\function qsort(arr, lo, hi) {
@@ -903,7 +875,6 @@ test "baseline JIT Phase J1: new Array(n) bytecode+OSR, member compound assign s
     defer writer.deinit();
     var interp = try Interpreter.init(allocator, &writer.writer);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
 
     const res = try interp.run(
         \\function testJ1() {
@@ -946,7 +917,6 @@ test "bytecode VM regressions: array defineProperty accessor, omitted params res
     defer writer.deinit();
     var interp = try Interpreter.init(allocator, &writer.writer);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
 
     const res = try interp.run(
         \\// 1. Array index accessor defined via Object.defineProperty read from bytecode
@@ -1002,7 +972,6 @@ test "baseline JIT Phase J2.1: Math.sqrt OSR intrinsic (IEEE-754 + monkey-patch 
     defer writer.deinit();
     var interp = try Interpreter.init(allocator, &writer.writer);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
 
     const res = try interp.run(
         \\// 1. Math.sqrt OSR: positive, 0, negative -> NaN
@@ -1086,7 +1055,6 @@ test "baseline JIT Phase J2.2B: hoisted (ptr, len), RC bailout on heap overwrite
     defer writer.deinit();
     var interp = try Interpreter.init(allocator, &writer.writer);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
 
     const res = try interp.run(
         \\// 1. Overwriting hoisted array slot containing heap object/string must bail out cleanly with 0 leaks
@@ -1200,7 +1168,6 @@ test "baseline JIT Phase J2.2A: let and const OSR loops, lexical shadowing, cons
     defer allocating.deinit();
     var interp = try Interpreter.init(std.testing.allocator, &allocating.writer);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
 
     const res = try interp.run(
         \\// 1. Hot OSR loops with let/const, sequential for(let i) loops, and multi-level block shadowing
@@ -1331,7 +1298,6 @@ test "baseline JIT Phase J2.2A: TypedArray OSR fast-path (Float64Array, Int32Arr
     defer allocating.deinit();
     var interp = try Interpreter.init(std.testing.allocator, &allocating.writer);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
 
     const res = try interp.run(
         \\// 1. Float64Array OSR: direct f64 load/store, blur1d (i+-1), Math.sqrt, -0.0, and raw NaN canonicalization
@@ -1446,7 +1412,6 @@ test "baseline JIT Phase J2.3: OSR object property IC (nbody object array, polym
     defer allocating.deinit();
     var interp = try Interpreter.init(std.testing.allocator, &allocating.writer);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
 
     const res = try interp.run(
         \\// 1. N-body style OSR loop over an array of body objects (get_prop + compound set_prop -= / += + Math.sqrt)
@@ -1640,7 +1605,6 @@ test "baseline JIT Phase J2.4: String .length and .charCodeAt intrinsics in whol
     defer allocating.deinit();
     var interp = try Interpreter.init(std.testing.allocator, &allocating.writer);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
 
     const res = try interp.run(
         \\// 1. rut_dv style whole-function JIT called from hot OSR loop with read-only String arguments
@@ -1754,7 +1718,6 @@ test "baseline JIT Phase J2.4B: FastIntAscii tier for rut_dv, borrowed string ar
     defer allocating.deinit();
     var interp = try Interpreter.init(std.testing.allocator, &allocating.writer);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
 
     const res = try interp.run(
         \\function rut_dv(s) {
@@ -1898,7 +1861,6 @@ test "baseline JIT string layout offsets, charCodeAt bounds-check NaN, and OSR 8
     defer allocating.deinit();
     var interp = try Interpreter.init(std.testing.allocator, &allocating.writer);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
 
     const res = try interp.run(
         \\// Whole-function JIT: out-of-bounds charCodeAt (>= len and < 0) must return NaN
@@ -1963,7 +1925,6 @@ test "baseline JIT FastIntAscii micro-optimizations: reverse loop bounds elision
     defer allocating.deinit();
     var interp = try Interpreter.init(std.testing.allocator, &allocating.writer);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
 
     const res = try interp.run(
         \\// 1. Canonical rut_dv (reverse loop i = s.length - 1; i >= 0; i--, ASCII sub 48, non-neg mul, ternary cmov, % 11)
@@ -2048,7 +2009,6 @@ test "baseline JIT Phase J2.5: OSR binary search i32 index elision, nested matmu
     defer allocating.deinit();
     var interp = try Interpreter.init(std.testing.allocator, &allocating.writer);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
 
     const res = try interp.run(
         \\// 1. Binary search with >> 1 and >>> 1, boundary indices (0, n-1), and not-found keys
@@ -2168,7 +2128,6 @@ test "baseline JIT Phase J3.1 & J3.2: OSR heap property ICs, inline load_global 
     defer allocating.deinit();
     var interp = try Interpreter.init(std.testing.allocator, &allocating.writer);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
 
     const res = try interp.run(
         \\// 1. J3.1: Linked-list / object-graph traversal and heap property set_prop/get_prop in OSR
@@ -2309,7 +2268,6 @@ test "baseline JIT Phase J3.3: OSR inlining of small leaf functions and prototyp
     defer allocating.deinit();
     var interp = try Interpreter.init(std.testing.allocator, &allocating.writer);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = true;
 
     const res = try interp.run(
         \\function Point(x, y) { this.x = x; this.y = y; }
@@ -2377,7 +2335,6 @@ test "baseline JIT J-Port 0: SSE4.1 fallback, slab cleanup on bailout, and TLS-f
         defer allocating.deinit();
         var interp = try Interpreter.init(std.testing.allocator, &allocating.writer);
         defer interp.deinit();
-        interp.compile_options.use_bytecode_vm = true;
 
         const res = try interp.run(
             \\function roundBench() {
@@ -2422,7 +2379,6 @@ test "baseline JIT J-Port 0: SSE4.1 fallback, slab cleanup on bailout, and TLS-f
             defer allocating.deinit();
             var interp = try Interpreter.init(std.testing.allocator, &allocating.writer);
             defer interp.deinit();
-            interp.compile_options.use_bytecode_vm = true;
 
             const res = try interp.run(
                 \\var g = 1;
