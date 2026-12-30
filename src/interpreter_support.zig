@@ -7,7 +7,6 @@
 const std = @import("std");
 const zvalue = @import("zvalue");
 const JSValue = zvalue.JSValue;
-const zparser = @import("zparser");
 const zregex = @import("zregex");
 const zbigint = @import("zbigint");
 const zbuffer = @import("zbuffer");
@@ -609,7 +608,7 @@ pub fn looseEqualsJS(self: *Interpreter, allocator: std.mem.Allocator, a: JSValu
 /// `!==`) -- real JS allows those to mix BigInt and Number without
 /// throwing, and `coercion.zig` already handles that mixing itself
 /// (no throw machinery needed for a comparison).
-pub fn bigintArithmetic(self: *Interpreter, op: zparser.BinaryOp, left: JSValue, right: JSValue) anyerror!?JSValue {
+pub fn bigintArithmetic(self: *Interpreter, op: coercion.BinaryOp, left: JSValue, right: JSValue) anyerror!?JSValue {
     const l_big = left.isBigInt();
     const r_big = right.isBigInt();
     if (!l_big and !r_big) return null;

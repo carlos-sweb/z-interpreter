@@ -28,6 +28,7 @@ const zstatements = @import("zstatements");
 const zfunctions = @import("zfunctions");
 const zvalue = @import("zvalue");
 const JSValue = zvalue.JSValue;
+const coercion = @import("coercion.zig");
 const abi_rt = @import("abi_rt");
 const fiber_mod = @import("fiber.zig");
 
@@ -110,7 +111,7 @@ pub export fn zrt_eval_binary_op(
     rhs_bits: abi_rt.JsBits,
 ) callconv(.c) abi_rt.CallResult {
     const it: *Interpreter = @ptrCast(@alignCast(rt));
-    const bop: zparser.BinaryOp = switch (op) {
+    const bop: coercion.BinaryOp = switch (op) {
         .add => .add,
         .sub => .sub,
         .mul => .mul,
@@ -574,7 +575,7 @@ pub export fn zrt_to_primitive_string(rt: *abi_rt.RtHandle, val_bits: abi_rt.JsB
 
 pub export fn zrt_loose_eq(rt: *abi_rt.RtHandle, lhs_bits: abi_rt.JsBits, rhs_bits: abi_rt.JsBits, is_ne: u8) callconv(.c) abi_rt.CallResult {
     const it: *Interpreter = @ptrCast(@alignCast(rt));
-    const bop: zparser.BinaryOp = if (is_ne != 0) .ne else .eq;
+    const bop: coercion.BinaryOp = if (is_ne != 0) .ne else .eq;
     const res = it.applyBinaryOp(bop, .{ .bits = lhs_bits }, .{ .bits = rhs_bits }) catch |err| {
         return .{ .err_code = @backingInt(zrtErrCode(err)) };
     };
@@ -5385,7 +5386,6 @@ fn fromAsyncBody(self: *Interpreter, fs: *FiberState) anyerror!JSValue {
     }
     defer using_sync.deinit();
 
-    const coercion = @import("coercion.zig");
     const has_async_iter = !using_async.isUndefined() and !using_async.isNull();
     const has_sync_iter = !using_sync.isUndefined() and !using_sync.isNull();
     if (has_async_iter or has_sync_iter) {

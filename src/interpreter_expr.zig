@@ -16,10 +16,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const zvalue = @import("zvalue");
 const JSValue = zvalue.JSValue;
-const zparser = @import("zparser");
 const zobject = @import("zobject");
 const znumber = @import("znumber");
-const zfunctions = @import("zfunctions");
 const zbigint = @import("zbigint");
 const zstring = @import("zstring");
 const zarray = @import("zarray");
@@ -299,7 +297,7 @@ pub fn evalIn(self: *Interpreter, l: JSValue, r: JSValue) anyerror!JSValue {
     };
 }
 
-fn numericBinaryFastPath(op: zparser.BinaryOp, left: JSValue, right: JSValue) ?JSValue {
+fn numericBinaryFastPath(op: coercion.BinaryOp, left: JSValue, right: JSValue) ?JSValue {
     if (!left.isNumber() or !right.isNumber()) return null;
     const l = left.asNumber();
     const r = right.asNumber();
@@ -328,7 +326,7 @@ fn numericBinaryFastPath(op: zparser.BinaryOp, left: JSValue, right: JSValue) ?J
 /// primitives. `==`/`!=` keep `looseEqualsJS`, which does its own
 /// spec-shaped reduction. Shared by binary expressions and compound
 /// assignment.
-pub fn applyBinaryOp(self: *Interpreter, op: zparser.BinaryOp, l: JSValue, r: JSValue) anyerror!JSValue {
+pub fn applyBinaryOp(self: *Interpreter, op: coercion.BinaryOp, l: JSValue, r: JSValue) anyerror!JSValue {
     const allocator = self.gc_allocator;
     switch (op) {
         .instanceof, .in => unreachable,

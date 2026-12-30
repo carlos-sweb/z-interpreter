@@ -7,8 +7,6 @@
 const std = @import("std");
 const zvalue = @import("zvalue");
 const JSValue = zvalue.JSValue;
-const zparser = @import("zparser");
-const zstatements = @import("zstatements");
 const zstring = @import("zstring");
 
 const coercion = @import("coercion.zig");

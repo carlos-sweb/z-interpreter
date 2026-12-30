@@ -2,7 +2,6 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const zvalue = @import("zvalue");
 const znumber = @import("znumber");
-const zparser = @import("zparser");
 const zbigint = @import("zbigint");
 const zstring = @import("zstring");
 const JSValue = zvalue.JSValue;
@@ -352,11 +351,36 @@ fn compareRelational(allocator: Allocator, left: JSValue, right: JSValue) !?std.
     return std.math.order(ln, rn);
 }
 
+pub const BinaryOp = enum {
+    add,
+    sub,
+    mul,
+    div,
+    mod,
+    pow,
+    lt,
+    gt,
+    le,
+    ge,
+    eqeqeq,
+    noteqeq,
+    eq,
+    ne,
+    bitand,
+    bitor,
+    bitxor,
+    shl,
+    shr,
+    ushr,
+    instanceof,
+    in,
+};
+
 /// Evaluates every non-short-circuiting BinaryOp. `&&`/`||`/`??` and their
 /// compound-assignment forms are short-circuiting and live in the
 /// interpreter's own expression evaluator instead, since they must not
 /// eagerly evaluate the right operand.
-pub fn binaryOp(allocator: Allocator, op: zparser.BinaryOp, left: JSValue, right: JSValue) !JSValue {
+pub fn binaryOp(allocator: Allocator, op: BinaryOp, left: JSValue, right: JSValue) !JSValue {
     return switch (op) {
         // String-concat is always intercepted by the interpreter's own
         // `stringConcat` BEFORE reaching here (needs `gcNewString` for

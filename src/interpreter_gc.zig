@@ -25,8 +25,6 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const zparser = @import("zparser");
-const zfunctions = @import("zfunctions");
 const zvalue = @import("zvalue");
 const JSValue = zvalue.JSValue;
 const zregex = @import("zregex");
