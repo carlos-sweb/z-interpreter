@@ -1,6 +1,5 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const zstatements = @import("zstatements");
 const zvalue = @import("zvalue");
 const znumber = @import("znumber");
 const JSValue = zvalue.JSValue;
@@ -514,7 +513,7 @@ pub const ModuleRecord = struct {
     path: []const u8,
     source: []const u8 = "",
     fe_program: ?*const abi_fe.FeProgram = null,
-    stmts: []const *zstatements.Statement = &.{},
+    fe_mod: abi_fe.FeModuleDesc = .{},
     env: ?*Environment = null,
     namespace: ?JSValue = null,
     deferred_namespace: ?JSValue = null,
@@ -1880,8 +1879,6 @@ pub const Interpreter = struct {
     pub const runPreload = interpreter_module.runPreload;
     pub const loadModule = interpreter_module.loadModule;
     pub const evalModuleBody = interpreter_module.evalModuleBody;
-    pub const collectDeclaredNames = interpreter_module.collectDeclaredNames;
-    pub const collectPatternNames = interpreter_module.collectPatternNames;
 
     // ===== Fibers (generators / async functions) =====
     pub const resumeFiber = interpreter_runtime.resumeFiber;

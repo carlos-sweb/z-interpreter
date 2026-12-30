@@ -5,9 +5,6 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const zparser = @import("zparser");
-const zstatements = @import("zstatements");
-const zfunctions = @import("zfunctions");
 const json_bridge = @import("json_bridge.zig");
 const zvalue = @import("zvalue");
 const JSValue = zvalue.JSValue;
@@ -75,21 +72,23 @@ fn attrSuffix(kind: ImportAttrType) []const u8 {
     };
 }
 
-fn parseStaticImportAttrs(self: *Interpreter, attrs: []const zstatements.ImportAttribute) anyerror!ImportAttrType {
+fn parseStaticImportAttrs(self: *Interpreter, attrs: []const abi_fe.FeImportAttr) anyerror!ImportAttrType {
     var attr_type: ImportAttrType = .js;
     for (attrs) |a| {
-        if (std.mem.eql(u8, a.key, "type")) {
-            if (std.mem.eql(u8, a.value, "json")) {
+        const k = a.key.slice();
+        const v = a.value.slice();
+        if (std.mem.eql(u8, k, "type")) {
+            if (std.mem.eql(u8, v, "json")) {
                 attr_type = .json;
-            } else if (std.mem.eql(u8, a.value, "text")) {
+            } else if (std.mem.eql(u8, v, "text")) {
                 attr_type = .text;
-            } else if (std.mem.eql(u8, a.value, "bytes")) {
+            } else if (std.mem.eql(u8, v, "bytes")) {
                 attr_type = .bytes;
             } else {
-                return self.throwError(.type_error, "Unsupported import attribute type '{s}'", .{a.value});
+                return self.throwError(.type_error, "Unsupported import attribute type '{s}'", .{v});
             }
         } else {
-            return self.throwError(.type_error, "Unsupported import attribute '{s}'", .{a.key});
+            return self.throwError(.type_error, "Unsupported import attribute '{s}'", .{k});
         }
     }
     return attr_type;
@@ -100,7 +99,7 @@ fn depSpecKey(ast_arena: Allocator, spec: []const u8, attr_type: ImportAttrType)
     return std.fmt.allocPrint(ast_arena, "{s}\x00{s}", .{ spec, attrSuffix(attr_type) });
 }
 
-fn lookupDep(self: *Interpreter, rec: *ModuleRecord, spec: []const u8, attrs: []const zstatements.ImportAttribute) anyerror!?*ModuleRecord {
+fn lookupDep(self: *Interpreter, rec: *ModuleRecord, spec: []const u8, attrs: []const abi_fe.FeImportAttr) anyerror!?*ModuleRecord {
     const attr_type = try parseStaticImportAttrs(self, attrs);
     if (attr_type == .js) return rec.dep_by_spec.get(spec);
     const key = try depSpecKey(self.arena_state.allocator(), spec, attr_type);
@@ -809,9 +808,14 @@ fn parseModuleGraph(self: *Interpreter, specifier: []const u8, referrer: ?[]cons
         else => return error.SyntaxError,
     }
     const is_module = pinfo.is_module != 0;
-    const program = @as([*]const *zstatements.Statement, @ptrCast(@alignCast(pinfo.stmts.ptr)))[0..pinfo.stmts.len];
+    var mod_desc: abi_fe.FeModuleDesc = .{};
     if (is_module) {
-        try validateModuleDeclCollisions(self, program);
+        if (abi_fe.zfe_inspect_module(self.astZIntAlloc(), fe_prog.?, &mod_desc) == 0) {
+            return error.OutOfMemory;
+        }
+        if (mod_desc.has_dup_lex != 0) {
+            return self.throwError(.syntax_error, "Identifier '{s}' has already been declared", .{mod_desc.dup_lex_name.slice()});
+        }
     }
 
     const rec = try gc.create(ModuleRecord);
@@ -819,8 +823,8 @@ fn parseModuleGraph(self: *Interpreter, specifier: []const u8, referrer: ?[]cons
         .path = loaded.path,
         .source = pinfo.source(),
         .fe_program = fe_prog,
-        .stmts = program,
-        .has_tla = if (is_module) programHasTopLevelAwait(program) else false,
+        .fe_mod = mod_desc,
+        .has_tla = if (is_module) mod_desc.has_tla != 0 else false,
         .is_module = is_module,
         .state = .parsed,
     };
@@ -832,135 +836,37 @@ fn parseModuleGraph(self: *Interpreter, specifier: []const u8, referrer: ?[]cons
     if (!is_module) return rec;
 
     // Collect static module requests in source order and parse dependencies.
-    const StaticReq = struct {
-        spec: []const u8,
-        phase: ImportPhase,
-        attrs: []const zstatements.ImportAttribute,
-    };
-    for (program) |stmt| {
-        const maybe_req: ?StaticReq = switch (stmt.data) {
-            .import_decl => |imp| .{
-                .spec = imp.source,
-                .phase = switch (imp.phase) {
-                    .evaluation => .evaluation,
-                    .source => .source,
-                    .defer_phase => .defer_phase,
-                },
-                .attrs = imp.attributes,
-            },
-            .export_decl => |e| switch (e) {
-                .named => |n| if (n.source) |s| .{ .spec = s, .phase = .evaluation, .attrs = n.attributes } else null,
-                .all => |a| .{ .spec = a.source, .phase = .evaluation, .attrs = a.attributes },
-                else => null,
-            },
-            else => null,
+    for (rec.fe_mod.requests()) |req| {
+        const spec = req.source.slice();
+        const phase: ImportPhase = switch (req.phase) {
+            1 => .source,
+            2 => .defer_phase,
+            else => .evaluation,
         };
-        if (maybe_req) |req| {
-            const attr_type = try parseStaticImportAttrs(self, req.attrs);
-            const map_key = try depSpecKey(ast_arena, req.spec, attr_type);
-            const dep: *ModuleRecord = if (rec.dep_by_spec.get(map_key)) |existing_dep| existing_dep else blk: {
-                const loaded_dep: *ModuleRecord = if (req.phase == .source and std.mem.eql(u8, req.spec, "<module source>"))
-                    try loadSyntheticModuleSource(self)
-                else if (attr_type != .js)
-                    try loadSyntheticDataModule(self, req.spec, rec.path, attr_type)
-                else
-                    try parseModuleGraph(self, req.spec, rec.path, true);
-                try rec.dep_by_spec.put(gc, map_key, loaded_dep);
-                break :blk loaded_dep;
-            };
-            var already_in_deps = false;
-            for (rec.deps.items) |d| {
-                if (d.module == dep and d.phase == req.phase) {
-                    already_in_deps = true;
-                    break;
-                }
+        const attr_type = try parseStaticImportAttrs(self, req.attrs());
+        const map_key = try depSpecKey(ast_arena, spec, attr_type);
+        const dep: *ModuleRecord = if (rec.dep_by_spec.get(map_key)) |existing_dep| existing_dep else blk: {
+            const loaded_dep: *ModuleRecord = if (phase == .source and std.mem.eql(u8, spec, "<module source>"))
+                try loadSyntheticModuleSource(self)
+            else if (attr_type != .js)
+                try loadSyntheticDataModule(self, spec, rec.path, attr_type)
+            else
+                try parseModuleGraph(self, spec, rec.path, true);
+            try rec.dep_by_spec.put(gc, map_key, loaded_dep);
+            break :blk loaded_dep;
+        };
+        var already_in_deps = false;
+        for (rec.deps.items) |d| {
+            if (d.module == dep and d.phase == phase) {
+                already_in_deps = true;
+                break;
             }
-            if (!already_in_deps) {
-                try rec.deps.append(gc, .{ .module = dep, .phase = req.phase });
-            }
+        }
+        if (!already_in_deps) {
+            try rec.deps.append(gc, .{ .module = dep, .phase = phase });
         }
     }
     return rec;
-}
-
-fn addUniqueLexName(self: *Interpreter, lex_names: *std.StringHashMapUnmanaged(void), name: []const u8) anyerror!void {
-    const res = try lex_names.getOrPut(self.gc_allocator, name);
-    if (res.found_existing) {
-        return self.throwError(.syntax_error, "Identifier '{s}' has already been declared", .{name});
-    }
-}
-
-/// ECMA-262 16.2.1.1 ModuleBody Early Errors:
-/// - No duplicate LexicallyDeclaredNames (imports, let/const/using, class,
-///   top-level function declarations, named default function/class exports).
-/// - No overlap between LexicallyDeclaredNames and VarDeclaredNames.
-fn validateModuleDeclCollisions(self: *Interpreter, program: []const *zstatements.Statement) anyerror!void {
-    const gc = self.gc_allocator;
-    var lex_names: std.StringHashMapUnmanaged(void) = .empty;
-    defer lex_names.deinit(gc);
-    var var_names: std.ArrayList([]const u8) = .empty;
-    defer var_names.deinit(gc);
-    var tmp: std.ArrayList([]const u8) = .empty;
-    defer tmp.deinit(gc);
-
-    for (program) |stmt| {
-        switch (stmt.data) {
-            .import_decl => |imp| {
-                if (imp.default_local) |dl| try addUniqueLexName(self, &lex_names, dl);
-                if (imp.namespace_local) |ns| try addUniqueLexName(self, &lex_names, ns);
-                for (imp.named) |spec| try addUniqueLexName(self, &lex_names, spec.local);
-            },
-            .function_declaration => |ptr| {
-                try addUniqueLexName(self, &lex_names, zfunctions.asFunctionNode(ptr).kind.function_decl.name);
-            },
-            .class_declaration => |ptr| {
-                if (zfunctions.asClassNode(ptr).name) |cn| try addUniqueLexName(self, &lex_names, cn);
-            },
-            .variable => |v| {
-                if (v.kind == .@"var") {
-                    for (v.declarators) |d| try self.collectPatternNames(d.pattern, &var_names);
-                } else {
-                    tmp.clearRetainingCapacity();
-                    for (v.declarators) |d| try self.collectPatternNames(d.pattern, &tmp);
-                    for (tmp.items) |n| try addUniqueLexName(self, &lex_names, n);
-                }
-            },
-            .export_decl => |e| switch (e) {
-                .declaration => |inner| switch (inner.data) {
-                    .function_declaration => |ptr| {
-                        try addUniqueLexName(self, &lex_names, zfunctions.asFunctionNode(ptr).kind.function_decl.name);
-                    },
-                    .class_declaration => |ptr| {
-                        if (zfunctions.asClassNode(ptr).name) |cn| try addUniqueLexName(self, &lex_names, cn);
-                    },
-                    .variable => |v| {
-                        if (v.kind == .@"var") {
-                            for (v.declarators) |d| try self.collectPatternNames(d.pattern, &var_names);
-                        } else {
-                            tmp.clearRetainingCapacity();
-                            for (v.declarators) |d| try self.collectPatternNames(d.pattern, &tmp);
-                            for (tmp.items) |n| try addUniqueLexName(self, &lex_names, n);
-                        }
-                    },
-                    else => {},
-                },
-                .default => |expr| {
-                    const ln = defaultLocalName(expr);
-                    if (!std.mem.eql(u8, ln, "*default*")) {
-                        try addUniqueLexName(self, &lex_names, ln);
-                    }
-                },
-                else => {},
-            },
-            else => try collectNestedVarNames(self, stmt, &var_names),
-        }
-    }
-
-    for (var_names.items) |vn| {
-        if (lex_names.contains(vn)) {
-            return self.throwError(.syntax_error, "Identifier '{s}' has already been declared", .{vn});
-        }
-    }
 }
 
 fn evalLegacyScriptModule(self: *Interpreter, rec: *ModuleRecord) anyerror!void {
@@ -990,30 +896,6 @@ fn evalLegacyScriptModule(self: *Interpreter, rec: *ModuleRecord) anyerror!void 
         return;
     }
     return error.UnsupportedSyntax;
-}
-
-fn isHoistableDefaultFn(expr: *zparser.Node) bool {
-    if (expr.data != .function_like) return false;
-    const fnode = zfunctions.asFunctionNode(expr.data.function_like);
-    return fnode.kind == .function_expr or fnode.kind == .function_decl;
-}
-
-fn defaultLocalName(expr: *zparser.Node) []const u8 {
-    switch (expr.data) {
-        .function_like => |ptr| {
-            const fnode = zfunctions.asFunctionNode(ptr);
-            return switch (fnode.kind) {
-                .function_decl => |d| d.name,
-                .function_expr => |e| e.name orelse "*default*",
-                else => "*default*",
-            };
-        },
-        .class_like => |ptr| {
-            const cnode = zfunctions.asClassNode(ptr);
-            return cnode.name orelse "*default*";
-        },
-        else => return "*default*",
-    }
 }
 
 fn sameExportTarget(a: ExportTarget, b: ExportTarget) bool {
@@ -1058,31 +940,29 @@ fn resolveImportedLocal(
     local_name: []const u8,
     resolve_set: *std.ArrayListUnmanaged(ResolveKey),
 ) anyerror!union(enum) { not_import, found: ?ExportTarget } {
-    for (rec.stmts) |stmt| {
-        if (stmt.data != .import_decl) continue;
-        const imp = stmt.data.import_decl;
-        const dep = (try lookupDep(self, rec, imp.source, imp.attributes)) orelse continue;
-        if (imp.phase == .source) {
-            if (imp.default_local) |dl| {
-                if (std.mem.eql(u8, dl, local_name)) {
+    for (rec.fe_mod.imports()) |imp| {
+        const dep = (try lookupDep(self, rec, imp.source.slice(), imp.attrs())) orelse continue;
+        if (imp.phase == 1) {
+            if (imp.has_default_local != 0) {
+                if (std.mem.eql(u8, imp.default_local.slice(), local_name)) {
                     return .{ .found = .{ .module_source = dep } };
                 }
             }
             continue;
         }
-        if (imp.namespace_local) |ns| {
-            if (std.mem.eql(u8, ns, local_name)) {
-                return .{ .found = if (imp.phase == .defer_phase) .{ .deferred_namespace = dep } else .{ .namespace = dep } };
+        if (imp.has_namespace_local != 0) {
+            if (std.mem.eql(u8, imp.namespace_local.slice(), local_name)) {
+                return .{ .found = if (imp.phase == 2) .{ .deferred_namespace = dep } else .{ .namespace = dep } };
             }
         }
-        if (imp.default_local) |dl| {
-            if (std.mem.eql(u8, dl, local_name)) {
+        if (imp.has_default_local != 0) {
+            if (std.mem.eql(u8, imp.default_local.slice(), local_name)) {
                 return .{ .found = try resolveExport(self, dep, "default", resolve_set) };
             }
         }
-        for (imp.named) |spec| {
-            if (std.mem.eql(u8, spec.local, local_name)) {
-                return .{ .found = try resolveExport(self, dep, spec.imported, resolve_set) };
+        for (imp.named()) |spec| {
+            if (std.mem.eql(u8, spec.local.slice(), local_name)) {
+                return .{ .found = try resolveExport(self, dep, spec.imported.slice(), resolve_set) };
             }
         }
     }
@@ -1099,49 +979,39 @@ fn resolveExport(
     if (containsResolveKey(resolve_set.items, rec, export_name)) return null;
     try resolve_set.append(self.gc_allocator, .{ .module = rec, .name = export_name });
 
-    // Step 4-5: synthetic modules only expose explicit exports_map entries (e.g. "default").
     if (rec.is_synthetic) {
         return rec.exports_map.get(export_name);
     }
 
-    // Step 4-5: local & indirect explicit export entries.
-    var decl_names: std.ArrayList([]const u8) = .empty;
-    defer decl_names.deinit(self.gc_allocator);
-
-    for (rec.stmts) |stmt| {
-        if (stmt.data != .export_decl) continue;
-        switch (stmt.data.export_decl) {
-            .declaration => |inner| {
-                decl_names.clearRetainingCapacity();
-                try self.collectDeclaredNames(inner, &decl_names);
-                for (decl_names.items) |name| {
-                    if (std.mem.eql(u8, name, export_name)) {
-                        return .{ .binding = .{ .module = rec, .local_name = name } };
-                    }
+    for (rec.fe_mod.exports()) |exp| {
+        switch (exp.kind) {
+            .declaration => {
+                const name = exp.local_name.slice();
+                if (std.mem.eql(u8, name, export_name)) {
+                    return .{ .binding = .{ .module = rec, .local_name = name } };
                 }
             },
-            .default => |expr| {
+            .default => {
                 if (std.mem.eql(u8, export_name, "default")) {
-                    return .{ .binding = .{ .module = rec, .local_name = defaultLocalName(expr) } };
+                    return .{ .binding = .{ .module = rec, .local_name = exp.local_name.slice() } };
                 }
             },
-            .named => |n| {
-                for (n.specifiers) |spec| {
-                    if (!std.mem.eql(u8, spec.exported, export_name)) continue;
-                    if (n.source) |src| {
-                        const dep = (try lookupDep(self, rec, src, n.attributes)) orelse return null;
-                        return resolveExport(self, dep, spec.local, resolve_set);
-                    }
-                    switch (try resolveImportedLocal(self, rec, spec.local, resolve_set)) {
-                        .found => |res| return res,
-                        .not_import => return .{ .binding = .{ .module = rec, .local_name = spec.local } },
-                    }
+            .named => {
+                if (!std.mem.eql(u8, exp.exported_name.slice(), export_name)) continue;
+                if (exp.has_source != 0) {
+                    const dep = (try lookupDep(self, rec, exp.source.slice(), exp.attrs())) orelse return null;
+                    return resolveExport(self, dep, exp.local_name.slice(), resolve_set);
+                }
+                const local = exp.local_name.slice();
+                switch (try resolveImportedLocal(self, rec, local, resolve_set)) {
+                    .found => |res| return res,
+                    .not_import => return .{ .binding = .{ .module = rec, .local_name = local } },
                 }
             },
-            .all => |a| {
-                if (a.alias) |alias| {
-                    if (std.mem.eql(u8, alias, export_name)) {
-                        const dep = (try lookupDep(self, rec, a.source, a.attributes)) orelse return null;
+            .all => {
+                if (exp.has_alias != 0) {
+                    if (std.mem.eql(u8, exp.exported_name.slice(), export_name)) {
+                        const dep = (try lookupDep(self, rec, exp.source.slice(), exp.attrs())) orelse return null;
                         return .{ .namespace = dep };
                     }
                 }
@@ -1149,17 +1019,12 @@ fn resolveExport(
         }
     }
 
-    // Step 6: "default" is never re-exported via `export *`.
     if (std.mem.eql(u8, export_name, "default")) return null;
 
-    // Step 7-8: `export * from '...'` entries.
     var star_resolution: ?ExportTarget = null;
-    for (rec.stmts) |stmt| {
-        if (stmt.data != .export_decl) continue;
-        if (stmt.data.export_decl != .all) continue;
-        const a = stmt.data.export_decl.all;
-        if (a.alias != null) continue;
-        const dep = (try lookupDep(self, rec, a.source, a.attributes)) orelse continue;
+    for (rec.fe_mod.exports()) |exp| {
+        if (exp.kind != .all or exp.has_alias != 0) continue;
+        const dep = (try lookupDep(self, rec, exp.source.slice(), exp.attrs())) orelse continue;
         const res = (try resolveExport(self, dep, export_name, resolve_set)) orelse continue;
         if (res == .ambiguous) return .ambiguous;
         if (star_resolution) |prev| {
@@ -1188,23 +1053,13 @@ fn getExportedNames(
         return;
     }
 
-    var decl_names: std.ArrayList([]const u8) = .empty;
-    defer decl_names.deinit(self.gc_allocator);
-
-    for (rec.stmts) |stmt| {
-        if (stmt.data != .export_decl) continue;
-        switch (stmt.data.export_decl) {
-            .declaration => |inner| {
-                decl_names.clearRetainingCapacity();
-                try self.collectDeclaredNames(inner, &decl_names);
-                for (decl_names.items) |name| try out.put(self.gc_allocator, name, {});
-            },
-            .default => try out.put(self.gc_allocator, "default", {}),
-            .named => |n| for (n.specifiers) |spec| try out.put(self.gc_allocator, spec.exported, {}),
-            .all => |a| {
-                if (a.alias) |alias| {
-                    try out.put(self.gc_allocator, alias, {});
-                } else if (try lookupDep(self, rec, a.source, a.attributes)) |dep| {
+    for (rec.fe_mod.exports()) |exp| {
+        switch (exp.kind) {
+            .declaration, .default, .named => try out.put(self.gc_allocator, exp.exported_name.slice(), {}),
+            .all => {
+                if (exp.has_alias != 0) {
+                    try out.put(self.gc_allocator, exp.exported_name.slice(), {});
+                } else if (try lookupDep(self, rec, exp.source.slice(), exp.attrs())) |dep| {
                     var dep_names: std.StringHashMapUnmanaged(void) = .empty;
                     defer dep_names.deinit(self.gc_allocator);
                     try getExportedNames(self, dep, visited, &dep_names);
@@ -1222,79 +1077,8 @@ fn getExportedNames(
 
 fn collectAllLocalDeclaredNames(self: *Interpreter, rec: *const ModuleRecord, out: *std.StringHashMapUnmanaged(void)) anyerror!void {
     const gc = self.gc_allocator;
-    var tmp: std.ArrayList([]const u8) = .empty;
-    defer tmp.deinit(gc);
-
-    for (rec.stmts) |stmt| {
-        switch (stmt.data) {
-            .import_decl => |imp| {
-                if (imp.default_local) |dl| try out.put(gc, dl, {});
-                if (imp.namespace_local) |ns| try out.put(gc, ns, {});
-                for (imp.named) |spec| try out.put(gc, spec.local, {});
-            },
-            .export_decl => |e| switch (e) {
-                .declaration => |inner| {
-                    tmp.clearRetainingCapacity();
-                    try self.collectDeclaredNames(inner, &tmp);
-                    for (tmp.items) |n| try out.put(gc, n, {});
-                },
-                .default => |expr| {
-                    const ln = defaultLocalName(expr);
-                    try out.put(gc, ln, {});
-                },
-                else => {},
-            },
-            else => {
-                tmp.clearRetainingCapacity();
-                try self.collectDeclaredNames(stmt, &tmp);
-                for (tmp.items) |n| try out.put(gc, n, {});
-                // Also collect nested `var` declarations inside blocks/loops/if/try/switch.
-                try collectNestedVarNames(self, stmt, &tmp);
-                for (tmp.items) |n| try out.put(gc, n, {});
-            },
-        }
-    }
-}
-
-fn collectNestedVarNames(self: *Interpreter, stmt: *zstatements.Statement, list: *std.ArrayList([]const u8)) anyerror!void {
-    switch (stmt.data) {
-        .variable => |v| if (v.kind == .@"var") {
-            for (v.declarators) |d| try self.collectPatternNames(d.pattern, list);
-        },
-        .block => |stmts| for (stmts) |s| try collectNestedVarNames(self, s, list),
-        .if_stmt => |s| {
-            try collectNestedVarNames(self, s.consequent, list);
-            if (s.alternate) |a| try collectNestedVarNames(self, a, list);
-        },
-        .while_stmt => |s| try collectNestedVarNames(self, s.body, list),
-        .do_while => |s| try collectNestedVarNames(self, s.body, list),
-        .for_stmt => |s| {
-            switch (s.head) {
-                .c_style => |h| if (h.init) |init| switch (init) {
-                    .decl => |d| if (d.kind == .@"var") {
-                        for (d.declarators) |decl| try self.collectPatternNames(decl.pattern, list);
-                    },
-                    .expr => {},
-                },
-                .for_in => |h| switch (h.binding) {
-                    .declared => |d| if (d.kind == .@"var") try self.collectPatternNames(d.pattern, list),
-                    else => {},
-                },
-                .for_of => |h| switch (h.binding) {
-                    .declared => |d| if (d.kind == .@"var") try self.collectPatternNames(d.pattern, list),
-                    else => {},
-                },
-            }
-            try collectNestedVarNames(self, s.body, list);
-        },
-        .try_stmt => |s| {
-            try collectNestedVarNames(self, s.block, list);
-            if (s.handler) |h| try collectNestedVarNames(self, h.body, list);
-            if (s.finalizer) |f| try collectNestedVarNames(self, f, list);
-        },
-        .switch_stmt => |s| for (s.cases) |c| for (c.consequent) |cs| try collectNestedVarNames(self, cs, list),
-        .labelled => |s| try collectNestedVarNames(self, s.body, list),
-        else => {},
+    for (rec.fe_mod.localDecls()) |n| {
+        try out.put(gc, n.slice(), {});
     }
 }
 
@@ -1338,23 +1122,17 @@ fn linkModuleGraph(self: *Interpreter, root: *ModuleRecord) anyerror!void {
         // Check duplicate explicit export names.
         var explicit_exports: std.StringHashMapUnmanaged(void) = .empty;
         defer explicit_exports.deinit(gc);
-        var decl_names: std.ArrayList([]const u8) = .empty;
-        defer decl_names.deinit(gc);
 
         var local_decls: std.StringHashMapUnmanaged(void) = .empty;
         defer local_decls.deinit(gc);
         try collectAllLocalDeclaredNames(self, m, &local_decls);
 
-        for (m.stmts) |stmt| {
-            if (stmt.data != .export_decl) continue;
-            switch (stmt.data.export_decl) {
-                .declaration => |inner| {
-                    decl_names.clearRetainingCapacity();
-                    try self.collectDeclaredNames(inner, &decl_names);
-                    for (decl_names.items) |name| {
-                        if ((try explicit_exports.getOrPut(gc, name)).found_existing) {
-                            return self.throwError(.syntax_error, "Duplicate export of '{s}'", .{name});
-                        }
+        for (m.fe_mod.exports()) |exp| {
+            switch (exp.kind) {
+                .declaration => {
+                    const name = exp.exported_name.slice();
+                    if ((try explicit_exports.getOrPut(gc, name)).found_existing) {
+                        return self.throwError(.syntax_error, "Duplicate export of '{s}'", .{name});
                     }
                 },
                 .default => {
@@ -1362,18 +1140,18 @@ fn linkModuleGraph(self: *Interpreter, root: *ModuleRecord) anyerror!void {
                         return self.throwError(.syntax_error, "Duplicate export of 'default'", .{});
                     }
                 },
-                .named => |n| {
-                    for (n.specifiers) |spec| {
-                        if ((try explicit_exports.getOrPut(gc, spec.exported)).found_existing) {
-                            return self.throwError(.syntax_error, "Duplicate export of '{s}'", .{spec.exported});
-                        }
-                        if (n.source == null and !local_decls.contains(spec.local)) {
-                            return self.throwError(.syntax_error, "Export '{s}' is not defined in module", .{spec.local});
-                        }
+                .named => {
+                    const exported = exp.exported_name.slice();
+                    if ((try explicit_exports.getOrPut(gc, exported)).found_existing) {
+                        return self.throwError(.syntax_error, "Duplicate export of '{s}'", .{exported});
+                    }
+                    if (exp.has_source == 0 and !local_decls.contains(exp.local_name.slice())) {
+                        return self.throwError(.syntax_error, "Export '{s}' is not defined in module", .{exp.local_name.slice()});
                     }
                 },
-                .all => |a| {
-                    if (a.alias) |alias| {
+                .all => {
+                    if (exp.has_alias != 0) {
+                        const alias = exp.exported_name.slice();
                         if ((try explicit_exports.getOrPut(gc, alias)).found_existing) {
                             return self.throwError(.syntax_error, "Duplicate export of '{s}'", .{alias});
                         }
@@ -1387,21 +1165,17 @@ fn linkModuleGraph(self: *Interpreter, root: *ModuleRecord) anyerror!void {
     // now that every module in the graph has its `env` created.
     for (mods.items) |m| {
         // Validate every explicit indirect re-export (`export { a as b } from '...'`).
-        for (m.stmts) |stmt| {
-            if (stmt.data != .export_decl) continue;
-            if (stmt.data.export_decl != .named) continue;
-            const n = stmt.data.export_decl.named;
-            if (n.source) |src| {
-                const dep = (try lookupDep(self, m, src, n.attributes)).?;
-                for (n.specifiers) |spec| {
-                    var rset: std.ArrayListUnmanaged(ResolveKey) = .empty;
-                    defer rset.deinit(gc);
-                    const res = (try resolveExport(self, dep, spec.local, &rset)) orelse
-                        return self.throwError(.syntax_error, "The requested module '{s}' does not provide an export named '{s}'", .{ src, spec.local });
-                    if (res == .ambiguous) {
-                        return self.throwError(.syntax_error, "Ambiguous indirect export '{s}' from '{s}'", .{ spec.local, src });
-                    }
-                }
+        for (m.fe_mod.exports()) |exp| {
+            if (exp.kind != .named or exp.has_source == 0) continue;
+            const src = exp.source.slice();
+            const local = exp.local_name.slice();
+            const dep = (try lookupDep(self, m, src, exp.attrs())).?;
+            var rset: std.ArrayListUnmanaged(ResolveKey) = .empty;
+            defer rset.deinit(gc);
+            const res = (try resolveExport(self, dep, local, &rset)) orelse
+                return self.throwError(.syntax_error, "The requested module '{s}' does not provide an export named '{s}'", .{ src, local });
+            if (res == .ambiguous) {
+                return self.throwError(.syntax_error, "Ambiguous indirect export '{s}' from '{s}'", .{ local, src });
             }
         }
 
@@ -1444,39 +1218,40 @@ fn linkModuleGraph(self: *Interpreter, root: *ModuleRecord) anyerror!void {
         }
 
         // Bind imports first.
-        for (m.stmts) |stmt| {
-            if (stmt.data != .import_decl) continue;
-            const imp = stmt.data.import_decl;
-            const dep = (try lookupDep(self, m, imp.source, imp.attributes)).?;
-            if (imp.phase == .source) {
-                const dl = imp.default_local.?;
+        for (m.fe_mod.imports()) |imp| {
+            const src = imp.source.slice();
+            const dep = (try lookupDep(self, m, src, imp.attrs())).?;
+            if (imp.phase == 1) {
+                const dl = imp.default_local.slice();
                 if (env.declaresLocally(dl)) {
                     return self.throwError(.syntax_error, "Identifier '{s}' has already been declared", .{dl});
                 }
                 const ms = dep.module_source_obj orelse
-                    return self.throwError(.syntax_error, "Source phase import is not available for module '{s}'", .{imp.source});
+                    return self.throwError(.syntax_error, "Source phase import is not available for module '{s}'", .{src});
                 try env.define(gc, dl, ms.retain());
                 try env.markConst(gc, dl);
                 continue;
             }
-            if (imp.namespace_local) |ns_local| {
+            if (imp.has_namespace_local != 0) {
+                const ns_local = imp.namespace_local.slice();
                 if (env.declaresLocally(ns_local)) {
                     return self.throwError(.syntax_error, "Identifier '{s}' has already been declared", .{ns_local});
                 }
-                const ns = try module_namespace.getOrCreatePhase(self, dep, imp.phase == .defer_phase);
+                const ns = try module_namespace.getOrCreatePhase(self, dep, imp.phase == 2);
                 try env.define(gc, ns_local, ns);
                 try env.markConst(gc, ns_local);
             }
-            if (imp.default_local) |dl| {
+            if (imp.has_default_local != 0) {
+                const dl = imp.default_local.slice();
                 if (env.declaresLocally(dl)) {
                     return self.throwError(.syntax_error, "Identifier '{s}' has already been declared", .{dl});
                 }
                 var rset: std.ArrayListUnmanaged(ResolveKey) = .empty;
                 defer rset.deinit(gc);
                 const res = (try resolveExport(self, dep, "default", &rset)) orelse
-                    return self.throwError(.syntax_error, "The requested module '{s}' does not provide an export named 'default'", .{imp.source});
+                    return self.throwError(.syntax_error, "The requested module '{s}' does not provide an export named 'default'", .{src});
                 switch (res) {
-                    .ambiguous => return self.throwError(.syntax_error, "Ambiguous export 'default' in '{s}'", .{imp.source}),
+                    .ambiguous => return self.throwError(.syntax_error, "Ambiguous export 'default' in '{s}'", .{src}),
                     .namespace => |ns_mod| {
                         const ns = try module_namespace.getOrCreatePhase(self, ns_mod, false);
                         try env.define(gc, dl, ns);
@@ -1489,40 +1264,42 @@ fn linkModuleGraph(self: *Interpreter, root: *ModuleRecord) anyerror!void {
                     },
                     .module_source => |src_mod| {
                         const ms = src_mod.module_source_obj orelse
-                            return self.throwError(.syntax_error, "Source phase import is not available for module '{s}'", .{imp.source});
+                            return self.throwError(.syntax_error, "Source phase import is not available for module '{s}'", .{src});
                         try env.define(gc, dl, ms.retain());
                         try env.markConst(gc, dl);
                     },
                     .binding => |b| try env.defineIndirect(gc, dl, b.module.env.?, b.local_name),
                 }
             }
-            for (imp.named) |spec| {
-                if (env.declaresLocally(spec.local)) {
-                    return self.throwError(.syntax_error, "Identifier '{s}' has already been declared", .{spec.local});
+            for (imp.named()) |spec| {
+                const local = spec.local.slice();
+                const imported = spec.imported.slice();
+                if (env.declaresLocally(local)) {
+                    return self.throwError(.syntax_error, "Identifier '{s}' has already been declared", .{local});
                 }
                 var rset: std.ArrayListUnmanaged(ResolveKey) = .empty;
                 defer rset.deinit(gc);
-                const res = (try resolveExport(self, dep, spec.imported, &rset)) orelse
-                    return self.throwError(.syntax_error, "The requested module '{s}' does not provide an export named '{s}'", .{ imp.source, spec.imported });
+                const res = (try resolveExport(self, dep, imported, &rset)) orelse
+                    return self.throwError(.syntax_error, "The requested module '{s}' does not provide an export named '{s}'", .{ src, imported });
                 switch (res) {
-                    .ambiguous => return self.throwError(.syntax_error, "Ambiguous export '{s}' in '{s}'", .{ spec.imported, imp.source }),
+                    .ambiguous => return self.throwError(.syntax_error, "Ambiguous export '{s}' in '{s}'", .{ imported, src }),
                     .namespace => |ns_mod| {
                         const ns = try module_namespace.getOrCreatePhase(self, ns_mod, false);
-                        try env.define(gc, spec.local, ns);
-                        try env.markConst(gc, spec.local);
+                        try env.define(gc, local, ns);
+                        try env.markConst(gc, local);
                     },
                     .deferred_namespace => |ns_mod| {
                         const ns = try module_namespace.getOrCreatePhase(self, ns_mod, true);
-                        try env.define(gc, spec.local, ns);
-                        try env.markConst(gc, spec.local);
+                        try env.define(gc, local, ns);
+                        try env.markConst(gc, local);
                     },
                     .module_source => |src_mod| {
                         const ms = src_mod.module_source_obj orelse
-                            return self.throwError(.syntax_error, "Source phase import is not available for module '{s}'", .{imp.source});
-                        try env.define(gc, spec.local, ms.retain());
-                        try env.markConst(gc, spec.local);
+                            return self.throwError(.syntax_error, "Source phase import is not available for module '{s}'", .{src});
+                        try env.define(gc, local, ms.retain());
+                        try env.markConst(gc, local);
                     },
-                    .binding => |b| try env.defineIndirect(gc, spec.local, b.module.env.?, b.local_name),
+                    .binding => |b| try env.defineIndirect(gc, local, b.module.env.?, b.local_name),
                 }
             }
         }
@@ -1534,23 +1311,18 @@ fn linkModuleGraph(self: *Interpreter, root: *ModuleRecord) anyerror!void {
         // Handle `export default` binding instantiation:
         // - Hoistable function/generator/async-function: instantiate immediately!
         // - Class or any other expression: mark local binding in TDZ.
-        for (m.stmts) |stmt| {
-            if (stmt.data != .export_decl) continue;
-            if (stmt.data.export_decl != .default) continue;
-            const expr = stmt.data.export_decl.default;
-            const local_name = defaultLocalName(expr);
+        for (m.fe_mod.exports()) |exp| {
+            if (exp.kind != .default) continue;
+            const local_name = exp.local_name.slice();
             if (env.declaresLocally(local_name)) {
                 return self.throwError(.syntax_error, "Identifier '{s}' has already been declared", .{local_name});
             }
-            if (isHoistableDefaultFn(expr)) {
-                const fnode = zfunctions.asFunctionNode(expr.data.function_like);
-                if (fnode.kind == .function_expr) {
-                    if (fnode.kind.function_expr.name) |fname| {
-                        fnode.kind = .{ .function_decl = .{ .name = fname } };
-                    }
+            if (exp.default_fn) |fn_h| {
+                const fn_val = try self.makeClosure(env, fn_h);
+                if (exp.default_is_anon_fn_def != 0 and fn_val.isFunction() and fn_val.asFunction().value.name.len == 0) {
+                    const has_own_name = if (fn_val.asFunction().value.statics) |bag| bag.asObject().value.hasOwnProperty("name") else false;
+                    if (!has_own_name) try @import("interpreter_class.zig").setFunctionName(self, fn_val, "default", null);
                 }
-                const fn_val = try self.makeClosure(env, @ptrCast(fnode));
-                try self.maybeNameAnonymousValue(@ptrCast(expr), fn_val, "default");
                 try env.define(gc, local_name, fn_val);
             } else {
                 try env.markTDZ(gc, local_name);
@@ -1559,192 +1331,6 @@ fn linkModuleGraph(self: *Interpreter, root: *ModuleRecord) anyerror!void {
 
         m.state = .linked;
     }
-}
-
-fn patternHasTopLevelAwait(pat: *const zstatements.BindingPattern) bool {
-    return switch (pat.*) {
-        .identifier => false,
-        .array => |arr| blk: {
-            for (arr.elements) |maybe_el| {
-                if (maybe_el) |el| {
-                    if (patternHasTopLevelAwait(el.pattern)) break :blk true;
-                    if (el.default) |def| if (nodeHasTopLevelAwait(def)) break :blk true;
-                }
-            }
-            if (arr.rest) |r| if (patternHasTopLevelAwait(r)) break :blk true;
-            break :blk false;
-        },
-        .object => |obj| blk: {
-            for (obj.properties) |p| {
-                if (p.computed_key) |ck| if (nodeHasTopLevelAwait(ck)) break :blk true;
-                if (patternHasTopLevelAwait(p.value)) break :blk true;
-                if (p.default) |def| if (nodeHasTopLevelAwait(def)) break :blk true;
-            }
-            break :blk false;
-        },
-    };
-}
-
-fn classHasTopLevelAwait(cls: *const zfunctions.ClassNode) bool {
-    for (cls.decorators) |dec| if (nodeHasTopLevelAwait(dec)) return true;
-    if (cls.superclass) |sc| if (nodeHasTopLevelAwait(sc)) return true;
-    for (cls.elements) |el| {
-        for (el.decorators) |dec| if (nodeHasTopLevelAwait(dec)) return true;
-        switch (el.key) {
-            .computed => |ck| if (nodeHasTopLevelAwait(ck)) return true,
-            else => {},
-        }
-        // Do NOT descend into method/accessor/static_block/field-initializer
-        // bodies: those establish their own evaluation boundaries without TLA.
-    }
-    return false;
-}
-
-fn nodeHasTopLevelAwait(node: *const zparser.Node) bool {
-    return switch (node.data) {
-        .await_expr => true,
-        .function_like => false,
-        .class_like => |ptr| classHasTopLevelAwait(zfunctions.asClassNode(ptr)),
-        .unary => |u| nodeHasTopLevelAwait(u.operand),
-        .binary => |b| nodeHasTopLevelAwait(b.left) or nodeHasTopLevelAwait(b.right),
-        .logical => |l| nodeHasTopLevelAwait(l.left) or nodeHasTopLevelAwait(l.right),
-        .assignment => |a| nodeHasTopLevelAwait(a.target) or nodeHasTopLevelAwait(a.value),
-        .conditional => |c| nodeHasTopLevelAwait(c.test_expr) or nodeHasTopLevelAwait(c.consequent) or nodeHasTopLevelAwait(c.alternate),
-        .sequence => |items| blk: {
-            for (items) |e| if (nodeHasTopLevelAwait(e)) break :blk true;
-            break :blk false;
-        },
-        .call => |c| blk: {
-            if (nodeHasTopLevelAwait(c.callee)) break :blk true;
-            for (c.args) |a| if (nodeHasTopLevelAwait(a)) break :blk true;
-            break :blk false;
-        },
-        .new_expr => |n| blk: {
-            if (nodeHasTopLevelAwait(n.callee)) break :blk true;
-            if (n.args) |args| for (args) |a| if (nodeHasTopLevelAwait(a)) break :blk true;
-            break :blk false;
-        },
-        .member => |m| nodeHasTopLevelAwait(m.object) or (m.computed and nodeHasTopLevelAwait(m.property)),
-        .array_literal => |items| blk: {
-            for (items) |maybe_e| if (maybe_e) |e| if (nodeHasTopLevelAwait(e)) break :blk true;
-            break :blk false;
-        },
-        .object_literal => |items| blk: {
-            for (items) |item| switch (item) {
-                .spread => |e| if (nodeHasTopLevelAwait(e)) break :blk true,
-                .property => |p| {
-                    if (p.computed and nodeHasTopLevelAwait(p.key)) break :blk true;
-                    if (nodeHasTopLevelAwait(p.value)) break :blk true;
-                },
-            };
-            break :blk false;
-        },
-        .spread, .paren => |op| nodeHasTopLevelAwait(op),
-        .template_literal => |t| blk: {
-            for (t.expressions) |e| if (nodeHasTopLevelAwait(e)) break :blk true;
-            break :blk false;
-        },
-        .tagged_template => |t| blk: {
-            if (nodeHasTopLevelAwait(t.tag)) break :blk true;
-            for (t.expressions) |e| if (nodeHasTopLevelAwait(e)) break :blk true;
-            break :blk false;
-        },
-        .import_call => |ic| nodeHasTopLevelAwait(ic.specifier) or (ic.options != null and nodeHasTopLevelAwait(ic.options.?)),
-        .yield_expr => |y| if (y.argument) |a| nodeHasTopLevelAwait(a) else false,
-        .identifier, .number_literal, .bigint_literal, .string_literal, .boolean_literal, .null_literal, .regex_literal, .this_expr, .super_expr, .new_target, .import_meta => false,
-    };
-}
-
-fn stmtHasTopLevelAwait(stmt: *const zstatements.Statement) bool {
-    return switch (stmt.data) {
-        .expr_stmt, .throw_stmt => |e| nodeHasTopLevelAwait(e),
-        .return_stmt => |maybe_e| if (maybe_e) |e| nodeHasTopLevelAwait(e) else false,
-        .block => |stmts| blk: {
-            for (stmts) |s| if (stmtHasTopLevelAwait(s)) break :blk true;
-            break :blk false;
-        },
-        .variable => |v| blk: {
-            if (v.kind == .await_using) break :blk true;
-            for (v.declarators) |d| {
-                if (patternHasTopLevelAwait(d.pattern)) break :blk true;
-                if (d.init) |init| if (nodeHasTopLevelAwait(init)) break :blk true;
-            }
-            break :blk false;
-        },
-        .if_stmt => |s| nodeHasTopLevelAwait(s.test_expr) or stmtHasTopLevelAwait(s.consequent) or (s.alternate != null and stmtHasTopLevelAwait(s.alternate.?)),
-        .while_stmt => |s| nodeHasTopLevelAwait(s.test_expr) or stmtHasTopLevelAwait(s.body),
-        .do_while => |s| stmtHasTopLevelAwait(s.body) or nodeHasTopLevelAwait(s.test_expr),
-        .for_stmt => |s| blk: {
-            switch (s.head) {
-                .c_style => |h| {
-                    if (h.init) |init| switch (init) {
-                        .expr => |e| if (nodeHasTopLevelAwait(e)) break :blk true,
-                        .decl => |d| {
-                            if (d.kind == .await_using) break :blk true;
-                            for (d.declarators) |decl| {
-                                if (patternHasTopLevelAwait(decl.pattern)) break :blk true;
-                                if (decl.init) |di| if (nodeHasTopLevelAwait(di)) break :blk true;
-                            }
-                        },
-                    };
-                    if (h.test_expr) |te| if (nodeHasTopLevelAwait(te)) break :blk true;
-                    if (h.update) |up| if (nodeHasTopLevelAwait(up)) break :blk true;
-                },
-                .for_in => |h| {
-                    switch (h.binding) {
-                        .existing => {},
-                        .existing_pattern => |ep| if (nodeHasTopLevelAwait(ep)) break :blk true,
-                        .declared => |d| if (patternHasTopLevelAwait(d.pattern)) break :blk true,
-                    }
-                    if (nodeHasTopLevelAwait(h.object)) break :blk true;
-                },
-                .for_of => |h| {
-                    if (h.is_await) break :blk true;
-                    switch (h.binding) {
-                        .existing => {},
-                        .existing_pattern => |ep| if (nodeHasTopLevelAwait(ep)) break :blk true,
-                        .declared => |d| {
-                            if (d.kind == .await_using) break :blk true;
-                            if (patternHasTopLevelAwait(d.pattern)) break :blk true;
-                        },
-                    }
-                    if (nodeHasTopLevelAwait(h.iterable)) break :blk true;
-                },
-            }
-            break :blk stmtHasTopLevelAwait(s.body);
-        },
-        .switch_stmt => |s| blk: {
-            if (nodeHasTopLevelAwait(s.discriminant)) break :blk true;
-            for (s.cases) |c| {
-                if (c.test_expr) |te| if (nodeHasTopLevelAwait(te)) break :blk true;
-                for (c.consequent) |cs| if (stmtHasTopLevelAwait(cs)) break :blk true;
-            }
-            break :blk false;
-        },
-        .try_stmt => |s| blk: {
-            if (stmtHasTopLevelAwait(s.block)) break :blk true;
-            if (s.handler) |h| {
-                if (h.param) |p| if (patternHasTopLevelAwait(p)) break :blk true;
-                if (stmtHasTopLevelAwait(h.body)) break :blk true;
-            }
-            if (s.finalizer) |f| if (stmtHasTopLevelAwait(f)) break :blk true;
-            break :blk false;
-        },
-        .labelled => |s| stmtHasTopLevelAwait(s.body),
-        .with_stmt => |s| nodeHasTopLevelAwait(s.object) or stmtHasTopLevelAwait(s.body),
-        .class_declaration => |ptr| classHasTopLevelAwait(zfunctions.asClassNode(ptr)),
-        .export_decl => |e| switch (e) {
-            .declaration => |inner| stmtHasTopLevelAwait(inner),
-            .default => |expr| nodeHasTopLevelAwait(expr),
-            .named, .all => false,
-        },
-        .function_declaration, .import_decl, .empty, .break_stmt, .continue_stmt, .debugger => false,
-    };
-}
-
-fn programHasTopLevelAwait(stmts: []const *zstatements.Statement) bool {
-    for (stmts) |s| if (stmtHasTopLevelAwait(s)) return true;
-    return false;
 }
 
 /// Phase 3 (ECMA-262 16.2.1.5.2): Evaluate() concrete method for Cyclic Module Records.
@@ -2126,36 +1712,5 @@ fn execModuleStatements(self: *Interpreter, rec: *ModuleRecord) anyerror!void {
         }
     } else if (eval_err) |err| {
         return err;
-    }
-}
-
-/// Every name an exported declaration binds: declarator patterns
-/// (destructuring included), function and class names.
-pub fn collectDeclaredNames(self: *Interpreter, stmt: *zstatements.Statement, list: *std.ArrayList([]const u8)) anyerror!void {
-    const arena = self.gc_allocator;
-    switch (stmt.data) {
-        .variable => |v| for (v.declarators) |d| try self.collectPatternNames(d.pattern, list),
-        .function_declaration => |ptr| {
-            try list.append(arena, zfunctions.asFunctionNode(ptr).kind.function_decl.name);
-        },
-        .class_declaration => |ptr| {
-            try list.append(arena, zfunctions.asClassNode(ptr).name.?);
-        },
-        else => {},
-    }
-}
-
-pub fn collectPatternNames(self: *Interpreter, pat: *const zstatements.BindingPattern, list: *std.ArrayList([]const u8)) anyerror!void {
-    const arena = self.gc_allocator;
-    switch (pat.*) {
-        .identifier => |id| try list.append(arena, id.name),
-        .array => |arr| {
-            for (arr.elements) |el| if (el) |e| try self.collectPatternNames(e.pattern, list);
-            if (arr.rest) |r| try self.collectPatternNames(r, list);
-        },
-        .object => |obj| {
-            for (obj.properties) |p| try self.collectPatternNames(p.value, list);
-            if (obj.rest) |r| try list.append(arena, r.name);
-        },
     }
 }

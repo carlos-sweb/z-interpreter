@@ -314,9 +314,6 @@ pub fn build(b: *std.Build) void {
     if (zvoca_module) |m| zinterpreter_module.addImport("zvoca", m);
     if (zuuid_module) |m| zinterpreter_module.addImport("zuuid", m);
     if (zcrypto_module) |m| zinterpreter_module.addImport("zcrypto", m);
-    zinterpreter_module.addImport("zparser", zparser_module);
-    zinterpreter_module.addImport("zstatements", zstatements_module);
-    zinterpreter_module.addImport("zfunctions", zfunctions_module);
     zinterpreter_module.addImport("zvalue", zvalue_module);
     zinterpreter_module.addImport("znumber", znumber_module);
     zinterpreter_module.addImport("zmath", zmath_module);
@@ -352,9 +349,6 @@ pub fn build(b: *std.Build) void {
     if (zvoca_module) |m| temporal_builtin_mod.addImport("zvoca", m);
     if (zuuid_module) |m| temporal_builtin_mod.addImport("zuuid", m);
     if (zcrypto_module) |m| temporal_builtin_mod.addImport("zcrypto", m);
-    temporal_builtin_mod.addImport("zparser", zparser_module);
-    temporal_builtin_mod.addImport("zstatements", zstatements_module);
-    temporal_builtin_mod.addImport("zfunctions", zfunctions_module);
     temporal_builtin_mod.addImport("zvalue", zvalue_module);
     temporal_builtin_mod.addImport("znumber", znumber_module);
     temporal_builtin_mod.addImport("zmath", zmath_module);
@@ -471,9 +465,6 @@ pub fn build(b: *std.Build) void {
     if (zvoca_module) |m| all_tests.root_module.addImport("zvoca", m);
     if (zuuid_module) |m| all_tests.root_module.addImport("zuuid", m);
     if (zcrypto_module) |m| all_tests.root_module.addImport("zcrypto", m);
-    all_tests.root_module.addImport("zparser", zparser_module);
-    all_tests.root_module.addImport("zstatements", zstatements_module);
-    all_tests.root_module.addImport("zfunctions", zfunctions_module);
     all_tests.root_module.addImport("zvalue", zvalue_module);
     all_tests.root_module.addImport("znumber", znumber_module);
     all_tests.root_module.addImport("zmath", zmath_module);
@@ -513,9 +504,6 @@ pub fn build(b: *std.Build) void {
     if (zvoca_module) |m| src_tests.root_module.addImport("zvoca", m);
     if (zuuid_module) |m| src_tests.root_module.addImport("zuuid", m);
     if (zcrypto_module) |m| src_tests.root_module.addImport("zcrypto", m);
-    src_tests.root_module.addImport("zparser", zparser_module);
-    src_tests.root_module.addImport("zstatements", zstatements_module);
-    src_tests.root_module.addImport("zfunctions", zfunctions_module);
     src_tests.root_module.addImport("zvalue", zvalue_module);
     src_tests.root_module.addImport("znumber", znumber_module);
     src_tests.root_module.addImport("zmath", zmath_module);

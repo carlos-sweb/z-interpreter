@@ -1913,3 +1913,571 @@ pub export fn zfe_free_class_desc(
     if (desc.private_names_ptr) |p| alloc.free(p[0..desc.private_names_len]);
     desc.* = .{};
 }
+
+// ===== ES Module inspection & Top-Level Await scanner =====
+
+fn patternHasTopLevelAwait(pat: *const zstatements.BindingPattern) bool {
+    return switch (pat.*) {
+        .identifier => false,
+        .array => |arr| blk: {
+            for (arr.elements) |maybe_el| {
+                if (maybe_el) |el| {
+                    if (patternHasTopLevelAwait(el.pattern)) break :blk true;
+                    if (el.default) |def| if (nodeHasTopLevelAwait(def)) break :blk true;
+                }
+            }
+            if (arr.rest) |r| if (patternHasTopLevelAwait(r)) break :blk true;
+            break :blk false;
+        },
+        .object => |obj| blk: {
+            for (obj.properties) |p| {
+                if (p.computed_key) |ck| if (nodeHasTopLevelAwait(ck)) break :blk true;
+                if (patternHasTopLevelAwait(p.value)) break :blk true;
+                if (p.default) |def| if (nodeHasTopLevelAwait(def)) break :blk true;
+            }
+            break :blk false;
+        },
+    };
+}
+
+fn classHasTopLevelAwait(cls: *const zfunctions.ClassNode) bool {
+    for (cls.decorators) |dec| if (nodeHasTopLevelAwait(dec)) return true;
+    if (cls.superclass) |sc| if (nodeHasTopLevelAwait(sc)) return true;
+    for (cls.elements) |el| {
+        for (el.decorators) |dec| if (nodeHasTopLevelAwait(dec)) return true;
+        switch (el.key) {
+            .computed => |ck| if (nodeHasTopLevelAwait(ck)) return true,
+            else => {},
+        }
+    }
+    return false;
+}
+
+fn nodeHasTopLevelAwait(node: *const zparser.Node) bool {
+    return switch (node.data) {
+        .await_expr => true,
+        .function_like => false,
+        .class_like => |ptr| classHasTopLevelAwait(zfunctions.asClassNode(ptr)),
+        .unary => |u| nodeHasTopLevelAwait(u.operand),
+        .binary => |b| nodeHasTopLevelAwait(b.left) or nodeHasTopLevelAwait(b.right),
+        .logical => |l| nodeHasTopLevelAwait(l.left) or nodeHasTopLevelAwait(l.right),
+        .assignment => |a| nodeHasTopLevelAwait(a.target) or nodeHasTopLevelAwait(a.value),
+        .conditional => |c| nodeHasTopLevelAwait(c.test_expr) or nodeHasTopLevelAwait(c.consequent) or nodeHasTopLevelAwait(c.alternate),
+        .sequence => |items| blk: {
+            for (items) |e| if (nodeHasTopLevelAwait(e)) break :blk true;
+            break :blk false;
+        },
+        .call => |c| blk: {
+            if (nodeHasTopLevelAwait(c.callee)) break :blk true;
+            for (c.args) |a| if (nodeHasTopLevelAwait(a)) break :blk true;
+            break :blk false;
+        },
+        .new_expr => |n| blk: {
+            if (nodeHasTopLevelAwait(n.callee)) break :blk true;
+            if (n.args) |args| for (args) |a| if (nodeHasTopLevelAwait(a)) break :blk true;
+            break :blk false;
+        },
+        .member => |m| nodeHasTopLevelAwait(m.object) or (m.computed and nodeHasTopLevelAwait(m.property)),
+        .array_literal => |items| blk: {
+            for (items) |maybe_e| if (maybe_e) |e| if (nodeHasTopLevelAwait(e)) break :blk true;
+            break :blk false;
+        },
+        .object_literal => |items| blk: {
+            for (items) |item| switch (item) {
+                .spread => |e| if (nodeHasTopLevelAwait(e)) break :blk true,
+                .property => |p| {
+                    if (p.computed and nodeHasTopLevelAwait(p.key)) break :blk true;
+                    if (nodeHasTopLevelAwait(p.value)) break :blk true;
+                },
+            };
+            break :blk false;
+        },
+        .spread, .paren => |op| nodeHasTopLevelAwait(op),
+        .template_literal => |t| blk: {
+            for (t.expressions) |e| if (nodeHasTopLevelAwait(e)) break :blk true;
+            break :blk false;
+        },
+        .tagged_template => |t| blk: {
+            if (nodeHasTopLevelAwait(t.tag)) break :blk true;
+            for (t.expressions) |e| if (nodeHasTopLevelAwait(e)) break :blk true;
+            break :blk false;
+        },
+        .import_call => |ic| nodeHasTopLevelAwait(ic.specifier) or (ic.options != null and nodeHasTopLevelAwait(ic.options.?)),
+        .yield_expr => |y| if (y.argument) |a| nodeHasTopLevelAwait(a) else false,
+        .identifier, .number_literal, .bigint_literal, .string_literal, .boolean_literal, .null_literal, .regex_literal, .this_expr, .super_expr, .new_target, .import_meta => false,
+    };
+}
+
+fn stmtHasTopLevelAwait(stmt: *const zstatements.Statement) bool {
+    return switch (stmt.data) {
+        .expr_stmt, .throw_stmt => |e| nodeHasTopLevelAwait(e),
+        .return_stmt => |maybe_e| if (maybe_e) |e| nodeHasTopLevelAwait(e) else false,
+        .block => |stmts| blk: {
+            for (stmts) |s| if (stmtHasTopLevelAwait(s)) break :blk true;
+            break :blk false;
+        },
+        .variable => |v| blk: {
+            if (v.kind == .await_using) break :blk true;
+            for (v.declarators) |d| {
+                if (patternHasTopLevelAwait(d.pattern)) break :blk true;
+                if (d.init) |init| if (nodeHasTopLevelAwait(init)) break :blk true;
+            }
+            break :blk false;
+        },
+        .if_stmt => |s| nodeHasTopLevelAwait(s.test_expr) or stmtHasTopLevelAwait(s.consequent) or (s.alternate != null and stmtHasTopLevelAwait(s.alternate.?)),
+        .while_stmt => |s| nodeHasTopLevelAwait(s.test_expr) or stmtHasTopLevelAwait(s.body),
+        .do_while => |s| stmtHasTopLevelAwait(s.body) or nodeHasTopLevelAwait(s.test_expr),
+        .for_stmt => |s| blk: {
+            switch (s.head) {
+                .c_style => |h| {
+                    if (h.init) |init| switch (init) {
+                        .expr => |e| if (nodeHasTopLevelAwait(e)) break :blk true,
+                        .decl => |d| {
+                            if (d.kind == .await_using) break :blk true;
+                            for (d.declarators) |decl| {
+                                if (patternHasTopLevelAwait(decl.pattern)) break :blk true;
+                                if (decl.init) |di| if (nodeHasTopLevelAwait(di)) break :blk true;
+                            }
+                        },
+                    };
+                    if (h.test_expr) |te| if (nodeHasTopLevelAwait(te)) break :blk true;
+                    if (h.update) |up| if (nodeHasTopLevelAwait(up)) break :blk true;
+                },
+                .for_in => |h| {
+                    switch (h.binding) {
+                        .existing => {},
+                        .existing_pattern => |ep| if (nodeHasTopLevelAwait(ep)) break :blk true,
+                        .declared => |d| if (patternHasTopLevelAwait(d.pattern)) break :blk true,
+                    }
+                    if (nodeHasTopLevelAwait(h.object)) break :blk true;
+                },
+                .for_of => |h| {
+                    if (h.is_await) break :blk true;
+                    switch (h.binding) {
+                        .existing => {},
+                        .existing_pattern => |ep| if (nodeHasTopLevelAwait(ep)) break :blk true,
+                        .declared => |d| {
+                            if (d.kind == .await_using) break :blk true;
+                            if (patternHasTopLevelAwait(d.pattern)) break :blk true;
+                        },
+                    }
+                    if (nodeHasTopLevelAwait(h.iterable)) break :blk true;
+                },
+            }
+            break :blk stmtHasTopLevelAwait(s.body);
+        },
+        .switch_stmt => |s| blk: {
+            if (nodeHasTopLevelAwait(s.discriminant)) break :blk true;
+            for (s.cases) |c| {
+                if (c.test_expr) |te| if (nodeHasTopLevelAwait(te)) break :blk true;
+                for (c.consequent) |cs| if (stmtHasTopLevelAwait(cs)) break :blk true;
+            }
+            break :blk false;
+        },
+        .try_stmt => |s| blk: {
+            if (stmtHasTopLevelAwait(s.block)) break :blk true;
+            if (s.handler) |h| {
+                if (h.param) |p| if (patternHasTopLevelAwait(p)) break :blk true;
+                if (stmtHasTopLevelAwait(h.body)) break :blk true;
+            }
+            if (s.finalizer) |f| if (stmtHasTopLevelAwait(f)) break :blk true;
+            break :blk false;
+        },
+        .labelled => |s| stmtHasTopLevelAwait(s.body),
+        .with_stmt => |s| nodeHasTopLevelAwait(s.object) or stmtHasTopLevelAwait(s.body),
+        .class_declaration => |ptr| classHasTopLevelAwait(zfunctions.asClassNode(ptr)),
+        .export_decl => |e| switch (e) {
+            .declaration => |inner| stmtHasTopLevelAwait(inner),
+            .default => |expr| nodeHasTopLevelAwait(expr),
+            .named, .all => false,
+        },
+        .function_declaration, .import_decl, .empty, .break_stmt, .continue_stmt, .debugger => false,
+    };
+}
+
+fn programHasTopLevelAwait(stmts: []const *zstatements.Statement) bool {
+    for (stmts) |s| if (stmtHasTopLevelAwait(s)) return true;
+    return false;
+}
+
+fn modImportPhaseCode(phase: zstatements.ImportPhase) u8 {
+    return switch (phase) {
+        .evaluation => 0,
+        .source => 1,
+        .defer_phase => 2,
+    };
+}
+
+fn copyImportAttrs(alloc: Allocator, attrs: []const zstatements.ImportAttribute) ![]abi_fe.FeImportAttr {
+    if (attrs.len == 0) return &.{};
+    const out = try alloc.alloc(abi_fe.FeImportAttr, attrs.len);
+    for (attrs, 0..) |a, i| {
+        out[i] = .{
+            .key = abi_fe.FeSlice.fromSlice(a.key),
+            .value = abi_fe.FeSlice.fromSlice(a.value),
+        };
+    }
+    return out;
+}
+
+fn collectPatternNameSlices(alloc: Allocator, pat: *const zstatements.BindingPattern, list: *std.ArrayList(abi_fe.FeSlice)) !void {
+    switch (pat.*) {
+        .identifier => |id| try list.append(alloc, abi_fe.FeSlice.fromSlice(id.name)),
+        .array => |arr| {
+            for (arr.elements) |el| if (el) |e| try collectPatternNameSlices(alloc, e.pattern, list);
+            if (arr.rest) |r| try collectPatternNameSlices(alloc, r, list);
+        },
+        .object => |obj| {
+            for (obj.properties) |p| try collectPatternNameSlices(alloc, p.value, list);
+            if (obj.rest) |r| try list.append(alloc, abi_fe.FeSlice.fromSlice(r.name));
+        },
+    }
+}
+
+fn collectDeclaredNameSlices(alloc: Allocator, stmt: *const zstatements.Statement, list: *std.ArrayList(abi_fe.FeSlice)) !void {
+    switch (stmt.data) {
+        .variable => |v| for (v.declarators) |d| try collectPatternNameSlices(alloc, d.pattern, list),
+        .function_declaration => |ptr| {
+            try list.append(alloc, abi_fe.FeSlice.fromSlice(zfunctions.asFunctionNode(ptr).kind.function_decl.name));
+        },
+        .class_declaration => |ptr| {
+            if (zfunctions.asClassNode(ptr).name) |cn| {
+                try list.append(alloc, abi_fe.FeSlice.fromSlice(cn));
+            }
+        },
+        else => {},
+    }
+}
+
+fn collectNestedVarNameSlices(alloc: Allocator, stmt: *const zstatements.Statement, list: *std.ArrayList(abi_fe.FeSlice)) !void {
+    switch (stmt.data) {
+        .variable => |v| if (v.kind == .@"var") {
+            for (v.declarators) |d| try collectPatternNameSlices(alloc, d.pattern, list);
+        },
+        .block => |stmts| for (stmts) |s| try collectNestedVarNameSlices(alloc, s, list),
+        .if_stmt => |s| {
+            try collectNestedVarNameSlices(alloc, s.consequent, list);
+            if (s.alternate) |a| try collectNestedVarNameSlices(alloc, a, list);
+        },
+        .while_stmt => |s| try collectNestedVarNameSlices(alloc, s.body, list),
+        .do_while => |s| try collectNestedVarNameSlices(alloc, s.body, list),
+        .for_stmt => |s| {
+            switch (s.head) {
+                .c_style => |h| if (h.init) |init| switch (init) {
+                    .decl => |d| if (d.kind == .@"var") {
+                        for (d.declarators) |decl| try collectPatternNameSlices(alloc, decl.pattern, list);
+                    },
+                    .expr => {},
+                },
+                .for_in => |h| switch (h.binding) {
+                    .declared => |d| if (d.kind == .@"var") try collectPatternNameSlices(alloc, d.pattern, list),
+                    else => {},
+                },
+                .for_of => |h| switch (h.binding) {
+                    .declared => |d| if (d.kind == .@"var") try collectPatternNameSlices(alloc, d.pattern, list),
+                    else => {},
+                },
+            }
+            try collectNestedVarNameSlices(alloc, s.body, list);
+        },
+        .try_stmt => |s| {
+            try collectNestedVarNameSlices(alloc, s.block, list);
+            if (s.handler) |h| try collectNestedVarNameSlices(alloc, h.body, list);
+            if (s.finalizer) |f| try collectNestedVarNameSlices(alloc, f, list);
+        },
+        .switch_stmt => |s| for (s.cases) |c| for (c.consequent) |cs| try collectNestedVarNameSlices(alloc, cs, list),
+        .labelled => |s| try collectNestedVarNameSlices(alloc, s.body, list),
+        else => {},
+    }
+}
+
+fn isHoistableDefaultFn(expr: *zparser.Node) bool {
+    if (expr.data != .function_like) return false;
+    const fnode = zfunctions.asFunctionNode(expr.data.function_like);
+    return fnode.kind == .function_expr or fnode.kind == .function_decl;
+}
+
+fn defaultLocalName(expr: *zparser.Node) []const u8 {
+    switch (expr.data) {
+        .function_like => |ptr| {
+            const fnode = zfunctions.asFunctionNode(ptr);
+            return switch (fnode.kind) {
+                .function_decl => |d| d.name,
+                .function_expr => |e| e.name orelse "*default*",
+                else => "*default*",
+            };
+        },
+        .class_like => |ptr| {
+            const cnode = zfunctions.asClassNode(ptr);
+            return cnode.name orelse "*default*";
+        },
+        else => return "*default*",
+    }
+}
+
+fn addUniqueLexMod(alloc: Allocator, set: *std.StringHashMapUnmanaged(void), name: []const u8) !?[]const u8 {
+    const res = try set.getOrPut(alloc, name);
+    if (res.found_existing) return name;
+    return null;
+}
+
+pub export fn zfe_inspect_module(
+    scratch_za: *const abi_value.ZIntAlloc,
+    prog_h: *const abi_fe.FeProgram,
+    out: *abi_fe.FeModuleDesc,
+) callconv(.c) u8 {
+    const alloc = allocatorFromZInt(scratch_za);
+    const box: *const ProgramBox = @ptrCast(@alignCast(prog_h));
+
+    var requests: std.ArrayList(abi_fe.FeModuleRequest) = .empty;
+    var imports: std.ArrayList(abi_fe.FeModuleImport) = .empty;
+    var exports: std.ArrayList(abi_fe.FeModuleExport) = .empty;
+    var local_decls: std.ArrayList(abi_fe.FeSlice) = .empty;
+    var lex_names: std.StringHashMapUnmanaged(void) = .empty;
+    defer lex_names.deinit(alloc);
+    var var_names: std.ArrayList(abi_fe.FeSlice) = .empty;
+    defer var_names.deinit(alloc);
+    var tmp_names: std.ArrayList(abi_fe.FeSlice) = .empty;
+    defer tmp_names.deinit(alloc);
+
+    var dup_lex_name: ?[]const u8 = null;
+
+    for (box.stmts) |stmt| {
+        switch (stmt.data) {
+            .import_decl => |imp| {
+                const req_attrs = copyImportAttrs(alloc, imp.attributes) catch return 0;
+                const imp_attrs = copyImportAttrs(alloc, imp.attributes) catch return 0;
+                const phase_code = modImportPhaseCode(imp.phase);
+                requests.append(alloc, .{
+                    .source = abi_fe.FeSlice.fromSlice(imp.source),
+                    .phase = phase_code,
+                    .attrs_ptr = if (req_attrs.len > 0) req_attrs.ptr else null,
+                    .attrs_len = req_attrs.len,
+                }) catch return 0;
+
+                const named_slice = alloc.alloc(abi_fe.FeImportNamed, imp.named.len) catch return 0;
+                for (imp.named, 0..) |spec, i| {
+                    named_slice[i] = .{
+                        .imported = abi_fe.FeSlice.fromSlice(spec.imported),
+                        .local = abi_fe.FeSlice.fromSlice(spec.local),
+                    };
+                    if (dup_lex_name == null) dup_lex_name = addUniqueLexMod(alloc, &lex_names, spec.local) catch return 0;
+                    local_decls.append(alloc, abi_fe.FeSlice.fromSlice(spec.local)) catch return 0;
+                }
+                if (imp.default_local) |dl| {
+                    if (dup_lex_name == null) dup_lex_name = addUniqueLexMod(alloc, &lex_names, dl) catch return 0;
+                    local_decls.append(alloc, abi_fe.FeSlice.fromSlice(dl)) catch return 0;
+                }
+                if (imp.namespace_local) |ns| {
+                    if (dup_lex_name == null) dup_lex_name = addUniqueLexMod(alloc, &lex_names, ns) catch return 0;
+                    local_decls.append(alloc, abi_fe.FeSlice.fromSlice(ns)) catch return 0;
+                }
+                imports.append(alloc, .{
+                    .source = abi_fe.FeSlice.fromSlice(imp.source),
+                    .phase = phase_code,
+                    .has_default_local = @intFromBool(imp.default_local != null),
+                    .has_namespace_local = @intFromBool(imp.namespace_local != null),
+                    .default_local = if (imp.default_local) |dl| abi_fe.FeSlice.fromSlice(dl) else .{},
+                    .namespace_local = if (imp.namespace_local) |ns| abi_fe.FeSlice.fromSlice(ns) else .{},
+                    .named_ptr = if (named_slice.len > 0) named_slice.ptr else null,
+                    .named_len = named_slice.len,
+                    .attrs_ptr = if (imp_attrs.len > 0) imp_attrs.ptr else null,
+                    .attrs_len = imp_attrs.len,
+                }) catch return 0;
+                if (named_slice.len == 0) alloc.free(named_slice);
+            },
+            .function_declaration => |ptr| {
+                const fname = zfunctions.asFunctionNode(ptr).kind.function_decl.name;
+                if (dup_lex_name == null) dup_lex_name = addUniqueLexMod(alloc, &lex_names, fname) catch return 0;
+                local_decls.append(alloc, abi_fe.FeSlice.fromSlice(fname)) catch return 0;
+            },
+            .class_declaration => |ptr| {
+                if (zfunctions.asClassNode(ptr).name) |cn| {
+                    if (dup_lex_name == null) dup_lex_name = addUniqueLexMod(alloc, &lex_names, cn) catch return 0;
+                    local_decls.append(alloc, abi_fe.FeSlice.fromSlice(cn)) catch return 0;
+                }
+            },
+            .variable => |v| {
+                tmp_names.clearRetainingCapacity();
+                for (v.declarators) |d| collectPatternNameSlices(alloc, d.pattern, &tmp_names) catch return 0;
+                if (v.kind == .@"var") {
+                    for (tmp_names.items) |n| {
+                        var_names.append(alloc, n) catch return 0;
+                        local_decls.append(alloc, n) catch return 0;
+                    }
+                } else {
+                    for (tmp_names.items) |n| {
+                        if (dup_lex_name == null) dup_lex_name = addUniqueLexMod(alloc, &lex_names, n.slice()) catch return 0;
+                        local_decls.append(alloc, n) catch return 0;
+                    }
+                }
+            },
+            .export_decl => |e| switch (e) {
+                .declaration => |inner| {
+                    tmp_names.clearRetainingCapacity();
+                    collectDeclaredNameSlices(alloc, inner, &tmp_names) catch return 0;
+                    for (tmp_names.items) |n| {
+                        local_decls.append(alloc, n) catch return 0;
+                        exports.append(alloc, .{
+                            .kind = .declaration,
+                            .local_name = n,
+                            .exported_name = n,
+                        }) catch return 0;
+                    }
+                    switch (inner.data) {
+                        .function_declaration => |ptr| {
+                            const fname = zfunctions.asFunctionNode(ptr).kind.function_decl.name;
+                            if (dup_lex_name == null) dup_lex_name = addUniqueLexMod(alloc, &lex_names, fname) catch return 0;
+                        },
+                        .class_declaration => |ptr| {
+                            if (zfunctions.asClassNode(ptr).name) |cn| {
+                                if (dup_lex_name == null) dup_lex_name = addUniqueLexMod(alloc, &lex_names, cn) catch return 0;
+                            }
+                        },
+                        .variable => |v| {
+                            if (v.kind == .@"var") {
+                                for (tmp_names.items) |n| var_names.append(alloc, n) catch return 0;
+                            } else {
+                                for (tmp_names.items) |n| {
+                                    if (dup_lex_name == null) dup_lex_name = addUniqueLexMod(alloc, &lex_names, n.slice()) catch return 0;
+                                }
+                            }
+                        },
+                        else => {},
+                    }
+                },
+                .default => |expr| {
+                    const ln = defaultLocalName(expr);
+                    if (!std.mem.eql(u8, ln, "*default*")) {
+                        if (dup_lex_name == null) dup_lex_name = addUniqueLexMod(alloc, &lex_names, ln) catch return 0;
+                    }
+                    local_decls.append(alloc, abi_fe.FeSlice.fromSlice(ln)) catch return 0;
+                    var default_fn: ?*const abi_fe.FeFn = null;
+                    if (isHoistableDefaultFn(expr)) {
+                        const fnode = zfunctions.asFunctionNode(expr.data.function_like);
+                        if (fnode.kind == .function_expr) {
+                            if (fnode.kind.function_expr.name) |fname| {
+                                fnode.kind = .{ .function_decl = .{ .name = fname } };
+                            }
+                        }
+                        default_fn = @ptrCast(fnode);
+                    }
+                    exports.append(alloc, .{
+                        .kind = .default,
+                        .default_is_anon_fn_def = @intFromBool(isAnonFnOrClassNode(expr)),
+                        .local_name = abi_fe.FeSlice.fromSlice(ln),
+                        .exported_name = abi_fe.FeSlice.fromSlice("default"),
+                        .default_fn = default_fn,
+                    }) catch return 0;
+                },
+                .named => |n| {
+                    if (n.source) |src| {
+                        const req_attrs = copyImportAttrs(alloc, n.attributes) catch return 0;
+                        requests.append(alloc, .{
+                            .source = abi_fe.FeSlice.fromSlice(src),
+                            .phase = 0,
+                            .attrs_ptr = if (req_attrs.len > 0) req_attrs.ptr else null,
+                            .attrs_len = req_attrs.len,
+                        }) catch return 0;
+                    }
+                    for (n.specifiers) |spec| {
+                        const exp_attrs: []abi_fe.FeImportAttr = if (n.source != null) (copyImportAttrs(alloc, n.attributes) catch return 0) else &.{};
+                        exports.append(alloc, .{
+                            .kind = .named,
+                            .has_source = @intFromBool(n.source != null),
+                            .local_name = abi_fe.FeSlice.fromSlice(spec.local),
+                            .exported_name = abi_fe.FeSlice.fromSlice(spec.exported),
+                            .source = if (n.source) |src| abi_fe.FeSlice.fromSlice(src) else .{},
+                            .attrs_ptr = if (exp_attrs.len > 0) exp_attrs.ptr else null,
+                            .attrs_len = exp_attrs.len,
+                        }) catch return 0;
+                    }
+                },
+                .all => |a| {
+                    const req_attrs = copyImportAttrs(alloc, a.attributes) catch return 0;
+                    const exp_attrs = copyImportAttrs(alloc, a.attributes) catch return 0;
+                    requests.append(alloc, .{
+                        .source = abi_fe.FeSlice.fromSlice(a.source),
+                        .phase = 0,
+                        .attrs_ptr = if (req_attrs.len > 0) req_attrs.ptr else null,
+                        .attrs_len = req_attrs.len,
+                    }) catch return 0;
+                    exports.append(alloc, .{
+                        .kind = .all,
+                        .has_source = 1,
+                        .has_alias = @intFromBool(a.alias != null),
+                        .exported_name = if (a.alias) |alias| abi_fe.FeSlice.fromSlice(alias) else .{},
+                        .source = abi_fe.FeSlice.fromSlice(a.source),
+                        .attrs_ptr = if (exp_attrs.len > 0) exp_attrs.ptr else null,
+                        .attrs_len = exp_attrs.len,
+                    }) catch return 0;
+                },
+            },
+            else => {
+                tmp_names.clearRetainingCapacity();
+                collectNestedVarNameSlices(alloc, stmt, &tmp_names) catch return 0;
+                for (tmp_names.items) |n| {
+                    var_names.append(alloc, n) catch return 0;
+                    local_decls.append(alloc, n) catch return 0;
+                }
+            },
+        }
+    }
+
+    if (dup_lex_name == null) {
+        for (var_names.items) |vn| {
+            if (lex_names.contains(vn.slice())) {
+                dup_lex_name = vn.slice();
+                break;
+            }
+        }
+    }
+
+    const req_slice = requests.toOwnedSlice(alloc) catch return 0;
+    const imp_slice = imports.toOwnedSlice(alloc) catch return 0;
+    const exp_slice = exports.toOwnedSlice(alloc) catch return 0;
+    const ld_slice = local_decls.toOwnedSlice(alloc) catch return 0;
+
+    out.* = .{
+        .has_tla = @intFromBool(programHasTopLevelAwait(box.stmts)),
+        .has_dup_lex = @intFromBool(dup_lex_name != null),
+        .dup_lex_name = if (dup_lex_name) |dn| abi_fe.FeSlice.fromSlice(dn) else .{},
+        .requests_ptr = if (req_slice.len > 0) req_slice.ptr else null,
+        .requests_len = req_slice.len,
+        .imports_ptr = if (imp_slice.len > 0) imp_slice.ptr else null,
+        .imports_len = imp_slice.len,
+        .exports_ptr = if (exp_slice.len > 0) exp_slice.ptr else null,
+        .exports_len = exp_slice.len,
+        .local_decls_ptr = if (ld_slice.len > 0) ld_slice.ptr else null,
+        .local_decls_len = ld_slice.len,
+    };
+    return 1;
+}
+
+pub export fn zfe_free_module_desc(
+    scratch_za: *const abi_value.ZIntAlloc,
+    desc: *abi_fe.FeModuleDesc,
+) callconv(.c) void {
+    const alloc = allocatorFromZInt(scratch_za);
+    if (desc.requests_ptr) |reqs| {
+        for (reqs[0..desc.requests_len]) |r| {
+            if (r.attrs_ptr) |ap| alloc.free(ap[0..r.attrs_len]);
+        }
+        alloc.free(reqs[0..desc.requests_len]);
+    }
+    if (desc.imports_ptr) |imps| {
+        for (imps[0..desc.imports_len]) |imp| {
+            if (imp.named_ptr) |np| alloc.free(np[0..imp.named_len]);
+            if (imp.attrs_ptr) |ap| alloc.free(ap[0..imp.attrs_len]);
+        }
+        alloc.free(imps[0..desc.imports_len]);
+    }
+    if (desc.exports_ptr) |exps| {
+        for (exps[0..desc.exports_len]) |exp| {
+            if (exp.attrs_ptr) |ap| alloc.free(ap[0..exp.attrs_len]);
+        }
+        alloc.free(exps[0..desc.exports_len]);
+    }
+    if (desc.local_decls_ptr) |p| alloc.free(p[0..desc.local_decls_len]);
+    desc.* = .{};
+}

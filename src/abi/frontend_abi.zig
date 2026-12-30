@@ -294,6 +294,105 @@ pub const FeClassDesc = extern struct {
     }
 };
 
+pub const FeImportAttr = extern struct {
+    key: FeSlice = .{},
+    value: FeSlice = .{},
+};
+
+pub const FeImportNamed = extern struct {
+    imported: FeSlice = .{},
+    local: FeSlice = .{},
+};
+
+pub const FeModuleImport = extern struct {
+    source: FeSlice = .{},
+    /// 0 = evaluation, 1 = source, 2 = defer_phase
+    phase: u8 = 0,
+    has_default_local: u8 = 0,
+    has_namespace_local: u8 = 0,
+    default_local: FeSlice = .{},
+    namespace_local: FeSlice = .{},
+    named_ptr: ?[*]FeImportNamed = null,
+    named_len: usize = 0,
+    attrs_ptr: ?[*]FeImportAttr = null,
+    attrs_len: usize = 0,
+
+    pub inline fn named(self: *const FeModuleImport) []const FeImportNamed {
+        return if (self.named_ptr) |p| p[0..self.named_len] else &.{};
+    }
+
+    pub inline fn attrs(self: *const FeModuleImport) []const FeImportAttr {
+        return if (self.attrs_ptr) |p| p[0..self.attrs_len] else &.{};
+    }
+};
+
+pub const FeModuleRequest = extern struct {
+    source: FeSlice = .{},
+    /// 0 = evaluation, 1 = source, 2 = defer_phase
+    phase: u8 = 0,
+    attrs_ptr: ?[*]FeImportAttr = null,
+    attrs_len: usize = 0,
+
+    pub inline fn attrs(self: *const FeModuleRequest) []const FeImportAttr {
+        return if (self.attrs_ptr) |p| p[0..self.attrs_len] else &.{};
+    }
+};
+
+pub const FeModuleExportKind = enum(u8) {
+    declaration = 0,
+    default = 1,
+    named = 2,
+    all = 3,
+};
+
+pub const FeModuleExport = extern struct {
+    kind: FeModuleExportKind = .declaration,
+    has_source: u8 = 0,
+    has_alias: u8 = 0,
+    default_is_anon_fn_def: u8 = 0,
+    local_name: FeSlice = .{},
+    exported_name: FeSlice = .{},
+    source: FeSlice = .{},
+    attrs_ptr: ?[*]FeImportAttr = null,
+    attrs_len: usize = 0,
+    default_fn: ?*const FeFn = null,
+
+    pub inline fn attrs(self: *const FeModuleExport) []const FeImportAttr {
+        return if (self.attrs_ptr) |p| p[0..self.attrs_len] else &.{};
+    }
+};
+
+/// Flat POD summary of an ES Module `FeProgram`.
+pub const FeModuleDesc = extern struct {
+    has_tla: u8 = 0,
+    has_dup_lex: u8 = 0,
+    dup_lex_name: FeSlice = .{},
+    requests_ptr: ?[*]FeModuleRequest = null,
+    requests_len: usize = 0,
+    imports_ptr: ?[*]FeModuleImport = null,
+    imports_len: usize = 0,
+    exports_ptr: ?[*]FeModuleExport = null,
+    exports_len: usize = 0,
+    local_decls_ptr: ?[*]FeSlice = null,
+    local_decls_len: usize = 0,
+
+    pub inline fn requests(self: *const FeModuleDesc) []const FeModuleRequest {
+        return if (self.requests_ptr) |p| p[0..self.requests_len] else &.{};
+    }
+
+    pub inline fn imports(self: *const FeModuleDesc) []const FeModuleImport {
+        return if (self.imports_ptr) |p| p[0..self.imports_len] else &.{};
+    }
+
+    pub inline fn exports(self: *const FeModuleDesc) []const FeModuleExport {
+        return if (self.exports_ptr) |p| p[0..self.exports_len] else &.{};
+    }
+
+    pub inline fn localDecls(self: *const FeModuleDesc) []const FeSlice {
+        return if (self.local_decls_ptr) |p| p[0..self.local_decls_len] else &.{};
+    }
+};
+
 pub extern fn zfe_fn_info(
     fn_h: *const FeFn,
     out: *FeFnInfo,
@@ -373,6 +472,17 @@ pub extern fn zfe_free_class_desc(
     desc: *FeClassDesc,
 ) callconv(.c) void;
 
+pub extern fn zfe_inspect_module(
+    scratch_za: *const ZIntAlloc,
+    prog_h: *const FeProgram,
+    out: *FeModuleDesc,
+) callconv(.c) u8;
+
+pub extern fn zfe_free_module_desc(
+    scratch_za: *const ZIntAlloc,
+    desc: *FeModuleDesc,
+) callconv(.c) void;
+
 comptime {
     std.debug.assert(@sizeOf(FeFnFlags) == 1);
     std.debug.assert(@sizeOf(FeDynFnStatus) == 1);
@@ -380,6 +490,7 @@ comptime {
     std.debug.assert(@sizeOf(FeDirectDeclKind) == 1);
     std.debug.assert(@sizeOf(FeClassKeyKind) == 1);
     std.debug.assert(@sizeOf(FeClassElementKind) == 1);
+    std.debug.assert(@sizeOf(FeModuleExportKind) == 1);
 }
 
 test "FeFnInfo flag helpers round-trip" {
