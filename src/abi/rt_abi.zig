@@ -269,10 +269,13 @@ pub extern fn zrt_define_accessor(rt: *RtHandle, obj: JsBits, key: JsBits, fn_va
 pub extern fn zrt_set_proto(rt: *RtHandle, obj: JsBits, proto: JsBits) callconv(.c) u32;
 pub extern fn zrt_array_slice_from(rt: *RtHandle, arr: JsBits, start_idx: usize) callconv(.c) CallResult;
 pub extern fn zrt_define_data_prop(rt: *RtHandle, obj: JsBits, key: JsBits, val: JsBits) callconv(.c) u32;
+pub extern fn zrt_set_home_object(obj: JsBits, fn_val: JsBits) callconv(.c) void;
 // Corte 2-4c: iter protocol + IteratorClose, for..in, arguments, new.target
 pub extern fn zrt_iter_init(rt: *RtHandle, iterable: JsBits) callconv(.c) CallResult;
 pub extern fn zrt_iter_next(rt: *RtHandle, iterator: JsBits, out_done: *u8) callconv(.c) CallResult;
 pub extern fn zrt_iter_close(rt: *RtHandle, iterator: JsBits) callconv(.c) u32;
+pub extern fn zrt_async_iter_init(rt: *RtHandle, iterable: JsBits) callconv(.c) CallResult;
+pub extern fn zrt_async_iter_close(rt: *RtHandle, iterator: JsBits, is_abrupt: u8) callconv(.c) CallResult;
 pub extern fn zrt_for_in_keys(rt: *RtHandle, obj: JsBits) callconv(.c) CallResult;
 pub extern fn zrt_make_arguments(rt: *RtHandle, args_ptr: ?[*]const JsBits, args_len: usize) callconv(.c) CallResult;
 pub extern fn zrt_get_construct_new_target(rt: *const RtHandle) callconv(.c) JsBits;
@@ -290,13 +293,48 @@ pub extern fn zrt_push_env_var(rt: *RtHandle, parent: *EnvHandle, name_ptr: [*]c
 pub extern fn zrt_pop_env(env: *EnvHandle) callconv(.c) ?*EnvHandle;
 // Corte 3B-1: core classes, inheritance, super (opcode 153)
 pub extern fn zrt_define_class(rt: *RtHandle, env: *EnvHandle, class_node_ptr: *anyopaque, name_ptr: ?[*]const u8, name_len: usize) callconv(.c) CallResult;
+pub extern fn zrt_define_class_vals(rt: *RtHandle, env: *EnvHandle, class_node_ptr: *anyopaque, name_ptr: ?[*]const u8, name_len: usize, vals_arr: JsBits) callconv(.c) CallResult;
+// Fase 4A: super and #private helpers (opcodes 154..159)
+pub extern fn zrt_super_call(rt: *RtHandle, env: *EnvHandle, args_ptr: ?[*]const JsBits, args_len: usize) callconv(.c) CallResult;
+pub extern fn zrt_super_get_prop(rt: *RtHandle, env: *EnvHandle, key_bits: JsBits) callconv(.c) CallResult;
+pub extern fn zrt_super_set_prop(rt: *RtHandle, env: *EnvHandle, key_bits: JsBits, val_bits: JsBits, strict: u8) callconv(.c) u32;
+pub extern fn zrt_get_private(rt: *RtHandle, env: *EnvHandle, obj_bits: JsBits, name_ptr: [*]const u8, name_len: usize) callconv(.c) CallResult;
+pub extern fn zrt_set_private(rt: *RtHandle, env: *EnvHandle, obj_bits: JsBits, name_ptr: [*]const u8, name_len: usize, val_bits: JsBits) callconv(.c) u32;
+pub extern fn zrt_in_private(rt: *RtHandle, env: *EnvHandle, obj_bits: JsBits, name_ptr: [*]const u8, name_len: usize) callconv(.c) CallResult;
 // Corte 3C-1: VmGeneratorFrame GC-tracked suspension ABI (opcode 167)
 pub extern fn zrt_vm_gen_new(rt: *RtHandle, reg_count: usize, env: ?*EnvHandle, this_val: JsBits, code_block_ptr: ?*anyopaque, is_async: u8) callconv(.c) CallResult;
-pub extern fn zrt_vm_gen_save(gen_obj: JsBits, pc: u32, state: u8, pending_val: JsBits, regs_ptr: ?[*]const JsBits, regs_len: usize) callconv(.c) u32;
-pub extern fn zrt_vm_gen_load(gen_obj: JsBits, out_pc: *u32, out_state: *u8, out_pending_val: *JsBits, regs_ptr: ?[*]JsBits, regs_len: usize) callconv(.c) u32;
+pub extern fn zrt_vm_gen_save(
+    gen_obj: JsBits,
+    pc: u32,
+    state: u8,
+    pending_val: JsBits,
+    env: ?*EnvHandle,
+    dst_reg: u16,
+    env_depth: u8,
+    regs_ptr: ?[*]const JsBits,
+    regs_len: usize,
+) callconv(.c) u32;
+pub extern fn zrt_vm_gen_load(
+    gen_obj: JsBits,
+    out_pc: *u32,
+    out_state: *u8,
+    out_pending_val: *JsBits,
+    out_this_val: *JsBits,
+    out_env: *?*EnvHandle,
+    out_dst_reg: *u16,
+    out_env_depth: *u8,
+    regs_ptr: ?[*]JsBits,
+    regs_len: usize,
+) callconv(.c) u32;
+pub extern fn zrt_vm_gen_args(
+    gen_obj: JsBits,
+    out_ptr: *?[*]const JsBits,
+    out_len: *usize,
+) callconv(.c) u32;
 // Corte 3C-3: Explicit Resource Management (`using` / `await using`, opcodes 151..152)
 pub extern fn zrt_add_disposable(rt: *RtHandle, env: *EnvHandle, val: JsBits, is_async: u8) callconv(.c) u32;
 pub extern fn zrt_dispose_scope(rt: *RtHandle, env: *EnvHandle, has_throw: u8, thrown_val: JsBits, out_thrown: *JsBits) callconv(.c) u32;
+pub extern fn zrt_dispose_scope_async(rt: *RtHandle, env: *EnvHandle, has_throw: u8, thrown_val: JsBits) callconv(.c) CallResult;
 // Corte 3D-1: import.meta and dynamic import()
 pub extern fn zrt_eval_import_meta(rt: *RtHandle, env: *EnvHandle) callconv(.c) CallResult;
 pub extern fn zrt_eval_import_call(rt: *RtHandle, env: *EnvHandle, spec_val: JsBits, opts_val: JsBits, phase: u8) callconv(.c) CallResult;
@@ -399,6 +437,7 @@ pub extern fn zvm_block_from_ir(alloc: *const value_abi.ZIntAlloc, ir_block: *co
 pub extern fn zvm_block_deinit(alloc: *const value_abi.ZIntAlloc, block: *VmBlockHandle) callconv(.c) void;
 pub extern fn zvm_block_set_strict(block: *VmBlockHandle, is_strict: u8) callconv(.c) void;
 pub extern fn zvm_block_set_jit_interp(block: *VmBlockHandle, rt: *RtHandle) callconv(.c) void;
+pub extern fn zvm_block_register_count(block: *const VmBlockHandle) callconv(.c) u16;
 pub extern fn zvm_block_disassemble(alloc: *const value_abi.ZIntAlloc, block: *const VmBlockHandle, out_view: *SliceView) callconv(.c) u32;
 pub extern fn zvm_block_jit_info(callee: JsBits, out: *ZvmBlockJitInfo) callconv(.c) u8;
 pub extern fn zvm_jit_offsets(out: *ZvmJitOffsets) callconv(.c) void;
@@ -411,8 +450,21 @@ pub extern fn zvm_call(
     argc: usize,
     rt: ?*RtHandle,
 ) callconv(.c) CallResult;
+/// Resumes a suspended `VmGeneratorFrame` backed by `gen_obj`.
+/// `resume_kind`: 0 = next/resolve, 1 = throw/reject, 2 = return.
+/// `out_status`: 0 = returned, 1 = suspended, 2 = thrown.
+pub extern fn zvm_resume_generator(
+    alloc: *const value_abi.ZIntAlloc,
+    gen_obj: JsBits,
+    block: *const VmBlockHandle,
+    resume_kind: u8,
+    sent_val: JsBits,
+    rt: ?*RtHandle,
+    out_status: *u8,
+) callconv(.c) CallResult;
 pub extern fn zvm_clear_global_cache() callconv(.c) void;
 pub extern fn zvm_clear_prop_ic() callconv(.c) void;
+pub extern fn zvm_clear_call_target_caches(block: *VmBlockHandle) callconv(.c) void;
 
 comptime {
     std.debug.assert(@sizeOf(CallResult) == 16);

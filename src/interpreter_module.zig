@@ -118,10 +118,13 @@ const DynamicImportCtx = struct {
 pub fn evalImportCall(self: *Interpreter, env: *Environment, ic: anytype) anyerror!JSValue {
     // Steps 2-5: Evaluate specifier & optional options synchronously.
     // Abrupt completions here propagate synchronously, NOT as a rejected Promise.
-    const spec_val = try self.evalExpression(env, ic.specifier);
+    const rt = @import("interpreter_runtime.zig");
+    const cur_this = env.resolveThis();
+    defer cur_this.deinit();
+    const spec_val = try rt.evalExprBytecode(self, env, ic.specifier, cur_this, false, false);
     defer spec_val.deinit();
     const opts_val: JSValue = if (ic.options) |opt_node|
-        try self.evalExpression(env, opt_node)
+        try rt.evalExprBytecode(self, env, opt_node, cur_this, false, false)
     else
         JSValue.UNDEFINED;
     defer opts_val.deinit();
@@ -589,19 +592,7 @@ fn runScriptBody(self: *Interpreter, path_opt: ?[]const u8, source: []const u8) 
         if (err != error.JsThrow) return err;
         return error.UncaughtException;
     };
-    const result_val = if (maybe_vm_val) |v| v else blk: {
-        @import("interpreter_runtime.zig").globalValidateScriptDecls(self, self.script_env.?, program) catch |err0| {
-            const err = self.throwIfGap(err0);
-            if (err != error.JsThrow) return err;
-            return error.UncaughtException;
-        };
-        const c = self.evalBody(self.script_env.?, program) catch |err0| {
-            const err = self.throwIfGap(err0);
-            if (err != error.JsThrow) return err;
-            return error.UncaughtException;
-        };
-        break :blk c.value;
-    };
+    const result_val = maybe_vm_val orelse return error.UnsupportedSyntax;
     self.runEventLoop() catch |err0| {
         const err = self.throwIfGap(err0);
         if (err != error.JsThrow) return err;
@@ -986,11 +977,7 @@ fn evalLegacyScriptModule(self: *Interpreter, rec: *ModuleRecord) anyerror!void 
         rec.state = .evaluated;
         return;
     }
-    if (is_global_var_env) {
-        try @import("interpreter_runtime.zig").globalValidateScriptDecls(self, module_env, rec.stmts);
-    }
-    _ = try self.evalBody(module_env, rec.stmts);
-    rec.state = .evaluated;
+    return error.UnsupportedSyntax;
 }
 
 fn isHoistableDefaultFn(expr: *zparser.Node) bool {
@@ -1976,32 +1963,8 @@ fn onAsyncModuleRejected(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, args: []
     return JSValue.UNDEFINED;
 }
 
-fn asyncModuleFiberEntry(arg: *anyopaque) void {
-    const fs: *FiberState = @ptrCast(@alignCast(arg));
-    const self = fs.interp;
-    const rec = fs.module_record.?;
-    execModuleStatements(self, rec) catch |err0| {
-        const err = self.throwIfGap(err0);
-        if (err == error.JsThrow) {
-            const ex = self.pending_exception orelse JSValue.UNDEFINED;
-            self.pending_exception = null;
-            defer ex.deinit();
-            self.rejectPromiseValue(fs.promise.?, ex) catch |e2| {
-                fs.fatal_error = e2;
-            };
-        } else {
-            fs.fatal_error = err;
-        }
-        return;
-    };
-    self.resolvePromise(fs.promise.?, JSValue.UNDEFINED) catch |e2| {
-        fs.fatal_error = e2;
-    };
-}
-
 /// ECMA-262 16.2.1.5.2.3 ExecuteAsyncModule ( module )
 fn executeAsyncModule(self: *Interpreter, rec: *ModuleRecord) anyerror!void {
-    const gc = self.gc_allocator;
     const ast_arena = self.arena_state.allocator();
     const capability = try self.gcNewPromise();
 
@@ -2013,23 +1976,12 @@ fn executeAsyncModule(self: *Interpreter, rec: *ModuleRecord) anyerror!void {
     defer on_r.deinit();
     try self.subscribePromise(capability, on_f, on_r, null);
 
-    const fs = try gc.create(FiberState);
-    fs.* = .{
-        .is_generator = false,
-        .is_async = true,
-        .interp = self,
-        .fiber = undefined,
-        .fnode = undefined,
-        .closure_env = rec.env.?,
-        .this_value = JSValue.UNDEFINED,
-        .private_ctx = null,
-        .args = &.{},
-        .promise = capability,
-        .module_record = rec,
-    };
-    fs.fiber = try fiber_mod.Fiber.init(gc, asyncModuleFiberEntry, fs);
-    try self.gcTrackFiberState(fs);
-    try self.resumeFiber(fs);
+    if (try @import("interpreter_runtime.zig").tryRunAsyncModuleBytecode(self, rec.env.?, rec.stmts, capability)) {
+        capability.deinit();
+        return;
+    }
+    capability.deinit();
+    return error.UnsupportedSyntax;
 }
 
 /// ECMA-262 16.2.1.5.2.6 GatherAvailableAncestors ( module, execList )
@@ -2119,7 +2071,6 @@ fn asyncModuleExecutionRejected(self: *Interpreter, module: *ModuleRecord, err_v
 
 /// Executes a single module's top-level statements (sync or inside an async fiber).
 fn execModuleStatements(self: *Interpreter, rec: *ModuleRecord) anyerror!void {
-    const gc = self.gc_allocator;
     const env = rec.env.?;
     const prev_source = self.current_source;
     const prev_strict = self.strict_mode;
@@ -2134,62 +2085,15 @@ fn execModuleStatements(self: *Interpreter, rec: *ModuleRecord) anyerror!void {
     }
 
     var eval_err: ?anyerror = null;
-    const ran_bytecode: bool = if (self.compile_options.use_bytecode_vm) blk_vm: {
-        if (rec.has_tla) {
-            self.tw_fallbacks.module_tla += 1;
-            break :blk_vm false;
-        }
-        break :blk_vm @import("interpreter_runtime.zig").tryRunModuleBytecode(self, env, rec.stmts) catch |err| {
-            eval_err = err;
-            break :blk_vm true;
-        };
-    } else false;
-    if (!ran_bytecode) for (rec.stmts) |stmt| {
-        switch (stmt.data) {
-            .import_decl => {},
-            .function_declaration => {}, // hoisted in Link
-            .export_decl => |e| switch (e) {
-                .declaration => |inner| {
-                    if (inner.data == .function_declaration) continue;
-                    const c = self.evalStatement(env, inner) catch |err| {
-                        eval_err = err;
-                        break;
-                    };
-                    c.value.deinit();
-                },
-                .default => |expr| {
-                    if (isHoistableDefaultFn(expr)) continue;
-                    const local_name = defaultLocalName(expr);
-                    if (@import("interpreter_class.zig").isAnonClassNode(expr)) {
-                        self.pending_class_name = "default";
-                    }
-                    defer self.pending_class_name = null;
-                    const v = self.evalExpression(env, expr) catch |err| {
-                        eval_err = err;
-                        break;
-                    };
-                    self.maybeNameAnonymousValue(expr, v, "default") catch |err| {
-                        v.deinit();
-                        eval_err = err;
-                        break;
-                    };
-                    env.define(gc, local_name, v) catch |err| {
-                        v.deinit();
-                        eval_err = err;
-                        break;
-                    };
-                },
-                .named, .all => {},
-            },
-            else => {
-                const c = self.evalStatement(env, stmt) catch |err| {
-                    eval_err = err;
-                    break;
-                };
-                c.value.deinit();
-            },
-        }
+    if (rec.has_tla) {
+        self.tw_fallbacks.module_tla += 1;
+        return error.UnsupportedSyntax;
+    }
+    const ran_bytecode = @import("interpreter_runtime.zig").tryRunModuleBytecode(self, env, rec.stmts) catch |err| blk_e: {
+        eval_err = err;
+        break :blk_e true;
     };
+    if (!ran_bytecode) return error.UnsupportedSyntax;
 
     if (env.disposables.items.len > 0) {
         if (eval_err) |err0| {

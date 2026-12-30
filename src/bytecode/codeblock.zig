@@ -129,7 +129,14 @@ pub const Opcode = enum(u8) {
     pop_env = 163,
     push_env_var = 191,
     define_class = 153,
+    super_call = 154,
+    super_get_prop = 155,
+    super_set_prop = 156,
+    get_private = 157,
+    set_private = 158,
+    in_private = 159,
     yield_value = 167,
+    await_value = 168,
     add_disposable = 151,
     dispose_scope = 152,
     load_import_meta = 192,
@@ -378,7 +385,7 @@ pub const ExceptionRange = extern struct {
     handler_pc: u32,
     target_reg: u16,
     kind: ExceptionKind,
-    _pad: u8 = 0,
+    env_depth: u8 = 0,
 };
 
 comptime {
@@ -481,7 +488,13 @@ pub fn disassemble(allocator: Allocator, block: *const CodeBlock) ![]u8 {
             .pop_env => {},
             .push_env_var => try output.print(allocator, " #{d}, {d}, r{d}", .{ op.a, op.b, op.c }),
             .define_class => try output.print(allocator, " r{d}, #{d}", .{ op.a, op.b }),
+            .super_call => try output.print(allocator, " r{d}, r{d}, {d}", .{ op.a, op.b, op.c }),
+            .super_get_prop => try output.print(allocator, " r{d}, r{d}", .{ op.a, op.b }),
+            .super_set_prop => try output.print(allocator, " r{d}, r{d}, {d}", .{ op.a, op.b, op.c }),
+            .get_private, .in_private => try output.print(allocator, " r{d}, r{d}, #{d}", .{ op.a, op.b, op.c }),
+            .set_private => try output.print(allocator, " r{d}, r{d}, #{d}", .{ op.a, op.b, op.c }),
             .yield_value => try output.print(allocator, " r{d}, r{d}", .{ op.a, op.b }),
+            .await_value => try output.print(allocator, " r{d}, r{d}", .{ op.a, op.b }),
             .add_disposable => try output.print(allocator, " r{d}, {d}", .{ op.a, op.b }),
             .dispose_scope => try output.print(allocator, " r{d}, r{d}", .{ op.a, op.b }),
             .load_import_meta => try output.print(allocator, " r{d}", .{op.a}),
@@ -639,7 +652,7 @@ pub const CompiledCodeBlock = struct {
                     .handler_pc = er.handler_pc,
                     .target_reg = er.target_reg,
                     .kind = @fromBackingInt(@backingInt(er.kind)),
-                    ._pad = er._pad,
+                    .env_depth = er.env_depth,
                 };
             }
         }

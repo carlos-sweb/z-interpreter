@@ -507,9 +507,10 @@ pub const CallFrame = struct {
     this_value: JSValue,
     new_target: JSValue = JSValue.UNDEFINED,
     args_ptr: ?[*]const JSValue = null,
-    args_count: u32 = 0,
+    args_count: u16 = 0,
     pc: u32,
     reg_base: u32,
+    env_depth: u8 = 0,
     return_reg: u8,
     has_rc: bool = false,
     saved_strict: bool = false,
@@ -530,8 +531,12 @@ inline fn restoreFrameState(frame: *const CallFrame, saved_realm: SavedRealm) vo
     }
 }
 
+const TDZ_THIS_BITS: abi_rt.JsBits = 0xFFF9_0000_0000_00FF;
+
 fn resolveLexicalThis(env: ?*abi_rt.EnvHandle) JSValue {
-    return .{ .bits = abi_rt.zrt_env_resolve_this(env) };
+    const bits = abi_rt.zrt_env_resolve_this(env);
+    if (bits == TDZ_THIS_BITS) return JSValue.UNDEFINED;
+    return .{ .bits = bits };
 }
 
 const PropIC = struct {
@@ -1385,8 +1390,6 @@ noinline fn callNativeFallback(allocator: Allocator, frame: *CallFrame, frame_re
         if (call_any == bp.str_char_code_at or
             call_any == bp.str_code_point_at or
             call_any == bp.str_from_char_code or
-            call_any == bp.global_encode_uri or
-            call_any == bp.global_encode_uri_component or
             call_any == bp.math_sqrt)
         {
             var all_prim = true;
@@ -1437,7 +1440,10 @@ noinline fn iterInitOp(allocator: Allocator, frame: *CallFrame, frame_regs: []JS
     @branchHint(.cold);
     const iterable = try getRegister(frame_regs, op.b);
     if (frame.interp) |it| {
-        const cr = abi_rt.zrt_iter_init(it, iterable.bits);
+        const cr = if (op.c == 1)
+            abi_rt.zrt_async_iter_init(it, iterable.bits)
+        else
+            abi_rt.zrt_iter_init(it, iterable.bits);
         if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
         try setRegTracked(frame, frame_regs, op.a, .{ .bits = cr.val });
         return;
@@ -1552,6 +1558,13 @@ noinline fn handleJsThrow(
                 for (registers[target_reg_top..reg_top.*]) |*r| deinitSlot(r);
                 reg_top.* = target_reg_top;
             }
+            if (cur_frame.env_depth > range.env_depth) {
+                while (cur_frame.env_depth > range.env_depth) {
+                    if (cur_frame.closure_env) |ce| cur_frame.closure_env = abi_rt.zrt_pop_env(ce) orelse ce;
+                    cur_frame.env_depth -= 1;
+                }
+                clearGlobalCache();
+            }
             cur_frame.pc = range.handler_pc;
             const hregs = registers[cur_frame.reg_base .. cur_frame.reg_base + cur_frame.block.register_count];
             if (range.target_reg < cur_frame.block.register_count) {
@@ -1610,11 +1623,39 @@ noinline fn throwValueOp(
     op: codeblock.Op,
 ) !*CallFrame {
     @branchHint(.cold);
-    if (op.b == 1 or op.b == 2) {
+    if (op.b >= 1 and op.b <= 5) {
         if (frame_count.* > 0) {
             if (frames[frame_count.* - 1].interp) |it| {
-                const err_kind: u8 = if (op.b == 2) 1 else 0;
-                const msg = if (op.b == 2) "Cannot access parameter before initialization" else "Assignment to constant variable.";
+                const err_kind: u8 = switch (op.b) {
+                    2 => 1,
+                    3, 4, 5 => 3,
+                    else => 0,
+                };
+                var msg_buf: [256]u8 = undefined;
+                const msg: []const u8 = switch (op.b) {
+                    2 => blk: {
+                        if (op.a < frame_regs.len and frame_regs[op.a].isString()) {
+                            const vname = frame_regs[op.a].asString().value.data;
+                            break :blk std.fmt.bufPrint(&msg_buf, "Cannot access '{s}' before initialization", .{vname}) catch "Cannot access parameter before initialization";
+                        }
+                        break :blk "Cannot access parameter before initialization";
+                    },
+                    3 => "Delete of an unqualified identifier in strict mode.",
+                    4 => blk: {
+                        if (op.a < frame_regs.len and frame_regs[op.a].isString()) {
+                            const pname = frame_regs[op.a].asString().value.data;
+                            break :blk std.fmt.bufPrint(&msg_buf, "Private fields can not be deleted: {s}", .{pname}) catch "Private fields can not be deleted";
+                        }
+                        break :blk "Private fields can not be deleted";
+                    },
+                    5 => blk: {
+                        if (op.a < frame_regs.len and frame_regs[op.a].isString()) {
+                            break :blk frame_regs[op.a].asString().value.data;
+                        }
+                        break :blk "SyntaxError";
+                    },
+                    else => "Assignment to constant variable.",
+                };
                 _ = abi_rt.zrt_throw_err(it, err_kind, msg.ptr, msg.len);
                 var thrown_bits: abi_rt.JsBits = 0;
                 if (abi_rt.zrt_take_pending_exception(it, &thrown_bits) != 0) {
@@ -2902,6 +2943,305 @@ pub export fn zvm_jit_offsets(out: *abi_rt.ZvmJitOffsets) callconv(.c) void {
     };
 }
 
+threadlocal var tl_active_gen_obj: abi_rt.JsBits = 0;
+threadlocal var tl_active_gen_suspended: bool = false;
+threadlocal var tl_active_gen_raw: bool = false;
+threadlocal var tl_active_gen_is_await: bool = false;
+
+pub export fn zvm_clear_call_target_caches(block_h: *abi_rt.VmBlockHandle) callconv(.c) void {
+    const cb: *codeblock.CompiledCodeBlock = @ptrCast(@alignCast(block_h));
+    for (cb.block.call_target_cache) |*cs| {
+        if (cs.callee) |v| {
+            var val = v;
+            val.deinit();
+            cs.callee = null;
+        }
+        cs.target_block = null;
+        cs.closure_env = null;
+        cs.interp = null;
+        cs.global_version = 0;
+    }
+}
+
+pub export fn zvm_block_register_count(block_h: *const abi_rt.VmBlockHandle) callconv(.c) u16 {
+    const cb: *const codeblock.CompiledCodeBlock = @ptrCast(@alignCast(block_h));
+    return cb.block.register_count;
+}
+
+pub export fn zvm_resume_generator(
+    alloc_za: *const @import("abi_value").ZIntAlloc,
+    gen_obj: abi_rt.JsBits,
+    block_h: *const abi_rt.VmBlockHandle,
+    resume_kind: u8,
+    sent_val_bits: abi_rt.JsBits,
+    rt: ?*abi_rt.RtHandle,
+    out_status: *u8,
+) callconv(.c) abi_rt.CallResult {
+    const allocator = allocatorFromZInt(alloc_za);
+    const cb: *const codeblock.CompiledCodeBlock = @ptrCast(@alignCast(block_h));
+    const res = vmResumeGenerator(allocator, gen_obj, &cb.block, resume_kind, .{ .bits = sent_val_bits }, rt, out_status) catch |err| {
+        const ec: abi_rt.ErrCode = switch (err) {
+            error.JsThrow => .js_throw,
+            error.OutOfMemory => .out_of_memory,
+            error.NotImplemented => .not_implemented,
+            error.StackOverflow => .stack_overflow,
+            else => .unsupported,
+        };
+        return .{ .err_code = @backingInt(ec) };
+    };
+    return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
+fn vmResumeGenerator(
+    allocator: Allocator,
+    gen_obj: abi_rt.JsBits,
+    block: *const codeblock.CodeBlock,
+    resume_kind: u8,
+    sent_val: JSValue,
+    interp: ?*abi_rt.RtHandle,
+    out_status: *u8,
+) !JSValue {
+    const use_tl = !vm_buf_in_use;
+    if (use_tl) vm_buf_in_use = true;
+    defer if (use_tl) {
+        vm_buf_in_use = false;
+    };
+
+    const frames: []CallFrame = if (use_tl) &tl_frames else try allocator.alloc(CallFrame, MAX_FRAMES);
+    defer if (!use_tl) allocator.free(frames);
+
+    const saved_realms: []SavedRealm = if (use_tl) &tl_saved_realms else try allocator.alloc(SavedRealm, MAX_FRAMES);
+    defer if (!use_tl) allocator.free(saved_realms);
+
+    const registers: []JSValue = if (use_tl) &tl_registers else try allocator.alloc(JSValue, MAX_REGISTERS);
+    defer if (!use_tl) allocator.free(registers);
+
+    var reg_top: usize = 0;
+    const prev_obj_pool_len = obj_pool_len;
+    const prev_arr_pool_len = arr_pool_len;
+    defer vmCallCleanup(registers, reg_top, prev_obj_pool_len, prev_arr_pool_len);
+
+    const reg_count: usize = block.register_count;
+    if (reg_count > registers.len) return error.TooManyRegisters;
+
+    var saved_pc: u32 = 0;
+    var saved_state: u8 = 0;
+    var saved_pending_bits: abi_rt.JsBits = JSValue.UNDEFINED.bits;
+    var saved_this_bits: abi_rt.JsBits = JSValue.UNDEFINED.bits;
+    var saved_env: ?*abi_rt.EnvHandle = null;
+    var saved_dst_reg: u16 = 0;
+    var saved_env_depth: u8 = 0;
+    const reg_bits_ptr: ?[*]abi_rt.JsBits = if (reg_count > 0) @ptrCast(registers.ptr) else null;
+    const load_ec = abi_rt.zrt_vm_gen_load(
+        gen_obj,
+        &saved_pc,
+        &saved_state,
+        &saved_pending_bits,
+        &saved_this_bits,
+        &saved_env,
+        &saved_dst_reg,
+        &saved_env_depth,
+        reg_bits_ptr,
+        reg_count,
+    );
+    if (load_ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(load_ec);
+    (JSValue{ .bits = saved_pending_bits }).deinit();
+    const saved_this: JSValue = .{ .bits = saved_this_bits };
+    var owns_saved_this = needsDeinit(saved_this);
+    defer if (owns_saved_this) saved_this.deinit();
+    reg_top = reg_count;
+
+    if (saved_state == 3) {
+        out_status.* = 0;
+        return JSValue.UNDEFINED;
+    }
+
+    const prev_strict: bool = if (interp) |it| abi_rt.zrt_get_strict_mode(it) != 0 else block.flags.is_strict;
+    if (interp) |it| abi_rt.zrt_set_strict_mode(it, @intFromBool(block.flags.is_strict));
+    defer if (interp) |it| abi_rt.zrt_set_strict_mode(it, @intFromBool(prev_strict));
+
+    var catch_stack: [MAX_CATCH_HANDLERS]CatchHandler = undefined;
+    var catch_top: usize = 0;
+    const prop_ic: *[256]PropIC = &tl_prop_ic;
+    var frame_count: usize = 1;
+
+    var gen_args_ptr: ?[*]const abi_rt.JsBits = null;
+    var gen_args_len: usize = 0;
+    _ = abi_rt.zrt_vm_gen_args(gen_obj, &gen_args_ptr, &gen_args_len);
+    if (saved_state == 0) {
+        const needs_env = block.capture_count > 0 or block.flags.has_dynamic_scope or (!block.flags.is_arrow and (block.flags.has_nested_fn or block.flags.needs_arguments));
+        if (needs_env) {
+            saved_env = try allocCapturedEnv(allocator, interp, saved_env, if (block.flags.is_arrow) null else saved_this, block, false);
+        }
+    }
+    frames[0] = .{
+        .block = block,
+        .closure_env = saved_env,
+        .interp = interp,
+        .this_value = saved_this,
+        .args_ptr = if (gen_args_len > 0 and gen_args_ptr != null) @ptrCast(gen_args_ptr.?) else null,
+        .args_count = @intCast(@min(gen_args_len, std.math.maxInt(u16))),
+        .pc = saved_pc,
+        .reg_base = 0,
+        .env_depth = saved_env_depth,
+        .return_reg = 0,
+        .has_rc = true,
+        .saved_strict = prev_strict,
+        .owns_this = owns_saved_this,
+    };
+    saved_realms[0] = .{};
+
+    const VmRootsWalker = struct {
+        fn walk(
+            state: *const abi_rt.ZvmActiveRoots,
+            ctx: ?*anyopaque,
+            mark_val: abi_rt.ZvmRootMarkValueFn,
+            mark_env: abi_rt.ZvmRootMarkEnvFn,
+        ) callconv(.c) void {
+            const fc = if (state.frame_count_ptr) |p| p.* else 0;
+            if (state.frames_ptr) |fp| {
+                const frs: [*]const CallFrame = @ptrCast(@alignCast(fp));
+                for (frs[0..fc]) |*fr| {
+                    if (fr.closure_env) |ce| mark_env(ctx, ce);
+                    mark_val(ctx, fr.this_value.bits);
+                    mark_val(ctx, fr.new_target.bits);
+                    for (fr.block.call_target_cache) |*cs| {
+                        if (cs.callee) |callee| mark_val(ctx, callee.bits);
+                    }
+                }
+            }
+            const rt_len = if (state.reg_top_ptr) |p| p.* else 0;
+            if (state.registers_ptr) |rp| {
+                for (rp[0..rt_len]) |bits| {
+                    mark_val(ctx, bits);
+                }
+            }
+            for (obj_pool[0..obj_pool_len]) |b| {
+                mark_val(ctx, JSValue.fromObject(b).bits);
+            }
+            for (arr_pool[0..arr_pool_len]) |b| {
+                mark_val(ctx, JSValue.fromArray(b).bits);
+            }
+        }
+    };
+    var active_roots: abi_rt.ZvmActiveRoots = .{
+        .frames_ptr = frames.ptr,
+        .frame_count_ptr = &frame_count,
+        .registers_ptr = @ptrCast(registers.ptr),
+        .reg_top_ptr = &reg_top,
+        .walk_fn = VmRootsWalker.walk,
+    };
+    if (interp) |it| abi_rt.zrt_vm_roots_push(it, &active_roots);
+    defer if (interp) |it| abi_rt.zrt_vm_roots_pop(it, &active_roots);
+
+    if (saved_state == 1) {
+        const yield_c: u8 = if (saved_pc > 0 and saved_pc - 1 < block.ops.len and block.ops[saved_pc - 1].opcode == .yield_value)
+            block.ops[saved_pc - 1].c
+        else
+            0;
+        if (resume_kind == 2 and yield_c == 0) {
+            _ = abi_rt.zrt_vm_gen_save(gen_obj, saved_pc, 3, JSValue.UNDEFINED.bits, saved_env, saved_dst_reg, saved_env_depth, null, 0);
+            out_status.* = 0;
+            return if (needsDeinit(sent_val)) sent_val.retain() else sent_val;
+        } else if (resume_kind == 1 and yield_c != 2) {
+            // saved_pc points to the instruction AFTER `.await_value`/`.yield_value`. Rewind by 1
+            // so `findExceptionRange` matches try blocks ending right at `await`/`yield`.
+            frames[0].pc = saved_pc -| 1;
+            const thrown = if (needsDeinit(sent_val)) sent_val.retain() else sent_val;
+            _ = handleJsThrow(frames, saved_realms, &frame_count, registers, &reg_top, &catch_stack, &catch_top, thrown) catch |err| {
+                _ = abi_rt.zrt_vm_gen_save(gen_obj, saved_pc, 3, JSValue.UNDEFINED.bits, null, 0, 0, null, 0);
+                out_status.* = 2;
+                return err;
+            };
+        } else {
+            if (saved_dst_reg < reg_count) {
+                try setRegTracked(&frames[0], registers[0..reg_count], @intCast(saved_dst_reg), if (needsDeinit(sent_val)) sent_val.retain() else sent_val);
+            }
+            if ((yield_c == 1 or yield_c == 2) and saved_dst_reg + 1 < reg_count) {
+                const k_val = JSValue.fromNumberFast(@as(f64, @floatFromInt(resume_kind)));
+                try setRegTracked(&frames[0], registers[0..reg_count], @intCast(saved_dst_reg + 1), k_val);
+            }
+        }
+    }
+
+    const prev_gen_obj = tl_active_gen_obj;
+    const prev_gen_susp = tl_active_gen_suspended;
+    const prev_gen_raw = tl_active_gen_raw;
+    const prev_gen_is_await = tl_active_gen_is_await;
+    tl_active_gen_obj = gen_obj;
+    tl_active_gen_suspended = false;
+    tl_active_gen_raw = false;
+    tl_active_gen_is_await = false;
+    defer {
+        tl_active_gen_obj = prev_gen_obj;
+        tl_active_gen_suspended = prev_gen_susp;
+        tl_active_gen_raw = prev_gen_raw;
+        tl_active_gen_is_await = prev_gen_is_await;
+    }
+
+    // Ownership of `frames[0].this_value` transfers to `vmExecLoop` when it
+    // returns normally or throws; only take it back if `.await_value` suspended
+    // early without popping `frames[0]`.
+    owns_saved_this = false;
+    var max_reg_water_mark: usize = reg_top;
+    const res = while (true) {
+        const val = vmExecLoop(
+            allocator,
+            frames,
+            saved_realms,
+            &frame_count,
+            registers,
+            &reg_top,
+            &reg_top,
+            &max_reg_water_mark,
+            &catch_stack,
+            &catch_top,
+            prop_ic,
+        ) catch |err0| {
+            const has_handler = hasActiveExceptionHandler(frames[0..frame_count], catch_top);
+            const err = if (err0 == error.NotImplemented and has_handler and interp != null) blk_gap: {
+                const ec = abi_rt.zrt_throw_if_gap(interp.?, 1);
+                break :blk_gap if (ec == @backingInt(abi_rt.ErrCode.js_throw)) error.JsThrow else errFromRtCode(ec);
+            } else err0;
+            if (err == error.JsThrow and has_handler and interp != null) {
+                var thrown_bits: abi_rt.JsBits = 0;
+                if (abi_rt.zrt_take_pending_exception(interp.?, &thrown_bits) != 0) {
+                    _ = handleJsThrow(frames, saved_realms, &frame_count, registers, &reg_top, &catch_stack, &catch_top, .{ .bits = thrown_bits }) catch |herr| {
+                        if (herr != error.JsThrow and frames[0].owns_this) {
+                            frames[0].this_value.deinit();
+                            frames[0].owns_this = false;
+                        }
+                        _ = abi_rt.zrt_vm_gen_save(gen_obj, frames[0].pc, 3, JSValue.UNDEFINED.bits, null, 0, 0, null, 0);
+                        out_status.* = 2;
+                        return herr;
+                    };
+                    continue;
+                }
+            }
+            if (err != error.JsThrow and frames[0].owns_this) {
+                frames[0].this_value.deinit();
+                frames[0].owns_this = false;
+            }
+            _ = abi_rt.zrt_vm_gen_save(gen_obj, frames[0].pc, 3, JSValue.UNDEFINED.bits, null, 0, 0, null, 0);
+            out_status.* = 2;
+            return err;
+        };
+        break val;
+    };
+
+    if (tl_active_gen_suspended) {
+        if (frames[0].owns_this) {
+            frames[0].this_value.deinit();
+            frames[0].owns_this = false;
+        }
+        out_status.* = if (tl_active_gen_is_await) 4 else if (tl_active_gen_raw) 3 else 1;
+    } else {
+        _ = abi_rt.zrt_vm_gen_save(gen_obj, 0, 3, JSValue.UNDEFINED.bits, null, 0, 0, null, 0);
+        out_status.* = 0;
+    }
+    return res;
+}
+
 pub export fn zvm_call(
     alloc_za: *const @import("abi_value").ZIntAlloc,
     block_h: *const abi_rt.VmBlockHandle,
@@ -3418,7 +3758,18 @@ noinline fn vmExecLoop(
             continue :dispatch code[ip].opcode;
         },
         .load_this => {
-            try setRegValue(frame, frame_regs, code[ip].a, frame.this_value.retain());
+            const raw_bits: abi_rt.JsBits = if (frame.block.flags.is_arrow and frame.closure_env != null)
+                abi_rt.zrt_env_resolve_this(frame.closure_env)
+            else
+                frame.this_value.bits;
+            if (raw_bits == TDZ_THIS_BITS) {
+                if (frame.interp) |it| {
+                    return throwRtErr(it, true, "Must call super constructor in derived class before accessing 'this' or returning from derived constructor");
+                }
+                return error.UnsupportedOpcode;
+            }
+            const resolved: JSValue = .{ .bits = raw_bits };
+            try setRegValue(frame, frame_regs, code[ip].a, resolved.retain());
             ip += 1;
             if (ip >= code.len) return error.MissingReturn;
             continue :dispatch code[ip].opcode;
@@ -3807,6 +4158,18 @@ noinline fn vmExecLoop(
             if (ip + 1 >= code.len) return error.InvalidConstant;
             const hi = code[ip];
             const lo = code[ip + 1];
+            if (lo.opcode == .define_data_prop and hi.a == 0xFF) {
+                const it = frame.interp orelse return error.UnsupportedOpcode;
+                const obj = try getRegister(frame_regs, lo.a);
+                const key = try getRegister(frame_regs, lo.b);
+                const val = try getRegister(frame_regs, lo.c);
+                const ec = abi_rt.zrt_define_data_prop(it, obj.bits, key.bits, val.bits);
+                if (ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(ec);
+                abi_rt.zrt_set_home_object(obj.bits, val.bits);
+                ip += 2;
+                if (ip >= code.len) return error.MissingReturn;
+                continue :dispatch code[ip].opcode;
+            }
             const wa: u16 = (@as(u16, hi.a) << 8) | lo.a;
             const wb: u16 = (@as(u16, hi.b) << 8) | lo.b;
             const wc: u16 = (@as(u16, hi.c) << 8) | lo.c;
@@ -4583,6 +4946,7 @@ noinline fn vmExecLoop(
             const fn_val = try getRegister(frame_regs, op.c);
             const ec = abi_rt.zrt_define_accessor(it, obj.bits, key.bits, fn_val.bits, 0);
             if (ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(ec);
+            abi_rt.zrt_set_home_object(obj.bits, fn_val.bits);
             ip += 1;
             if (ip >= code.len) return error.MissingReturn;
             continue :dispatch code[ip].opcode;
@@ -4595,6 +4959,7 @@ noinline fn vmExecLoop(
             const fn_val = try getRegister(frame_regs, op.c);
             const ec = abi_rt.zrt_define_accessor(it, obj.bits, key.bits, fn_val.bits, 1);
             if (ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(ec);
+            abi_rt.zrt_set_home_object(obj.bits, fn_val.bits);
             ip += 1;
             if (ip >= code.len) return error.MissingReturn;
             continue :dispatch code[ip].opcode;
@@ -4664,18 +5029,25 @@ noinline fn vmExecLoop(
             const op = code[ip];
             if (frame.interp) |it| {
                 const iter_val = try getRegister(frame_regs, op.a);
-                const is_abrupt = (op.b == 1) or (op.b == 2 and op.c < frame_regs.len and frame_regs[op.c].isNumber() and frame_regs[op.c].asNumber() == 1.0);
-                const ec = abi_rt.zrt_iter_close(it, iter_val.bits);
-                if (ec != @backingInt(abi_rt.ErrCode.ok)) {
-                    if (is_abrupt) {
-                        // ECMA-262 7.4.6 IteratorClose: abrupt completion always wins over return() errors.
-                        var discarded: abi_rt.JsBits = 0;
-                        if (abi_rt.zrt_take_pending_exception(it, &discarded) != 0) {
-                            var dv: JSValue = .{ .bits = discarded };
-                            deinitSlot(&dv);
+                if (op.b == 3 or op.b == 4) {
+                    const is_abrupt_u8: u8 = if (op.b == 4) 1 else 0;
+                    const cr = abi_rt.zrt_async_iter_close(it, iter_val.bits, is_abrupt_u8);
+                    if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+                    try setRegTracked(frame, frame_regs, op.c, .{ .bits = cr.val });
+                } else {
+                    const is_abrupt = (op.b == 1) or (op.b == 2 and op.c < frame_regs.len and frame_regs[op.c].isNumber() and frame_regs[op.c].asNumber() == 1.0);
+                    const ec = abi_rt.zrt_iter_close(it, iter_val.bits);
+                    if (ec != @backingInt(abi_rt.ErrCode.ok)) {
+                        if (is_abrupt) {
+                            // ECMA-262 7.4.6 IteratorClose: abrupt completion always wins over return() errors.
+                            var discarded: abi_rt.JsBits = 0;
+                            if (abi_rt.zrt_take_pending_exception(it, &discarded) != 0) {
+                                var dv: JSValue = .{ .bits = discarded };
+                                deinitSlot(&dv);
+                            }
+                        } else {
+                            return errFromRtCode(ec);
                         }
-                    } else {
-                        return errFromRtCode(ec);
                     }
                 }
             }
@@ -4811,14 +5183,18 @@ noinline fn vmExecLoop(
             const ec = abi_rt.zrt_push_env_var(it, parent, name.ptr, name.len, init_val.bits, op.b, &child_env);
             if (ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(ec);
             frame.closure_env = child_env;
+            frame.env_depth += 1;
             clearGlobalCache();
             ip += 1;
             if (ip >= code.len) return error.MissingReturn;
             continue :dispatch code[ip].opcode;
         },
         .pop_env => {
-            if (frame.closure_env) |env| {
-                frame.closure_env = abi_rt.zrt_pop_env(env);
+            if (frame.env_depth > 0) {
+                if (frame.closure_env) |env| {
+                    frame.closure_env = abi_rt.zrt_pop_env(env) orelse env;
+                }
+                frame.env_depth -= 1;
                 clearGlobalCache();
             }
             ip += 1;
@@ -4835,23 +5211,28 @@ noinline fn vmExecLoop(
                 else => return error.InvalidConstant,
             };
             var name_slice: ?[]const u8 = null;
-            if (op.c > 0) {
-                const name_idx: usize = op.c - 1;
-                if (name_idx < frame.block.constants.len) {
-                    name_slice = switch (frame.block.constants[name_idx]) {
-                        .property_key => |k| k,
-                        .string => |s| s,
-                        else => null,
-                    };
+            const cr = if (op.c == 255) blk_vals: {
+                const vals_arr = try getRegister(frame_regs, op.a);
+                break :blk_vals abi_rt.zrt_define_class_vals(it, env, cnode_ptr, null, 0, vals_arr.bits);
+            } else blk_plain: {
+                if (op.c > 0) {
+                    const name_idx: usize = op.c - 1;
+                    if (name_idx < frame.block.constants.len) {
+                        name_slice = switch (frame.block.constants[name_idx]) {
+                            .property_key => |k| k,
+                            .string => |s| s,
+                            else => null,
+                        };
+                    }
                 }
-            }
-            const cr = abi_rt.zrt_define_class(
-                it,
-                env,
-                cnode_ptr,
-                if (name_slice) |n| n.ptr else null,
-                if (name_slice) |n| n.len else 0,
-            );
+                break :blk_plain abi_rt.zrt_define_class(
+                    it,
+                    env,
+                    cnode_ptr,
+                    if (name_slice) |n| n.ptr else null,
+                    if (name_slice) |n| n.len else 0,
+                );
+            };
             if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
             if (name_slice) |n| abi_rt.zrt_set_fn_name(it, cr.val, n.ptr, n.len);
             try setRegTracked(frame, frame_regs, op.a, .{ .bits = cr.val });
@@ -4859,12 +5240,157 @@ noinline fn vmExecLoop(
             if (ip >= code.len) return error.MissingReturn;
             continue :dispatch code[ip].opcode;
         },
+        .super_call => {
+            const op = code[ip];
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            const env = frame.closure_env orelse return error.UnsupportedOpcode;
+            const cr = if (op.c == 255) blk: {
+                const args_arr = try getRegister(frame_regs, op.b);
+                if (!args_arr.isArray()) return error.UnsupportedOpcode;
+                const slice = args_arr.asArray().value.toSlice();
+                const ap: ?[*]const abi_rt.JsBits = if (slice.len > 0) @ptrCast(slice.ptr) else null;
+                break :blk abi_rt.zrt_super_call(it, env, ap, slice.len);
+            } else blk: {
+                const args_start: usize = op.b;
+                const args_len: usize = op.c;
+                if (args_start + args_len > frame_regs.len) return error.InvalidRegister;
+                const args_ptr: ?[*]const abi_rt.JsBits = if (args_len > 0) @ptrCast(frame_regs[args_start..].ptr) else null;
+                break :blk abi_rt.zrt_super_call(it, env, args_ptr, args_len);
+            };
+            if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+            const new_this: JSValue = .{ .bits = cr.val };
+            if (new_this.bits != frame.this_value.bits) {
+                if (frame.owns_this) frame.this_value.deinit();
+                frame.this_value = new_this.retain();
+                frame.owns_this = needsDeinit(frame.this_value);
+            }
+            try setRegTracked(frame, frame_regs, op.a, new_this);
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
+        .super_get_prop => {
+            const op = code[ip];
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            const env = frame.closure_env orelse return error.UnsupportedOpcode;
+            const key = try getRegister(frame_regs, op.b);
+            const cr = abi_rt.zrt_super_get_prop(it, env, key.bits);
+            if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+            try setRegTracked(frame, frame_regs, op.a, .{ .bits = cr.val });
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
+        .super_set_prop => {
+            const op = code[ip];
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            const env = frame.closure_env orelse return error.UnsupportedOpcode;
+            const key = try getRegister(frame_regs, op.a);
+            const val = try getRegister(frame_regs, op.b);
+            const strict_flag: u8 = @intFromBool(op.c != 0 or frame.block.flags.is_strict or abi_rt.zrt_get_strict_mode(it) != 0);
+            const ec = abi_rt.zrt_super_set_prop(it, env, key.bits, val.bits, strict_flag);
+            if (ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(ec);
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
+        .get_private => {
+            const op = code[ip];
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            const env = frame.closure_env orelse return error.UnsupportedOpcode;
+            const obj = try getRegister(frame_regs, op.b);
+            if (op.c >= frame.block.constants.len) return error.InvalidConstant;
+            const name_slice = switch (frame.block.constants[op.c]) {
+                .property_key => |k| k,
+                .string => |s| s,
+                else => return error.InvalidConstant,
+            };
+            const cr = abi_rt.zrt_get_private(it, env, obj.bits, name_slice.ptr, name_slice.len);
+            if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+            try setRegTracked(frame, frame_regs, op.a, .{ .bits = cr.val });
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
+        .set_private => {
+            const op = code[ip];
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            const env = frame.closure_env orelse return error.UnsupportedOpcode;
+            const obj = try getRegister(frame_regs, op.a);
+            const val = try getRegister(frame_regs, op.b);
+            if (op.c >= frame.block.constants.len) return error.InvalidConstant;
+            const name_slice = switch (frame.block.constants[op.c]) {
+                .property_key => |k| k,
+                .string => |s| s,
+                else => return error.InvalidConstant,
+            };
+            const ec = abi_rt.zrt_set_private(it, env, obj.bits, name_slice.ptr, name_slice.len, val.bits);
+            if (ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(ec);
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
+        .in_private => {
+            const op = code[ip];
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            const env = frame.closure_env orelse return error.UnsupportedOpcode;
+            const obj = try getRegister(frame_regs, op.b);
+            if (op.c >= frame.block.constants.len) return error.InvalidConstant;
+            const name_slice = switch (frame.block.constants[op.c]) {
+                .property_key => |k| k,
+                .string => |s| s,
+                else => return error.InvalidConstant,
+            };
+            const cr = abi_rt.zrt_in_private(it, env, obj.bits, name_slice.ptr, name_slice.len);
+            if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+            try setRegTracked(frame, frame_regs, op.a, .{ .bits = cr.val });
+            ip += 1;
+            if (ip >= code.len) return error.MissingReturn;
+            continue :dispatch code[ip].opcode;
+        },
         .yield_value => {
             const op = code[ip];
-            // Placeholder dispatch for upcoming direct VmGeneratorFrame bytecode lowering (Corte 3C-2).
-            const v = try getRegister(frame_regs, op.b);
-            try setRegTracked(frame, frame_regs, op.a, v.retain());
-            return error.UnsupportedOpcode;
+            if (tl_active_gen_obj == 0 or frame_count != 1) return error.UnsupportedOpcode;
+            const yielded = try getRegister(frame_regs, op.b);
+            const regs_bits: ?[*]const abi_rt.JsBits = if (frame_regs.len > 0) @ptrCast(frame_regs.ptr) else null;
+            const ec = abi_rt.zrt_vm_gen_save(
+                tl_active_gen_obj,
+                @intCast(ip + 1),
+                1,
+                yielded.bits,
+                frame.closure_env,
+                op.a,
+                frame.env_depth,
+                regs_bits,
+                frame_regs.len,
+            );
+            if (ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(ec);
+            tl_active_gen_suspended = true;
+            tl_active_gen_raw = (op.c == 2);
+            tl_active_gen_is_await = false;
+            return if (needsDeinit(yielded)) yielded.retain() else yielded;
+        },
+        .await_value => {
+            const op = code[ip];
+            if (tl_active_gen_obj == 0 or frame_count != 1) return error.UnsupportedOpcode;
+            const awaited = try getRegister(frame_regs, op.b);
+            const regs_bits: ?[*]const abi_rt.JsBits = if (frame_regs.len > 0) @ptrCast(frame_regs.ptr) else null;
+            const ec = abi_rt.zrt_vm_gen_save(
+                tl_active_gen_obj,
+                @intCast(ip + 1),
+                1,
+                awaited.bits,
+                frame.closure_env,
+                op.a,
+                frame.env_depth,
+                regs_bits,
+                frame_regs.len,
+            );
+            if (ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(ec);
+            tl_active_gen_suspended = true;
+            tl_active_gen_raw = false;
+            tl_active_gen_is_await = true;
+            return if (needsDeinit(awaited)) awaited.retain() else awaited;
         },
         .add_disposable => {
             const op = code[ip];
@@ -4880,17 +5406,27 @@ noinline fn vmExecLoop(
         .dispose_scope => {
             const op = code[ip];
             const it = frame.interp orelse return error.UnsupportedOpcode;
-            const env = frame.closure_env orelse return error.UnsupportedOpcode;
             const kind_val = try getRegister(frame_regs, op.b);
             const has_throw: u8 = if (kind_val.isNumber() and kind_val.asNumber() == 1.0) 1 else 0;
             const thrown_val = if (has_throw != 0) try getRegister(frame_regs, op.a) else JSValue.UNDEFINED;
-            var out_thrown: abi_rt.JsBits = JSValue.UNDEFINED.bits;
-            const ec = abi_rt.zrt_dispose_scope(it, env, has_throw, thrown_val.bits, &out_thrown);
-            if (ec == @backingInt(abi_rt.ErrCode.js_throw)) {
-                try setRegTracked(frame, frame_regs, op.a, .{ .bits = out_thrown });
-                try setRegister(frame_regs, op.b, JSValue.fromNumberFast(1.0));
-            } else if (ec != @backingInt(abi_rt.ErrCode.ok)) {
-                return errFromRtCode(ec);
+            if (frame.closure_env) |env| {
+                if (op.c == 1) {
+                    const cr = abi_rt.zrt_dispose_scope_async(it, env, has_throw, thrown_val.bits);
+                    if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+                    try setRegTracked(frame, frame_regs, op.a, .{ .bits = cr.val });
+                } else {
+                    var out_thrown: abi_rt.JsBits = JSValue.UNDEFINED.bits;
+                    const ec = abi_rt.zrt_dispose_scope(it, env, has_throw, thrown_val.bits, &out_thrown);
+                    if (ec == @backingInt(abi_rt.ErrCode.js_throw)) {
+                        try setRegTracked(frame, frame_regs, op.a, .{ .bits = out_thrown });
+                        try setRegister(frame_regs, op.b, JSValue.fromNumberFast(1.0));
+                    } else if (ec != @backingInt(abi_rt.ErrCode.ok)) {
+                        return errFromRtCode(ec);
+                    }
+                }
+            } else if (op.c == 1) {
+                if (has_throw != 0) return errFromRtCode(@backingInt(abi_rt.ErrCode.js_throw));
+                try setRegTracked(frame, frame_regs, op.a, JSValue.UNDEFINED);
             }
             ip += 1;
             if (ip >= code.len) return error.MissingReturn;
@@ -5328,17 +5864,44 @@ noinline fn addOp(frame: *CallFrame, registers: []JSValue, allocator: Allocator,
         if (sl != null and sr != null) {
             const s_l = sl.?;
             const s_r = sr.?;
-            if (s_l.len + s_r.len <= 128) {
+            var merged_buf: [4]u8 = undefined;
+            const merged_len: usize = blk_m: {
+                if (s_l.len >= 3 and s_r.len >= 3) {
+                    const l3 = s_l[s_l.len - 3 ..];
+                    const r3 = s_r[0..3];
+                    if (l3[0] == 0xED and l3[1] >= 0xA0 and l3[1] <= 0xAF and (l3[2] & 0xC0) == 0x80 and
+                        r3[0] == 0xED and r3[1] >= 0xB0 and r3[1] <= 0xBF and (r3[2] & 0xC0) == 0x80)
+                    {
+                        const hi: u32 = (@as(u32, l3[0] & 0x0F) << 12) | (@as(u32, l3[1] & 0x3F) << 6) | @as(u32, l3[2] & 0x3F);
+                        const lo: u32 = (@as(u32, r3[0] & 0x0F) << 12) | (@as(u32, r3[1] & 0x3F) << 6) | @as(u32, r3[2] & 0x3F);
+                        const cp: u21 = @intCast(0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00));
+                        merged_buf[0] = @intCast(0xF0 | (cp >> 18));
+                        merged_buf[1] = @intCast(0x80 | ((cp >> 12) & 0x3F));
+                        merged_buf[2] = @intCast(0x80 | ((cp >> 6) & 0x3F));
+                        merged_buf[3] = @intCast(0x80 | (cp & 0x3F));
+                        break :blk_m 4;
+                    }
+                }
+                break :blk_m 0;
+            };
+            const l_out = if (merged_len == 4) s_l[0 .. s_l.len - 3] else s_l;
+            const r_out = if (merged_len == 4) s_r[3..] else s_r;
+            const total_len = l_out.len + merged_len + r_out.len;
+            if (total_len <= 128) {
                 var sbuf: [128]u8 = undefined;
-                @memcpy(sbuf[0..s_l.len], s_l);
-                @memcpy(sbuf[s_l.len .. s_l.len + s_r.len], s_r);
-                const result = try JSValue.newString(allocator, sbuf[0 .. s_l.len + s_r.len]);
+                @memcpy(sbuf[0..l_out.len], l_out);
+                if (merged_len == 4) @memcpy(sbuf[l_out.len .. l_out.len + 4], &merged_buf);
+                @memcpy(sbuf[l_out.len + merged_len .. total_len], r_out);
+                const result = try JSValue.newString(allocator, sbuf[0..total_len]);
                 gcTrackIfInterp(frame, result);
                 try setRegTracked(frame, registers, op.a, result);
                 return;
             }
-            const combined = try std.fmt.allocPrint(allocator, "{s}{s}", .{ s_l, s_r });
+            const combined = try allocator.alloc(u8, total_len);
             defer allocator.free(combined);
+            @memcpy(combined[0..l_out.len], l_out);
+            if (merged_len == 4) @memcpy(combined[l_out.len .. l_out.len + 4], &merged_buf);
+            @memcpy(combined[l_out.len + merged_len .. total_len], r_out);
             const result = try JSValue.newString(allocator, combined);
             gcTrackIfInterp(frame, result);
             try setRegTracked(frame, registers, op.a, result);
@@ -5466,17 +6029,44 @@ noinline fn addLocalConst(frame: *CallFrame, registers: []JSValue, allocator: Al
         if (sl != null and sr != null) {
             const s_l = sl.?;
             const s_r = sr.?;
-            if (s_l.len + s_r.len <= 128) {
+            var merged_buf: [4]u8 = undefined;
+            const merged_len: usize = blk_m: {
+                if (s_l.len >= 3 and s_r.len >= 3) {
+                    const l3 = s_l[s_l.len - 3 ..];
+                    const r3 = s_r[0..3];
+                    if (l3[0] == 0xED and l3[1] >= 0xA0 and l3[1] <= 0xAF and (l3[2] & 0xC0) == 0x80 and
+                        r3[0] == 0xED and r3[1] >= 0xB0 and r3[1] <= 0xBF and (r3[2] & 0xC0) == 0x80)
+                    {
+                        const hi: u32 = (@as(u32, l3[0] & 0x0F) << 12) | (@as(u32, l3[1] & 0x3F) << 6) | @as(u32, l3[2] & 0x3F);
+                        const lo: u32 = (@as(u32, r3[0] & 0x0F) << 12) | (@as(u32, r3[1] & 0x3F) << 6) | @as(u32, r3[2] & 0x3F);
+                        const cp: u21 = @intCast(0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00));
+                        merged_buf[0] = @intCast(0xF0 | (cp >> 18));
+                        merged_buf[1] = @intCast(0x80 | ((cp >> 12) & 0x3F));
+                        merged_buf[2] = @intCast(0x80 | ((cp >> 6) & 0x3F));
+                        merged_buf[3] = @intCast(0x80 | (cp & 0x3F));
+                        break :blk_m 4;
+                    }
+                }
+                break :blk_m 0;
+            };
+            const l_out = if (merged_len == 4) s_l[0 .. s_l.len - 3] else s_l;
+            const r_out = if (merged_len == 4) s_r[3..] else s_r;
+            const total_len = l_out.len + merged_len + r_out.len;
+            if (total_len <= 128) {
                 var sbuf: [128]u8 = undefined;
-                @memcpy(sbuf[0..s_l.len], s_l);
-                @memcpy(sbuf[s_l.len .. s_l.len + s_r.len], s_r);
-                const result = try JSValue.newString(allocator, sbuf[0 .. s_l.len + s_r.len]);
+                @memcpy(sbuf[0..l_out.len], l_out);
+                if (merged_len == 4) @memcpy(sbuf[l_out.len .. l_out.len + 4], &merged_buf);
+                @memcpy(sbuf[l_out.len + merged_len .. total_len], r_out);
+                const result = try JSValue.newString(allocator, sbuf[0..total_len]);
                 gcTrackIfInterp(frame, result);
                 try setRegTracked(frame, registers, op.a, result);
                 return;
             }
-            const combined = try std.fmt.allocPrint(allocator, "{s}{s}", .{ s_l, s_r });
+            const combined = try allocator.alloc(u8, total_len);
             defer allocator.free(combined);
+            @memcpy(combined[0..l_out.len], l_out);
+            if (merged_len == 4) @memcpy(combined[l_out.len .. l_out.len + 4], &merged_buf);
+            @memcpy(combined[l_out.len + merged_len .. total_len], r_out);
             const result = try JSValue.newString(allocator, combined);
             gcTrackIfInterp(frame, result);
             try setRegTracked(frame, registers, op.a, result);
@@ -5653,7 +6243,6 @@ noinline fn execWideOp(
     c: u16,
 ) !?JSValue {
     @branchHint(.cold);
-    _ = c;
     switch (target_op) {
         .load_const => {
             if (a >= frame_regs.len) return error.InvalidRegister;
@@ -5708,6 +6297,262 @@ noinline fn execWideOp(
             if (a >= frame_regs.len) return error.InvalidRegister;
             if (needsDeinit(frame_regs[a])) deinitSlot(&frame_regs[a]);
             frame_regs[a] = JSValue.fromBool(false);
+            return null;
+        },
+        .load_global => {
+            if (a >= frame_regs.len) return error.InvalidRegister;
+            if (b >= frame.block.constants.len) return error.InvalidConstant;
+            const cval = frame.block.constants[b];
+            if (cval != .property_key) return error.InvalidConstant;
+            const env = frame.closure_env orelse return error.UnsupportedOpcode;
+            const gname = cval.property_key;
+            var lr: abi_rt.ZrtEnvLookupResult = .{};
+            abi_rt.zrt_env_lookup(env, gname.ptr, gname.len, &lr);
+            switch (@as(abi_rt.ZrtEnvLookupKind, @fromBackingInt(lr.kind))) {
+                .tdz => {
+                    if (frame.interp) |it| {
+                        var mbuf: [128]u8 = undefined;
+                        const msg = std.fmt.bufPrint(&mbuf, "Cannot access '{s}' before initialization", .{gname}) catch "Cannot access variable before initialization";
+                        return throwRtErr(it, true, msg);
+                    }
+                    return error.UnsupportedOpcode;
+                },
+                .found => {
+                    const v: JSValue = .{ .bits = lr.val };
+                    try setRegTracked(frame, frame_regs, @intCast(a), if (needsDeinit(v)) v.retain() else v);
+                    return null;
+                },
+                .not_found => {
+                    if (frame.interp) |it| {
+                        var mbuf: [128]u8 = undefined;
+                        const msg = std.fmt.bufPrint(&mbuf, "{s} is not defined", .{gname}) catch "ReferenceError";
+                        return throwRtErr(it, true, msg);
+                    }
+                    return error.UnsupportedOpcode;
+                },
+            }
+        },
+        .store_global => {
+            if (a >= frame.block.constants.len) return error.InvalidConstant;
+            if (b >= frame_regs.len) return error.InvalidRegister;
+            const cval = frame.block.constants[a];
+            if (cval != .property_key) return error.InvalidConstant;
+            const env = frame.closure_env orelse return error.UnsupportedOpcode;
+            var slot_out: abi_rt.ZrtGlobalSlot = .{};
+            const ec = abi_rt.zrt_env_store(frame.interp, env, cval.property_key.ptr, cval.property_key.len, frame_regs[b].bits, @intCast(c), &slot_out);
+            if (ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(ec);
+            return null;
+        },
+        .get_prop => {
+            if (a >= frame_regs.len or b >= frame_regs.len) return error.InvalidRegister;
+            if (c >= frame.block.constants.len) return error.InvalidConstant;
+            const cval = frame.block.constants[c];
+            if (cval != .property_key) return error.InvalidConstant;
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            const cr = abi_rt.zrt_get_prop_key(it, frame_regs[b].bits, cval.property_key.ptr, cval.property_key.len);
+            if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+            try setRegTracked(frame, frame_regs, @intCast(a), .{ .bits = cr.val });
+            return null;
+        },
+        .set_prop => {
+            if (a >= frame_regs.len or c >= frame_regs.len) return error.InvalidRegister;
+            if (b >= frame.block.constants.len) return error.InvalidConstant;
+            const cval = frame.block.constants[b];
+            if (cval != .property_key) return error.InvalidConstant;
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            const ec = abi_rt.zrt_set_prop_key(it, frame_regs[a].bits, cval.property_key.ptr, cval.property_key.len, frame_regs[c].bits);
+            if (ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(ec);
+            return null;
+        },
+        .load_bigint => {
+            if (a >= frame_regs.len) return error.InvalidRegister;
+            if (b >= frame.block.constants.len) return error.InvalidConstant;
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            const cval = frame.block.constants[b];
+            if (cval != .bigint) return error.InvalidConstant;
+            const cr = abi_rt.zrt_new_bigint(it, cval.bigint.ptr, cval.bigint.len);
+            if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+            try setRegTracked(frame, frame_regs, @intCast(a), .{ .bits = cr.val });
+            return null;
+        },
+        .new_regex => {
+            if (a >= frame_regs.len) return error.InvalidRegister;
+            if (b >= frame.block.constants.len or c >= frame.block.constants.len) return error.InvalidConstant;
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            const cp = frame.block.constants[b];
+            const cf = frame.block.constants[c];
+            if (cp != .string or cf != .string) return error.InvalidConstant;
+            const cr = abi_rt.zrt_new_regex(it, cp.string.ptr, cp.string.len, cf.string.ptr, cf.string.len);
+            if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+            try setRegTracked(frame, frame_regs, @intCast(a), .{ .bits = cr.val });
+            return null;
+        },
+        .delete_prop => {
+            if (a >= frame_regs.len or b >= frame_regs.len) return error.InvalidRegister;
+            if (c >= frame.block.constants.len) return error.InvalidConstant;
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            const cval = frame.block.constants[c];
+            if (cval != .property_key) return error.InvalidConstant;
+            const ec = abi_rt.zrt_delete_prop(it, frame_regs[b].bits, cval.property_key.ptr, cval.property_key.len);
+            if (ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(ec);
+            try setRegister(frame_regs, @intCast(a), JSValue.fromBool(true));
+            return null;
+        },
+        .push_env_var => {
+            if (a >= frame.block.constants.len) return error.InvalidConstant;
+            if (c >= frame_regs.len) return error.InvalidRegister;
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            const parent = frame.closure_env orelse return error.UnsupportedOpcode;
+            const cval = frame.block.constants[a];
+            if (cval != .property_key) return error.InvalidConstant;
+            var child_env: ?*abi_rt.EnvHandle = null;
+            const ec = abi_rt.zrt_push_env_var(it, parent, cval.property_key.ptr, cval.property_key.len, frame_regs[c].bits, @intCast(b), &child_env);
+            if (ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(ec);
+            frame.closure_env = child_env;
+            frame.env_depth += 1;
+            clearGlobalCache();
+            return null;
+        },
+        .make_closure => {
+            if (a >= frame_regs.len) return error.InvalidRegister;
+            if (b >= frame.block.constants.len) return error.InvalidConstant;
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            const env = frame.closure_env orelse return error.UnsupportedOpcode;
+            const fnode = switch (frame.block.constants[b]) {
+                .function_node => |p| p orelse return error.InvalidConstant,
+                else => return error.InvalidConstant,
+            };
+            const cr = abi_rt.zrt_make_closure(it, env, fnode);
+            if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+            if (c > 0) {
+                const name_idx: usize = c - 1;
+                if (name_idx < frame.block.constants.len) {
+                    const name_slice: ?[]const u8 = switch (frame.block.constants[name_idx]) {
+                        .property_key => |k| k,
+                        .string => |s| s,
+                        else => null,
+                    };
+                    if (name_slice) |n| abi_rt.zrt_set_fn_name(it, cr.val, n.ptr, n.len);
+                }
+            }
+            try setRegTracked(frame, frame_regs, @intCast(a), .{ .bits = cr.val });
+            return null;
+        },
+        .define_class => {
+            if (a >= frame_regs.len) return error.InvalidRegister;
+            if (b >= frame.block.constants.len) return error.InvalidConstant;
+            const it = frame.interp orelse return error.UnsupportedOpcode;
+            const env = frame.closure_env orelse return error.UnsupportedOpcode;
+            const cnode_ptr = switch (frame.block.constants[b]) {
+                .function_node => |p| p orelse return error.InvalidConstant,
+                else => return error.InvalidConstant,
+            };
+            var name_slice: ?[]const u8 = null;
+            const cr = if (c == 255) blk_vals: {
+                break :blk_vals abi_rt.zrt_define_class_vals(it, env, cnode_ptr, null, 0, frame_regs[a].bits);
+            } else blk_plain: {
+                if (c > 0) {
+                    const name_idx: usize = c - 1;
+                    if (name_idx < frame.block.constants.len) {
+                        name_slice = switch (frame.block.constants[name_idx]) {
+                            .property_key => |k| k,
+                            .string => |s| s,
+                            else => null,
+                        };
+                    }
+                }
+                break :blk_plain abi_rt.zrt_define_class(
+                    it,
+                    env,
+                    cnode_ptr,
+                    if (name_slice) |n| n.ptr else null,
+                    if (name_slice) |n| n.len else 0,
+                );
+            };
+            if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(cr.err_code);
+            if (name_slice) |n| abi_rt.zrt_set_fn_name(it, cr.val, n.ptr, n.len);
+            try setRegTracked(frame, frame_regs, @intCast(a), .{ .bits = cr.val });
+            return null;
+        },
+        .call, .tail_call => {
+            if (a >= frame_regs.len or b >= frame_regs.len) return error.InvalidRegister;
+            const cache_slice = frame.block.call_target_cache;
+            if (c >= cache_slice.len) return error.InvalidRegister;
+            const cache = &cache_slice[c];
+            const start = @as(usize, b) + 1;
+            const end = start + cache.arg_count;
+            if (end > frame_regs.len) return error.InvalidRegister;
+            const callee = frame_regs[b];
+            const this_value = if (cache.this_reg) |r| frame_regs[r] else JSValue.UNDEFINED;
+            clearGlobalCache();
+            const result = try callFallback(frame, allocator, callee, this_value, frame_regs[start..end]);
+            if (target_op == .tail_call) return result;
+            try setRegTracked(frame, frame_regs, @intCast(a), result);
+            return null;
+        },
+        .call_global, .tail_call_global => {
+            if (a >= frame_regs.len or b >= frame_regs.len) return error.InvalidRegister;
+            const cache_slice: []codeblock.CallSiteCache = @constCast(frame.block.call_target_cache);
+            if (c >= cache_slice.len) return error.InvalidRegister;
+            const cache = &cache_slice[c];
+            const start = @as(usize, b) + 1;
+            const end = start + cache.arg_count;
+            if (end > frame_regs.len) return error.InvalidRegister;
+            const gname = cache.global_name orelse return error.InvalidConstant;
+            const env = frame.closure_env orelse return error.UnsupportedOpcode;
+            if (cache.callee == null or cache.global_version != global_version) {
+                try resolveCallGlobalCache(frame, cache, env, gname);
+            }
+            const callee = cache.callee.?;
+            clearGlobalCache();
+            const result = try callFallback(frame, allocator, callee, JSValue.UNDEFINED, frame_regs[start..end]);
+            if (target_op == .tail_call_global) return result;
+            try setRegTracked(frame, frame_regs, @intCast(a), result);
+            return null;
+        },
+        .call_spread => {
+            if (a >= frame_regs.len or b + 1 >= frame_regs.len) return error.InvalidRegister;
+            const cache_slice = frame.block.call_target_cache;
+            if (c >= cache_slice.len) return error.InvalidRegister;
+            const cache = &cache_slice[c];
+            const args_arr = frame_regs[b + 1];
+            if (!args_arr.isArray()) return error.UnsupportedOpcode;
+            const this_value = if (cache.this_reg) |r| frame_regs[r] else JSValue.UNDEFINED;
+            try callNativeFallback(allocator, frame, frame_regs, @intCast(a), frame_regs[b], this_value, args_arr.asArray().value.toSlice());
+            return null;
+        },
+        .typeof_global => {
+            if (a >= frame_regs.len) return error.InvalidRegister;
+            if (b >= frame.block.constants.len) return error.InvalidConstant;
+            const cval = frame.block.constants[b];
+            if (cval != .property_key) return error.InvalidConstant;
+            const name = cval.property_key;
+            if (frame.closure_env) |env| {
+                var lr: abi_rt.ZrtEnvLookupResult = .{};
+                abi_rt.zrt_env_lookup(env, name.ptr, name.len, &lr);
+                switch (@as(abi_rt.ZrtEnvLookupKind, @fromBackingInt(lr.kind))) {
+                    .found => {
+                        const v: JSValue = .{ .bits = lr.val };
+                        const t_str = if (frame.interp) |it| (if (abi_rt.zrt_is_function_prototype(it, v.bits) != 0) "function" else v.typeOf()) else v.typeOf();
+                        const str = try JSValue.newString(allocator, t_str);
+                        gcTrackIfInterp(frame, str);
+                        try setRegTracked(frame, frame_regs, @intCast(a), str);
+                        return null;
+                    },
+                    .tdz => {
+                        if (frame.interp) |it| {
+                            var mbuf: [128]u8 = undefined;
+                            const msg = std.fmt.bufPrint(&mbuf, "Cannot access '{s}' before initialization", .{name}) catch "Cannot access variable before initialization";
+                            return throwRtErr(it, true, msg);
+                        }
+                        return error.UnsupportedOpcode;
+                    },
+                    .not_found => {},
+                }
+            }
+            const undef_s = try JSValue.newString(allocator, "undefined");
+            gcTrackIfInterp(frame, undef_s);
+            try setRegTracked(frame, frame_regs, @intCast(a), undef_s);
             return null;
         },
         .return_value => {

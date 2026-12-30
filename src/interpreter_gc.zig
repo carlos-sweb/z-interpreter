@@ -25,8 +25,6 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const zparser = @import("zparser");
-const zfunctions = @import("zfunctions");
 const zvalue = @import("zvalue");
 const JSValue = zvalue.JSValue;
 const zregex = @import("zregex");
@@ -72,9 +70,62 @@ pub const VmGeneratorFrame = struct {
     this_value: JSValue = JSValue.UNDEFINED,
     pending_val: JSValue = JSValue.UNDEFINED,
     regs: []JSValue = &.{},
+    args: []JSValue = &.{},
     pc: u32 = 0,
+    dst_reg: u16 = 0,
+    env_depth: u8 = 0,
     state: VmGenState = .suspended_start,
     is_async: bool = false,
+    executing: bool = false,
+    async_gen_ctx: ?*AsyncVmGenCtx = null,
+};
+
+pub const AsyncVmCtx = struct {
+    interp: *Interpreter,
+    gen_obj: JSValue = JSValue.UNDEFINED,
+    promise: JSValue = JSValue.UNDEFINED,
+    block: *const @import("abi_rt").VmBlockHandle,
+    settled: bool = false,
+    owns_block: bool = false,
+};
+
+pub const AsyncDisposeCtx = struct {
+    interp: *Interpreter,
+    promise: JSValue = JSValue.UNDEFINED,
+    has_err: bool = false,
+    err_val: JSValue = JSValue.UNDEFINED,
+    needs_await: bool = false,
+    has_awaited: bool = false,
+    settled: bool = false,
+    items: std.ArrayListUnmanaged(@import("environment.zig").DisposableResource) = .empty,
+};
+
+pub const AsyncFromSyncCtx = struct {
+    interp: *Interpreter,
+    iter: JSValue = JSValue.UNDEFINED,
+    next_fn: JSValue = JSValue.UNDEFINED,
+};
+
+pub const AsyncVmGenReq = struct {
+    kind: u8, // 0 = next, 1 = throw, 2 = return
+    val: JSValue = JSValue.UNDEFINED,
+    promise: JSValue = JSValue.UNDEFINED,
+};
+
+pub const AsyncVmGenState = enum(u8) {
+    suspended_start,
+    executing,
+    suspended_yield,
+    awaiting_return,
+    completed,
+};
+
+pub const AsyncVmGenCtx = struct {
+    interp: *Interpreter,
+    gen_obj: JSValue = JSValue.UNDEFINED,
+    block: *const @import("abi_rt").VmBlockHandle,
+    state: AsyncVmGenState = .suspended_start,
+    queue: std.ArrayListUnmanaged(AsyncVmGenReq) = .empty,
 };
 
 const GcNode = union(enum) {
@@ -145,6 +196,10 @@ const GcNode = union(enum) {
     revoke_ctx: *builtins.RevokeCtx,
     upvalue_cell: *UpvalueCell,
     vm_gen_frame: *VmGeneratorFrame,
+    async_vm_ctx: *AsyncVmCtx,
+    async_dispose_ctx: *AsyncDisposeCtx,
+    async_from_sync_ctx: *AsyncFromSyncCtx,
+    async_vm_gen_ctx: *AsyncVmGenCtx,
     array_iter_ctx: *builtins.ArrayIterCtx,
     wrapped_fn_ctx: *interpreter_mod.WrappedFnCtx,
 
@@ -281,6 +336,30 @@ const Marker = struct {
                 self.value(f.this_value);
                 self.value(f.pending_val);
                 for (f.regs) |r| self.value(r);
+                for (f.args) |a| self.value(a);
+            },
+            .async_vm_ctx => |c| {
+                self.value(c.gen_obj);
+                self.value(c.promise);
+            },
+            .async_dispose_ctx => |c| {
+                self.value(c.promise);
+                self.value(c.err_val);
+                for (c.items.items) |entry| {
+                    self.value(entry.value);
+                    self.value(entry.method);
+                }
+            },
+            .async_from_sync_ctx => |c| {
+                self.value(c.iter);
+                self.value(c.next_fn);
+            },
+            .async_vm_gen_ctx => |c| {
+                self.value(c.gen_obj);
+                for (c.queue.items) |req| {
+                    self.value(req.val);
+                    self.value(req.promise);
+                }
             },
             .array_iter_ctx => |c| {
                 self.value(c.source);
@@ -710,6 +789,83 @@ pub fn gcNewVmGenFrame(self: *Interpreter, reg_count: usize, env: ?*Environment,
     errdefer f.this_value.deinit();
     try self.gcTrackNode(.{ .vm_gen_frame = f });
     return f;
+}
+pub fn gcNewAsyncVmCtx(
+    self: *Interpreter,
+    gen_obj: JSValue,
+    promise: JSValue,
+    block: *const @import("abi_rt").VmBlockHandle,
+) !*AsyncVmCtx {
+    const c = try self.gc_allocator.create(AsyncVmCtx);
+    errdefer self.gc_allocator.destroy(c);
+    c.* = .{
+        .interp = self,
+        .gen_obj = gen_obj.retain(),
+        .promise = promise.retain(),
+        .block = block,
+        .settled = false,
+    };
+    errdefer {
+        c.gen_obj.deinit();
+        c.promise.deinit();
+    }
+    try self.gcTrackNode(.{ .async_vm_ctx = c });
+    return c;
+}
+pub fn gcNewAsyncDisposeCtx(
+    self: *Interpreter,
+    promise: JSValue,
+    has_err: bool,
+    err_val: JSValue,
+    items: std.ArrayListUnmanaged(@import("environment.zig").DisposableResource),
+) !*AsyncDisposeCtx {
+    const c = try self.gc_allocator.create(AsyncDisposeCtx);
+    errdefer self.gc_allocator.destroy(c);
+    c.* = .{
+        .interp = self,
+        .promise = promise.retain(),
+        .has_err = has_err,
+        .err_val = if (has_err) err_val.retain() else JSValue.UNDEFINED,
+        .items = items,
+    };
+    errdefer {
+        c.promise.deinit();
+        c.err_val.deinit();
+    }
+    try self.gcTrackNode(.{ .async_dispose_ctx = c });
+    return c;
+}
+pub fn gcNewAsyncFromSyncCtx(
+    self: *Interpreter,
+    iter: JSValue,
+    next_fn: JSValue,
+) !*AsyncFromSyncCtx {
+    const c = try self.gc_allocator.create(AsyncFromSyncCtx);
+    errdefer self.gc_allocator.destroy(c);
+    c.* = .{
+        .interp = self,
+        .iter = iter.retain(),
+        .next_fn = next_fn.retain(),
+    };
+    errdefer {
+        c.iter.deinit();
+        c.next_fn.deinit();
+    }
+    try self.gcTrackNode(.{ .async_from_sync_ctx = c });
+    return c;
+}
+pub fn gcNewAsyncVmGenCtx(
+    self: *Interpreter,
+    block: *const @import("abi_rt").VmBlockHandle,
+) !*AsyncVmGenCtx {
+    const c = try self.gc_allocator.create(AsyncVmGenCtx);
+    errdefer self.gc_allocator.destroy(c);
+    c.* = .{
+        .interp = self,
+        .block = block,
+    };
+    try self.gcTrackNode(.{ .async_vm_gen_ctx = c });
+    return c;
 }
 pub fn gcTrackArrayIterCtx(self: *Interpreter, c: *builtins.ArrayIterCtx) !void {
     try self.gcTrackNode(.{ .array_iter_ctx = c });
@@ -1440,7 +1596,60 @@ pub fn freeGarbageNode(self: *Interpreter, node: GcNode, sweeper: *Sweeper) void
                 sweeper.value(rv);
             }
             if (f.regs.len > 0) self.gc_allocator.free(f.regs);
+            for (f.args) |*a| {
+                const av = a.*;
+                a.* = JSValue.UNDEFINED;
+                sweeper.value(av);
+            }
+            if (f.args.len > 0) self.gc_allocator.free(f.args);
             self.gc_allocator.destroy(f);
+        },
+        .async_vm_ctx => |c| {
+            const old_gen = c.gen_obj;
+            const old_p = c.promise;
+            c.gen_obj = JSValue.UNDEFINED;
+            c.promise = JSValue.UNDEFINED;
+            sweeper.value(old_gen);
+            sweeper.value(old_p);
+            if (c.owns_block) {
+                c.owns_block = false;
+                @import("abi_rt").zvm_block_deinit(self.gcZIntAlloc(), @constCast(c.block));
+            }
+            self.gc_allocator.destroy(c);
+        },
+        .async_dispose_ctx => |c| {
+            const old_p = c.promise;
+            const old_e = c.err_val;
+            c.promise = JSValue.UNDEFINED;
+            c.err_val = JSValue.UNDEFINED;
+            sweeper.value(old_p);
+            sweeper.value(old_e);
+            for (c.items.items) |entry| {
+                sweeper.value(entry.value);
+                sweeper.value(entry.method);
+            }
+            c.items.deinit(self.gc_allocator);
+            self.gc_allocator.destroy(c);
+        },
+        .async_from_sync_ctx => |c| {
+            const old_i = c.iter;
+            const old_n = c.next_fn;
+            c.iter = JSValue.UNDEFINED;
+            c.next_fn = JSValue.UNDEFINED;
+            sweeper.value(old_i);
+            sweeper.value(old_n);
+            self.gc_allocator.destroy(c);
+        },
+        .async_vm_gen_ctx => |c| {
+            const old_g = c.gen_obj;
+            c.gen_obj = JSValue.UNDEFINED;
+            sweeper.value(old_g);
+            for (c.queue.items) |req| {
+                sweeper.value(req.val);
+                sweeper.value(req.promise);
+            }
+            c.queue.deinit(self.gc_allocator);
+            self.gc_allocator.destroy(c);
         },
         .array_iter_ctx => |c| {
             sweeper.value(c.source);
@@ -1464,6 +1673,15 @@ pub fn freeGarbageNode(self: *Interpreter, node: GcNode, sweeper: *Sweeper) void
 pub fn collectGarbage(self: *Interpreter) void {
     if (@import("builtin").mode == .debug and self.no_gc_depth > 0) {
         @panic("GC triggered while inside a NativeFastFn marked no_gc");
+    }
+    if (self.vm_roots_head == null) {
+        const abi_rt = @import("abi_rt");
+        var bcit = self.compiled_bytecode.valueIterator();
+        while (bcit.next()) |maybe_cb| {
+            if (maybe_cb.*) |cb| {
+                abi_rt.zvm_clear_call_target_caches(cb);
+            }
+        }
     }
     var marker = Marker{ .interp = self };
     defer marker.reached.deinit(self.gc_allocator);

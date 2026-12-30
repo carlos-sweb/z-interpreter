@@ -1264,6 +1264,16 @@ pub fn privateHas(self: *Interpreter, env: *Environment, obj: JSValue, name: []c
     return holder.asObject().value.getOwnRecord(key) != null;
 }
 
+fn evalClassExprBytecode(
+    self: *Interpreter,
+    env: *Environment,
+    expr: *zparser.Node,
+    this_val: JSValue,
+    reset_new_target: bool,
+) anyerror!JSValue {
+    return @import("interpreter_runtime.zig").evalExprBytecode(self, env, expr, this_val, true, reset_new_target);
+}
+
 pub fn runInstanceFields(self: *Interpreter, cctx: *ClassCtx, instance: JSValue) anyerror!void {
     if (cctx.instance_fields.len == 0 and cctx.private_method_keys.len == 0 and cctx.instance_extra_initializers.len == 0) return;
     if (!@import("builtin_helpers.zig").isObjectLike(instance)) return;
@@ -1280,7 +1290,7 @@ pub fn runInstanceFields(self: *Interpreter, cctx: *ClassCtx, instance: JSValue)
         field_env.new_target = JSValue.UNDEFINED;
         const field_attrs = zvalue.PropertyDescriptor{ .writable = true, .enumerable = true, .configurable = true };
         for (cctx.instance_fields) |fd| {
-            var v = if (fd.value) |vexpr| try self.evalExpression(field_env, vexpr) else JSValue.UNDEFINED;
+            var v = if (fd.value) |vexpr| try evalClassExprBytecode(self, field_env, vexpr, instance, true) else JSValue.UNDEFINED;
             {
                 errdefer v.deinit();
                 if (fd.value) |vexpr| try self.maybeNameAnonymousValue(vexpr, v, fieldDisplayName(fd.key));
@@ -1418,7 +1428,9 @@ fn evalDecoratorList(self: *Interpreter, eval_env: *Environment, nodes: []const 
     }
     const pdesc = @import("property_desc.zig");
     for (nodes) |node| {
-        const v = try self.evalExpression(eval_env, node);
+        const cur_this = eval_env.resolveThis();
+        defer cur_this.deinit();
+        const v = try evalClassExprBytecode(self, eval_env, node, cur_this, false);
         if (!pdesc.isCallableWithInterp(self, v)) {
             v.deinit();
             return self.throwError(.type_error, "Decorator expression did not evaluate to a function", .{});
@@ -1509,17 +1521,36 @@ fn finishInitList(opt_list: ?*DecoratorInitList) void {
 /// holds the instance methods/accessors and chains to the parent's prototype;
 /// statics live in the function's bag, chained to the parent's bag.
 pub fn evalClass(self: *Interpreter, env: *Environment, cnode: *zfunctions.ClassNode) anyerror!JSValue {
+    return evalClassWithVals(self, env, cnode, null);
+}
+
+pub fn evalClassWithVals(self: *Interpreter, env: *Environment, cnode: *zfunctions.ClassNode, pre_evaled: ?[]const JSValue) anyerror!JSValue {
     const arena = self.gc_allocator;
     const pdesc = @import("property_desc.zig");
     const inferred_name = self.pending_class_name;
     self.pending_class_name = null;
+    var pre_idx: usize = 0;
 
     // Evaluate Stage 3 class decorators in the enclosing scope before
     // entering the class body's own scope.
-    var class_decs: std.ArrayList(JSValue) = if (cnode.decorators.len > 0)
-        try evalDecoratorList(self, env, cnode.decorators)
-    else
-        .empty;
+    var class_decs: std.ArrayList(JSValue) = blk: {
+        if (cnode.decorators.len == 0) break :blk .empty;
+        if (pre_evaled) |pe| {
+            var out: std.ArrayList(JSValue) = .empty;
+            errdefer deinitValueList(arena, &out);
+            for (cnode.decorators) |_| {
+                const v = (if (pre_idx < pe.len) pe[pre_idx] else JSValue.UNDEFINED).retain();
+                pre_idx += 1;
+                if (!pdesc.isCallableWithInterp(self, v)) {
+                    v.deinit();
+                    return self.throwError(.type_error, "Decorator is not a function", .{});
+                }
+                try out.append(arena, v);
+            }
+            break :blk out;
+        }
+        break :blk try evalDecoratorList(self, env, cnode.decorators);
+    };
     defer deinitValueList(arena, &class_decs);
 
     // Named classes (or classes with private elements) get a classScope child
@@ -1538,7 +1569,15 @@ pub fn evalClass(self: *Interpreter, env: *Environment, cnode: *zfunctions.Class
     defer if (super_proto) |sp| sp.deinit();
     const is_derived = cnode.superclass != null;
     if (cnode.superclass) |sc_expr| {
-        const sc = try self.evalExpression(closure_env, sc_expr);
+        const sc = if (pre_evaled) |pe| sc_blk: {
+            const v = (if (pre_idx < pe.len) pe[pre_idx] else JSValue.UNDEFINED).retain();
+            pre_idx += 1;
+            break :sc_blk v;
+        } else sc_blk: {
+            const cur_this = closure_env.resolveThis();
+            defer cur_this.deinit();
+            break :sc_blk try evalClassExprBytecode(self, closure_env, sc_expr, cur_this, false);
+        };
         if (sc.isNull()) {
             super_proto = JSValue.NULL;
             if (self.protos.function.isObject()) {
@@ -1681,10 +1720,24 @@ pub fn evalClass(self: *Interpreter, env: *Environment, cnode: *zfunctions.Class
         }
 
         // Stage 3: element decorators evaluate before computed property keys.
-        var el_decs: std.ArrayList(JSValue) = if (el.decorators.len > 0)
-            try evalDecoratorList(self, closure_env, el.decorators)
-        else
-            .empty;
+        var el_decs: std.ArrayList(JSValue) = blk: {
+            if (el.decorators.len == 0) break :blk .empty;
+            if (pre_evaled) |pe| {
+                var out: std.ArrayList(JSValue) = .empty;
+                errdefer deinitValueList(arena, &out);
+                for (el.decorators) |_| {
+                    const v = (if (pre_idx < pe.len) pe[pre_idx] else JSValue.UNDEFINED).retain();
+                    pre_idx += 1;
+                    if (!pdesc.isCallableWithInterp(self, v)) {
+                        v.deinit();
+                        return self.throwError(.type_error, "Decorator is not a function", .{});
+                    }
+                    try out.append(arena, v);
+                }
+                break :blk out;
+            }
+            break :blk try evalDecoratorList(self, closure_env, el.decorators);
+        };
         defer deinitValueList(arena, &el_decs);
 
         // Computed/private keys are temporary; property storage copies them.
@@ -1704,7 +1757,15 @@ pub fn evalClass(self: *Interpreter, env: *Environment, cnode: *zfunctions.Class
                 break :blk try self.encodePrivateKey(cctx, n);
             },
             .computed => |expr| blk: {
-                const kv = try self.evalExpression(closure_env, expr);
+                const kv = if (pre_evaled) |pe| kv_blk: {
+                    const v = (if (pre_idx < pe.len) pe[pre_idx] else JSValue.UNDEFINED).retain();
+                    pre_idx += 1;
+                    break :kv_blk v;
+                } else kv_blk: {
+                    const cur_this = closure_env.resolveThis();
+                    defer cur_this.deinit();
+                    break :kv_blk try evalClassExprBytecode(self, closure_env, expr, cur_this, false);
+                };
                 defer kv.deinit();
                 key_owned = true;
                 break :blk try self.encodeKey(kv);
@@ -1922,16 +1983,34 @@ pub fn evalClass(self: *Interpreter, env: *Environment, cnode: *zfunctions.Class
                 sb_env.private_ctx = cctx;
                 sb_env.in_field_initializer = true;
                 sb_env.new_target = JSValue.UNDEFINED;
-                switch (fn_node.body) {
-                    .block => |b| {
-                        const comp = try self.evalBody(sb_env, b.data.block);
-                        comp.value.deinit();
-                    },
-                    .expression => |e| {
-                        const v = try self.evalExpression(sb_env, e);
-                        v.deinit();
-                    },
+                const cb = getOrCompileBytecodeWithStrict(self, fn_node, true) orelse return error.UnsupportedSyntax;
+                const prev_strict = self.strict_mode;
+                self.strict_mode = true;
+                defer self.strict_mode = prev_strict;
+                const prev_cnt = self.construct_new_target;
+                const prev_pcnt = self.pending_call_new_target;
+                self.construct_new_target = null;
+                self.pending_call_new_target = null;
+                defer {
+                    self.construct_new_target = prev_cnt;
+                    self.pending_call_new_target = prev_pcnt;
                 }
+                const za = self.gcZIntAlloc();
+                const cr = abi_rt.zvm_call(za, cb, @ptrCast(sb_env), cur_class.bits, null, 0, @ptrCast(self));
+                if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) {
+                    return switch (@as(abi_rt.ErrCode, @fromBackingInt(cr.err_code))) {
+                        .js_throw => error.JsThrow,
+                        .out_of_memory => error.OutOfMemory,
+                        .not_implemented => error.NotImplemented,
+                        .stack_overflow => error.StackOverflow,
+                        else => blk_err: {
+                            self.tw_fallbacks.unsupported_opcode += 1;
+                            break :blk_err error.UnsupportedOpcode;
+                        },
+                    };
+                }
+                const ret_v: JSValue = .{ .bits = cr.val };
+                ret_v.deinit();
             },
             .field => |sf| {
                 const field_env = try self.gcChildEnv(closure_env);
@@ -1940,7 +2019,7 @@ pub fn evalClass(self: *Interpreter, env: *Environment, cnode: *zfunctions.Class
                 field_env.private_ctx = cctx;
                 field_env.in_field_initializer = true;
                 field_env.new_target = JSValue.UNDEFINED;
-                var v = if (sf.value) |vexpr| try self.evalExpression(field_env, vexpr) else JSValue.UNDEFINED;
+                var v = if (sf.value) |vexpr| try evalClassExprBytecode(self, field_env, vexpr, cur_class, true) else JSValue.UNDEFINED;
                 defer v.deinit();
                 if (sf.value) |vexpr| try self.maybeNameAnonymousValue(vexpr, v, fieldDisplayName(sf.key));
                 for (sf.initializers) |init_fn| {
@@ -1982,12 +2061,17 @@ pub fn evalClass(self: *Interpreter, env: *Environment, cnode: *zfunctions.Class
 }
 
 pub fn getOrCompileBytecode(self: *Interpreter, fnode: *const zfunctions.FunctionNode) ?*abi_rt.VmBlockHandle {
+    return getOrCompileBytecodeWithStrict(self, fnode, self.strict_mode);
+}
+
+pub fn getOrCompileBytecodeWithStrict(self: *Interpreter, fnode: *const zfunctions.FunctionNode, is_strict: bool) ?*abi_rt.VmBlockHandle {
     if (self.compiled_bytecode.get(fnode)) |cached| {
         return cached;
     }
     const za = self.gcZIntAlloc();
     var compiled: ?*abi_rt.VmBlockHandle = null;
-    const status = abi_rt.zvm_compile_fn_ast(za, fnode, &compiled);
+    const fn_ptr: *const anyopaque = @ptrFromInt(@intFromPtr(fnode) | @as(usize, @intFromBool(is_strict)));
+    const status = abi_rt.zvm_compile_fn_ast(za, fn_ptr, &compiled);
     if (status != .ok) {
         if (status == .unsupported_syntax) {
             self.tw_fallbacks.unsupported_syntax += 1;
@@ -1999,7 +2083,7 @@ pub fn getOrCompileBytecode(self: *Interpreter, fnode: *const zfunctions.Functio
         return null;
     }
     const cb = compiled orelse return null;
-    if (self.strict_mode) abi_rt.zvm_block_set_strict(cb, 1);
+    if (is_strict or self.strict_mode) abi_rt.zvm_block_set_strict(cb, 1);
     if (self.compile_options.disasm) {
         var sv: abi_rt.SliceView = .{};
         if (abi_rt.zvm_block_disassemble(za, cb, &sv) == @backingInt(abi_rt.ErrCode.ok)) {
@@ -2012,147 +2096,6 @@ pub fn getOrCompileBytecode(self: *Interpreter, fnode: *const zfunctions.Functio
     }
     self.compiled_bytecode.put(self.gc_allocator, fnode, cb) catch {};
     return cb;
-}
-
-pub fn prepareCallEnv(
-    self: *Interpreter,
-    fnode: *zfunctions.FunctionNode,
-    closure_env: *Environment,
-    allocator: Allocator,
-    this_value: ?JSValue,
-    super_proto: ?JSValue,
-    super_ctor: ?JSValue,
-    private_ctx: ?*anyopaque,
-    args: []const JSValue,
-    home_object: ?JSValue,
-    force_escaping: bool,
-) anyerror!*Environment {
-    const escaping = force_escaping or functionMayEscape(fnode);
-    const call_env = if (escaping)
-        try self.gcChildEnv(closure_env)
-    else
-        try closure_env.child(self.gc_allocator);
-    call_env.escaping = escaping;
-    errdefer if (!call_env.escaping) {
-        call_env.destroy(self.gc_allocator);
-    };
-    if (this_value) |tv| {
-        call_env.this_value = tv.retain();
-        call_env.new_target = (self.pending_call_new_target orelse JSValue.UNDEFINED).retain();
-    }
-    if (super_proto) |sp| call_env.super_proto = sp.retain();
-    if (super_ctor) |sc| call_env.super_ctor = sc.retain();
-    call_env.private_ctx = private_ctx;
-    if (home_object) |ho| call_env.home_object = ho.retain();
-
-    if (functionNeedsArguments(self, fnode)) {
-        var arguments = try self.gcNewArray();
-        for (args) |a| _ = try arguments.asArray().value.push(a.retain());
-        try self.arguments_arrays.put(self.gc_allocator, @intFromPtr(arguments.asArray()), {});
-        if (self.current_realm != self.root_realm and self.protos.object.isObject()) {
-            try self.setOwnedPrototype(arguments, self.protos.object);
-        }
-        const bag = self.array_props.get(@intFromPtr(arguments.asArray())) orelse blk: {
-            const b = try self.gcNewObject();
-            try self.array_props.put(self.gc_allocator, @intFromPtr(arguments.asArray()), b);
-            break :blk b;
-        };
-        try bag.asObject().value.defineProperty("length", JSValue.fromNumber(@floatFromInt(args.len)), .{
-            .writable = true,
-            .enumerable = false,
-            .configurable = true,
-        });
-        if (self.throw_type_error) |tte| {
-            try bag.asObject().value.defineAccessor("callee", tte.retain(), tte.retain(), JSValue.UNDEFINED);
-            if (bag.asObject().value.getOwnRecordMut("callee")) |rec| {
-                rec.descriptor.enumerable = false;
-                rec.descriptor.configurable = false;
-            }
-        }
-        try call_env.define(allocator, "arguments", arguments);
-    } else if (fnode.kind != .arrow) {
-        try call_env.retainLazyArguments(allocator, args);
-    }
-
-    for (fnode.params.items) |param| {
-        try markParamPatternTDZ(call_env, allocator, param.pattern);
-    }
-    if (fnode.params.rest) |rest| {
-        try markParamPatternTDZ(call_env, allocator, rest);
-    }
-
-    for (fnode.params.items, 0..) |param, i| {
-        var value = if (i < args.len) args[i] else JSValue.UNDEFINED;
-        // `args[i]` is borrowed; a default is owned (evalExpression's)
-        // and bindPattern retains what it binds, so only a default is
-        // released here.
-        var from_default = false;
-        defer if (from_default) value.deinit();
-        if (value.isUndefined()) {
-            if (param.default) |def| {
-                value = try self.evalExpression(call_env, def);
-                from_default = true;
-                // NamedEvaluation: `function f(x = AnonFn)` names it "x".
-                if (param.pattern.* == .identifier) {
-                    try self.maybeNameAnonymousValue(def, value, param.pattern.identifier.name);
-                }
-            }
-        }
-        try self.bindPattern(call_env, param.pattern, value, .define);
-    }
-    if (fnode.params.rest) |rest| {
-        var rest_arr = try self.gcNewArray();
-        // bindPattern retains what it binds.
-        defer rest_arr.deinit();
-        const start = fnode.params.items.len;
-        if (start < args.len) {
-            for (args[start..]) |a| _ = try rest_arr.asArray().value.push(a.retain());
-        }
-        try self.bindPattern(call_env, rest, rest_arr, .define);
-    }
-    return call_env;
-}
-
-pub fn evalPreparedFunctionBody(
-    self: *Interpreter,
-    fnode: *zfunctions.FunctionNode,
-    call_env: *Environment,
-) anyerror!JSValue {
-    switch (fnode.body) {
-        .block => |body_stmt| {
-            // ECMA-262 10.2.11 step 28: with parameter expressions, the
-            // body's `var`s live in a SEPARATE varEnv (child of the
-            // parameter env), each seeded with the same-named parameter's
-            // current value -- so a body `var x = ...` never clobbers the
-            // binding a closure in a default initializer captured.
-            const body_env = if (hasParameterExpressions(fnode)) blk: {
-                const var_env = try self.gcChildEnv(call_env);
-                try self.hoistVarScope(var_env, body_stmt.data.block);
-                var i: usize = 0;
-                while (i < var_env.bindings.items.len) {
-                    const name = var_env.bindings.items[i].name;
-                    if (call_env.getLocalBinding(name)) |pv| {
-                        var_env.bindings.items[i].value = pv.retain();
-                        i += 1;
-                    } else if (std.mem.eql(u8, name, "arguments") and call_env.lazy_arguments != null) {
-                        // Lazily materialized `arguments` stays reachable
-                        // through the parameter env.
-                        _ = var_env.removeBinding(name);
-                    } else {
-                        i += 1;
-                    }
-                }
-                break :blk var_env;
-            } else call_env;
-            const c = try self.evalBody(body_env, body_stmt.data.block);
-            if (c.type == .return_completion) return c.value;
-            return JSValue.UNDEFINED;
-        },
-        .expression => |expr| return if (self.tail_call_allowed)
-            try self.evalTailExpression(call_env, expr)
-        else
-            try self.evalExpression(call_env, expr),
-    }
 }
 
 /// True when the formal parameter list contains expressions (default
@@ -2185,6 +2128,7 @@ pub fn invokeFunctionNode(
     args: []const JSValue,
     home_object: ?JSValue,
 ) anyerror!JSValue {
+    _ = allocator;
     const prev_in_async_gen = self.in_async_gen_fn;
     self.in_async_gen_fn = false;
     defer self.in_async_gen_fn = prev_in_async_gen;
@@ -2193,115 +2137,61 @@ pub fn invokeFunctionNode(
     const prev_source = self.current_source;
     defer self.current_source = prev_source;
 
-    var cur_fnode = fnode;
-    var cur_closure_env = closure_env;
-    var cur_this = this_value;
-    var cur_super_proto = super_proto;
-    var cur_super_ctor = super_ctor;
-    var cur_private_ctx = private_ctx;
-    var cur_args = args;
-    var cur_home_object = home_object;
-    var owned_tc: ?interpreter_mod.PendingTailCall = null;
-    defer if (owned_tc) |tc| tc.deinit(self.gc_allocator);
-    var coerced_tc_this: ?JSValue = null;
-    defer if (coerced_tc_this) |ct| ct.deinit();
+    const has_class_ctx = private_ctx != null or super_proto != null or super_ctor != null or home_object != null or closure_env.resolvePrivateCtx() != null;
+    if (fnode.is_async or fnode.is_generator) return error.UnsupportedSyntax;
+    const cb = getOrCompileBytecode(self, fnode) orelse return error.UnsupportedSyntax;
+    var resolved_this = false;
+    const actual_this = if (this_value) |tv| tv else blk: {
+        resolved_this = true;
+        break :blk closure_env.resolveThis();
+    };
+    defer if (resolved_this) actual_this.deinit();
 
-    while (true) {
-        if (self.compile_options.use_bytecode_vm) {
-            const has_class_ctx = cur_private_ctx != null or cur_super_proto != null or cur_super_ctor != null or cur_home_object != null or cur_closure_env.resolvePrivateCtx() != null;
-            if (has_class_ctx) {
-                self.tw_fallbacks.fn_class_context += 1;
-            } else if (getOrCompileBytecode(self, cur_fnode)) |cb| {
-                var resolved_this = false;
-                const actual_this = if (cur_this) |tv| tv else blk: {
-                    resolved_this = true;
-                    break :blk cur_closure_env.resolveThis();
-                };
-                defer if (resolved_this) actual_this.deinit();
-                const za = self.gcZIntAlloc();
-                const cr = abi_rt.zvm_call(
-                    za,
-                    cb,
-                    @ptrCast(cur_closure_env),
-                    actual_this.bits,
-                    if (cur_args.len > 0) @ptrCast(cur_args.ptr) else null,
-                    cur_args.len,
-                    @ptrCast(self),
-                );
-                if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) {
-                    return switch (@as(abi_rt.ErrCode, @fromBackingInt(cr.err_code))) {
-                        .js_throw => error.JsThrow,
-                        .out_of_memory => error.OutOfMemory,
-                        .not_implemented => error.NotImplemented,
-                        .stack_overflow => error.StackOverflow,
-                        else => blk_err: {
-                            self.tw_fallbacks.unsupported_opcode += 1;
-                            break :blk_err error.UnsupportedOpcode;
-                        },
-                    };
-                }
-                return .{ .bits = cr.val };
+    var vm_env: *Environment = closure_env;
+    if (has_class_ctx) {
+        const ce = try self.gcChildEnv(closure_env);
+        ce.escaping = true;
+        if (this_value != null) {
+            ce.this_value = actual_this.retain();
+            ce.new_target = (self.pending_call_new_target orelse JSValue.UNDEFINED).retain();
+        }
+        if (super_proto) |sp| ce.super_proto = sp.retain();
+        if (super_ctor) |sc| {
+            ce.super_ctor = sc.retain();
+            ce.this_initialized = false;
+            if (ce.this_value == null) {
+                ce.this_value = actual_this.retain();
+                ce.new_target = (self.pending_call_new_target orelse JSValue.UNDEFINED).retain();
             }
         }
-        const iter_res: anyerror!JSValue = blk_iter: {
-            const call_env = try prepareCallEnv(self, cur_fnode, cur_closure_env, allocator, cur_this, cur_super_proto, cur_super_ctor, cur_private_ctx, cur_args, cur_home_object, false);
-            defer if (!call_env.escaping) {
-                call_env.destroy(self.gc_allocator);
-            };
-            self.tail_call_allowed = !cur_fnode.is_async and !cur_fnode.is_generator and cur_super_ctor == null and self.construct_target == null and !self.in_async_gen_fn;
-            break :blk_iter evalPreparedFunctionBody(self, cur_fnode, call_env);
-        };
-        if (iter_res) |val| {
-            return val;
-        } else |err| {
-            if (err != error.JsTailCall) return err;
-            const tc = self.pending_tail_call orelse return error.JsTailCall;
-            self.pending_tail_call = null;
-            if (coerced_tc_this) |ct| {
-                ct.deinit();
-                coerced_tc_this = null;
-            }
-            if (owned_tc) |prev_owned| prev_owned.deinit(self.gc_allocator);
-            owned_tc = tc;
-
-            if (tc.callee.isFunction() and tc.callee.asFunction().value.call == closureCall) {
-                const cc: *ClosureCtx = @ptrCast(@alignCast(tc.callee.asFunction().value.ctx));
-                const same_realm = if (self.realms.items.len <= 1) true else blk_r: {
-                    const target_realm = self.fn_realms.get(@intFromPtr(tc.callee.asFunction())) orelse self.root_realm;
-                    break :blk_r target_realm == self.current_realm;
-                };
-                if (cc.interp == self and same_realm and !cc.function_node.is_async and !cc.function_node.is_generator) {
-                    if (cc.source_full) |sf| self.current_source = sf;
-                    const next_fnode = cc.function_node;
-                    const next_this: ?JSValue = if (next_fnode.kind != .arrow) blk_this: {
-                        if (!cc.is_strict) {
-                            if (tc.this_value.isUndefined() or tc.this_value.isNull()) {
-                                if (self.global_object) |go| break :blk_this go;
-                            } else if (!@import("builtin_helpers.zig").isObjectLike(tc.this_value)) {
-                                coerced_tc_this = try @import("property_desc.zig").toObject(self, tc.this_value);
-                                break :blk_this coerced_tc_this.?;
-                            }
-                        }
-                        break :blk_this tc.this_value;
-                    } else null;
-                    if (next_fnode.kind != .arrow) {
-                        self.pending_call_new_target = JSValue.UNDEFINED;
-                    }
-                    cur_fnode = next_fnode;
-                    cur_closure_env = cc.closure_env;
-                    cur_this = next_this;
-                    cur_super_proto = cc.super_proto;
-                    cur_super_ctor = null;
-                    cur_private_ctx = cc.private_ctx;
-                    cur_args = tc.args;
-                    cur_home_object = cc.home_object;
-                    continue;
-                }
-            }
-            self.tail_call_allowed = false;
-            return try self.callValue(tc.callee, tc.this_value, tc.args, "expression");
-        }
+        if (private_ctx) |pc| ce.private_ctx = pc;
+        if (home_object) |ho| ce.home_object = ho.retain();
+        vm_env = ce;
     }
+
+    const za = self.gcZIntAlloc();
+    const cr = abi_rt.zvm_call(
+        za,
+        cb,
+        @ptrCast(vm_env),
+        actual_this.bits,
+        if (args.len > 0) @ptrCast(args.ptr) else null,
+        args.len,
+        @ptrCast(self),
+    );
+    if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) {
+        return switch (@as(abi_rt.ErrCode, @fromBackingInt(cr.err_code))) {
+            .js_throw => error.JsThrow,
+            .out_of_memory => error.OutOfMemory,
+            .not_implemented => error.NotImplemented,
+            .stack_overflow => error.StackOverflow,
+            else => blk_err: {
+                self.tw_fallbacks.unsupported_opcode += 1;
+                break :blk_err error.UnsupportedOpcode;
+            },
+        };
+    }
+    return .{ .bits = cr.val };
 }
 
 pub fn closureCall(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
@@ -2327,6 +2217,7 @@ pub fn closureCall(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, a
         break :blk_this this_value;
     } else null;
     const prev_nt = closure_ctx.interp.pending_call_new_target;
+    const prev_cnt = closure_ctx.interp.construct_new_target;
     const prev_pse = closure_ctx.interp.pending_script_env;
     closure_ctx.interp.pending_script_env = false;
     if (fnode.kind != .arrow) {
@@ -2335,22 +2226,27 @@ pub fn closureCall(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, a
             closure_ctx.interp.pending_call_new_target = closure_ctx.interp.construct_new_target orelse JSValue.UNDEFINED;
         } else {
             closure_ctx.interp.pending_call_new_target = JSValue.UNDEFINED;
+            closure_ctx.interp.construct_new_target = null;
         }
     }
     defer {
         closure_ctx.interp.pending_call_new_target = prev_nt;
+        closure_ctx.interp.construct_new_target = prev_cnt;
         closure_ctx.interp.pending_script_env = prev_pse;
+    }
+    if (!fnode.is_generator and !fnode.is_async) {
+        _ = getOrCompileBytecodeWithStrict(closure_ctx.interp, fnode, closure_ctx.is_strict);
     }
     if (fnode.is_generator and fnode.is_async) {
         const gen_fn: ?JSValue = if (closure_ctx.fn_box) |b| JSValue.fromFunction(@ptrCast(@alignCast(b))) else null;
-        return closure_ctx.interp.makeAsyncGeneratorObject(fnode, closure_ctx.closure_env, this, closure_ctx.super_proto, closure_ctx.private_ctx, args, closure_ctx.home_object, gen_fn);
+        return (try @import("interpreter_runtime.zig").makeAsyncGeneratorObjectBytecode(closure_ctx.interp, fnode, closure_ctx.closure_env, this, closure_ctx.super_proto, closure_ctx.private_ctx, args, closure_ctx.home_object, gen_fn)) orelse error.UnsupportedSyntax;
     }
     if (fnode.is_generator) {
         const gen_fn: ?JSValue = if (closure_ctx.fn_box) |b| JSValue.fromFunction(@ptrCast(@alignCast(b))) else null;
-        return closure_ctx.interp.makeGeneratorObject(fnode, closure_ctx.closure_env, this, closure_ctx.super_proto, closure_ctx.private_ctx, args, closure_ctx.home_object, gen_fn);
+        return (try @import("interpreter_runtime.zig").makeGeneratorObjectBytecode(closure_ctx.interp, fnode, closure_ctx.closure_env, this, closure_ctx.super_proto, closure_ctx.private_ctx, args, closure_ctx.home_object, gen_fn)) orelse error.UnsupportedSyntax;
     }
     if (fnode.is_async) {
-        return closure_ctx.interp.runAsyncFunction(fnode, closure_ctx.closure_env, this, closure_ctx.super_proto, closure_ctx.private_ctx, args, closure_ctx.home_object);
+        return (try @import("interpreter_runtime.zig").runAsyncFunctionBytecode(closure_ctx.interp, fnode, closure_ctx.closure_env, this, closure_ctx.super_proto, closure_ctx.private_ctx, args, closure_ctx.home_object)) orelse error.UnsupportedSyntax;
     }
     return invokeFunctionNode(closure_ctx.interp, fnode, closure_ctx.closure_env, allocator, this, closure_ctx.super_proto, null, closure_ctx.private_ctx, args, closure_ctx.home_object);
 }
@@ -2394,20 +2290,45 @@ pub fn classConstructorCall(ctx: *anyopaque, allocator: Allocator, this_value: J
                 if (self.adopted_super_this) |value| value.deinit();
                 self.adopted_super_this = prev_adopted;
             }
-            const call_env = try prepareCallEnv(self, fnode, cctx.closure_env, allocator, this_value, cctx.super_proto, dyn_super, cctx, args, null, false);
-            call_env.this_initialized = false;
-            defer if (!call_env.escaping) {
-                call_env.destroy(self.gc_allocator);
-            };
-            const result = try evalPreparedFunctionBody(self, fnode, call_env);
+            const iruntime = @import("interpreter_runtime.zig");
+            const cb = getOrCompileBytecodeWithStrict(self, fnode, true) orelse return error.UnsupportedSyntax;
+            const ce = try self.gcChildEnv(cctx.closure_env);
+            ce.escaping = true;
+            try self.gcTrackEnvironment(ce);
+            ce.this_value = this_value.retain();
+            ce.this_initialized = false;
+            ce.new_target = (self.pending_call_new_target orelse JSValue.UNDEFINED).retain();
+            if (cctx.super_proto) |sp| ce.super_proto = sp.retain();
+            if (dyn_super) |sc| ce.super_ctor = sc.retain();
+            ce.private_ctx = cctx;
+            const za = self.gcZIntAlloc();
+            const cr = abi_rt.zvm_call(
+                za,
+                cb,
+                @ptrCast(ce),
+                iruntime.TDZ_THIS_BITS,
+                if (args.len > 0) @ptrCast(args.ptr) else null,
+                args.len,
+                @ptrCast(self),
+            );
+            if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) {
+                return switch (@as(abi_rt.ErrCode, @fromBackingInt(cr.err_code))) {
+                    .js_throw => error.JsThrow,
+                    .out_of_memory => error.OutOfMemory,
+                    .not_implemented => error.NotImplemented,
+                    .stack_overflow => error.StackOverflow,
+                    else => error.UnsupportedOpcode,
+                };
+            }
+            const result: JSValue = .{ .bits = cr.val };
             if (result.isUndefined()) {
-                if (!call_env.this_initialized) {
+                if (!ce.this_initialized) {
                     const prev_r = self.switchRealm(self.construct_caller_realm);
                     defer self.restoreRealm(prev_r);
                     return self.throwError(.reference_error, "Must call super constructor in derived class before accessing 'this' or returning from derived constructor", .{});
                 }
                 if (self.adopted_super_this) |value| return value.retain();
-                return call_env.this_value.?.retain();
+                return ce.this_value.?.retain();
             } else if (!@import("builtin_helpers.zig").isObjectLike(result)) {
                 result.deinit();
                 const prev_r = self.switchRealm(self.construct_caller_realm);

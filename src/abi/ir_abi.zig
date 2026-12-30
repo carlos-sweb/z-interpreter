@@ -197,7 +197,7 @@ pub const ExceptionRange = extern struct {
     handler_pc: u32,
     target_reg: u16,
     kind: ExceptionKind,
-    _pad: u8 = 0,
+    env_depth: u8 = 0,
 };
 
 pub const UpvalueDesc = extern struct {

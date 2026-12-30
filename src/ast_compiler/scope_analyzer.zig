@@ -127,9 +127,17 @@ pub const ScopeAnalyzer = struct {
     has_dynamic_scope: bool = false,
     in_class_eval: bool = false,
     needs_arguments: bool = false,
+    is_strict: bool = false,
 
     pub fn analyze(allocator: Allocator, function: *const zfunctions.FunctionNode) anyerror!ScopeAnalysis {
-        var self = ScopeAnalyzer{ .allocator = allocator };
+        return analyzeWithStrict(allocator, function, false);
+    }
+
+    pub fn analyzeWithStrict(allocator: Allocator, function: *const zfunctions.FunctionNode, parent_strict: bool) anyerror!ScopeAnalysis {
+        var self = ScopeAnalyzer{
+            .allocator = allocator,
+            .is_strict = parent_strict or functionHasUseStrict(function),
+        };
         defer self.active_decls.deinit(allocator);
         defer self.root_vars.deinit(allocator);
         defer self.captured_names.deinit(allocator);
@@ -199,13 +207,16 @@ pub const ScopeAnalyzer = struct {
                 .has_nested_fn = self.has_nested_fn,
                 .has_dynamic_scope = self.has_dynamic_scope,
                 .needs_arguments = self.needs_arguments,
-                .is_strict = functionHasUseStrict(function),
+                .is_strict = self.is_strict,
             },
         };
     }
 
     pub fn analyzeStatements(allocator: Allocator, statements: anytype) anyerror!ScopeAnalysis {
-        var self = ScopeAnalyzer{ .allocator = allocator };
+        var self = ScopeAnalyzer{
+            .allocator = allocator,
+            .is_strict = hasUseStrict(statements),
+        };
         defer self.active_decls.deinit(allocator);
         defer self.root_vars.deinit(allocator);
         defer self.captured_names.deinit(allocator);
@@ -246,7 +257,7 @@ pub const ScopeAnalyzer = struct {
             .flags = .{
                 .has_super = self.has_super,
                 .has_nested_fn = self.has_nested_fn,
-                .is_strict = hasUseStrict(statements),
+                .is_strict = self.is_strict,
             },
         };
     }
@@ -412,8 +423,22 @@ pub const ScopeAnalyzer = struct {
                         });
                     }
                 },
-                .function_declaration => {
-                    if (self.current_depth > 0) return error.UnsupportedSyntax;
+                .function_declaration => |ptr| {
+                    if (self.current_depth > 0) {
+                        const fnode = zfunctions.asFunctionNode(ptr);
+                        const name = fnode.kind.function_decl.name;
+                        if (self.hasActiveAtDepth(name, self.current_depth)) return error.UnsupportedSyntax;
+                        const fn_kind: LocalKind = if (self.is_strict or fnode.is_async or fnode.is_generator) .let else .function;
+                        const slot = try self.allocSlot(name, fn_kind);
+                        try self.decl_slots.put(self.allocator, @ptrCast(ptr), slot);
+                        try self.active_decls.append(self.allocator, .{
+                            .name = name,
+                            .slot = slot,
+                            .kind = fn_kind,
+                            .depth = self.current_depth,
+                            .in_loop = self.loop_depth > 0,
+                        });
+                    }
                 },
                 .export_decl => |item| if (item == .declaration) try self.predeclDirectLexicals(&[_]@TypeOf(item.declaration){item.declaration}),
                 else => {},
@@ -538,13 +563,7 @@ pub const ScopeAnalyzer = struct {
         }
     }
 
-    fn checkSubStatementAllowed(stmt: *const zstatements.Statement) anyerror!void {
-        switch (stmt.data) {
-            .function_declaration, .class_declaration => return error.UnsupportedSyntax,
-            .variable => |v| if (v.kind != .@"var") return error.UnsupportedSyntax,
-            else => {},
-        }
-    }
+    fn checkSubStatementAllowed(_: *const zstatements.Statement) anyerror!void {}
 
     fn addFree(self: *ScopeAnalyzer, name: []const u8) anyerror!void {
         if (self.resolveActive(name) != null) {
@@ -576,7 +595,6 @@ pub const ScopeAnalyzer = struct {
                 for (items) |item| try self.walkStatement(item);
             },
             .variable => |variable| {
-                if (variable.kind == .using or variable.kind == .await_using) return error.UnsupportedSyntax;
                 if (variable.kind == .@"var") {
                     for (variable.declarators) |declarator| {
                         try self.checkVarPatternNoLexicalShadow(declarator.pattern);
@@ -628,6 +646,7 @@ pub const ScopeAnalyzer = struct {
                                 if (variable.kind == .@"var") {
                                     for (variable.declarators) |declarator| {
                                         try self.checkVarPatternNoLexicalShadow(declarator.pattern);
+                                        try self.scanPatternDefaults(declarator.pattern);
                                         if (declarator.init) |v_init| try self.scanNode(v_init);
                                     }
                                 } else {
@@ -687,7 +706,6 @@ pub const ScopeAnalyzer = struct {
             },
             .return_stmt => |value| if (value) |expression| try self.scanNode(expression),
             .labelled => |item| {
-                if (item.body.data == .function_declaration) return error.UnsupportedSyntax;
                 try checkSubStatementAllowed(item.body);
                 try self.walkStatement(item.body);
             },
@@ -733,7 +751,6 @@ pub const ScopeAnalyzer = struct {
                 try self.walkStatement(item.body);
             },
             .function_declaration => |ptr| {
-                if (self.current_depth > 0) return error.UnsupportedSyntax;
                 try self.scanNested(zfunctions.asFunctionNode(ptr));
             },
             .class_declaration => |ptr| try self.scanClass(zfunctions.asClassNode(ptr)),
@@ -768,7 +785,7 @@ pub const ScopeAnalyzer = struct {
 
     fn scanNested(self: *ScopeAnalyzer, nested: *const zfunctions.FunctionNode) anyerror!void {
         self.has_nested_fn = true;
-        var analysis = try ScopeAnalyzer.analyze(self.allocator, nested);
+        var analysis = try ScopeAnalyzer.analyzeWithStrict(self.allocator, nested, self.is_strict);
         defer analysis.deinit(self.allocator);
         if (analysis.flags.has_super) self.has_super = true;
         if (analysis.flags.has_dynamic_scope) self.has_dynamic_scope = true;
@@ -776,12 +793,7 @@ pub const ScopeAnalyzer = struct {
             self.needs_arguments = true;
         }
         for (analysis.free_names) |name| {
-            if (self.resolveActive(name)) |decl| {
-                const is_unsupported_lex = switch (decl.kind) {
-                    .class, .catch_binding => decl.depth > 0 or decl.in_loop,
-                    else => false,
-                };
-                if (is_unsupported_lex) return error.UnsupportedSyntax;
+            if (self.resolveActive(name)) |_| {
                 try self.markCaptured(name);
             } else {
                 try self.addFree(name);

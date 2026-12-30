@@ -28,6 +28,7 @@ const zstatements = @import("zstatements");
 const zfunctions = @import("zfunctions");
 const zvalue = @import("zvalue");
 const JSValue = zvalue.JSValue;
+const coercion = @import("coercion.zig");
 const abi_rt = @import("abi_rt");
 const fiber_mod = @import("fiber.zig");
 
@@ -37,8 +38,6 @@ const Environment = interpreter_mod.Environment;
 const Completion = interpreter_mod.Completion;
 const FiberState = interpreter_mod.FiberState;
 const invokeFunctionNode = interpreter_mod.invokeFunctionNode;
-const prepareCallEnv = interpreter_mod.prepareCallEnv;
-const evalPreparedFunctionBody = interpreter_mod.evalPreparedFunctionBody;
 const native_helpers = @import("native_helpers.zig");
 const interp = native_helpers.interp;
 const abi_jit = @import("abi_jit");
@@ -112,7 +111,7 @@ pub export fn zrt_eval_binary_op(
     rhs_bits: abi_rt.JsBits,
 ) callconv(.c) abi_rt.CallResult {
     const it: *Interpreter = @ptrCast(@alignCast(rt));
-    const bop: zparser.BinaryOp = switch (op) {
+    const bop: coercion.BinaryOp = switch (op) {
         .add => .add,
         .sub => .sub,
         .mul => .mul,
@@ -331,6 +330,8 @@ pub export fn zrt_env_store(
     return @backingInt(abi_rt.ErrCode.unsupported);
 }
 
+pub const TDZ_THIS_BITS: abi_rt.JsBits = 0xFFF9_0000_0000_00FF;
+
 pub export fn zrt_alloc_captured_env(
     rt: *abi_rt.RtHandle,
     parent_h: *abi_rt.EnvHandle,
@@ -348,10 +349,18 @@ pub export fn zrt_alloc_captured_env(
     const is_script_env = has_this == 1 and itp.pending_script_env and itp.construct_new_target == null;
     if (has_this != 0) {
         if (has_this == 1) itp.pending_script_env = false;
-        const tv: JSValue = .{ .bits = this_val_bits };
-        child_env.this_value = tv.retain();
+        if (this_val_bits == TDZ_THIS_BITS) {
+            child_env.this_value = if (parent.this_value) |ptv| ptv.retain() else JSValue.UNDEFINED;
+            child_env.this_initialized = false;
+            if (parent.super_ctor) |sc| child_env.super_ctor = sc.retain();
+        } else {
+            const tv: JSValue = .{ .bits = this_val_bits };
+            child_env.this_value = tv.retain();
+        }
         if (!is_script_env) {
             child_env.new_target = (itp.construct_new_target orelse JSValue.UNDEFINED).retain();
+            if (parent.home_object) |ho| child_env.home_object = ho.retain();
+            if (parent.super_proto) |sp| child_env.super_proto = sp.retain();
         }
     }
     if (count > 0 and names_ptr != null) {
@@ -383,12 +392,11 @@ pub export fn zrt_inspect_closure(
     const cc: *interpreter_mod.ClosureCtx = @ptrCast(@alignCast(callee.asFunction().value.ctx));
     if (cc.function_node.is_generator or cc.function_node.is_async) return 0;
     if (cc.private_ctx != null or cc.super_proto != null or cc.home_object != null or cc.closure_env.resolvePrivateCtx() != null) return 0;
-    if (!cc.interp.compile_options.use_bytecode_vm) return 0;
     if (cc.interp.realms.items.len > 1) return 0;
     // Sloppy closures (e.g. `Function("return this;")`) called from strict/module
     // code must route through `closureCall` for ECMA-262 `this` coercion to `global_object`.
     if (!cc.is_strict and cc.interp.strict_mode) return 0;
-    const cb = interpreter_class.getOrCompileBytecode(cc.interp, cc.function_node) orelse return 0;
+    const cb = interpreter_class.getOrCompileBytecodeWithStrict(cc.interp, cc.function_node, cc.is_strict) orelse return 0;
     abi_rt.zvm_block_set_jit_interp(cb, @ptrCast(cc.interp));
     out.* = .{
         .block_ptr = @ptrCast(cb),
@@ -567,7 +575,7 @@ pub export fn zrt_to_primitive_string(rt: *abi_rt.RtHandle, val_bits: abi_rt.JsB
 
 pub export fn zrt_loose_eq(rt: *abi_rt.RtHandle, lhs_bits: abi_rt.JsBits, rhs_bits: abi_rt.JsBits, is_ne: u8) callconv(.c) abi_rt.CallResult {
     const it: *Interpreter = @ptrCast(@alignCast(rt));
-    const bop: zparser.BinaryOp = if (is_ne != 0) .ne else .eq;
+    const bop: coercion.BinaryOp = if (is_ne != 0) .ne else .eq;
     const res = it.applyBinaryOp(bop, .{ .bits = lhs_bits }, .{ .bits = rhs_bits }) catch |err| {
         return .{ .err_code = @backingInt(zrtErrCode(err)) };
     };
@@ -680,6 +688,7 @@ pub export fn zrt_throw_err(
     const kind: zvalue.ErrorKind = switch (err_kind) {
         1 => .reference_error,
         2 => .range_error,
+        3 => .syntax_error,
         else => .type_error,
     };
     const err = it.throwError(kind, "{s}", .{msg});
@@ -981,6 +990,19 @@ pub export fn zrt_define_data_prop(rt: *abi_rt.RtHandle, obj_bits: abi_rt.JsBits
     return @backingInt(abi_rt.ErrCode.ok);
 }
 
+pub export fn zrt_set_home_object(obj_bits: abi_rt.JsBits, fn_bits: abi_rt.JsBits) callconv(.c) void {
+    const obj: JSValue = .{ .bits = obj_bits };
+    const fn_val: JSValue = .{ .bits = fn_bits };
+    if (!obj.isObject() or !fn_val.isFunction()) return;
+    const f = fn_val.asFunction().value;
+    const iclass = @import("interpreter_class.zig");
+    if (f.call == iclass.closureCall) {
+        const cc: *interpreter_mod.ClosureCtx = @ptrCast(@alignCast(f.ctx));
+        if (cc.home_object) |old| old.deinit();
+        cc.home_object = obj.retain();
+    }
+}
+
 fn iterInitInner(it: *Interpreter, iterable: JSValue) !JSValue {
     const binding = @import("interpreter_binding.zig");
     const res = try binding.resolveIterator(it, iterable);
@@ -1030,6 +1052,362 @@ fn iterNextInner(it: *Interpreter, iterator: JSValue, out_done: *u8) !JSValue {
 pub export fn zrt_iter_next(rt: *abi_rt.RtHandle, iterator_bits: abi_rt.JsBits, out_done: *u8) callconv(.c) abi_rt.CallResult {
     const it: *Interpreter = @ptrCast(@alignCast(rt));
     const res = iterNextInner(it, .{ .bits = iterator_bits }, out_done) catch |err| {
+        return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
+fn asyncFromSyncRejectClose(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, _: []const JSValue) anyerror!JSValue {
+    const ctx: *@import("interpreter_gc.zig").AsyncFromSyncCtx = @ptrCast(@alignCast(ctx_ptr));
+    const self = ctx.interp;
+    const binding = @import("interpreter_binding.zig");
+    binding.closeIterator(self, ctx.iter) catch {};
+    return JSValue.UNDEFINED;
+}
+
+fn asyncFromSyncRejectCloseRethrow(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, args: []const JSValue) anyerror!JSValue {
+    const ctx: *@import("interpreter_gc.zig").AsyncFromSyncCtx = @ptrCast(@alignCast(ctx_ptr));
+    const self = ctx.interp;
+    const binding = @import("interpreter_binding.zig");
+    const reason = if (args.len > 0) args[0] else JSValue.UNDEFINED;
+    binding.closeIterator(self, ctx.iter) catch {};
+    if (self.pending_exception) |old| old.deinit();
+    self.pending_exception = reason.retain();
+    return error.JsThrow;
+}
+
+fn asyncFromSyncNextNative(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, args: []const JSValue) anyerror!JSValue {
+    const ctx: *@import("interpreter_gc.zig").AsyncFromSyncCtx = @ptrCast(@alignCast(ctx_ptr));
+    const self = ctx.interp;
+    const binding = @import("interpreter_binding.zig");
+    var close_on_reject = false;
+    const call_args: []const JSValue = if (args.len > 0) args[0..1] else &.{};
+    const step_p = try binding.asyncFromSyncNextPromise(self, ctx.iter, ctx.next_fn, call_args, &close_on_reject);
+    if (close_on_reject) {
+        errdefer step_p.deinit();
+        const on_r = try self.gcNewFunction(.{ .ctx = ctx, .name = "", .call = asyncFromSyncRejectClose });
+        defer on_r.deinit();
+        try self.subscribePromise(step_p, null, on_r, null);
+    }
+    return step_p;
+}
+
+fn asyncFromSyncWrapDoneTrue(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, args: []const JSValue) anyerror!JSValue {
+    const self: *Interpreter = @ptrCast(@alignCast(ctx_ptr));
+    const v = if (args.len > 0) args[0] else JSValue.UNDEFINED;
+    return iterResult(self, v, true);
+}
+
+fn asyncFromSyncWrapDoneFalse(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, args: []const JSValue) anyerror!JSValue {
+    const self: *Interpreter = @ptrCast(@alignCast(ctx_ptr));
+    const v = if (args.len > 0) args[0] else JSValue.UNDEFINED;
+    return iterResult(self, v, false);
+}
+
+fn asyncFromSyncReturnNative(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, args: []const JSValue) anyerror!JSValue {
+    const ctx: *@import("interpreter_gc.zig").AsyncFromSyncCtx = @ptrCast(@alignCast(ctx_ptr));
+    const self = ctx.interp;
+    const val = if (args.len > 0) args[0] else JSValue.UNDEFINED;
+    const ret_fn = self.getProperty(ctx.iter, "return") catch |err0| {
+        const err = self.throwIfGap(err0);
+        if (err == error.JsThrow) {
+            const ex = self.pending_exception orelse JSValue.UNDEFINED;
+            self.pending_exception = null;
+            defer ex.deinit();
+            const p = try self.gcNewPromise();
+            try self.rejectPromiseValue(p, ex);
+            return p;
+        }
+        return err;
+    };
+    defer ret_fn.deinit();
+    if (ret_fn.isUndefined() or ret_fn.isNull()) {
+        const res = try iterResult(self, val, true);
+        defer res.deinit();
+        const p = try self.gcNewPromise();
+        try self.resolvePromise(p, res);
+        return p;
+    }
+    const ret_res = self.callValue(ret_fn, ctx.iter, if (args.len > 0) &.{val} else &.{}, "return") catch |err0| {
+        const err = self.throwIfGap(err0);
+        if (err == error.JsThrow) {
+            const ex = self.pending_exception orelse JSValue.UNDEFINED;
+            self.pending_exception = null;
+            defer ex.deinit();
+            const p = try self.gcNewPromise();
+            try self.rejectPromiseValue(p, ex);
+            return p;
+        }
+        return err;
+    };
+    defer ret_res.deinit();
+    if (!@import("builtin_helpers.zig").isObjectLike(ret_res)) {
+        const msg = try std.fmt.allocPrint(self.gc_allocator, "Iterator result {s} is not an object", .{ret_res.typeOf()});
+        defer self.gc_allocator.free(msg);
+        const ex = try self.gcNewError(.type_error, msg);
+        defer ex.deinit();
+        const p = try self.gcNewPromise();
+        try self.rejectPromiseValue(p, ex);
+        return p;
+    }
+    const done_val = self.getProperty(ret_res, "done") catch |err0| {
+        const err = self.throwIfGap(err0);
+        if (err == error.JsThrow) {
+            const ex = self.pending_exception orelse JSValue.UNDEFINED;
+            self.pending_exception = null;
+            defer ex.deinit();
+            const p = try self.gcNewPromise();
+            try self.rejectPromiseValue(p, ex);
+            return p;
+        }
+        return err;
+    };
+    const done = @import("coercion.zig").isTruthy(done_val);
+    done_val.deinit();
+    const value = self.getProperty(ret_res, "value") catch |err0| {
+        const err = self.throwIfGap(err0);
+        if (err == error.JsThrow) {
+            const ex = self.pending_exception orelse JSValue.UNDEFINED;
+            self.pending_exception = null;
+            defer ex.deinit();
+            const p = try self.gcNewPromise();
+            try self.rejectPromiseValue(p, ex);
+            return p;
+        }
+        return err;
+    };
+    defer value.deinit();
+    const inner_p = try self.gcNewPromise();
+    defer inner_p.deinit();
+    self.resolvePromise(inner_p, value) catch |err0| {
+        const err = self.throwIfGap(err0);
+        if (err == error.JsThrow) {
+            const ex = self.pending_exception orelse JSValue.UNDEFINED;
+            self.pending_exception = null;
+            defer ex.deinit();
+            const p = try self.gcNewPromise();
+            try self.rejectPromiseValue(p, ex);
+            return p;
+        }
+        return err;
+    };
+    const out_p = try self.gcNewPromise();
+    errdefer out_p.deinit();
+    const on_f = try self.gcNewFunction(.{ .ctx = self, .name = "", .call = if (done) asyncFromSyncWrapDoneTrue else asyncFromSyncWrapDoneFalse });
+    defer on_f.deinit();
+    try self.subscribePromise(inner_p, on_f, null, out_p);
+    return out_p;
+}
+
+fn asyncFromSyncThrowNative(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, args: []const JSValue) anyerror!JSValue {
+    const ctx: *@import("interpreter_gc.zig").AsyncFromSyncCtx = @ptrCast(@alignCast(ctx_ptr));
+    const self = ctx.interp;
+    const binding = @import("interpreter_binding.zig");
+    const throw_fn = self.getProperty(ctx.iter, "throw") catch |err0| {
+        const err = self.throwIfGap(err0);
+        if (err == error.JsThrow) {
+            const ex = self.pending_exception orelse JSValue.UNDEFINED;
+            self.pending_exception = null;
+            defer ex.deinit();
+            const p = try self.gcNewPromise();
+            try self.rejectPromiseValue(p, ex);
+            return p;
+        }
+        return err;
+    };
+    defer throw_fn.deinit();
+    if (throw_fn.isUndefined() or throw_fn.isNull()) {
+        binding.closeIterator(self, ctx.iter) catch |err0| {
+            const err = self.throwIfGap(err0);
+            if (err == error.JsThrow) {
+                const ex = self.pending_exception orelse JSValue.UNDEFINED;
+                self.pending_exception = null;
+                defer ex.deinit();
+                const p = try self.gcNewPromise();
+                try self.rejectPromiseValue(p, ex);
+                return p;
+            }
+            return err;
+        };
+        const ex = try self.gcNewError(.type_error, "The iterator does not provide a 'throw' method.");
+        defer ex.deinit();
+        const p = try self.gcNewPromise();
+        try self.rejectPromiseValue(p, ex);
+        return p;
+    }
+    const call_args: []const JSValue = if (args.len > 0) args[0..1] else &.{};
+    const throw_res = self.callValue(throw_fn, ctx.iter, call_args, "throw") catch |err0| {
+        const err = self.throwIfGap(err0);
+        if (err == error.JsThrow) {
+            const ex = self.pending_exception orelse JSValue.UNDEFINED;
+            self.pending_exception = null;
+            defer ex.deinit();
+            const p = try self.gcNewPromise();
+            try self.rejectPromiseValue(p, ex);
+            return p;
+        }
+        return err;
+    };
+    defer throw_res.deinit();
+    if (!@import("builtin_helpers.zig").isObjectLike(throw_res)) {
+        const msg = try std.fmt.allocPrint(self.gc_allocator, "Iterator result {s} is not an object", .{throw_res.typeOf()});
+        defer self.gc_allocator.free(msg);
+        const ex = try self.gcNewError(.type_error, msg);
+        defer ex.deinit();
+        const p = try self.gcNewPromise();
+        try self.rejectPromiseValue(p, ex);
+        return p;
+    }
+    const done_val = self.getProperty(throw_res, "done") catch |err0| {
+        const err = self.throwIfGap(err0);
+        if (err == error.JsThrow) {
+            const ex = self.pending_exception orelse JSValue.UNDEFINED;
+            self.pending_exception = null;
+            defer ex.deinit();
+            const p = try self.gcNewPromise();
+            try self.rejectPromiseValue(p, ex);
+            return p;
+        }
+        return err;
+    };
+    const done = @import("coercion.zig").isTruthy(done_val);
+    done_val.deinit();
+    const value = self.getProperty(throw_res, "value") catch |err0| {
+        const err = self.throwIfGap(err0);
+        if (err == error.JsThrow) {
+            const ex = self.pending_exception orelse JSValue.UNDEFINED;
+            self.pending_exception = null;
+            defer ex.deinit();
+            const p = try self.gcNewPromise();
+            try self.rejectPromiseValue(p, ex);
+            return p;
+        }
+        return err;
+    };
+    defer value.deinit();
+    const inner_p = try self.gcNewPromise();
+    defer inner_p.deinit();
+    self.resolvePromise(inner_p, value) catch |err0| {
+        const err = self.throwIfGap(err0);
+        if (err == error.JsThrow) {
+            const ex = self.pending_exception orelse JSValue.UNDEFINED;
+            self.pending_exception = null;
+            defer ex.deinit();
+            if (!done) {
+                binding.closeIterator(self, ctx.iter) catch {};
+                if (self.pending_exception) |ce| {
+                    self.pending_exception = null;
+                    ce.deinit();
+                }
+            }
+            const p = try self.gcNewPromise();
+            try self.rejectPromiseValue(p, ex);
+            return p;
+        }
+        return err;
+    };
+    const out_p = try self.gcNewPromise();
+    errdefer out_p.deinit();
+    const on_f = try self.gcNewFunction(.{ .ctx = self, .name = "", .call = if (done) asyncFromSyncWrapDoneTrue else asyncFromSyncWrapDoneFalse });
+    defer on_f.deinit();
+    const on_r = if (!done) try self.gcNewFunction(.{ .ctx = ctx, .name = "", .call = asyncFromSyncRejectCloseRethrow }) else null;
+    defer if (on_r) |rf| rf.deinit();
+    try self.subscribePromise(inner_p, on_f, on_r, out_p);
+    return out_p;
+}
+
+fn wrapAsyncFromSyncIterator(it: *Interpreter, sync_iter: JSValue) !JSValue {
+    const gc = @import("interpreter_gc.zig");
+    const next_fn = try it.getProperty(sync_iter, "next");
+    defer next_fn.deinit();
+    const ctx = try gc.gcNewAsyncFromSyncCtx(it, sync_iter, next_fn);
+    var wrapper = try it.ordinaryObject();
+    errdefer wrapper.deinit();
+    const nf = try it.gcNewFunction(.{ .ctx = ctx, .name = "next", .call = asyncFromSyncNextNative });
+    errdefer nf.deinit();
+    const rf = try it.gcNewFunction(.{ .ctx = ctx, .name = "return", .call = asyncFromSyncReturnNative });
+    errdefer rf.deinit();
+    const tf = try it.gcNewFunction(.{ .ctx = ctx, .name = "throw", .call = asyncFromSyncThrowNative });
+    errdefer tf.deinit();
+    try wrapper.asObject().value.set("next", nf);
+    try wrapper.asObject().value.set("return", rf);
+    try wrapper.asObject().value.set("throw", tf);
+    return wrapper;
+}
+
+pub export fn zrt_async_iter_init(rt: *abi_rt.RtHandle, iterable_bits: abi_rt.JsBits) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const binding = @import("interpreter_binding.zig");
+    const resolved = binding.resolveAsyncIteratorDetail(it, .{ .bits = iterable_bits }) catch |err| {
+        return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    if (resolved.is_async) {
+        return .{ .val = resolved.iter.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+    }
+    defer resolved.iter.deinit();
+    const wrapped = wrapAsyncFromSyncIterator(it, resolved.iter) catch |err| {
+        return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    return .{ .val = wrapped.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
+fn asyncIterCloseInner(it: *Interpreter, iterator: JSValue, is_abrupt: bool) !JSValue {
+    const ret_fn = it.getProperty(iterator, "return") catch |err0| {
+        const err = it.throwIfGap(err0);
+        if (is_abrupt and err == error.JsThrow) {
+            if (it.pending_exception) |pe| {
+                it.pending_exception = null;
+                pe.deinit();
+            }
+            return JSValue.UNDEFINED;
+        }
+        return err;
+    };
+    defer ret_fn.deinit();
+    if (ret_fn.isUndefined() or ret_fn.isNull()) {
+        return JSValue.UNDEFINED;
+    }
+    const pdesc = @import("property_desc.zig");
+    if (!pdesc.isCallableWithInterp(it, ret_fn)) {
+        if (is_abrupt) return JSValue.UNDEFINED;
+        return it.throwError(.type_error, "Iterator return is not a function", .{});
+    }
+    const ret_res = it.callValue(ret_fn, iterator, &.{}, "return") catch |err0| {
+        const err = it.throwIfGap(err0);
+        if (is_abrupt and err == error.JsThrow) {
+            if (it.pending_exception) |pe| {
+                it.pending_exception = null;
+                pe.deinit();
+            }
+            return JSValue.UNDEFINED;
+        }
+        return err;
+    };
+    defer ret_res.deinit();
+    const is_native_promise = if (ret_res.isPromise()) blk: {
+        const ctor_prop = it.getProperty(ret_res, "constructor") catch |err0| {
+            const err = it.throwIfGap(err0);
+            if (is_abrupt and err == error.JsThrow) {
+                if (it.pending_exception) |pe| {
+                    it.pending_exception = null;
+                    pe.deinit();
+                }
+                return JSValue.UNDEFINED;
+            }
+            return err;
+        };
+        defer ctor_prop.deinit();
+        break :blk builtins.isPromiseConstructor(ctor_prop);
+    } else false;
+    if (is_native_promise) return ret_res.retain();
+    const fresh = try it.gcNewPromise();
+    try it.resolvePromise(fresh, ret_res);
+    return fresh;
+}
+
+pub export fn zrt_async_iter_close(rt: *abi_rt.RtHandle, iterator_bits: abi_rt.JsBits, is_abrupt: u8) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const res = asyncIterCloseInner(it, .{ .bits = iterator_bits }, is_abrupt != 0) catch |err| {
         return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
     };
     return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
@@ -1556,9 +1934,13 @@ pub export fn zrt_push_env_var(
     const parent: *Environment = @ptrCast(@alignCast(parent_h));
     const child_env = it.gcChildEnv(parent) catch |err| return @backingInt(zrtErrCode(err));
     const name = name_ptr[0..name_len];
-    const init_val: JSValue = .{ .bits = init_val_bits };
-    child_env.define(it.gc_allocator, name, init_val.retain()) catch |err| return @backingInt(zrtErrCode(err));
-    if (is_const != 0) {
+    if (is_const & 2 != 0) {
+        child_env.markTDZ(it.gc_allocator, name) catch |err| return @backingInt(zrtErrCode(err));
+    } else {
+        const init_val: JSValue = .{ .bits = init_val_bits };
+        child_env.define(it.gc_allocator, name, init_val.retain()) catch |err| return @backingInt(zrtErrCode(err));
+    }
+    if (is_const & 1 != 0) {
         child_env.markConst(it.gc_allocator, name) catch |err| return @backingInt(zrtErrCode(err));
     }
     zrt_env_struct_version_ptr_global().* +%= 1;
@@ -1585,6 +1967,229 @@ pub export fn zrt_define_class(rt: *abi_rt.RtHandle, env_h: *abi_rt.EnvHandle, c
         return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
     };
     return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
+pub export fn zrt_define_class_vals(rt: *abi_rt.RtHandle, env_h: *abi_rt.EnvHandle, class_node_ptr: *anyopaque, name_ptr: ?[*]const u8, name_len: usize, vals_arr_bits: abi_rt.JsBits) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const env: *Environment = @ptrCast(@alignCast(env_h));
+    const cnode = zfunctions.asClassNode(class_node_ptr);
+    const prev_pending = it.pending_class_name;
+    if (name_ptr) |np| {
+        if (name_len > 0) it.pending_class_name = np[0..name_len];
+    }
+    defer it.pending_class_name = prev_pending;
+    const vals_arr: JSValue = .{ .bits = vals_arr_bits };
+    const pre_evaled: []const JSValue = if (vals_arr.isArray()) vals_arr.asArray().value.items.items else &.{};
+    const res = @import("interpreter_class.zig").evalClassWithVals(it, env, cnode, pre_evaled) catch |err| {
+        return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
+fn resolveSuperBaseRt(it: *Interpreter, env: *Environment) anyerror!JSValue {
+    if (env.resolveThisEnv()) |te| {
+        if (!te.this_initialized) {
+            return it.throwError(.reference_error, "Must call super constructor in derived class before accessing 'this' or returning from derived constructor", .{});
+        }
+    }
+    if (env.resolveSuperHome()) |home| {
+        defer home.deinit();
+        const object_builtins = @import("object_builtins.zig");
+        return object_builtins.objectGetPrototypeOf(@ptrCast(it), it.gc_allocator, JSValue.UNDEFINED, &.{home});
+    }
+    return env.resolveSuperProto() orelse
+        return it.throwError(.syntax_error, "'super' keyword unexpected here", .{});
+}
+
+fn superCallInner(it: *Interpreter, env: *Environment, args_ptr: ?[*]const abi_rt.JsBits, args_len: usize) anyerror!JSValue {
+    const iclass = @import("interpreter_class.zig");
+    const sctor: JSValue = blk_sctor: {
+        if (env.resolvePrivateCtx()) |p| {
+            const cctx = interpreter_mod.classCtxFromOpaque(p);
+            if (cctx.class_fn_box) |cfb| {
+                if (it.proto_refs.get(@intFromPtr(cfb))) |dyn| {
+                    break :blk_sctor dyn.retain();
+                }
+            }
+        }
+        break :blk_sctor env.resolveSuperCtor() orelse
+            return it.throwError(.syntax_error, "'super' keyword unexpected here", .{});
+    };
+    defer sctor.deinit();
+    const args: []const JSValue = if (args_len > 0 and args_ptr != null)
+        @as([*]const JSValue, @ptrCast(args_ptr.?))[0..args_len]
+    else
+        &.{};
+    if (!it.isConstructor(sctor)) {
+        return it.throwError(.type_error, "Super constructor is not a constructor", .{});
+    }
+    const prev_target = it.construct_target;
+    const prev_new_target = it.construct_new_target;
+    const cur_nt = env.resolveNewTarget();
+    defer cur_nt.deinit();
+    it.construct_target = if (sctor.isFunction()) sctor.asFunction().value.ctx else null;
+    it.construct_new_target = cur_nt.retain();
+    defer {
+        it.construct_target = prev_target;
+        if (it.construct_new_target) |nt| nt.deinit();
+        it.construct_new_target = prev_new_target;
+    }
+    const this_env = env.resolveThisEnv();
+    const this_v = if (this_env) |te| (te.this_value orelse JSValue.UNDEFINED).retain() else env.resolveThis();
+    defer this_v.deinit();
+    const result = if (sctor.isFunction())
+        try it.invokeFunctionAlloc(sctor, it.gc_allocator, this_v, args)
+    else
+        try it.constructValue(sctor, args, "super");
+    if (this_env) |te| {
+        if (te.this_initialized) {
+            result.deinit();
+            return it.throwError(.reference_error, "Super constructor may only be called once", .{});
+        }
+        const sctor_is_js = sctor.isProxy() or (sctor.isFunction() and (sctor.asFunction().value.call == iclass.closureCall or sctor.asFunction().value.call == iclass.classConstructorCall));
+        const should_adopt = (sctor_is_js and @import("builtin_helpers.zig").isObjectLike(result)) or
+            result.isFunction() or result.isArray() or result.isRegex() or
+            (result.isTemporal() and it.temporal_protos.contains(@intFromPtr(result.asTemporal()))) or
+            result.isTypedArray() or result.isArrayBuffer() or result.isDataView() or result.isSet() or result.isMap() or
+            result.isPromise() or result.isDate();
+        if (should_adopt) {
+            if ((result.isFunction() or result.isArray() or result.isRegex() or result.isPromise() or result.isDate()) and this_v.isObject()) {
+                if (this_v.asObject().value.getPrototype()) |pp| {
+                    const Box = @TypeOf(this_v.asObject().*);
+                    const box: *Box = @fieldParentPtr("value", pp);
+                    try it.setOwnedPrototype(result, JSValue.fromObject(box));
+                }
+            }
+            if (te.this_value) |previous| previous.deinit();
+            te.this_value = result.retain();
+            if (it.adopted_super_this) |previous| previous.deinit();
+            it.adopted_super_this = result.retain();
+        }
+        te.this_initialized = true;
+        if (te.parent) |tp| {
+            if (tp.super_ctor != null and !tp.this_initialized) {
+                if (should_adopt) {
+                    if (tp.this_value) |prev_tp| prev_tp.deinit();
+                    tp.this_value = result.retain();
+                }
+                tp.this_initialized = true;
+            }
+        }
+    }
+    if (it.pending_field_init) |p| {
+        it.pending_field_init = null;
+        const pc: *interpreter_mod.ClassCtx = @ptrCast(@alignCast(p));
+        const this_v2 = if (this_env) |te| (te.this_value orelse JSValue.UNDEFINED).retain() else env.resolveThis();
+        defer this_v2.deinit();
+        try it.runInstanceFields(pc, this_v2);
+    }
+    if (this_env) |te| {
+        if (!zvalue.equality.strictEquals(result, this_v)) result.deinit();
+        return (te.this_value orelse JSValue.UNDEFINED).retain();
+    }
+    return result;
+}
+
+pub export fn zrt_super_call(rt: *abi_rt.RtHandle, env_h: *abi_rt.EnvHandle, args_ptr: ?[*]const abi_rt.JsBits, args_len: usize) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const env: *Environment = @ptrCast(@alignCast(env_h));
+    const res = superCallInner(it, env, args_ptr, args_len) catch |err| {
+        return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
+pub export fn zrt_super_get_prop(rt: *abi_rt.RtHandle, env_h: *abi_rt.EnvHandle, key_bits: abi_rt.JsBits) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const env: *Environment = @ptrCast(@alignCast(env_h));
+    const sproto = resolveSuperBaseRt(it, env) catch |err| {
+        return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    defer sproto.deinit();
+    const key = it.encodeKey(.{ .bits = key_bits }) catch |err| {
+        return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    defer it.gc_allocator.free(key);
+    const this_v = env.resolveThis();
+    defer this_v.deinit();
+    if (sproto.isNull() or sproto.isUndefined()) {
+        const err = it.throwError(.type_error, "Cannot read properties of null (reading '{s}')", .{key});
+        return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
+    }
+    const prev_cnt = it.construct_new_target;
+    const prev_pcnt = it.pending_call_new_target;
+    it.construct_new_target = null;
+    it.pending_call_new_target = null;
+    defer {
+        it.construct_new_target = prev_cnt;
+        it.pending_call_new_target = prev_pcnt;
+    }
+    const res = it.getPropertyWithReceiver(sproto, key, this_v) catch |err| {
+        return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
+pub export fn zrt_super_set_prop(rt: *abi_rt.RtHandle, env_h: *abi_rt.EnvHandle, key_bits: abi_rt.JsBits, val_bits: abi_rt.JsBits, strict: u8) callconv(.c) u32 {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const env: *Environment = @ptrCast(@alignCast(env_h));
+    const sproto = resolveSuperBaseRt(it, env) catch |err| {
+        return @backingInt(zrtErrCode(err));
+    };
+    defer sproto.deinit();
+    const key = it.encodeKey(.{ .bits = key_bits }) catch |err| {
+        return @backingInt(zrtErrCode(err));
+    };
+    defer it.gc_allocator.free(key);
+    const this_v = env.resolveThis();
+    defer this_v.deinit();
+    if (sproto.isNull() or sproto.isUndefined()) {
+        const err = it.throwError(.type_error, "Cannot set properties of null (setting '{s}')", .{key});
+        return @backingInt(zrtErrCode(err));
+    }
+    const prev_cnt = it.construct_new_target;
+    const prev_pcnt = it.pending_call_new_target;
+    it.construct_new_target = null;
+    it.pending_call_new_target = null;
+    defer {
+        it.construct_new_target = prev_cnt;
+        it.pending_call_new_target = prev_pcnt;
+    }
+    const ok = it.setPropertyWithReceiver(sproto, key, .{ .bits = val_bits }, this_v) catch |err| {
+        return @backingInt(zrtErrCode(err));
+    };
+    if (!ok and strict != 0) {
+        const err = it.throwError(.type_error, "Cannot assign to read only property '{s}'", .{key});
+        return @backingInt(zrtErrCode(err));
+    }
+    return @backingInt(abi_rt.ErrCode.ok);
+}
+
+pub export fn zrt_get_private(rt: *abi_rt.RtHandle, env_h: *abi_rt.EnvHandle, obj_bits: abi_rt.JsBits, name_ptr: [*]const u8, name_len: usize) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const env: *Environment = @ptrCast(@alignCast(env_h));
+    const res = @import("interpreter_class.zig").privateGet(it, env, .{ .bits = obj_bits }, name_ptr[0..name_len]) catch |err| {
+        return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+}
+
+pub export fn zrt_set_private(rt: *abi_rt.RtHandle, env_h: *abi_rt.EnvHandle, obj_bits: abi_rt.JsBits, name_ptr: [*]const u8, name_len: usize, val_bits: abi_rt.JsBits) callconv(.c) u32 {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const env: *Environment = @ptrCast(@alignCast(env_h));
+    @import("interpreter_class.zig").privateSet(it, env, .{ .bits = obj_bits }, name_ptr[0..name_len], .{ .bits = val_bits }) catch |err| {
+        return @backingInt(zrtErrCode(err));
+    };
+    return @backingInt(abi_rt.ErrCode.ok);
+}
+
+pub export fn zrt_in_private(rt: *abi_rt.RtHandle, env_h: *abi_rt.EnvHandle, obj_bits: abi_rt.JsBits, name_ptr: [*]const u8, name_len: usize) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const env: *Environment = @ptrCast(@alignCast(env_h));
+    const found = @import("interpreter_class.zig").privateHas(it, env, .{ .bits = obj_bits }, name_ptr[0..name_len]) catch |err| {
+        return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    return .{ .val = JSValue.fromBool(found).bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
 }
 
 fn newVmGenInner(it: *Interpreter, reg_count: usize, env_h: ?*abi_rt.EnvHandle, this_bits: abi_rt.JsBits, code_block_ptr: ?*anyopaque, is_async: bool) !JSValue {
@@ -1622,9 +2227,22 @@ pub export fn zrt_vm_gen_new(rt: *abi_rt.RtHandle, reg_count: usize, env_h: ?*ab
     return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
 }
 
-pub export fn zrt_vm_gen_save(gen_obj_bits: abi_rt.JsBits, pc: u32, state: u8, pending_bits: abi_rt.JsBits, regs_ptr: ?[*]const abi_rt.JsBits, regs_len: usize) callconv(.c) u32 {
+pub export fn zrt_vm_gen_save(
+    gen_obj_bits: abi_rt.JsBits,
+    pc: u32,
+    state: u8,
+    pending_bits: abi_rt.JsBits,
+    env_h: ?*abi_rt.EnvHandle,
+    dst_reg: u16,
+    env_depth: u8,
+    regs_ptr: ?[*]const abi_rt.JsBits,
+    regs_len: usize,
+) callconv(.c) u32 {
     const f = unwrapVmGenFrame(gen_obj_bits) orelse return @backingInt(abi_rt.ErrCode.invalid_argument);
     f.pc = pc;
+    f.dst_reg = dst_reg;
+    f.env_depth = env_depth;
+    f.env = if (env_h) |eh| @ptrCast(@alignCast(eh)) else null;
     f.state = @fromBackingInt(state);
     const old_pending = f.pending_val;
     f.pending_val = (JSValue{ .bits = pending_bits }).retain();
@@ -1641,11 +2259,26 @@ pub export fn zrt_vm_gen_save(gen_obj_bits: abi_rt.JsBits, pc: u32, state: u8, p
     return @backingInt(abi_rt.ErrCode.ok);
 }
 
-pub export fn zrt_vm_gen_load(gen_obj_bits: abi_rt.JsBits, out_pc: *u32, out_state: *u8, out_pending_bits: *abi_rt.JsBits, regs_ptr: ?[*]abi_rt.JsBits, regs_len: usize) callconv(.c) u32 {
+pub export fn zrt_vm_gen_load(
+    gen_obj_bits: abi_rt.JsBits,
+    out_pc: *u32,
+    out_state: *u8,
+    out_pending_bits: *abi_rt.JsBits,
+    out_this_bits: *abi_rt.JsBits,
+    out_env: *?*abi_rt.EnvHandle,
+    out_dst_reg: *u16,
+    out_env_depth: *u8,
+    regs_ptr: ?[*]abi_rt.JsBits,
+    regs_len: usize,
+) callconv(.c) u32 {
     const f = unwrapVmGenFrame(gen_obj_bits) orelse return @backingInt(abi_rt.ErrCode.invalid_argument);
     out_pc.* = f.pc;
     out_state.* = @backingInt(f.state);
     out_pending_bits.* = f.pending_val.retain().bits;
+    out_this_bits.* = f.this_value.retain().bits;
+    out_env.* = if (f.env) |e| @ptrCast(e) else null;
+    out_dst_reg.* = f.dst_reg;
+    out_env_depth.* = f.env_depth;
     if (regs_len > 0 and regs_ptr != null) {
         const count = @min(regs_len, f.regs.len);
         const dst = regs_ptr.?[0..count];
@@ -1654,6 +2287,238 @@ pub export fn zrt_vm_gen_load(gen_obj_bits: abi_rt.JsBits, out_pc: *u32, out_sta
         }
     }
     return @backingInt(abi_rt.ErrCode.ok);
+}
+
+fn finishAsyncVmCtx(ctx: *@import("interpreter_gc.zig").AsyncVmCtx) void {
+    if (ctx.settled) return;
+    ctx.settled = true;
+    const old_gen = ctx.gen_obj;
+    const old_p = ctx.promise;
+    ctx.gen_obj = JSValue.UNDEFINED;
+    ctx.promise = JSValue.UNDEFINED;
+    old_gen.deinit();
+    old_p.deinit();
+    if (ctx.owns_block) {
+        ctx.owns_block = false;
+        abi_rt.zvm_block_deinit(ctx.interp.gcZIntAlloc(), @constCast(ctx.block));
+    }
+}
+
+fn asyncVmOnFulfilled(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, args: []const JSValue) anyerror!JSValue {
+    const ctx: *@import("interpreter_gc.zig").AsyncVmCtx = @ptrCast(@alignCast(ctx_ptr));
+    const v = if (args.len > 0) args[0] else JSValue.UNDEFINED;
+    try stepAsyncVm(ctx, 0, v);
+    return JSValue.UNDEFINED;
+}
+
+fn asyncVmOnRejected(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, args: []const JSValue) anyerror!JSValue {
+    const ctx: *@import("interpreter_gc.zig").AsyncVmCtx = @ptrCast(@alignCast(ctx_ptr));
+    const reason = if (args.len > 0) args[0] else JSValue.UNDEFINED;
+    try stepAsyncVm(ctx, 1, reason);
+    return JSValue.UNDEFINED;
+}
+
+fn stepAsyncVm(ctx: *@import("interpreter_gc.zig").AsyncVmCtx, resume_kind: u8, sent_val: JSValue) anyerror!void {
+    if (ctx.settled) return;
+    const self = ctx.interp;
+    const za = self.gcZIntAlloc();
+    var out_status: u8 = 0;
+    const cr = abi_rt.zvm_resume_generator(za, ctx.gen_obj.bits, ctx.block, resume_kind, sent_val.bits, @ptrCast(self), &out_status);
+    if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) {
+        const err_code: abi_rt.ErrCode = @fromBackingInt(cr.err_code);
+        if (err_code == .js_throw or out_status == 2) {
+            const ex = self.pending_exception orelse JSValue.UNDEFINED;
+            self.pending_exception = null;
+            defer ex.deinit();
+            const p = ctx.promise.retain();
+            defer p.deinit();
+            finishAsyncVmCtx(ctx);
+            try self.rejectPromiseValue(p, ex);
+            return;
+        }
+        finishAsyncVmCtx(ctx);
+        return switch (err_code) {
+            .out_of_memory => error.OutOfMemory,
+            .not_implemented => error.NotImplemented,
+            .stack_overflow => error.StackOverflow,
+            else => error.UnsupportedOpcode,
+        };
+    }
+    const res_val: JSValue = .{ .bits = cr.val };
+    defer res_val.deinit();
+    if (out_status == 0) {
+        const p = ctx.promise.retain();
+        defer p.deinit();
+        finishAsyncVmCtx(ctx);
+        try self.resolvePromise(p, res_val);
+        return;
+    }
+    if (out_status == 2) {
+        const ex = self.pending_exception orelse res_val;
+        self.pending_exception = null;
+        const p = ctx.promise.retain();
+        defer p.deinit();
+        finishAsyncVmCtx(ctx);
+        try self.rejectPromiseValue(p, ex);
+        return;
+    }
+    if (out_status != 4) {
+        finishAsyncVmCtx(ctx);
+        return error.UnsupportedOpcode;
+    }
+    // Suspended at `await`: PromiseResolve(res_val) and subscribe reactions.
+    const is_native_promise = if (res_val.isPromise()) blk: {
+        const ctor_prop = self.getProperty(res_val, "constructor") catch |err0| {
+            const err = self.throwIfGap(err0);
+            if (err == error.JsThrow) {
+                const ex = self.pending_exception orelse JSValue.UNDEFINED;
+                self.pending_exception = null;
+                defer ex.deinit();
+                try stepAsyncVm(ctx, 1, ex);
+                return;
+            }
+            finishAsyncVmCtx(ctx);
+            return err;
+        };
+        defer ctor_prop.deinit();
+        break :blk builtins.isPromiseConstructor(ctor_prop);
+    } else false;
+    const awaited_p = if (is_native_promise)
+        res_val.retain()
+    else blk: {
+        const fresh = try self.gcNewPromise();
+        try self.resolvePromise(fresh, res_val);
+        break :blk fresh;
+    };
+    defer awaited_p.deinit();
+    const on_f = try self.gcNewFunction(.{ .ctx = ctx, .name = "", .call = asyncVmOnFulfilled });
+    defer on_f.deinit();
+    const on_r = try self.gcNewFunction(.{ .ctx = ctx, .name = "", .call = asyncVmOnRejected });
+    defer on_r.deinit();
+    try self.subscribePromise(awaited_p, on_f, on_r, null);
+}
+
+pub export fn zrt_vm_gen_args(
+    gen_obj_bits: abi_rt.JsBits,
+    out_ptr: *?[*]const abi_rt.JsBits,
+    out_len: *usize,
+) callconv(.c) u32 {
+    const f = unwrapVmGenFrame(gen_obj_bits) orelse {
+        out_ptr.* = null;
+        out_len.* = 0;
+        return @backingInt(abi_rt.ErrCode.invalid_argument);
+    };
+    if (f.args.len > 0) {
+        out_ptr.* = @ptrCast(f.args.ptr);
+        out_len.* = f.args.len;
+    } else {
+        out_ptr.* = null;
+        out_len.* = 0;
+    }
+    return @backingInt(abi_rt.ErrCode.ok);
+}
+
+fn storeVmGenArgs(self: *Interpreter, gen_obj: JSValue, args: []const JSValue) !void {
+    if (args.len == 0) return;
+    const f = unwrapVmGenFrame(gen_obj.bits) orelse return;
+    const copy = try self.gc_allocator.alloc(JSValue, args.len);
+    for (args, 0..) |a, i| copy[i] = a.retain();
+    if (f.args.len > 0) {
+        for (f.args) |a| a.deinit();
+        self.gc_allocator.free(f.args);
+    }
+    f.args = copy;
+}
+
+fn genHasComplexParams(fnode: *zfunctions.FunctionNode) bool {
+    if (fnode.params.rest != null) return true;
+    for (fnode.params.items) |p| {
+        if (p.default != null or p.pattern.* != .identifier) return true;
+    }
+    return false;
+}
+
+fn runGeneratorPrologueBytecode(self: *Interpreter, gen_obj: JSValue, cb: *const abi_rt.VmBlockHandle) anyerror!void {
+    const za = self.gcZIntAlloc();
+    var out_status: u8 = 0;
+    const cr = abi_rt.zvm_resume_generator(za, gen_obj.bits, cb, 0, JSValue.UNDEFINED.bits, @ptrCast(self), &out_status);
+    if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) {
+        return switch (@as(abi_rt.ErrCode, @fromBackingInt(cr.err_code))) {
+            .js_throw => error.JsThrow,
+            .out_of_memory => error.OutOfMemory,
+            .not_implemented => error.NotImplemented,
+            .stack_overflow => error.StackOverflow,
+            else => error.UnsupportedOpcode,
+        };
+    }
+    const res_val: JSValue = .{ .bits = cr.val };
+    defer res_val.deinit();
+    if (unwrapVmGenFrame(gen_obj.bits)) |f| {
+        if (out_status == 1) {
+            f.state = .suspended_start;
+        }
+    }
+}
+
+fn prepareBytecodeClassEnv(
+    self: *Interpreter,
+    closure_env: *Environment,
+    this_value: ?JSValue,
+    actual_this: JSValue,
+    super_proto: ?JSValue,
+    private_ctx: ?*anyopaque,
+    home_object: ?JSValue,
+) !*Environment {
+    const has_class_ctx = private_ctx != null or super_proto != null or home_object != null or closure_env.resolvePrivateCtx() != null;
+    if (!has_class_ctx) return closure_env;
+    const ce = try self.gcChildEnv(closure_env);
+    ce.escaping = true;
+    if (this_value != null) {
+        ce.this_value = actual_this.retain();
+        ce.new_target = (self.pending_call_new_target orelse JSValue.UNDEFINED).retain();
+    }
+    if (super_proto) |sp| ce.super_proto = sp.retain();
+    if (private_ctx) |pc| ce.private_ctx = pc;
+    if (home_object) |ho| ce.home_object = ho.retain();
+    return ce;
+}
+
+pub fn runAsyncFunctionBytecode(
+    self: *Interpreter,
+    fnode: *zfunctions.FunctionNode,
+    closure_env: *Environment,
+    this_value: ?JSValue,
+    super_proto: ?JSValue,
+    private_ctx: ?*anyopaque,
+    args: []const JSValue,
+    home_object: ?JSValue,
+) anyerror!?JSValue {
+    if (fnode.is_generator) return null;
+    const iclass = @import("interpreter_class.zig");
+    const cb = iclass.getOrCompileBytecode(self, fnode) orelse return null;
+    var resolved_this = false;
+    const actual_this = if (this_value) |tv| tv else blk: {
+        resolved_this = true;
+        break :blk closure_env.resolveThis();
+    };
+    defer if (resolved_this) actual_this.deinit();
+    const vm_env = try prepareBytecodeClassEnv(self, closure_env, this_value, actual_this, super_proto, private_ctx, home_object);
+    const reg_count: usize = abi_rt.zvm_block_register_count(cb);
+    const p = try self.gcNewPromise();
+    errdefer p.deinit();
+    const gen_obj = try newVmGenInner(self, reg_count, @ptrCast(vm_env), actual_this.bits, @ptrCast(@constCast(cb)), true);
+    defer gen_obj.deinit();
+    try storeVmGenArgs(self, gen_obj, args);
+    const init_n = @min(args.len, reg_count);
+    if (init_n > 0) {
+        const regs_bits: [*]const abi_rt.JsBits = @ptrCast(args.ptr);
+        const save_ec = zrt_vm_gen_save(gen_obj.bits, 0, 0, JSValue.UNDEFINED.bits, @ptrCast(vm_env), 0, 0, regs_bits, init_n);
+        if (save_ec != @backingInt(abi_rt.ErrCode.ok)) return error.OutOfMemory;
+    }
+    const gc = @import("interpreter_gc.zig");
+    const ctx = try gc.gcNewAsyncVmCtx(self, gen_obj, p, cb);
+    try stepAsyncVm(ctx, 0, JSValue.UNDEFINED);
+    return p;
 }
 
 pub export fn zrt_add_disposable(rt: *abi_rt.RtHandle, env_h: *abi_rt.EnvHandle, val_bits: abi_rt.JsBits, is_async: u8) callconv(.c) u32 {
@@ -1689,6 +2554,197 @@ pub export fn zrt_dispose_scope(rt: *abi_rt.RtHandle, env_h: *abi_rt.EnvHandle, 
     comp.value.deinit();
     out_thrown_bits.* = JSValue.UNDEFINED.bits;
     return @backingInt(abi_rt.ErrCode.ok);
+}
+
+fn recordAsyncDisposeError(ctx: *@import("interpreter_gc.zig").AsyncDisposeCtx, caught: JSValue) anyerror!void {
+    const self = ctx.interp;
+    if (ctx.has_err) {
+        const error_builtins = @import("error_builtins.zig");
+        const prev = ctx.err_val;
+        const sup = error_builtins.newSuppressedError(self, caught, prev, "An error was suppressed during disposal") catch |alloc_err| {
+            caught.deinit();
+            return alloc_err;
+        };
+        caught.deinit();
+        prev.deinit();
+        ctx.err_val = sup;
+    } else {
+        ctx.has_err = true;
+        ctx.err_val = caught;
+    }
+}
+
+fn finishAsyncDisposeCtx(ctx: *@import("interpreter_gc.zig").AsyncDisposeCtx) void {
+    if (ctx.settled) return;
+    ctx.settled = true;
+    const old_p = ctx.promise;
+    const old_e = ctx.err_val;
+    ctx.promise = JSValue.UNDEFINED;
+    ctx.err_val = JSValue.UNDEFINED;
+    ctx.has_err = false;
+    for (ctx.items.items) |entry| {
+        entry.value.deinit();
+        entry.method.deinit();
+    }
+    ctx.items.clearRetainingCapacity();
+    old_p.deinit();
+    old_e.deinit();
+}
+
+fn asyncDisposeOnFulfilled(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, _: []const JSValue) anyerror!JSValue {
+    const ctx: *@import("interpreter_gc.zig").AsyncDisposeCtx = @ptrCast(@alignCast(ctx_ptr));
+    try stepAsyncDispose(ctx);
+    return JSValue.UNDEFINED;
+}
+
+fn asyncDisposeOnRejected(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, args: []const JSValue) anyerror!JSValue {
+    const ctx: *@import("interpreter_gc.zig").AsyncDisposeCtx = @ptrCast(@alignCast(ctx_ptr));
+    const reason = if (args.len > 0) args[0].retain() else JSValue.UNDEFINED;
+    try recordAsyncDisposeError(ctx, reason);
+    try stepAsyncDispose(ctx);
+    return JSValue.UNDEFINED;
+}
+
+fn subscribeAsyncDisposeValue(ctx: *@import("interpreter_gc.zig").AsyncDisposeCtx, val: JSValue) anyerror!void {
+    const self = ctx.interp;
+    const is_native_promise = if (val.isPromise()) blk: {
+        const ctor_prop = self.getProperty(val, "constructor") catch |err0| {
+            const err = self.throwIfGap(err0);
+            if (err == error.JsThrow) {
+                const caught = self.pending_exception orelse JSValue.UNDEFINED;
+                self.pending_exception = null;
+                try recordAsyncDisposeError(ctx, caught);
+                try stepAsyncDispose(ctx);
+                return;
+            }
+            return err;
+        };
+        defer ctor_prop.deinit();
+        break :blk builtins.isPromiseConstructor(ctor_prop);
+    } else false;
+    const awaited_p = if (is_native_promise)
+        val.retain()
+    else blk: {
+        const fresh = try self.gcNewPromise();
+        try self.resolvePromise(fresh, val);
+        break :blk fresh;
+    };
+    defer awaited_p.deinit();
+    const on_f = try self.gcNewFunction(.{ .ctx = ctx, .name = "", .call = asyncDisposeOnFulfilled });
+    defer on_f.deinit();
+    const on_r = try self.gcNewFunction(.{ .ctx = ctx, .name = "", .call = asyncDisposeOnRejected });
+    defer on_r.deinit();
+    try self.subscribePromise(awaited_p, on_f, on_r, null);
+}
+
+fn stepAsyncDispose(ctx: *@import("interpreter_gc.zig").AsyncDisposeCtx) anyerror!void {
+    if (ctx.settled) return;
+    const self = ctx.interp;
+    while (ctx.items.pop()) |entry| {
+        defer {
+            entry.value.deinit();
+            entry.method.deinit();
+        }
+        switch (entry.hint) {
+            .dummy => {
+                ctx.needs_await = true;
+            },
+            .sync => {
+                const call_res = self.callValue(entry.method, entry.value, &.{}, "dispose");
+                if (call_res) |r| {
+                    r.deinit();
+                } else |err0| {
+                    const err = self.throwIfGap(err0);
+                    if (err != error.JsThrow) {
+                        finishAsyncDisposeCtx(ctx);
+                        return err;
+                    }
+                    const caught = self.pending_exception orelse JSValue.UNDEFINED;
+                    self.pending_exception = null;
+                    try recordAsyncDisposeError(ctx, caught);
+                }
+            },
+            .sync_fallback => {
+                ctx.needs_await = true;
+                const call_res = self.callValue(entry.method, entry.value, &.{}, "dispose");
+                if (call_res) |r| {
+                    r.deinit();
+                    ctx.has_awaited = true;
+                    try subscribeAsyncDisposeValue(ctx, JSValue.UNDEFINED);
+                    return;
+                } else |err0| {
+                    const err = self.throwIfGap(err0);
+                    if (err != error.JsThrow) {
+                        finishAsyncDisposeCtx(ctx);
+                        return err;
+                    }
+                    const caught = self.pending_exception orelse JSValue.UNDEFINED;
+                    self.pending_exception = null;
+                    try recordAsyncDisposeError(ctx, caught);
+                }
+            },
+            .async_method => {
+                ctx.needs_await = true;
+                const call_res = self.callValue(entry.method, entry.value, &.{}, "asyncDispose");
+                if (call_res) |r| {
+                    defer r.deinit();
+                    ctx.has_awaited = true;
+                    try subscribeAsyncDisposeValue(ctx, r);
+                    return;
+                } else |err0| {
+                    const err = self.throwIfGap(err0);
+                    if (err != error.JsThrow) {
+                        finishAsyncDisposeCtx(ctx);
+                        return err;
+                    }
+                    const caught = self.pending_exception orelse JSValue.UNDEFINED;
+                    self.pending_exception = null;
+                    try recordAsyncDisposeError(ctx, caught);
+                }
+            },
+        }
+    }
+    if (ctx.needs_await and !ctx.has_awaited) {
+        ctx.has_awaited = true;
+        try subscribeAsyncDisposeValue(ctx, JSValue.UNDEFINED);
+        return;
+    }
+    const p = ctx.promise.retain();
+    defer p.deinit();
+    const had_err = ctx.has_err;
+    const final_err = if (had_err) ctx.err_val.retain() else JSValue.UNDEFINED;
+    defer if (had_err) final_err.deinit();
+    finishAsyncDisposeCtx(ctx);
+    if (had_err) {
+        try self.rejectPromiseValue(p, final_err);
+    } else {
+        try self.resolvePromise(p, JSValue.UNDEFINED);
+    }
+}
+
+fn disposeScopeAsyncInner(it: *Interpreter, env: *Environment, has_throw: bool, thrown_val: JSValue) !JSValue {
+    if (env.disposables.items.len == 0) {
+        if (has_throw) return it.throwValue(thrown_val.retain());
+        return JSValue.UNDEFINED;
+    }
+    const gc = @import("interpreter_gc.zig");
+    const p = try it.gcNewPromise();
+    errdefer p.deinit();
+    // Detach disposables synchronously so the scope stack is empty immediately.
+    const items = env.disposables;
+    env.disposables = .empty;
+    const ctx = try gc.gcNewAsyncDisposeCtx(it, p, has_throw, thrown_val, items);
+    try stepAsyncDispose(ctx);
+    return p;
+}
+
+pub export fn zrt_dispose_scope_async(rt: *abi_rt.RtHandle, env_h: *abi_rt.EnvHandle, has_throw: u8, thrown_bits: abi_rt.JsBits) callconv(.c) abi_rt.CallResult {
+    const it: *Interpreter = @ptrCast(@alignCast(rt));
+    const env: *Environment = @ptrCast(@alignCast(env_h));
+    const res = disposeScopeAsyncInner(it, env, has_throw != 0, .{ .bits = thrown_bits }) catch |err| {
+        return .{ .val = JSValue.UNDEFINED.bits, .err_code = @backingInt(zrtErrCode(err)) };
+    };
+    return .{ .val = res.bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
 }
 
 pub export fn zrt_eval_import_meta(rt: *abi_rt.RtHandle, env_h: *abi_rt.EnvHandle) callconv(.c) abi_rt.CallResult {
@@ -1781,7 +2837,10 @@ pub export fn zrt_numeric_step(rt: *abi_rt.RtHandle, val_bits: abi_rt.JsBits, is
 pub export fn zrt_env_resolve_this(env_h: ?*abi_rt.EnvHandle) callconv(.c) abi_rt.JsBits {
     var cur: ?*Environment = if (env_h) |h| @ptrCast(@alignCast(h)) else null;
     while (cur) |e| : (cur = e.parent) {
-        if (e.this_value) |v| return v.bits;
+        if (e.this_value) |v| {
+            if (!e.this_initialized) return TDZ_THIS_BITS;
+            return v.bits;
+        }
     }
     return JSValue.UNDEFINED.bits;
 }
@@ -1906,57 +2965,6 @@ pub export fn zrt_fill_jit_layout(out: *abi_jit.JitLayoutTable) callconv(.c) voi
 const builtins = @import("builtins.zig");
 
 /// Runs the whole function body on the fiber's stack. A generator (sync or
-/// async) records its outcome for whoever reads it next (generatorNext
-/// synchronously, or resumeFiber's post-switch check for async generators);
-/// a plain async function settles its one-shot promise directly here
-/// (resolvePromise/rejectPromiseValue only enqueue jobs, never switch, so
-/// calling them from ON the fiber is safe).
-fn fiberEntry(arg: *anyopaque) void {
-    const fs: *FiberState = @ptrCast(@alignCast(arg));
-    const self = fs.interp;
-    const arena = self.gc_allocator;
-    const res_or_err = if (fs.is_generator)
-        evalPreparedFunctionBody(self, fs.fnode, fs.closure_env)
-    else
-        invokeFunctionNode(self, fs.fnode, fs.closure_env, arena, fs.this_value, fs.super_proto, null, fs.private_ctx, fs.args, fs.home_object);
-    const result = res_or_err catch |err0| {
-        if (err0 == error.JsReturn) {
-            const rv = self.pending_return orelse JSValue.UNDEFINED;
-            self.pending_return = null;
-            if (fs.is_generator) {
-                fs.completion = rv;
-            } else {
-                self.resolvePromise(fs.promise.?, rv) catch |e2| {
-                    fs.fatal_error = e2;
-                };
-            }
-            return;
-        }
-        const err = self.throwIfGap(err0);
-        if (err == error.JsThrow) {
-            const ex = self.pending_exception.?;
-            self.pending_exception = null;
-            if (fs.is_generator) {
-                fs.completed_throw = ex;
-            } else {
-                self.rejectPromiseValue(fs.promise.?, ex) catch |e2| {
-                    fs.fatal_error = e2;
-                };
-            }
-        } else {
-            fs.fatal_error = err;
-        }
-        return;
-    };
-    if (fs.is_generator) {
-        fs.completion = result;
-    } else {
-        self.resolvePromise(fs.promise.?, result) catch |e2| {
-            fs.fatal_error = e2;
-        };
-    }
-}
-
 /// A `[Symbol.iterator]()` method that returns the receiver (generator
 /// objects are their own iterators).
 fn iteratorSelf(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
@@ -2261,6 +3269,40 @@ fn awaitOnRejected(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, a
     return JSValue.UNDEFINED;
 }
 
+pub fn evalExprBytecode(
+    self: *Interpreter,
+    env: *Environment,
+    expr: *zparser.Node,
+    this_val: JSValue,
+    force_strict: bool,
+    reset_new_target: bool,
+) anyerror!JSValue {
+    var stmt: zstatements.Statement = .{
+        .start = expr.start,
+        .end = expr.end,
+        .data = .{ .expr_stmt = expr },
+    };
+    const prev_strict = self.strict_mode;
+    if (force_strict) self.strict_mode = true;
+    defer if (force_strict) {
+        self.strict_mode = prev_strict;
+    };
+    const prev_cnt = if (reset_new_target) self.construct_new_target else null;
+    const prev_pcnt = if (reset_new_target) self.pending_call_new_target else null;
+    if (reset_new_target) {
+        self.construct_new_target = null;
+        self.pending_call_new_target = null;
+    }
+    defer if (reset_new_target) {
+        self.construct_new_target = prev_cnt;
+        self.pending_call_new_target = prev_pcnt;
+    };
+    if (try tryRunProgramBytecode(self, env, &.{&stmt}, this_val, false, false)) |val| {
+        return val;
+    }
+    return error.UnsupportedSyntax;
+}
+
 /// Compiles and executes a top-level statement list on `env` via the bytecode VM
 /// when `self.compile_options.use_bytecode_vm` is enabled.
 /// Returns `null` when bytecode is disabled or compilation/execution falls back
@@ -2274,7 +3316,9 @@ pub fn tryRunProgramBytecode(
     validate_global_decls: bool,
     hoist_env: bool,
 ) anyerror!?JSValue {
-    if (!self.compile_options.use_bytecode_vm) return null;
+    if (validate_global_decls) {
+        try globalValidateScriptDecls(self, env, program);
+    }
     const za = self.gcZIntAlloc();
     var compiled: ?*abi_rt.VmBlockHandle = null;
     const status = abi_rt.zvm_compile_script_ast(za, @ptrCast(program.ptr), program.len, &compiled);
@@ -2302,9 +3346,6 @@ pub fn tryRunProgramBytecode(
     if (self.strict_mode) abi_rt.zvm_block_set_strict(block, 1);
     defer abi_rt.zvm_block_deinit(za, block);
 
-    if (validate_global_decls) {
-        try globalValidateScriptDecls(self, env, program);
-    }
     if (hoist_env) {
         try self.hoistVarScope(env, program);
         try self.hoistLexical(env, program);
@@ -2345,12 +3386,52 @@ pub fn tryRunProgramBytecode(
 /// against its linked `ModuleEnvironment` (`env`) when `use_bytecode_vm` is
 /// enabled. Returns `true` if executed in bytecode, `false` to fall back to
 /// the tree-walker statement loop.
+pub fn tryRunAsyncModuleBytecode(
+    self: *Interpreter,
+    env: *Environment,
+    program: []const *zstatements.Statement,
+    capability: JSValue,
+) anyerror!bool {
+    const za = self.gcZIntAlloc();
+    var compiled: ?*abi_rt.VmBlockHandle = null;
+    const status = abi_rt.zvm_compile_module_ast(za, @ptrCast(program.ptr), program.len, &compiled);
+    switch (status) {
+        .ok => {},
+        .unsupported_syntax => {
+            self.tw_fallbacks.unsupported_syntax += 1;
+            return false;
+        },
+        .unknown_local => {
+            self.tw_fallbacks.unknown_local += 1;
+            return false;
+        },
+        .out_of_memory => return error.OutOfMemory,
+        .too_many_registers => return error.TooManyRegisters,
+        .other_error => return false,
+    }
+    const block = compiled orelse return false;
+    abi_rt.zvm_block_set_strict(block, 1);
+    const reg_count: usize = abi_rt.zvm_block_register_count(block);
+    const gen_obj = newVmGenInner(self, reg_count, @ptrCast(env), JSValue.UNDEFINED.bits, @ptrCast(block), true) catch |err| {
+        abi_rt.zvm_block_deinit(za, block);
+        return err;
+    };
+    defer gen_obj.deinit();
+    const gc = @import("interpreter_gc.zig");
+    const ctx = gc.gcNewAsyncVmCtx(self, gen_obj, capability, block) catch |err| {
+        abi_rt.zvm_block_deinit(za, block);
+        return err;
+    };
+    ctx.owns_block = true;
+    try stepAsyncVm(ctx, 0, JSValue.UNDEFINED);
+    return true;
+}
+
 pub fn tryRunModuleBytecode(
     self: *Interpreter,
     env: *Environment,
     program: []const *zstatements.Statement,
 ) anyerror!bool {
-    if (!self.compile_options.use_bytecode_vm) return false;
     const za = self.gcZIntAlloc();
     var compiled: ?*abi_rt.VmBlockHandle = null;
     const status = abi_rt.zvm_compile_module_ast(za, @ptrCast(program.ptr), program.len, &compiled);
@@ -2458,21 +3539,7 @@ pub fn run(self: *Interpreter, source: []const u8) anyerror!JSValue {
         try self.runEventLoop();
         return value;
     }
-    globalValidateScriptDecls(self, self.script_env.?, program) catch |err0| {
-        const err = self.throwIfGap(err0);
-        if (err != error.JsThrow) return err;
-        return error.UncaughtException;
-    };
-    const c = self.evalBody(self.script_env.?, program) catch |err0| {
-        const err = self.throwIfGap(err0);
-        if (err != error.JsThrow) return err;
-        return error.UncaughtException;
-    };
-    // Script done -> drain the queues (microtasks, then timers), the
-    // js_std_loop shape. Hosts that own their loop drive
-    // hasPendingJobs/runPendingJob themselves instead.
-    try self.runEventLoop();
-    return c.value;
+    return error.UnsupportedSyntax;
 }
 
 const EvalValidFlags = struct {
@@ -2772,21 +3839,21 @@ fn evalIndirectParsed(self: *Interpreter, scope: *Environment, program: []const 
                 else => {},
             }
         }
+        const this_val = if (self.global_object) |go| go else JSValue.UNDEFINED;
         var last: JSValue = JSValue.UNDEFINED;
         errdefer last.deinit();
         for (program) |stmt| {
             if (stmt.data == .function_declaration) continue;
-            const c = try self.evalStatement(lex_scope, stmt);
-            if (c.type != .normal) {
-                last.deinit();
-                return c.value;
+            if (try tryRunProgramBytecode(self, lex_scope, &.{stmt}, this_val, false, false)) |val| {
+                if (stmt.data != .variable and stmt.data != .empty and stmt.data != .class_declaration) {
+                    last.deinit();
+                    last = val;
+                } else {
+                    val.deinit();
+                }
+                continue;
             }
-            if (!c.empty and stmt.data != .variable and stmt.data != .empty and stmt.data != .class_declaration) {
-                last.deinit();
-                last = c.value;
-            } else {
-                c.value.deinit();
-            }
+            return error.UnsupportedSyntax;
         }
         return last;
     }
@@ -2795,8 +3862,7 @@ fn evalIndirectParsed(self: *Interpreter, scope: *Environment, program: []const 
     if (try tryRunProgramBytecode(self, eval_scope, program, this_val, false, true)) |val| {
         return val;
     }
-    const c = try self.evalBody(eval_scope, program);
-    return c.value;
+    return error.UnsupportedSyntax;
 }
 
 /// PerformShadowRealmEval (ECMA-262 ShadowRealm Stage 3):
@@ -2953,8 +4019,12 @@ fn evalSourceImpl(self: *Interpreter, scope: *Environment, src: []const u8, is_d
         return evalIndirectParsed(self, scope, program, hasUseStrict(program));
     }
     const eval_scope = try self.gcChildEnv(scope);
-    const c = try self.evalBody(eval_scope, program);
-    return c.value;
+    const this_val = eval_scope.resolveThis();
+    defer this_val.deinit();
+    if (try tryRunProgramBytecode(self, eval_scope, program, this_val, false, true)) |val| {
+        return val;
+    }
+    return error.UnsupportedSyntax;
 }
 
 fn validateTopLevelFlow(stmt: *const zstatements.Statement, in_loop: bool, in_switch: bool) error{InvalidFlow}!void {
@@ -3286,8 +4356,11 @@ pub fn evalScriptSource(self: *Interpreter, src: []const u8) anyerror!JSValue {
         error.InvalidFlow => return self.throwError(.syntax_error, "Illegal return, break, or continue statement in script", .{}),
         else => return err,
     };
-    const c = try self.evalBody(var_env, program);
-    return c.value;
+    const this_val = if (self.global_object) |go| go else JSValue.UNDEFINED;
+    if (try tryRunProgramBytecode(self, var_env, program, this_val, true, true)) |val| {
+        return val;
+    }
+    return error.UnsupportedSyntax;
 }
 
 fn evalCheckGlobalBinding(self: *Interpreter, var_env: *Environment, name: []const u8, is_func: bool) anyerror!void {
@@ -3669,20 +4742,94 @@ fn requireSyncGenFiber(self: *Interpreter, this_value: JSValue, comptime method:
     return self.throwError(.type_error, "Method Generator.prototype.{s} called on incompatible receiver", .{method});
 }
 
+fn vmGeneratorStep(self: *Interpreter, gen_obj: JSValue, f: *@import("interpreter_gc.zig").VmGeneratorFrame, resume_kind: u8, val: JSValue) anyerror!JSValue {
+    if (f.executing) return self.throwError(.type_error, "Generator is already running", .{});
+    if (f.state == .suspended_start) {
+        if (resume_kind == 2) {
+            f.state = .completed;
+            return iterResult(self, val, true);
+        }
+        if (resume_kind == 1) {
+            f.state = .completed;
+            return self.throwValue(val.retain());
+        }
+    }
+    if (f.state == .completed) {
+        if (resume_kind == 2) return iterResult(self, val, true);
+        if (resume_kind == 1) return self.throwValue(val.retain());
+        return iterResult(self, JSValue.UNDEFINED, true);
+    }
+    const cb: *const abi_rt.VmBlockHandle = @ptrCast(@alignCast(f.code_block_ptr orelse return error.UnsupportedOpcode));
+    f.executing = true;
+    defer f.executing = false;
+    var out_status: u8 = 0;
+    const cr = abi_rt.zvm_resume_generator(self.gcZIntAlloc(), gen_obj.bits, cb, resume_kind, val.bits, @ptrCast(self), &out_status);
+    if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) {
+        f.state = .completed;
+        const err_code: abi_rt.ErrCode = @fromBackingInt(cr.err_code);
+        return switch (err_code) {
+            .js_throw => error.JsThrow,
+            .out_of_memory => error.OutOfMemory,
+            .not_implemented => error.NotImplemented,
+            .stack_overflow => error.StackOverflow,
+            else => error.UnsupportedOpcode,
+        };
+    }
+    const res_val: JSValue = .{ .bits = cr.val };
+    if (out_status == 3) {
+        // Raw yield* IteratorResult: transfer ownership directly without wrapping.
+        return res_val;
+    }
+    defer res_val.deinit();
+    if (out_status == 1) {
+        return iterResult(self, res_val, false);
+    }
+    if (out_status == 2) {
+        f.state = .completed;
+        return self.throwValue(res_val.retain());
+    }
+    f.state = .completed;
+    return iterResult(self, res_val, true);
+}
+
 pub fn generatorProtoNext(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    if (this_value.isObject()) {
+        if (unwrapVmGenFrame(this_value.bits)) |f| {
+            if (!f.is_async) {
+                const v = if (args.len > 0) args[0] else JSValue.UNDEFINED;
+                return vmGeneratorStep(self, this_value, f, 0, v);
+            }
+        }
+    }
     const fs = try requireSyncGenFiber(self, this_value, "next");
     return generatorNext(fs, allocator, this_value, args);
 }
 
 pub fn generatorProtoReturn(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    if (this_value.isObject()) {
+        if (unwrapVmGenFrame(this_value.bits)) |f| {
+            if (!f.is_async) {
+                const v = if (args.len > 0) args[0] else JSValue.UNDEFINED;
+                return vmGeneratorStep(self, this_value, f, 2, v);
+            }
+        }
+    }
     const fs = try requireSyncGenFiber(self, this_value, "return");
     return generatorReturn(fs, allocator, this_value, args);
 }
 
 pub fn generatorProtoThrow(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
+    if (this_value.isObject()) {
+        if (unwrapVmGenFrame(this_value.bits)) |f| {
+            if (!f.is_async) {
+                const v = if (args.len > 0) args[0] else JSValue.UNDEFINED;
+                return vmGeneratorStep(self, this_value, f, 1, v);
+            }
+        }
+    }
     const fs = try requireSyncGenFiber(self, this_value, "throw");
     return generatorThrow(fs, allocator, this_value, args);
 }
@@ -3699,6 +4846,14 @@ fn rejectIncompatibleAsyncGen(self: *Interpreter, comptime method: []const u8) a
 pub fn asyncGeneratorProtoNext(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (this_value.isObject()) {
+        if (unwrapVmGenFrame(this_value.bits)) |f| {
+            if (f.is_async) {
+                if (f.async_gen_ctx) |actx| {
+                    const v = if (args.len > 0) args[0] else JSValue.UNDEFINED;
+                    return asyncVmGenEnqueue(self, this_value, actx, 0, v);
+                }
+            }
+        }
         if (self.generator_fibers.get(@intFromPtr(this_value.asObject()))) |fs| {
             if (fs.is_async) return asyncGeneratorNext(fs, allocator, this_value, args);
         }
@@ -3709,6 +4864,14 @@ pub fn asyncGeneratorProtoNext(ctx: *anyopaque, allocator: Allocator, this_value
 pub fn asyncGeneratorProtoReturn(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (this_value.isObject()) {
+        if (unwrapVmGenFrame(this_value.bits)) |f| {
+            if (f.is_async) {
+                if (f.async_gen_ctx) |actx| {
+                    const v = if (args.len > 0) args[0] else JSValue.UNDEFINED;
+                    return asyncVmGenEnqueue(self, this_value, actx, 2, v);
+                }
+            }
+        }
         if (self.generator_fibers.get(@intFromPtr(this_value.asObject()))) |fs| {
             if (fs.is_async) return asyncGeneratorReturn(fs, allocator, this_value, args);
         }
@@ -3719,6 +4882,14 @@ pub fn asyncGeneratorProtoReturn(ctx: *anyopaque, allocator: Allocator, this_val
 pub fn asyncGeneratorProtoThrow(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
     const self: *Interpreter = @ptrCast(@alignCast(ctx));
     if (this_value.isObject()) {
+        if (unwrapVmGenFrame(this_value.bits)) |f| {
+            if (f.is_async) {
+                if (f.async_gen_ctx) |actx| {
+                    const v = if (args.len > 0) args[0] else JSValue.UNDEFINED;
+                    return asyncVmGenEnqueue(self, this_value, actx, 1, v);
+                }
+            }
+        }
         if (self.generator_fibers.get(@intFromPtr(this_value.asObject()))) |fs| {
             if (fs.is_async) return asyncGeneratorThrow(fs, allocator, this_value, args);
         }
@@ -3726,11 +4897,340 @@ pub fn asyncGeneratorProtoThrow(ctx: *anyopaque, allocator: Allocator, this_valu
     return rejectIncompatibleAsyncGen(self, "throw");
 }
 
+fn asyncVmGenFinishHead(ctx: *@import("interpreter_gc.zig").AsyncVmGenCtx, is_reject: bool, value: JSValue) anyerror!void {
+    if (ctx.queue.items.len == 0) return;
+    const req = ctx.queue.orderedRemove(0);
+    defer req.val.deinit();
+    defer req.promise.deinit();
+    if (ctx.queue.items.len == 0 and !ctx.gen_obj.isUndefined()) {
+        const old_g = ctx.gen_obj;
+        ctx.gen_obj = JSValue.UNDEFINED;
+        old_g.deinit();
+    }
+    if (is_reject) {
+        try ctx.interp.rejectPromiseValue(req.promise, value);
+    } else {
+        try ctx.interp.resolvePromise(req.promise, value);
+    }
+}
+
+fn asyncVmGenAwaitFulfilled(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, args: []const JSValue) anyerror!JSValue {
+    const ctx: *@import("interpreter_gc.zig").AsyncVmGenCtx = @ptrCast(@alignCast(ctx_ptr));
+    const v = if (args.len > 0) args[0] else JSValue.UNDEFINED;
+    try asyncVmGenRunVm(ctx, 0, v);
+    return JSValue.UNDEFINED;
+}
+
+fn asyncVmGenAwaitRejected(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, args: []const JSValue) anyerror!JSValue {
+    const ctx: *@import("interpreter_gc.zig").AsyncVmGenCtx = @ptrCast(@alignCast(ctx_ptr));
+    const reason = if (args.len > 0) args[0] else JSValue.UNDEFINED;
+    try asyncVmGenRunVm(ctx, 1, reason);
+    return JSValue.UNDEFINED;
+}
+
+fn asyncVmGenYieldReturnFulfilled(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, args: []const JSValue) anyerror!JSValue {
+    const ctx: *@import("interpreter_gc.zig").AsyncVmGenCtx = @ptrCast(@alignCast(ctx_ptr));
+    const v = if (args.len > 0) args[0] else JSValue.UNDEFINED;
+    try asyncVmGenRunVm(ctx, 2, v);
+    return JSValue.UNDEFINED;
+}
+
+fn asyncVmGenYieldReturnRejected(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, args: []const JSValue) anyerror!JSValue {
+    const ctx: *@import("interpreter_gc.zig").AsyncVmGenCtx = @ptrCast(@alignCast(ctx_ptr));
+    const reason = if (args.len > 0) args[0] else JSValue.UNDEFINED;
+    try asyncVmGenRunVm(ctx, 1, reason);
+    return JSValue.UNDEFINED;
+}
+
+fn asyncVmGenReturnFulfilled(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, args: []const JSValue) anyerror!JSValue {
+    const ctx: *@import("interpreter_gc.zig").AsyncVmGenCtx = @ptrCast(@alignCast(ctx_ptr));
+    const self = ctx.interp;
+    const v = if (args.len > 0) args[0] else JSValue.UNDEFINED;
+    ctx.state = .completed;
+    const iter_res = try iterResult(self, v, true);
+    defer iter_res.deinit();
+    try asyncVmGenFinishHead(ctx, false, iter_res);
+    try asyncVmGenResumeNext(ctx);
+    return JSValue.UNDEFINED;
+}
+
+fn asyncVmGenReturnRejected(ctx_ptr: *anyopaque, _: Allocator, _: JSValue, args: []const JSValue) anyerror!JSValue {
+    const ctx: *@import("interpreter_gc.zig").AsyncVmGenCtx = @ptrCast(@alignCast(ctx_ptr));
+    const reason = if (args.len > 0) args[0] else JSValue.UNDEFINED;
+    ctx.state = .completed;
+    try asyncVmGenFinishHead(ctx, true, reason);
+    try asyncVmGenResumeNext(ctx);
+    return JSValue.UNDEFINED;
+}
+
+fn asyncVmGenPromiseResolve(
+    ctx: *@import("interpreter_gc.zig").AsyncVmGenCtx,
+    val: JSValue,
+    on_f_fn: *const fn (*anyopaque, Allocator, JSValue, []const JSValue) anyerror!JSValue,
+    on_r_fn: *const fn (*anyopaque, Allocator, JSValue, []const JSValue) anyerror!JSValue,
+    on_sync_throw: *const fn (*@import("interpreter_gc.zig").AsyncVmGenCtx, JSValue) anyerror!void,
+) anyerror!void {
+    const self = ctx.interp;
+    const is_native_promise = if (val.isPromise()) blk: {
+        const ctor_prop = self.getProperty(val, "constructor") catch |err0| {
+            const err = self.throwIfGap(err0);
+            if (err == error.JsThrow) {
+                const ex = self.pending_exception orelse JSValue.UNDEFINED;
+                self.pending_exception = null;
+                defer ex.deinit();
+                try on_sync_throw(ctx, ex);
+                return;
+            }
+            return err;
+        };
+        defer ctor_prop.deinit();
+        break :blk builtins.isPromiseConstructor(ctor_prop);
+    } else false;
+    const awaited_p = if (is_native_promise)
+        val.retain()
+    else blk: {
+        const fresh = try self.gcNewPromise();
+        self.resolvePromise(fresh, val) catch |err0| {
+            fresh.deinit();
+            const err = self.throwIfGap(err0);
+            if (err == error.JsThrow) {
+                const ex = self.pending_exception orelse JSValue.UNDEFINED;
+                self.pending_exception = null;
+                defer ex.deinit();
+                try on_sync_throw(ctx, ex);
+                return;
+            }
+            return err;
+        };
+        break :blk fresh;
+    };
+    defer awaited_p.deinit();
+    const on_f = try self.gcNewFunction(.{ .ctx = ctx, .name = "", .call = on_f_fn });
+    defer on_f.deinit();
+    const on_r = try self.gcNewFunction(.{ .ctx = ctx, .name = "", .call = on_r_fn });
+    defer on_r.deinit();
+    try self.subscribePromise(awaited_p, on_f, on_r, null);
+}
+
+fn asyncVmGenSyncThrowAwait(ctx: *@import("interpreter_gc.zig").AsyncVmGenCtx, ex: JSValue) anyerror!void {
+    try asyncVmGenRunVm(ctx, 1, ex);
+}
+
+fn asyncVmGenSyncThrowReturn(ctx: *@import("interpreter_gc.zig").AsyncVmGenCtx, ex: JSValue) anyerror!void {
+    ctx.state = .completed;
+    try asyncVmGenFinishHead(ctx, true, ex);
+    try asyncVmGenResumeNext(ctx);
+}
+
+fn asyncVmGenAwaitReturn(ctx: *@import("interpreter_gc.zig").AsyncVmGenCtx, val: JSValue) anyerror!void {
+    ctx.state = .awaiting_return;
+    try asyncVmGenPromiseResolve(ctx, val, asyncVmGenReturnFulfilled, asyncVmGenReturnRejected, asyncVmGenSyncThrowReturn);
+}
+
+fn asyncVmGenRunVm(ctx: *@import("interpreter_gc.zig").AsyncVmGenCtx, resume_kind: u8, sent_val: JSValue) anyerror!void {
+    const self = ctx.interp;
+    ctx.state = .executing;
+    const za = self.gcZIntAlloc();
+    var out_status: u8 = 0;
+    const cr = abi_rt.zvm_resume_generator(za, ctx.gen_obj.bits, ctx.block, resume_kind, sent_val.bits, @ptrCast(self), &out_status);
+    if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) {
+        const err_code: abi_rt.ErrCode = @fromBackingInt(cr.err_code);
+        ctx.state = .completed;
+        if (err_code == .js_throw or out_status == 2) {
+            const ex = self.pending_exception orelse JSValue.UNDEFINED;
+            self.pending_exception = null;
+            defer ex.deinit();
+            try asyncVmGenFinishHead(ctx, true, ex);
+            try asyncVmGenResumeNext(ctx);
+            return;
+        }
+        return switch (err_code) {
+            .out_of_memory => error.OutOfMemory,
+            .not_implemented => error.NotImplemented,
+            .stack_overflow => error.StackOverflow,
+            else => error.UnsupportedOpcode,
+        };
+    }
+    const res_val: JSValue = .{ .bits = cr.val };
+    defer res_val.deinit();
+    if (out_status == 0) {
+        ctx.state = .completed;
+        const iter_res = try iterResult(self, res_val, true);
+        defer iter_res.deinit();
+        try asyncVmGenFinishHead(ctx, false, iter_res);
+        try asyncVmGenResumeNext(ctx);
+        return;
+    }
+    if (out_status == 2) {
+        ctx.state = .completed;
+        const ex = self.pending_exception orelse res_val;
+        self.pending_exception = null;
+        try asyncVmGenFinishHead(ctx, true, ex);
+        try asyncVmGenResumeNext(ctx);
+        return;
+    }
+    if (out_status == 1 or out_status == 3) {
+        ctx.state = .suspended_yield;
+        const iter_res = try iterResult(self, res_val, false);
+        defer iter_res.deinit();
+        try asyncVmGenFinishHead(ctx, false, iter_res);
+        try asyncVmGenResumeNext(ctx);
+        return;
+    }
+    if (out_status == 4) {
+        try asyncVmGenPromiseResolve(ctx, res_val, asyncVmGenAwaitFulfilled, asyncVmGenAwaitRejected, asyncVmGenSyncThrowAwait);
+        return;
+    }
+    ctx.state = .completed;
+    return error.UnsupportedOpcode;
+}
+
+fn asyncVmGenResumeNext(ctx: *@import("interpreter_gc.zig").AsyncVmGenCtx) anyerror!void {
+    const self = ctx.interp;
+    while (ctx.queue.items.len > 0) {
+        const head = ctx.queue.items[0];
+        switch (ctx.state) {
+            .executing, .awaiting_return => return,
+            .completed => switch (head.kind) {
+                0 => {
+                    const iter_res = try iterResult(self, JSValue.UNDEFINED, true);
+                    defer iter_res.deinit();
+                    try asyncVmGenFinishHead(ctx, false, iter_res);
+                },
+                1 => {
+                    const ex = head.val.retain();
+                    defer ex.deinit();
+                    try asyncVmGenFinishHead(ctx, true, ex);
+                },
+                else => {
+                    const rv = head.val.retain();
+                    defer rv.deinit();
+                    try asyncVmGenAwaitReturn(ctx, rv);
+                    return;
+                },
+            },
+            .suspended_start => switch (head.kind) {
+                1 => {
+                    ctx.state = .completed;
+                    const ex = head.val.retain();
+                    defer ex.deinit();
+                    try asyncVmGenFinishHead(ctx, true, ex);
+                },
+                2 => {
+                    ctx.state = .completed;
+                    const rv = head.val.retain();
+                    defer rv.deinit();
+                    try asyncVmGenAwaitReturn(ctx, rv);
+                    return;
+                },
+                else => {
+                    try asyncVmGenRunVm(ctx, 0, JSValue.UNDEFINED);
+                    return;
+                },
+            },
+            .suspended_yield => switch (head.kind) {
+                2 => {
+                    const rv = head.val.retain();
+                    defer rv.deinit();
+                    ctx.state = .awaiting_return;
+                    try asyncVmGenPromiseResolve(ctx, rv, asyncVmGenYieldReturnFulfilled, asyncVmGenYieldReturnRejected, asyncVmGenSyncThrowAwait);
+                    return;
+                },
+                else => {
+                    const sv = head.val.retain();
+                    defer sv.deinit();
+                    try asyncVmGenRunVm(ctx, head.kind, sv);
+                    return;
+                },
+            },
+        }
+    }
+}
+
+fn asyncVmGenEnqueue(
+    self: *Interpreter,
+    gen_obj: JSValue,
+    ctx: *@import("interpreter_gc.zig").AsyncVmGenCtx,
+    kind: u8,
+    val: JSValue,
+) anyerror!JSValue {
+    const p = try self.gcNewPromise();
+    errdefer p.deinit();
+    try ctx.queue.append(self.gc_allocator, .{
+        .kind = kind,
+        .val = val.retain(),
+        .promise = p.retain(),
+    });
+    if (ctx.queue.items.len == 1) {
+        ctx.gen_obj = gen_obj.retain();
+    }
+    if (ctx.state != .executing and ctx.state != .awaiting_return) {
+        try asyncVmGenResumeNext(ctx);
+    }
+    return p;
+}
+
+pub fn makeAsyncGeneratorObjectBytecode(
+    self: *Interpreter,
+    fnode: *zfunctions.FunctionNode,
+    closure_env: *Environment,
+    this_value: ?JSValue,
+    super_proto: ?JSValue,
+    private_ctx: ?*anyopaque,
+    args: []const JSValue,
+    home_object: ?JSValue,
+    generator_fn: ?JSValue,
+) anyerror!?JSValue {
+    if (!fnode.is_async or !fnode.is_generator) return null;
+    const iclass = @import("interpreter_class.zig");
+    const cb = iclass.getOrCompileBytecode(self, fnode) orelse return null;
+    var resolved_this = false;
+    const actual_this = if (this_value) |tv| tv else blk: {
+        resolved_this = true;
+        break :blk closure_env.resolveThis();
+    };
+    defer if (resolved_this) actual_this.deinit();
+    const vm_env = try prepareBytecodeClassEnv(self, closure_env, this_value, actual_this, super_proto, private_ctx, home_object);
+    const reg_count: usize = abi_rt.zvm_block_register_count(cb);
+    var gen_obj = try newVmGenInner(self, reg_count, @ptrCast(vm_env), actual_this.bits, @ptrCast(@constCast(cb)), true);
+    errdefer gen_obj.deinit();
+    try storeVmGenArgs(self, gen_obj, args);
+    const init_n = @min(args.len, reg_count);
+    if (init_n > 0) {
+        const regs_bits: [*]const abi_rt.JsBits = @ptrCast(args.ptr);
+        const save_ec = zrt_vm_gen_save(gen_obj.bits, 0, 0, JSValue.UNDEFINED.bits, @ptrCast(vm_env), 0, 0, regs_bits, init_n);
+        if (save_ec != @backingInt(abi_rt.ErrCode.ok)) return error.OutOfMemory;
+    }
+    if (genHasComplexParams(fnode)) {
+        try runGeneratorPrologueBytecode(self, gen_obj, cb);
+    }
+    var instance_proto: ?JSValue = null;
+    defer if (instance_proto) |ip| ip.deinit();
+    if (generator_fn) |fn_val| {
+        instance_proto = try self.getProperty(fn_val, "prototype");
+    }
+    const gc = @import("interpreter_gc.zig");
+    const actx = try gc.gcNewAsyncVmGenCtx(self, cb);
+    if (unwrapVmGenFrame(gen_obj.bits)) |f| {
+        f.async_gen_ctx = actx;
+    }
+    if (instance_proto) |ip| {
+        if (builtins.isObjectLike(ip)) {
+            try self.setOwnedPrototype(gen_obj, ip);
+        } else if (self.protos.async_generator_proto.isObject()) {
+            try gen_obj.asObject().value.setPrototype(&self.protos.async_generator_proto.asObject().value);
+        }
+    } else if (self.protos.async_generator_proto.isObject()) {
+        try gen_obj.asObject().value.setPrototype(&self.protos.async_generator_proto.asObject().value);
+    }
+    return gen_obj;
+}
+
 /// Calling `function*` builds the generator object -- a plain object
 /// whose `next` native drives the (not-yet-started) fiber. Parameter
 /// binding runs synchronously at call time (ECMA-262 GeneratorStart);
 /// the body runs nothing until the first next().
-pub fn makeGeneratorObject(
+pub fn makeGeneratorObjectBytecode(
     self: *Interpreter,
     fnode: *zfunctions.FunctionNode,
     closure_env: *Environment,
@@ -3740,128 +5240,47 @@ pub fn makeGeneratorObject(
     args: []const JSValue,
     home_object: ?JSValue,
     generator_fn: ?JSValue,
-) anyerror!JSValue {
-    const arena = self.gc_allocator;
-    const call_env = try prepareCallEnv(self, fnode, closure_env, arena, this_value, super_proto, null, private_ctx, args, home_object, true);
+) anyerror!?JSValue {
+    if (fnode.is_async) return null;
+    const iclass = @import("interpreter_class.zig");
+    const cb = iclass.getOrCompileBytecode(self, fnode) orelse return null;
+    var resolved_this = false;
+    const actual_this = if (this_value) |tv| tv else blk: {
+        resolved_this = true;
+        break :blk closure_env.resolveThis();
+    };
+    defer if (resolved_this) actual_this.deinit();
+    const vm_env = try prepareBytecodeClassEnv(self, closure_env, this_value, actual_this, super_proto, private_ctx, home_object);
+    const reg_count: usize = abi_rt.zvm_block_register_count(cb);
+    var gen_obj = try newVmGenInner(self, reg_count, @ptrCast(vm_env), actual_this.bits, @ptrCast(@constCast(cb)), false);
+    errdefer gen_obj.deinit();
+    try storeVmGenArgs(self, gen_obj, args);
+    const init_n = @min(args.len, reg_count);
+    if (init_n > 0) {
+        const regs_bits: [*]const abi_rt.JsBits = @ptrCast(args.ptr);
+        const save_ec = zrt_vm_gen_save(gen_obj.bits, 0, 0, JSValue.UNDEFINED.bits, @ptrCast(vm_env), 0, 0, regs_bits, init_n);
+        if (save_ec != @backingInt(abi_rt.ErrCode.ok)) return error.OutOfMemory;
+    }
+    if (genHasComplexParams(fnode)) {
+        try runGeneratorPrologueBytecode(self, gen_obj, cb);
+    }
     var instance_proto: ?JSValue = null;
     defer if (instance_proto) |ip| ip.deinit();
     if (generator_fn) |fn_val| {
         instance_proto = try self.getProperty(fn_val, "prototype");
     }
-    const fs = try arena.create(FiberState);
-    fs.* = .{
-        .is_generator = true,
-        .is_async = false,
-        .interp = self,
-        .fiber = undefined,
-        .fnode = fnode,
-        .closure_env = call_env,
-        .this_value = null,
-        .private_ctx = private_ctx,
-        .args = try arena.alloc(JSValue, 0),
-    };
-    fs.fiber = try fiber_mod.Fiber.init(arena, fiberEntry, fs);
-    try self.gcTrackFiberState(fs);
-    var obj = try self.gcNewObject();
     if (instance_proto) |ip| {
         if (builtins.isObjectLike(ip)) {
-            try self.setOwnedPrototype(obj, ip);
+            try self.setOwnedPrototype(gen_obj, ip);
         } else if (self.protos.generator_proto.isObject()) {
-            try obj.asObject().value.setPrototype(&self.protos.generator_proto.asObject().value);
+            try gen_obj.asObject().value.setPrototype(&self.protos.generator_proto.asObject().value);
         }
     } else if (self.protos.generator_proto.isObject()) {
-        try obj.asObject().value.setPrototype(&self.protos.generator_proto.asObject().value);
+        try gen_obj.asObject().value.setPrototype(&self.protos.generator_proto.asObject().value);
     } else if (self.iterator_prototype) |p| {
-        try obj.asObject().value.setPrototype(&p.asObject().value);
+        try gen_obj.asObject().value.setPrototype(&p.asObject().value);
     }
-    try self.generator_fibers.put(self.gc_allocator, @intFromPtr(obj.asObject()), fs);
-    return obj;
-}
-
-/// Calling `async function` starts the body IMMEDIATELY on its fiber
-/// (synchronous until the first await -- real semantics) and returns
-/// the promise; completion settles it from inside the entry.
-pub fn runAsyncFunction(self: *Interpreter, fnode: *zfunctions.FunctionNode, closure_env: *Environment, this_value: ?JSValue, super_proto: ?JSValue, private_ctx: ?*anyopaque, args: []const JSValue, home_object: ?JSValue) anyerror!JSValue {
-    const arena = self.gc_allocator;
-    const fs = try arena.create(FiberState);
-    fs.* = .{
-        .is_generator = false,
-        .is_async = true,
-        .interp = self,
-        .fiber = undefined,
-        .fnode = fnode,
-        .closure_env = closure_env,
-        .this_value = if (this_value) |tv| tv.retain() else null,
-        .super_proto = if (super_proto) |sp| sp.retain() else null,
-        .home_object = if (home_object) |ho| ho.retain() else null,
-        .private_ctx = private_ctx,
-        .args = try retainedCopy(arena, args),
-        .promise = try self.gcNewPromise(),
-    };
-    fs.fiber = try fiber_mod.Fiber.init(arena, fiberEntry, fs);
-    try self.gcTrackFiberState(fs);
-    try self.resumeFiber(fs);
-    // `fs` keeps its own reference (used later by resolvePromise/
-    // rejectPromiseValue when the body settles) -- the caller gets an
-    // independent one. Before uniform-ownership-contract.md's Etapa 1,
-    // this call's result was implicitly borrowed by convention (nobody
-    // freed a discarded call result), so aliasing the same box was
-    // invisible; now that discarded values are freed, this needs its
-    // own copy like every other "producer" in the migration.
-    return fs.promise.?.retain();
-}
-
-/// Calling `async function*`/`async *method(){}` builds an async
-/// generator object: like makeGeneratorObject, but `next` is
-/// asyncGeneratorNext (returns a promise per call) and the
-/// self-iterator hook is keyed by Symbol.asyncIterator, not
-/// Symbol.iterator (spec: AsyncGenerator.prototype[Symbol.asyncIterator]
-/// returns `this`). Parameter binding runs synchronously at call time;
-/// the body runs nothing until the first next(), same as a sync generator.
-pub fn makeAsyncGeneratorObject(
-    self: *Interpreter,
-    fnode: *zfunctions.FunctionNode,
-    closure_env: *Environment,
-    this_value: ?JSValue,
-    super_proto: ?JSValue,
-    private_ctx: ?*anyopaque,
-    args: []const JSValue,
-    home_object: ?JSValue,
-    generator_fn: ?JSValue,
-) anyerror!JSValue {
-    const arena = self.gc_allocator;
-    const call_env = try prepareCallEnv(self, fnode, closure_env, arena, this_value, super_proto, null, private_ctx, args, home_object, true);
-    var instance_proto: ?JSValue = null;
-    defer if (instance_proto) |ip| ip.deinit();
-    if (generator_fn) |fn_val| {
-        instance_proto = try self.getProperty(fn_val, "prototype");
-    }
-    const fs = try arena.create(FiberState);
-    fs.* = .{
-        .is_generator = true,
-        .is_async = true,
-        .interp = self,
-        .fiber = undefined,
-        .fnode = fnode,
-        .closure_env = call_env,
-        .this_value = null,
-        .private_ctx = private_ctx,
-        .args = try arena.alloc(JSValue, 0),
-    };
-    fs.fiber = try fiber_mod.Fiber.init(arena, fiberEntry, fs);
-    try self.gcTrackFiberState(fs);
-    var obj = try self.gcNewObject();
-    if (instance_proto) |ip| {
-        if (builtins.isObjectLike(ip)) {
-            try self.setOwnedPrototype(obj, ip);
-        } else if (self.protos.async_generator_proto.isObject()) {
-            try obj.asObject().value.setPrototype(&self.protos.async_generator_proto.asObject().value);
-        }
-    } else if (self.protos.async_generator_proto.isObject()) {
-        try obj.asObject().value.setPrototype(&self.protos.async_generator_proto.asObject().value);
-    }
-    try self.generator_fibers.put(self.gc_allocator, @intFromPtr(obj.asObject()), fs);
-    return obj;
+    return gen_obj;
 }
 
 fn asyncCloseOnError(self: *Interpreter, fs: *FiberState, iter: JSValue) void {
@@ -3967,7 +5386,6 @@ fn fromAsyncBody(self: *Interpreter, fs: *FiberState) anyerror!JSValue {
     }
     defer using_sync.deinit();
 
-    const coercion = @import("coercion.zig");
     const has_async_iter = !using_async.isUndefined() and !using_async.isNull();
     const has_sync_iter = !using_sync.isUndefined() and !using_sync.isNull();
     if (has_async_iter or has_sync_iter) {

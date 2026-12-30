@@ -213,6 +213,7 @@ const _test_stubs = if (builtin.is_test) struct {
     export fn zrt_define_data_prop(_: *abi_rt.RtHandle, _: abi_rt.JsBits, _: abi_rt.JsBits, _: abi_rt.JsBits) callconv(.c) u32 {
         return 0;
     }
+    export fn zrt_set_home_object(_: abi_rt.JsBits, _: abi_rt.JsBits) callconv(.c) void {}
     export fn zrt_iter_init(_: *abi_rt.RtHandle, _: abi_rt.JsBits) callconv(.c) abi_rt.CallResult {
         return .{};
     }
@@ -222,6 +223,12 @@ const _test_stubs = if (builtin.is_test) struct {
     }
     export fn zrt_iter_close(_: *abi_rt.RtHandle, _: abi_rt.JsBits) callconv(.c) u32 {
         return 0;
+    }
+    export fn zrt_async_iter_init(_: *abi_rt.RtHandle, _: abi_rt.JsBits) callconv(.c) abi_rt.CallResult {
+        return .{};
+    }
+    export fn zrt_async_iter_close(_: *abi_rt.RtHandle, _: abi_rt.JsBits, _: u8) callconv(.c) abi_rt.CallResult {
+        return .{};
     }
     export fn zrt_for_in_keys(_: *abi_rt.RtHandle, _: abi_rt.JsBits) callconv(.c) abi_rt.CallResult {
         return .{};
@@ -261,13 +268,39 @@ const _test_stubs = if (builtin.is_test) struct {
     export fn zrt_define_class(_: *abi_rt.RtHandle, _: *abi_rt.EnvHandle, _: *anyopaque, _: ?[*]const u8, _: usize) callconv(.c) abi_rt.CallResult {
         return .{};
     }
+    export fn zrt_define_class_vals(_: *abi_rt.RtHandle, _: *abi_rt.EnvHandle, _: *anyopaque, _: ?[*]const u8, _: usize, _: abi_rt.JsBits) callconv(.c) abi_rt.CallResult {
+        return .{};
+    }
+    export fn zrt_super_call(_: *abi_rt.RtHandle, _: *abi_rt.EnvHandle, _: ?[*]const abi_rt.JsBits, _: usize) callconv(.c) abi_rt.CallResult {
+        return .{};
+    }
+    export fn zrt_super_get_prop(_: *abi_rt.RtHandle, _: *abi_rt.EnvHandle, _: abi_rt.JsBits) callconv(.c) abi_rt.CallResult {
+        return .{};
+    }
+    export fn zrt_super_set_prop(_: *abi_rt.RtHandle, _: *abi_rt.EnvHandle, _: abi_rt.JsBits, _: abi_rt.JsBits, _: u8) callconv(.c) u32 {
+        return 0;
+    }
+    export fn zrt_get_private(_: *abi_rt.RtHandle, _: *abi_rt.EnvHandle, _: abi_rt.JsBits, _: [*]const u8, _: usize) callconv(.c) abi_rt.CallResult {
+        return .{};
+    }
+    export fn zrt_set_private(_: *abi_rt.RtHandle, _: *abi_rt.EnvHandle, _: abi_rt.JsBits, _: [*]const u8, _: usize, _: abi_rt.JsBits) callconv(.c) u32 {
+        return 0;
+    }
+    export fn zrt_in_private(_: *abi_rt.RtHandle, _: *abi_rt.EnvHandle, _: abi_rt.JsBits, _: [*]const u8, _: usize) callconv(.c) abi_rt.CallResult {
+        return .{};
+    }
     export fn zrt_vm_gen_new(_: *abi_rt.RtHandle, _: usize, _: ?*abi_rt.EnvHandle, _: abi_rt.JsBits, _: ?*anyopaque, _: u8) callconv(.c) abi_rt.CallResult {
         return .{};
     }
-    export fn zrt_vm_gen_save(_: abi_rt.JsBits, _: u32, _: u8, _: abi_rt.JsBits, _: ?[*]const abi_rt.JsBits, _: usize) callconv(.c) u32 {
+    export fn zrt_vm_gen_save(_: abi_rt.JsBits, _: u32, _: u8, _: abi_rt.JsBits, _: ?*abi_rt.EnvHandle, _: u16, _: u8, _: ?[*]const abi_rt.JsBits, _: usize) callconv(.c) u32 {
         return 0;
     }
-    export fn zrt_vm_gen_load(_: abi_rt.JsBits, _: *u32, _: *u8, _: *abi_rt.JsBits, _: ?[*]abi_rt.JsBits, _: usize) callconv(.c) u32 {
+    export fn zrt_vm_gen_load(_: abi_rt.JsBits, _: *u32, _: *u8, _: *abi_rt.JsBits, _: *abi_rt.JsBits, _: *?*abi_rt.EnvHandle, _: *u16, _: *u8, _: ?[*]abi_rt.JsBits, _: usize) callconv(.c) u32 {
+        return 0;
+    }
+    export fn zrt_vm_gen_args(_: abi_rt.JsBits, out_ptr: *?[*]const abi_rt.JsBits, out_len: *usize) callconv(.c) u32 {
+        out_ptr.* = null;
+        out_len.* = 0;
         return 0;
     }
     export fn zrt_add_disposable(_: *abi_rt.RtHandle, _: *abi_rt.EnvHandle, _: abi_rt.JsBits, _: u8) callconv(.c) u32 {
@@ -275,6 +308,9 @@ const _test_stubs = if (builtin.is_test) struct {
     }
     export fn zrt_dispose_scope(_: *abi_rt.RtHandle, _: *abi_rt.EnvHandle, _: u8, _: abi_rt.JsBits, _: *abi_rt.JsBits) callconv(.c) u32 {
         return 0;
+    }
+    export fn zrt_dispose_scope_async(_: *abi_rt.RtHandle, _: *abi_rt.EnvHandle, _: u8, _: abi_rt.JsBits) callconv(.c) abi_rt.CallResult {
+        return .{};
     }
     export fn zrt_eval_import_meta(_: *abi_rt.RtHandle, _: *abi_rt.EnvHandle) callconv(.c) abi_rt.CallResult {
         return .{};

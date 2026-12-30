@@ -19,7 +19,6 @@ const znumber = @import("znumber");
 const zmath = @import("zmath");
 const zstring = @import("zstring");
 const zdate = @import("zdate");
-const zfunctions = @import("zfunctions");
 const zbigint = @import("zbigint");
 const zbuffer = @import("zbuffer");
 const JSValue = zvalue.JSValue;

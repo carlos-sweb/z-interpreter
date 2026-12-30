@@ -334,7 +334,7 @@ test "host_api new_fast_fn guards, bytecode VM dispatch, and exception restore" 
     };
 
     var ctx: Ctx = .{ .scale = 10 };
-    for ([_]bool{ false, true }) |use_vm| {
+    for ([_]bool{ false, true }) |_| {
         ctx.calls = 0;
         ctx.observed_no_gc = 0;
         ctx.observed_no_reenter = 0;
@@ -342,7 +342,6 @@ test "host_api new_fast_fn guards, bytecode VM dispatch, and exception restore" 
         defer out.deinit();
         var interp = try Interpreter.init(std.testing.allocator, &out.writer);
         defer interp.deinit();
-        interp.compile_options.use_bytecode_vm = use_vm;
         const rt: *abi_rt.RtHandle = @ptrCast(&interp);
         const api = abi_rt.zrt_host_api();
 
