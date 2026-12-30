@@ -346,7 +346,7 @@ test "host_api new_fast_fn guards, bytecode VM dispatch, and exception restore" 
         const api = abi_rt.zrt_host_api();
 
         const fn_res = api.new_fast_fn(rt, "addScaled", 9, 2, Ctx.addScaled, @ptrCast(&ctx), .{
-            .no_gc = true,
+            .no_gc = false,
             .no_reenter_js = true,
             .mutates_env = false,
         });
@@ -361,7 +361,7 @@ test "host_api new_fast_fn guards, bytecode VM dispatch, and exception restore" 
         defer ok_res.deinit();
         try std.testing.expectEqual(@as(f64, 50), ok_res.asNumber());
         try std.testing.expectEqual(@as(usize, 1), ctx.calls);
-        try std.testing.expect(ctx.observed_no_gc > 0);
+        try std.testing.expectEqual(@as(u32, 0), ctx.observed_no_gc);
         try std.testing.expect(ctx.observed_no_reenter > 0);
         // Guards must be cleanly restored after returning
         try std.testing.expectEqual(@as(u32, 0), interp.no_gc_depth);
@@ -375,4 +375,247 @@ test "host_api new_fast_fn guards, bytecode VM dispatch, and exception restore" 
         try std.testing.expectEqual(@as(u32, 0), interp.no_gc_depth);
         try std.testing.expectEqual(@as(u32, 0), interp.no_reenter_js_depth);
     }
+}
+
+test "host_api new_array_with_elems_move OOM ownership safety" {
+    var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+    var interp = try Interpreter.init(std.testing.allocator, &out.writer);
+    defer interp.deinit();
+    const rt: *abi_rt.RtHandle = @ptrCast(&interp);
+    const api = abi_rt.zrt_host_api();
+
+    // Force OOM mid-array insertion: runtime.o must free all un-moved elements exactly once.
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 2 });
+    const prev_alloc = interp.gc_allocator;
+    interp.gc_allocator = failing.allocator();
+    defer interp.gc_allocator = prev_alloc;
+
+    const e0 = try JSValue.newString(std.testing.allocator, "elem0");
+    const e1 = try JSValue.newString(std.testing.allocator, "elem1");
+    const e2 = try JSValue.newString(std.testing.allocator, "elem2");
+    const elems = [_]abi_rt.JsBits{ e0.bits, e1.bits, e2.bits };
+    const res = api.new_array_with_elems_move(rt, &elems, elems.len);
+    if (res.err_code == @backingInt(abi_rt.ErrCode.ok)) {
+        (JSValue{ .bits = res.val }).deinit();
+    } else {
+        try std.testing.expectEqual(@backingInt(abi_rt.ErrCode.out_of_memory), res.err_code);
+    }
+}
+
+test "host_api forced GC during NativeFastFn marked no_reenter_js has no UAF" {
+    const GcCtx = struct {
+        gc_ran: usize = 0,
+        fn allocAndGc(rt: *abi_rt.RtHandle, user_ctx: ?*anyopaque, _: abi_rt.JsBits, args: [*]const abi_rt.JsBits, argc: u32) callconv(.c) abi_rt.CallResult {
+            const self: *@This() = @ptrCast(@alignCast(user_ctx.?));
+            const it: *Interpreter = @ptrCast(@alignCast(rt));
+            const api = abi_rt.zrt_host_api();
+            const obj = api.new_object(rt);
+            if (obj.err_code != @backingInt(abi_rt.ErrCode.ok)) return obj;
+            if (argc > 0) {
+                const ec = api.set_prop(rt, obj.val, "v", 1, args[0]);
+                if (ec != @backingInt(abi_rt.ErrCode.ok)) {
+                    (JSValue{ .bits = obj.val }).deinit();
+                    return .{ .err_code = ec };
+                }
+            }
+            const root = api.root_create(rt, obj.val) orelse {
+                (JSValue{ .bits = obj.val }).deinit();
+                return .{ .err_code = @backingInt(abi_rt.ErrCode.out_of_memory) };
+            };
+            defer api.root_destroy(rt, root);
+            it.collectGarbage();
+            self.gc_ran += 1;
+            return obj;
+        }
+    };
+    var gctx: GcCtx = .{};
+    var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+    var interp = try Interpreter.init(std.testing.allocator, &out.writer);
+    defer interp.deinit();
+    const rt: *abi_rt.RtHandle = @ptrCast(&interp);
+    const api = abi_rt.zrt_host_api();
+
+    const fn_res = api.new_fast_fn(rt, "allocAndGc", 10, 1, GcCtx.allocAndGc, @ptrCast(&gctx), .{
+        .no_gc = false,
+        .no_reenter_js = true,
+        .mutates_env = false,
+    });
+    try std.testing.expectEqual(@backingInt(abi_rt.ErrCode.ok), fn_res.err_code);
+    defer (JSValue{ .bits = fn_res.val }).deinit();
+
+    const global_obj = try interp.run("globalThis");
+    defer global_obj.deinit();
+    try std.testing.expectEqual(@backingInt(abi_rt.ErrCode.ok), api.set_prop(rt, global_obj.bits, "allocAndGc", 10, fn_res.val));
+
+    const res = try interp.run(
+        \\let live = { tag: "keep-me" };
+        \\let out = allocAndGc(live);
+        \\out.v.tag === "keep-me";
+    );
+    defer res.deinit();
+    try std.testing.expect(res.isBool() and res.asBool());
+    try std.testing.expectEqual(@as(usize, 1), gctx.gc_ran);
+    try std.testing.expectEqual(@as(u32, 0), interp.no_reenter_js_depth);
+}
+
+test "host_api debug no_gc_depth guard detects gcNew, collectGarbage, call, and construct" {
+    if (@import("builtin").mode != .debug) return;
+    const ViolationCtx = struct {
+        saw_gc_new: bool = false,
+        saw_gc_collect: bool = false,
+        saw_call: bool = false,
+        saw_construct: bool = false,
+
+        fn trigger(rt: *abi_rt.RtHandle, user_ctx: ?*anyopaque, _: abi_rt.JsBits, args: [*]const abi_rt.JsBits, argc: u32) callconv(.c) abi_rt.CallResult {
+            const self: *@This() = @ptrCast(@alignCast(user_ctx.?));
+            const it: *Interpreter = @ptrCast(@alignCast(rt));
+            const api = abi_rt.zrt_host_api();
+            var flag: bool = false;
+            it.no_gc_violation_flag = &flag;
+            defer it.no_gc_violation_flag = null;
+
+            flag = false;
+            const o = api.new_object(rt);
+            self.saw_gc_new = flag;
+            if (o.err_code == @backingInt(abi_rt.ErrCode.ok)) (JSValue{ .bits = o.val }).deinit();
+
+            flag = false;
+            it.collectGarbage();
+            self.saw_gc_collect = flag;
+
+            if (argc >= 1) {
+                flag = false;
+                const c = api.call(rt, args[0], JSValue.UNDEFINED.bits, null, 0);
+                self.saw_call = flag;
+                if (c.err_code == @backingInt(abi_rt.ErrCode.ok)) (JSValue{ .bits = c.val }).deinit();
+
+                flag = false;
+                const k = api.construct(rt, args[0], null, 0, JSValue.UNDEFINED.bits);
+                self.saw_construct = flag;
+                if (k.err_code == @backingInt(abi_rt.ErrCode.ok)) (JSValue{ .bits = k.val }).deinit();
+            }
+            return .{ .val = JSValue.fromNumber(1).bits, .err_code = @backingInt(abi_rt.ErrCode.ok) };
+        }
+    };
+
+    var vctx: ViolationCtx = .{};
+    var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+    var interp = try Interpreter.init(std.testing.allocator, &out.writer);
+    defer interp.deinit();
+    const rt: *abi_rt.RtHandle = @ptrCast(&interp);
+    const api = abi_rt.zrt_host_api();
+
+    const fn_res = api.new_fast_fn(rt, "triggerNoGc", 11, 1, ViolationCtx.trigger, @ptrCast(&vctx), .{
+        .no_gc = true,
+        .no_reenter_js = false,
+        .mutates_env = false,
+    });
+    try std.testing.expectEqual(@backingInt(abi_rt.ErrCode.ok), fn_res.err_code);
+    defer (JSValue{ .bits = fn_res.val }).deinit();
+
+    const global_obj = try interp.run("globalThis");
+    defer global_obj.deinit();
+    try std.testing.expectEqual(@backingInt(abi_rt.ErrCode.ok), api.set_prop(rt, global_obj.bits, "triggerNoGc", 11, fn_res.val));
+
+    const res = try interp.run("triggerNoGc(function Ctor() { return {}; });");
+    defer res.deinit();
+    try std.testing.expectEqual(@as(f64, 1), res.asNumber());
+    try std.testing.expect(vctx.saw_gc_new);
+    try std.testing.expect(vctx.saw_gc_collect);
+    try std.testing.expect(vctx.saw_call);
+    try std.testing.expect(vctx.saw_construct);
+    try std.testing.expectEqual(@as(u32, 0), interp.no_gc_depth);
+}
+
+test "host_api multiple plugins coexist in native_external without clobbering" {
+    const PluginState = struct {
+        id: u64,
+        fin_calls: usize = 0,
+        fn finalize(ctx: ?*anyopaque, ptr: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            std.debug.assert(ptr == @as(?*anyopaque, @ptrCast(self)));
+            self.fin_calls += 1;
+        }
+    };
+    var p1: PluginState = .{ .id = 1 };
+    var p2: PluginState = .{ .id = 2 };
+    const tag1: u64 = 0xAAA1_0000_0000_0001;
+    const tag2: u64 = 0xBBB2_0000_0000_0002;
+    {
+        var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+        defer out.deinit();
+        var interp = try Interpreter.init(std.testing.allocator, &out.writer);
+        defer interp.deinit();
+        const rt: *abi_rt.RtHandle = @ptrCast(&interp);
+        const api = abi_rt.zrt_host_api();
+
+        const e1 = api.new_external(rt, @ptrCast(&p1), tag1, PluginState.finalize, @ptrCast(&p1));
+        try std.testing.expectEqual(@backingInt(abi_rt.ErrCode.ok), e1.err_code);
+        defer (JSValue{ .bits = e1.val }).deinit();
+
+        const e2 = api.new_external(rt, @ptrCast(&p2), tag2, PluginState.finalize, @ptrCast(&p2));
+        try std.testing.expectEqual(@backingInt(abi_rt.ErrCode.ok), e2.err_code);
+        defer (JSValue{ .bits = e2.val }).deinit();
+
+        try std.testing.expectEqual(@as(?*anyopaque, @ptrCast(&p1)), api.get_external(e1.val, tag1));
+        try std.testing.expectEqual(@as(?*anyopaque, null), api.get_external(e1.val, tag2));
+        try std.testing.expectEqual(@as(?*anyopaque, @ptrCast(&p2)), api.get_external(e2.val, tag2));
+        try std.testing.expectEqual(@as(?*anyopaque, null), api.get_external(e2.val, tag1));
+        try std.testing.expectEqual(@as(usize, 0), p1.fin_calls);
+        try std.testing.expectEqual(@as(usize, 0), p2.fin_calls);
+    }
+    try std.testing.expectEqual(@as(usize, 1), p1.fin_calls);
+    try std.testing.expectEqual(@as(usize, 1), p2.fin_calls);
+}
+
+test "host_api new_promise resolved via post_loop_task from secondary thread" {
+    const AsyncCtx = struct {
+        rt: *abi_rt.RtHandle,
+        promise_bits: abi_rt.JsBits,
+        resolved_ok: bool = false,
+
+        fn resolveTask(rt: *abi_rt.RtHandle, ctx: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const api = abi_rt.zrt_host_api();
+            const ec = api.promise_resolve(rt, self.promise_bits, JSValue.fromNumber(777).bits);
+            self.resolved_ok = (ec == @backingInt(abi_rt.ErrCode.ok));
+        }
+
+        fn workerMain(self: *@This()) void {
+            const api = abi_rt.zrt_host_api();
+            _ = api.post_loop_task(self.rt, resolveTask, @ptrCast(self));
+        }
+    };
+
+    var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+    var interp = try Interpreter.init(std.testing.allocator, &out.writer);
+    defer interp.deinit();
+    const rt: *abi_rt.RtHandle = @ptrCast(&interp);
+    const api = abi_rt.zrt_host_api();
+
+    const p_res = api.new_promise(rt);
+    try std.testing.expectEqual(@backingInt(abi_rt.ErrCode.ok), p_res.err_code);
+    defer (JSValue{ .bits = p_res.val }).deinit();
+
+    const global_obj = try interp.run("globalThis");
+    defer global_obj.deinit();
+    try std.testing.expectEqual(@backingInt(abi_rt.ErrCode.ok), api.set_prop(rt, global_obj.bits, "asyncP", 6, p_res.val));
+
+    const hook = try interp.run("globalThis.resolvedVal = 0; asyncP.then(v => { globalThis.resolvedVal = v; });");
+    defer hook.deinit();
+
+    var actx: AsyncCtx = .{ .rt = rt, .promise_bits = p_res.val };
+    const thread = try std.Thread.spawn(.{}, AsyncCtx.workerMain, .{&actx});
+    thread.join();
+
+    try interp.runEventLoop();
+
+    try std.testing.expect(actx.resolved_ok);
+    const rv = try interp.run("globalThis.resolvedVal");
+    defer rv.deinit();
+    try std.testing.expectEqual(@as(f64, 777), rv.asNumber());
 }

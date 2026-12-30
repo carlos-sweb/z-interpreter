@@ -499,6 +499,7 @@ fn callFn(
     argc: usize,
 ) callconv(.c) abi_rt.CallResult {
     const it = interpFromRt(rt);
+    it.assertNotInNoGc();
     const args: []const JSValue = if (argc > 0 and args_ptr != null)
         @as([*]const JSValue, @ptrCast(args_ptr.?))[0..argc]
     else
@@ -515,6 +516,7 @@ fn constructFn(
     new_target_bits: abi_rt.JsBits,
 ) callconv(.c) abi_rt.CallResult {
     const it = interpFromRt(rt);
+    it.assertNotInNoGc();
     const args: []const JSValue = if (argc > 0 and args_ptr != null)
         @as([*]const JSValue, @ptrCast(args_ptr.?))[0..argc]
     else
