@@ -649,6 +649,7 @@ pub fn gcOnBoxDestroyed(ctx: *anyopaque, box: *anyopaque) void {
 /// `gcNew*`/other container-producing site should route through this
 /// exactly once, right after creation.
 pub fn gcTrack(self: *Interpreter, v: JSValue) !void {
+    self.assertNotInNoGc();
     const node: GcNode = switch (v.unpack()) {
         .array => |box| .{ .array = box },
         .object => |box| .{ .object = box },
@@ -1670,9 +1671,7 @@ pub fn freeGarbageNode(self: *Interpreter, node: GcNode, sweeper: *Sweeper) void
 /// node NOT reached: real cycles (the whole reason this exists) and
 /// any node with no reachable path at all, regardless of refcount.
 pub fn collectGarbage(self: *Interpreter) void {
-    if (@import("builtin").mode == .debug and self.no_gc_depth > 0) {
-        @panic("GC triggered while inside a NativeFastFn marked no_gc");
-    }
+    self.assertNotInNoGc();
     if (self.vm_roots_head == null) {
         const abi_rt = @import("abi_rt");
         var bcit = self.compiled_bytecode.valueIterator();

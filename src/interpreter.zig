@@ -1261,6 +1261,8 @@ pub const Interpreter = struct {
     /// Active `NativeFastFn` contract guards (Debug-checked in GC and JS call entry).
     no_gc_depth: u32 = 0,
     no_reenter_js_depth: u32 = 0,
+    /// Debug-only test hook allowing unit tests to observe `no_gc` violations without aborting.
+    no_gc_violation_flag: ?*bool = null,
     /// The boxed primitive inside a `new String()`/`new Number()`/
     /// `new Boolean()` wrapper object -- these constructors return an
     /// ordinary object (no internal-slot concept exists on JSValue's
@@ -1737,6 +1739,16 @@ pub const Interpreter = struct {
             item.task(rt, item.user_ctx);
         }
         return true;
+    }
+
+    pub inline fn assertNotInNoGc(self: *const Interpreter) void {
+        if (@import("builtin").mode == .debug and self.no_gc_depth > 0) {
+            if (self.no_gc_violation_flag) |flag| {
+                flag.* = true;
+                return;
+            }
+            @panic("GC allocation/collection attempted while inside a NativeFastFn marked no_gc");
+        }
     }
 
     pub inline fn gcZIntAlloc(self: *Interpreter) *const abi_value.ZIntAlloc {
