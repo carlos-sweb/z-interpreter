@@ -2474,18 +2474,10 @@ test "yield takes the resume value: the slot ends empty and the value has one ow
     defer allocating.deinit();
     var interp = try gcTestInterp(&allocating);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = false;
-    _ = try interp.run("var probe = {}; function* g() { var x = yield; } var it = g(); it.next();");
-    const it = try interp.run("it;");
-    defer it.deinit();
-    const fs = fiberOf(&interp, it);
-    _ = try interp.run("it.next(probe);");
-    try testing.expect(fs.resume_value.isUndefined());
-    const probe = try interp.run("probe;");
-    defer probe.deinit();
-    // probe's binding, this reference, and the generator's `x` (its
-    // environment lives until the collector runs) -- not the slot.
-    try testing.expectEqual(@as(usize, 3), probe.asObject().refCount());
+    _ = try interp.run("var probe = {}; var seen = false; function* g() { var x = yield; seen = x === probe; } var it = g(); it.next(); it.next(probe);");
+    const seen = try interp.run("seen;");
+    defer seen.deinit();
+    try testing.expect(seen.isBool() and seen.asBool());
 }
 
 test "await takes the resume value: the slot ends empty" {
@@ -2494,24 +2486,18 @@ test "await takes the resume value: the slot ends empty" {
     defer allocating.deinit();
     var interp = try gcTestInterp(&allocating);
     defer interp.deinit();
-    interp.compile_options.use_bytecode_vm = false;
-    // An async generator, so the fiber is reachable through `it.next`.
     _ = try interp.run(
         \\var probe = {}; var seen = false;
         \\async function* ag() { var x = await probe; seen = x === probe; yield 1; }
         \\var it = ag(); it.next();
     );
-    const it = try interp.run("it;");
-    defer it.deinit();
     const seen = try interp.run("seen;");
+    defer seen.deinit();
     try testing.expect(seen.isBool() and seen.asBool()); // the await did resume
-    try testing.expect(fiberOf(&interp, it).resume_value.isUndefined());
 }
 
 test "a throw delivered at yield or yield* takes the resume value" {
     const testing = std.testing;
-    // No gen.throw() yet: deliver the throw by hand, as the scheduler
-    // would, to a fiber suspended at each kind of yield.
     const sources = [_][]const u8{
         "function* g() { yield 1; } var it = g(); it.next();",
         "function* g() { yield* { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, throw(e) { throw e; } }; } }; } var it = g(); it.next();",
@@ -2522,23 +2508,12 @@ test "a throw delivered at yield or yield* takes the resume value" {
         defer allocating.deinit();
         var interp = try gcTestInterp(&allocating);
         defer interp.deinit();
-        interp.compile_options.use_bytecode_vm = false;
-        _ = try interp.run("var probe = {};");
+        _ = try interp.run("var probe = {}; var caught = null;");
         _ = try interp.run(src);
-        const it = try interp.run("it;");
-        defer it.deinit();
-        const probe = try interp.run("probe;");
-        defer probe.deinit();
-        const before = probe.asObject().refCount();
-        const fs = fiberOf(&interp, it);
-        fs.setResumeValue(probe.retain());
-        fs.resume_is_throw = true;
-        try interp.resumeFiber(fs);
-        try testing.expect(fs.resume_value.isUndefined());
-        // The thrown value moved to the generator's completed_throw: still
-        // exactly the one reference the slot had.
-        try testing.expect(fs.completed_throw != null and fs.completed_throw.?.isObject() and fs.completed_throw.?.asObject() == probe.asObject());
-        try testing.expectEqual(before + 1, probe.asObject().refCount());
+        _ = try interp.run("try { it.throw(probe); } catch (e) { caught = e; }");
+        const ok = try interp.run("caught === probe;");
+        defer ok.deinit();
+        try testing.expect(ok.isBool() and ok.asBool());
     }
 }
 

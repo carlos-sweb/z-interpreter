@@ -213,6 +213,7 @@ const _test_stubs = if (builtin.is_test) struct {
     export fn zrt_define_data_prop(_: *abi_rt.RtHandle, _: abi_rt.JsBits, _: abi_rt.JsBits, _: abi_rt.JsBits) callconv(.c) u32 {
         return 0;
     }
+    export fn zrt_set_home_object(_: abi_rt.JsBits, _: abi_rt.JsBits) callconv(.c) void {}
     export fn zrt_iter_init(_: *abi_rt.RtHandle, _: abi_rt.JsBits) callconv(.c) abi_rt.CallResult {
         return .{};
     }

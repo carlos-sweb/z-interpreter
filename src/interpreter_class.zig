@@ -1985,7 +1985,7 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, cnode: *zfunctio
                 sb_env.new_target = JSValue.UNDEFINED;
                 var ran_vm = false;
                 if (self.compile_options.use_bytecode_vm) {
-                    if (getOrCompileBytecode(self, fn_node)) |cb| {
+                    if (getOrCompileBytecodeWithStrict(self, fn_node, true)) |cb| {
                         const prev_strict = self.strict_mode;
                         self.strict_mode = true;
                         defer self.strict_mode = prev_strict;
@@ -2076,12 +2076,17 @@ pub fn evalClassWithVals(self: *Interpreter, env: *Environment, cnode: *zfunctio
 }
 
 pub fn getOrCompileBytecode(self: *Interpreter, fnode: *const zfunctions.FunctionNode) ?*abi_rt.VmBlockHandle {
+    return getOrCompileBytecodeWithStrict(self, fnode, self.strict_mode);
+}
+
+pub fn getOrCompileBytecodeWithStrict(self: *Interpreter, fnode: *const zfunctions.FunctionNode, is_strict: bool) ?*abi_rt.VmBlockHandle {
     if (self.compiled_bytecode.get(fnode)) |cached| {
         return cached;
     }
     const za = self.gcZIntAlloc();
     var compiled: ?*abi_rt.VmBlockHandle = null;
-    const status = abi_rt.zvm_compile_fn_ast(za, fnode, &compiled);
+    const fn_ptr: *const anyopaque = @ptrFromInt(@intFromPtr(fnode) | @as(usize, @intFromBool(is_strict)));
+    const status = abi_rt.zvm_compile_fn_ast(za, fn_ptr, &compiled);
     if (status != .ok) {
         if (status == .unsupported_syntax) {
             self.tw_fallbacks.unsupported_syntax += 1;
@@ -2093,7 +2098,7 @@ pub fn getOrCompileBytecode(self: *Interpreter, fnode: *const zfunctions.Functio
         return null;
     }
     const cb = compiled orelse return null;
-    if (self.strict_mode) abi_rt.zvm_block_set_strict(cb, 1);
+    if (is_strict or self.strict_mode) abi_rt.zvm_block_set_strict(cb, 1);
     if (self.compile_options.disasm) {
         var sv: abi_rt.SliceView = .{};
         if (abi_rt.zvm_block_disassemble(za, cb, &sv) == @backingInt(abi_rt.ErrCode.ok)) {
@@ -2444,6 +2449,7 @@ pub fn closureCall(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, a
         break :blk_this this_value;
     } else null;
     const prev_nt = closure_ctx.interp.pending_call_new_target;
+    const prev_cnt = closure_ctx.interp.construct_new_target;
     const prev_pse = closure_ctx.interp.pending_script_env;
     closure_ctx.interp.pending_script_env = false;
     if (fnode.kind != .arrow) {
@@ -2452,17 +2458,23 @@ pub fn closureCall(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, a
             closure_ctx.interp.pending_call_new_target = closure_ctx.interp.construct_new_target orelse JSValue.UNDEFINED;
         } else {
             closure_ctx.interp.pending_call_new_target = JSValue.UNDEFINED;
+            closure_ctx.interp.construct_new_target = null;
         }
     }
     defer {
         closure_ctx.interp.pending_call_new_target = prev_nt;
+        closure_ctx.interp.construct_new_target = prev_cnt;
         closure_ctx.interp.pending_script_env = prev_pse;
+    }
+    if (closure_ctx.interp.compile_options.use_bytecode_vm and !fnode.is_generator and !fnode.is_async) {
+        _ = getOrCompileBytecodeWithStrict(closure_ctx.interp, fnode, closure_ctx.is_strict);
     }
     if (fnode.is_generator and fnode.is_async) {
         const gen_fn: ?JSValue = if (closure_ctx.fn_box) |b| JSValue.fromFunction(@ptrCast(@alignCast(b))) else null;
         if (try @import("interpreter_runtime.zig").makeAsyncGeneratorObjectBytecode(closure_ctx.interp, fnode, closure_ctx.closure_env, this, closure_ctx.super_proto, closure_ctx.private_ctx, args, closure_ctx.home_object, gen_fn)) |g| {
             return g;
         }
+        if (closure_ctx.interp.compile_options.use_bytecode_vm) return error.UnsupportedSyntax;
         return closure_ctx.interp.makeAsyncGeneratorObject(fnode, closure_ctx.closure_env, this, closure_ctx.super_proto, closure_ctx.private_ctx, args, closure_ctx.home_object, gen_fn);
     }
     if (fnode.is_generator) {
@@ -2470,12 +2482,14 @@ pub fn closureCall(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, a
         if (try @import("interpreter_runtime.zig").makeGeneratorObjectBytecode(closure_ctx.interp, fnode, closure_ctx.closure_env, this, closure_ctx.super_proto, closure_ctx.private_ctx, args, closure_ctx.home_object, gen_fn)) |g| {
             return g;
         }
+        if (closure_ctx.interp.compile_options.use_bytecode_vm) return error.UnsupportedSyntax;
         return closure_ctx.interp.makeGeneratorObject(fnode, closure_ctx.closure_env, this, closure_ctx.super_proto, closure_ctx.private_ctx, args, closure_ctx.home_object, gen_fn);
     }
     if (fnode.is_async) {
         if (try @import("interpreter_runtime.zig").runAsyncFunctionBytecode(closure_ctx.interp, fnode, closure_ctx.closure_env, this, closure_ctx.super_proto, closure_ctx.private_ctx, args, closure_ctx.home_object)) |p| {
             return p;
         }
+        if (closure_ctx.interp.compile_options.use_bytecode_vm) return error.UnsupportedSyntax;
         return closure_ctx.interp.runAsyncFunction(fnode, closure_ctx.closure_env, this, closure_ctx.super_proto, closure_ctx.private_ctx, args, closure_ctx.home_object);
     }
     return invokeFunctionNode(closure_ctx.interp, fnode, closure_ctx.closure_env, allocator, this, closure_ctx.super_proto, null, closure_ctx.private_ctx, args, closure_ctx.home_object);
@@ -2520,20 +2534,45 @@ pub fn classConstructorCall(ctx: *anyopaque, allocator: Allocator, this_value: J
                 if (self.adopted_super_this) |value| value.deinit();
                 self.adopted_super_this = prev_adopted;
             }
-            const call_env = try prepareCallEnv(self, fnode, cctx.closure_env, allocator, this_value, cctx.super_proto, dyn_super, cctx, args, null, false);
-            call_env.this_initialized = false;
-            defer if (!call_env.escaping) {
-                call_env.destroy(self.gc_allocator);
-            };
-            const result = try evalPreparedFunctionBody(self, fnode, call_env);
+            const iruntime = @import("interpreter_runtime.zig");
+            const cb = getOrCompileBytecodeWithStrict(self, fnode, true) orelse return error.UnsupportedSyntax;
+            const ce = try self.gcChildEnv(cctx.closure_env);
+            ce.escaping = true;
+            try self.gcTrackEnvironment(ce);
+            ce.this_value = this_value.retain();
+            ce.this_initialized = false;
+            ce.new_target = (self.pending_call_new_target orelse JSValue.UNDEFINED).retain();
+            if (cctx.super_proto) |sp| ce.super_proto = sp.retain();
+            if (dyn_super) |sc| ce.super_ctor = sc.retain();
+            ce.private_ctx = cctx;
+            const za = self.gcZIntAlloc();
+            const cr = abi_rt.zvm_call(
+                za,
+                cb,
+                @ptrCast(ce),
+                iruntime.TDZ_THIS_BITS,
+                if (args.len > 0) @ptrCast(args.ptr) else null,
+                args.len,
+                @ptrCast(self),
+            );
+            if (cr.err_code != @backingInt(abi_rt.ErrCode.ok)) {
+                return switch (@as(abi_rt.ErrCode, @fromBackingInt(cr.err_code))) {
+                    .js_throw => error.JsThrow,
+                    .out_of_memory => error.OutOfMemory,
+                    .not_implemented => error.NotImplemented,
+                    .stack_overflow => error.StackOverflow,
+                    else => error.UnsupportedOpcode,
+                };
+            }
+            const result: JSValue = .{ .bits = cr.val };
             if (result.isUndefined()) {
-                if (!call_env.this_initialized) {
+                if (!ce.this_initialized) {
                     const prev_r = self.switchRealm(self.construct_caller_realm);
                     defer self.restoreRealm(prev_r);
                     return self.throwError(.reference_error, "Must call super constructor in derived class before accessing 'this' or returning from derived constructor", .{});
                 }
                 if (self.adopted_super_this) |value| return value.retain();
-                return call_env.this_value.?.retain();
+                return ce.this_value.?.retain();
             } else if (!@import("builtin_helpers.zig").isObjectLike(result)) {
                 result.deinit();
                 const prev_r = self.switchRealm(self.construct_caller_realm);

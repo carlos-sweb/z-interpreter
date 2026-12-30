@@ -593,6 +593,7 @@ fn runScriptBody(self: *Interpreter, path_opt: ?[]const u8, source: []const u8) 
         return error.UncaughtException;
     };
     const result_val = if (maybe_vm_val) |v| v else blk: {
+        if (self.compile_options.use_bytecode_vm) return error.UnsupportedSyntax;
         @import("interpreter_runtime.zig").globalValidateScriptDecls(self, self.script_env.?, program) catch |err0| {
             const err = self.throwIfGap(err0);
             if (err != error.JsThrow) return err;
@@ -989,6 +990,7 @@ fn evalLegacyScriptModule(self: *Interpreter, rec: *ModuleRecord) anyerror!void 
         rec.state = .evaluated;
         return;
     }
+    if (self.compile_options.use_bytecode_vm) return error.UnsupportedSyntax;
     if (is_global_var_env) {
         try @import("interpreter_runtime.zig").globalValidateScriptDecls(self, module_env, rec.stmts);
     }
@@ -2020,6 +2022,7 @@ fn executeAsyncModule(self: *Interpreter, rec: *ModuleRecord) anyerror!void {
         capability.deinit();
         return;
     }
+    if (self.compile_options.use_bytecode_vm) return error.UnsupportedSyntax;
 
     const fs = try gc.create(FiberState);
     fs.* = .{

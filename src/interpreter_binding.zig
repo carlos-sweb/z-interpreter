@@ -1159,9 +1159,9 @@ fn asyncFromSyncFulfillTrue(ctx: *anyopaque, allocator: std.mem.Allocator, this_
 /// (performing the spec's `value.constructor` lookup and converting abrupt completions
 /// into a rejected promise after closing the sync iterator when `!done`), and returns
 /// the step Promise settling to `{ value: awaited, done }`.
-pub fn asyncFromSyncNextPromise(self: *Interpreter, iter: JSValue, next_fn: JSValue, close_on_reject_out: *bool) anyerror!JSValue {
+pub fn asyncFromSyncNextPromise(self: *Interpreter, iter: JSValue, next_fn: JSValue, args: []const JSValue, close_on_reject_out: *bool) anyerror!JSValue {
     close_on_reject_out.* = false;
-    const step_result = self.callValue(next_fn, iter, &.{}, "next") catch |err0| {
+    const step_result = self.callValue(next_fn, iter, args, "next") catch |err0| {
         const err = self.throwIfGap(err0);
         if (err == error.JsThrow) {
             const ex = self.pending_exception.?;
@@ -1288,7 +1288,7 @@ fn evalForOfIterator(
         var close_on_await_reject = false;
         var step_result: JSValue = undefined;
         if (is_await and !resolved.is_async) {
-            const step_promise = try asyncFromSyncNextPromise(self, iter, next_fn, &close_on_await_reject);
+            const step_promise = try asyncFromSyncNextPromise(self, iter, next_fn, &.{}, &close_on_await_reject);
             defer step_promise.deinit();
             step_result = self.awaitValue(fs.?, step_promise) catch |err| {
                 if (close_on_await_reject) {
