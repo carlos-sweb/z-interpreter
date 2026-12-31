@@ -1,6 +1,6 @@
 .{
     .name = .zinterpreter,
-    .version = "0.4.51",
+    .version = "0.5.0",
     .minimum_zig_version = "0.17.0",
     .fingerprint = 0x6e1d38a16b4567c5,
     .description = "A minimal tree-walking interpreter for the z-* ECMAScript engine",
@@ -26,7 +26,8 @@
             .hash = "zfunctions-0.2.17-vB_Ir-dXAQC29iVgceu6jJSLg_14mAiGjNXdnGu3pWy0",
         },
         .zvalue = .{
-            .path = "../z-value",
+            .url = "https://github.com/carlos-sweb/z-value/archive/refs/tags/v0.2.1.tar.gz",
+            .hash = "zvalue-0.2.1-DI9AtXncAQCfN1Zn8ygnOcPo50ekTdNhZcj9G8okS9FS",
         },
         .zregex = .{
             .url = "https://github.com/carlos-sweb/z-regex/archive/refs/tags/v1.0.0.tar.gz",
@@ -45,7 +46,8 @@
             .hash = "zjson-1.0.1-HTnR77sHBAA96C_tBhssOzmRKuwh0AFrJ6p_zu79f17j",
         },
         .zstring = .{
-            .path = "../z-string",
+            .url = "https://github.com/carlos-sweb/z-string/archive/refs/tags/v0.6.0.tar.gz",
+            .hash = "z_string-0.6.0-_tPTB1A_cwATnHW70wISBRbNiAOOAFHpvRoQ_zYXbad6",
         },
         .zdate = .{
             .url = "https://github.com/carlos-sweb/z-date/archive/refs/tags/v0.1.0.tar.gz",
@@ -56,7 +58,8 @@
             .hash = "zarray-0.1.0--NF-nWF8AgDOOlJG4-WFBcTJAF3boMsVfLoL2qNeE26Z",
         },
         .zobject = .{
-            .path = "../z-object",
+            .url = "https://github.com/carlos-sweb/z-object/archive/refs/tags/v0.3.0.tar.gz",
+            .hash = "zobject-0.3.0-dBSRhOz7AgB5myY-NR6GgZxdcXJfDulPdl6gXbeIHj5Y",
         },
         .zmap = .{
             .url = "https://github.com/carlos-sweb/z-map/archive/refs/tags/0.1.0.tar.gz",
