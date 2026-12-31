@@ -1836,7 +1836,7 @@ fn readAlphabetOption(self: *Interpreter, opts: JSValue) anyerror!uint8_encoding
     defer v.deinit();
     if (v.tag() == .undefined) return .base64;
     if (v.tag() != .string) return self.throwError(.type_error, "alphabet option must be a string", .{});
-    const s = v.asString().value.data;
+    const s = v.asString().value.slice();
     if (std.mem.eql(u8, s, "base64")) return .base64;
     if (std.mem.eql(u8, s, "base64url")) return .base64url;
     return self.throwError(.type_error, "Invalid base64 alphabet: {s}", .{s});
@@ -1847,7 +1847,7 @@ fn readLastChunkOption(self: *Interpreter, opts: JSValue) anyerror!uint8_encodin
     defer v.deinit();
     if (v.tag() == .undefined) return .loose;
     if (v.tag() != .string) return self.throwError(.type_error, "lastChunkHandling option must be a string", .{});
-    const s = v.asString().value.data;
+    const s = v.asString().value.slice();
     if (std.mem.eql(u8, s, "loose")) return .loose;
     if (std.mem.eql(u8, s, "strict")) return .strict;
     if (std.mem.eql(u8, s, "stop-before-partial")) return .stop_before_partial;
@@ -1877,7 +1877,7 @@ fn uint8FromBase64(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, a
     const has_opts = try uint8ValidateOptionsObj(self, arg(args, 1));
     const alphabet = if (has_opts) try readAlphabetOption(self, arg(args, 1)) else uint8_encoding.Alphabet.base64;
     const last_chunk = if (has_opts) try readLastChunkOption(self, arg(args, 1)) else uint8_encoding.LastChunkHandling.loose;
-    const decoded = uint8_encoding.decodeBase64Alloc(allocator, str_arg.asString().value.data, alphabet, last_chunk) catch |err| switch (err) {
+    const decoded = uint8_encoding.decodeBase64Alloc(allocator, str_arg.asString().value.slice(), alphabet, last_chunk) catch |err| switch (err) {
         error.SyntaxError => return self.throwError(.syntax_error, "Invalid base64 string", .{}),
         error.OutOfMemory => return error.OutOfMemory,
     };
@@ -1890,7 +1890,7 @@ fn uint8FromHex(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args
     const self = interp(ctx);
     const str_arg = arg(args, 0);
     if (str_arg.tag() != .string) return self.throwError(.type_error, "Uint8Array.fromHex requires a string", .{});
-    const decoded = uint8_encoding.decodeHexAlloc(allocator, str_arg.asString().value.data) catch |err| switch (err) {
+    const decoded = uint8_encoding.decodeHexAlloc(allocator, str_arg.asString().value.slice()) catch |err| switch (err) {
         error.SyntaxError => return self.throwError(.syntax_error, "Invalid hex string", .{}),
         error.OutOfMemory => return error.OutOfMemory,
     };
@@ -1953,7 +1953,7 @@ fn uint8SetFromBase64(ctx: *anyopaque, allocator: Allocator, this_value: JSValue
     }
     const ab = &ta.value.owner.asArrayBuffer().value;
     const dst = ab.bytes[ta.value.byte_offset .. ta.value.byte_offset + ta.value.length()];
-    const res = uint8_encoding.decodeBase64Into(str_arg.asString().value.data, alphabet, last_chunk, dst) catch |err| switch (err) {
+    const res = uint8_encoding.decodeBase64Into(str_arg.asString().value.slice(), alphabet, last_chunk, dst) catch |err| switch (err) {
         error.SyntaxError => return self.throwError(.syntax_error, "Invalid base64 string", .{}),
     };
     return makeReadWrittenObj(self, res);
@@ -1973,7 +1973,7 @@ fn uint8SetFromHex(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, a
     }
     const ab = &ta.value.owner.asArrayBuffer().value;
     const dst = ab.bytes[ta.value.byte_offset .. ta.value.byte_offset + ta.value.length()];
-    const res = uint8_encoding.decodeHexInto(str_arg.asString().value.data, dst) catch |err| switch (err) {
+    const res = uint8_encoding.decodeHexInto(str_arg.asString().value.slice(), dst) catch |err| switch (err) {
         error.SyntaxError => return self.throwError(.syntax_error, "Invalid hex string", .{}),
     };
     return makeReadWrittenObj(self, res);

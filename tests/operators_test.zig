@@ -11,7 +11,7 @@ test "arithmetic" {
 test "string concatenation via +" {
     try helpers.runAndCheck("'a' + 1;", {}, struct {
         fn check(_: void, r: helpers.Result) !void {
-            try testing.expectEqualStrings("a1", r.value.asString().value.data);
+            try testing.expectEqualStrings("a1", r.value.asString().value.slice());
         }
     }.check);
 }
@@ -52,7 +52,7 @@ test "logical operators" {
     try helpers.expectNumber("1 && 5;", 5);
     try helpers.runAndCheck("null ?? 'd';", {}, struct {
         fn check(_: void, r: helpers.Result) !void {
-            try testing.expectEqualStrings("d", r.value.asString().value.data);
+            try testing.expectEqualStrings("d", r.value.asString().value.slice());
         }
     }.check);
 }

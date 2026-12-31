@@ -91,7 +91,7 @@ fn requireString(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, met
     }
     const self = interp(ctx);
     const v = self.unboxPrimitiveWrapper(this_value) orelse this_value;
-    if (v.tag() == .string) return allocator.dupe(u8, v.asString().value.data);
+    if (v.tag() == .string) return allocator.dupe(u8, v.asString().value.slice());
     // toDisplayStringJS (not the pure coercion.toDisplayString): a
     // plain object with a real .toString()/.valueOf()/@@toPrimitive
     // needs the interpreter to actually call it (real ToPrimitive),
@@ -109,7 +109,7 @@ pub fn argString(self: *Interpreter, allocator: Allocator, args: []const JSValue
 fn stringToUpperCase(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
     _ = args;
     if (this_value.isString()) {
-        const raw = this_value.asString().value.data;
+        const raw = this_value.asString().value.slice();
         if (raw.len <= 64) {
             var sbuf: [64]u8 = undefined;
             var all_ascii = true;
@@ -133,7 +133,7 @@ fn stringToUpperCase(ctx: *anyopaque, allocator: Allocator, this_value: JSValue,
 fn stringToLowerCase(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []const JSValue) anyerror!JSValue {
     _ = args;
     if (this_value.isString()) {
-        const raw = this_value.asString().value.data;
+        const raw = this_value.asString().value.slice();
         if (raw.len <= 64) {
             var sbuf: [64]u8 = undefined;
             var all_ascii = true;
@@ -305,7 +305,7 @@ pub fn stringCharCodeAt(ctx: *anyopaque, allocator: Allocator, this_value: JSVal
     const a0 = arg(args, 0);
     if (this_value.isString() and (a0.isNumber() or a0.isUndefined())) {
         const sbox = this_value.asString();
-        const data = sbox.value.data;
+        const data = sbox.value.slice();
         const idx: isize = if (a0.isUndefined()) 0 else toIntSat(a0.asNumber());
         if (idx < 0) return JSValue.fromNumber(std.math.nan(f64));
         const u_idx: usize = @intCast(idx);
@@ -326,7 +326,7 @@ pub fn stringCodePointAt(ctx: *anyopaque, allocator: Allocator, this_value: JSVa
     const a0 = arg(args, 0);
     if (this_value.isString() and (a0.isNumber() or a0.isUndefined())) {
         const sbox = this_value.asString();
-        const data = sbox.value.data;
+        const data = sbox.value.slice();
         const idx: isize = if (a0.isUndefined()) 0 else toIntSat(a0.asNumber());
         if (idx < 0) return JSValue.UNDEFINED;
         const u_idx: usize = @intCast(idx);
@@ -437,7 +437,7 @@ fn stringConcat(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args
     }
     for (args) |a| {
         if (a.tag() == .string) {
-            try pieces.append(allocator, a.asString().value.data);
+            try pieces.append(allocator, a.asString().value.slice());
         } else {
             const s = try self.toDisplayStringJS(allocator, a);
             try owned.append(allocator, s);
@@ -455,8 +455,8 @@ fn stringLocaleCompare(ctx: *anyopaque, allocator: Allocator, this_value: JSValu
     defer allocator.free(data);
     const other = try self.toDisplayStringJS(allocator, arg(args, 0));
     defer allocator.free(other);
-    const z_data = zstring.ZString{ .data = data };
-    const z_other = zstring.ZString{ .data = other };
+    const z_data = zstring.ZString.init(data);
+    const z_other = zstring.ZString.init(other);
     const norm_data = z_data.normalizeStrict(allocator, "NFC") catch null;
     defer if (norm_data) |nd| allocator.free(nd);
     const norm_other = z_other.normalizeStrict(allocator, "NFC") catch null;
@@ -474,7 +474,7 @@ fn stringIsWellFormed(ctx: *anyopaque, allocator: Allocator, this_value: JSValue
     _ = args;
     const data = try requireString(ctx, allocator, this_value, "isWellFormed");
     defer allocator.free(data);
-    const zstr = zstring.ZString{ .data = data };
+    const zstr = zstring.ZString.init(data);
     return JSValue.fromBool(zstr.isWellFormed());
 }
 
@@ -519,7 +519,7 @@ fn stringNormalize(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, a
         break :blk s;
     };
     defer if (form_str) |s| allocator.free(s);
-    const zstr = zstring.ZString{ .data = data };
+    const zstr = zstring.ZString.init(data);
     const out = zstr.normalizeStrict(allocator, form_str) catch |err| switch (err) {
         error.InvalidNormalizationForm => return self.throwError(.range_error, "The normalization form should be one of 'NFC', 'NFD', 'NFKC', or 'NFKD'", .{}),
         else => return err,

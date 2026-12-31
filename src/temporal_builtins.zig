@@ -136,7 +136,7 @@ fn optionalTemporalString(self: *Interpreter, obj: JSValue, key: []const u8) any
     const v = obj.asObject().value.get(key) orelse return null;
     if (v.tag() == .undefined) return null;
     if (v.tag() != .string) return self.throwError(.type_error, "{s} must be a string", .{key});
-    return v.asString().value.data;
+    return v.asString().value.slice();
 }
 
 /// Plain `with()` methods use Get so proxies and accessors remain observable.
@@ -185,7 +185,7 @@ fn optionalBagCalendar(self: *Interpreter, obj: JSValue) anyerror!?[]const u8 {
 
 fn calendarFromValue(self: *Interpreter, value: JSValue) anyerror!?[]const u8 {
     if (value.isUndefined()) return null;
-    if (value.isString()) return try surfaceCalendar(self, value.asString().value.data);
+    if (value.isString()) return try surfaceCalendar(self, value.asString().value.slice());
     if (value.isTemporal()) switch (value.asTemporal().value) {
         .plain_date => |date| return date.calendarId(),
         .plain_date_time => |date_time| return date_time.calendarId(),
@@ -200,7 +200,7 @@ fn calendarFromValue(self: *Interpreter, value: JSValue) anyerror!?[]const u8 {
 fn optionalConstructorCalendar(self: *Interpreter, value: JSValue) anyerror!?[]const u8 {
     if (value.isUndefined()) return null;
     if (!value.isString()) return self.throwError(.type_error, "calendar must be a string", .{});
-    return value.asString().value.data;
+    return value.asString().value.slice();
 }
 
 fn validateConstructorCalendar(self: *Interpreter, calendar: ?[]const u8) anyerror!void {
@@ -291,7 +291,7 @@ fn readDisambiguation(self: *Interpreter, options: JSValue) anyerror!ztemporal.D
     const v = options.asObject().value.get("disambiguation") orelse return .compatible;
     if (v.tag() == .undefined) return .compatible;
     if (v.tag() != .string) return self.throwError(.type_error, "disambiguation must be a string", .{});
-    const s = v.asString().value.data;
+    const s = v.asString().value.slice();
     if (std.mem.eql(u8, s, "compatible")) return .compatible;
     if (std.mem.eql(u8, s, "earlier")) return .earlier;
     if (std.mem.eql(u8, s, "later")) return .later;
@@ -308,7 +308,7 @@ fn readOffsetOption(self: *Interpreter, options: JSValue) anyerror!ztemporal.Off
     const v = options.asObject().value.get("offset") orelse return .reject;
     if (v.tag() == .undefined) return .reject;
     if (v.tag() != .string) return self.throwError(.type_error, "offset must be a string", .{});
-    const s = v.asString().value.data;
+    const s = v.asString().value.slice();
     if (std.mem.eql(u8, s, "use")) return .use;
     if (std.mem.eql(u8, s, "prefer")) return .prefer;
     if (std.mem.eql(u8, s, "ignore")) return .ignore;
@@ -389,7 +389,7 @@ fn readPlainRoundingOptionsGeneric(self: *Interpreter, comptime T: type, options
     var out: T = .{ .roundingMode = default_mode };
     if (!is_difference and options.tag() == .string) {
         // A bare unit string is shorthand for { smallestUnit: options }.
-        out.smallestUnit = try unitFromString(self, options.asString().value.data, "smallestUnit");
+        out.smallestUnit = try unitFromString(self, options.asString().value.slice(), "smallestUnit");
         return out;
     }
     try surfaceOptions(self, options);
@@ -430,7 +430,7 @@ fn readRequiredPlainRoundOptions(self: *Interpreter, options: JSValue) anyerror!
     if (options.tag() == .undefined)
         return self.throwError(.type_error, "round() requires an options object", .{});
     if (options.tag() == .string) {
-        return .{ .smallestUnit = try unitFromString(self, options.asString().value.data, "smallestUnit") };
+        return .{ .smallestUnit = try unitFromString(self, options.asString().value.slice(), "smallestUnit") };
     }
     try surfaceOptions(self, options);
 
@@ -479,7 +479,7 @@ fn requireTemporal(self: *Interpreter, v: JSValue, comptime tag: std.meta.Tag(Te
 /// object with any of the 10 duration fields (missing ones default to 0).
 fn coerceDuration(self: *Interpreter, v: JSValue) anyerror!ztemporal.Duration {
     if (v.tag() == .temporal and v.asTemporal().value == .duration) return v.asTemporal().value.duration;
-    if (v.tag() == .string) return ztemporal.Duration.from(.{ .string = v.asString().value.data }) catch |e| temporalErr(self, e);
+    if (v.tag() == .string) return ztemporal.Duration.from(.{ .string = v.asString().value.slice() }) catch |e| temporalErr(self, e);
     if (v.tag() == .proxy) {
         const days = try observableDurationNumber(self, v, "days");
         const hours = try observableDurationNumber(self, v, "hours");
@@ -535,7 +535,7 @@ fn coercePlainDate(self: *Interpreter, v: JSValue, overflow: Overflow) anyerror!
         .zoned_date_time => |zoned| return zoned.toPlainDate(self.gc_allocator, ioHandle()) catch |e| temporalErr(self, e),
         else => {},
     };
-    if (v.tag() == .string) return ztemporal.PlainDate.from(.{ .string = v.asString().value.data }, .{}) catch |e| temporalErr(self, e);
+    if (v.tag() == .string) return ztemporal.PlainDate.from(.{ .string = v.asString().value.slice() }, .{}) catch |e| temporalErr(self, e);
     if (v.tag() == .proxy) return plainDateFromObservedBag(self, v, JSValue.UNDEFINED);
     if (v.tag() != .object) return self.throwError(.type_error, "Temporal.PlainDate.from requires a string or an object", .{});
     const month_code = try optionalBagMonthCode(self, v);
@@ -571,7 +571,7 @@ fn coercePlainTime(self: *Interpreter, v: JSValue, overflow: Overflow) anyerror!
         .zoned_date_time => |zoned| return zoned.toPlainTime(self.gc_allocator, ioHandle()) catch |e| temporalErr(self, e),
         else => {},
     };
-    if (v.tag() == .string) return ztemporal.PlainTime.from(.{ .string = v.asString().value.data }, .{}) catch |e| temporalErr(self, e);
+    if (v.tag() == .string) return ztemporal.PlainTime.from(.{ .string = v.asString().value.slice() }, .{}) catch |e| temporalErr(self, e);
     if (v.tag() == .proxy) return plainTimeFromObservedBag(self, v, overflow);
     if (v.tag() != .object) return self.throwError(.type_error, "Temporal.PlainTime.from requires a string or an object", .{});
     return ztemporal.PlainTime.from(.{
@@ -595,7 +595,7 @@ fn coercePlainDateTime(self: *Interpreter, v: JSValue, overflow: Overflow) anyer
         .zoned_date_time => |zoned| return zoned.toPlainDateTime(self.gc_allocator, ioHandle()) catch |e| temporalErr(self, e),
         else => {},
     };
-    if (v.tag() == .string) return ztemporal.PlainDateTime.from(.{ .string = v.asString().value.data }, .{}) catch |e| temporalErr(self, e);
+    if (v.tag() == .string) return ztemporal.PlainDateTime.from(.{ .string = v.asString().value.slice() }, .{}) catch |e| temporalErr(self, e);
     if (v.tag() == .proxy) return plainDateTimeFromObservedBag(self, v, JSValue.UNDEFINED, false);
     if (v.tag() != .object) return self.throwError(.type_error, "Temporal.PlainDateTime.from requires a string or an object", .{});
     const month_code = try optionalBagMonthCode(self, v);
@@ -642,7 +642,7 @@ fn coerceInstant(self: *Interpreter, allocator: Allocator, v: JSValue) anyerror!
         return ztemporal.Instant.from(.{ .string = s }) catch |e| temporalErr(self, e);
     }
     if (v.tag() != .string) return self.throwError(.type_error, "Temporal.Instant.from requires a string", .{});
-    return ztemporal.Instant.from(.{ .string = v.asString().value.data }) catch |e| temporalErr(self, e);
+    return ztemporal.Instant.from(.{ .string = v.asString().value.slice() }) catch |e| temporalErr(self, e);
 }
 
 fn coercePlainYearMonth(self: *Interpreter, v: JSValue, overflow: Overflow) anyerror!ztemporal.PlainYearMonth {
@@ -653,7 +653,7 @@ fn coercePlainYearMonth(self: *Interpreter, v: JSValue, overflow: Overflow) anye
         .zoned_date_time => |zoned| return zoned.toPlainYearMonth(self.gc_allocator, ioHandle()) catch |e| temporalErr(self, e),
         else => {},
     };
-    if (v.tag() == .string) return ztemporal.PlainYearMonth.from(.{ .string = v.asString().value.data }, .{}) catch |e| temporalErr(self, e);
+    if (v.tag() == .string) return ztemporal.PlainYearMonth.from(.{ .string = v.asString().value.slice() }, .{}) catch |e| temporalErr(self, e);
     if (v.tag() == .proxy) return plainYearMonthFromObservedBag(self, v, JSValue.UNDEFINED, false);
     if (v.tag() != .object) return self.throwError(.type_error, "Temporal.PlainYearMonth.from requires a string or an object", .{});
     const month_code = try optionalBagMonthCode(self, v);
@@ -671,7 +671,7 @@ fn coercePlainMonthDay(self: *Interpreter, v: JSValue, overflow: Overflow) anyer
         .zoned_date_time => |zoned| return zoned.toPlainMonthDay(self.gc_allocator, ioHandle()) catch |e| temporalErr(self, e),
         else => {},
     };
-    if (v.tag() == .string) return ztemporal.PlainMonthDay.from(.{ .string = v.asString().value.data }, .{}) catch |e| temporalErr(self, e);
+    if (v.tag() == .string) return ztemporal.PlainMonthDay.from(.{ .string = v.asString().value.slice() }, .{}) catch |e| temporalErr(self, e);
     if (v.tag() != .object) return self.throwError(.type_error, "Temporal.PlainMonthDay.from requires a string or an object", .{});
     const month_code = try optionalBagMonthCode(self, v);
     const month = try optionalI32(self, v, "month");
@@ -779,7 +779,7 @@ fn plainDateFrom(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, arg
     if (Interpreter.isPrimitiveTag(value) and !value.isString())
         return self.throwError(.type_error, "Temporal.PlainDate.from requires a string or an object", .{});
     if (value.isString())
-        _ = ztemporal.iso_string.parsePlainDate(value.asString().value.data) catch |e| return temporalErr(self, e);
+        _ = ztemporal.iso_string.parsePlainDate(value.asString().value.slice()) catch |e| return temporalErr(self, e);
     const pd = if (value.isProxy())
         try plainDateFromObservedBag(self, value, options)
     else blk: {
@@ -1226,7 +1226,7 @@ fn plainDateTimeFromObservedBag(self: *Interpreter, fields: JSValue, options: JS
         const primitive = try self.toPrimitive(month_code_value, .string);
         defer primitive.deinit();
         if (primitive.tag() != .string) return self.throwError(.type_error, "monthCode must be a string", .{});
-        const code = try self.gc_allocator.dupe(u8, primitive.asString().value.data);
+        const code = try self.gc_allocator.dupe(u8, primitive.asString().value.slice());
         owned_month_code = code;
         // Syntax precedes year coercion; suitability remains native validation.
         if ((code.len != 3 and code.len != 4) or code[0] != 'M' or
@@ -1269,7 +1269,7 @@ fn plainDateTimeFrom(ctx: *anyopaque, allocator: Allocator, this_value: JSValue,
     if (Interpreter.isPrimitiveTag(value) and value.tag() != .string)
         return self.throwError(.type_error, "Temporal.PlainDateTime.from requires a string or an object", .{});
     if (value.tag() == .string)
-        _ = ztemporal.iso_string.parsePlainDateTime(value.asString().value.data) catch |e| return temporalErr(self, e);
+        _ = ztemporal.iso_string.parsePlainDateTime(value.asString().value.slice()) catch |e| return temporalErr(self, e);
     const pdt = if (value.tag() == .object or value.tag() == .proxy)
         try plainDateTimeFromObservedBag(self, value, options, true)
     else blk: {
@@ -1666,7 +1666,7 @@ fn readInstantRoundOptions(self: *Interpreter, options: JSValue) anyerror!RoundO
     if (options.tag() == .undefined)
         return self.throwError(.type_error, "round() requires an options object", .{});
     if (options.tag() == .string) {
-        return .{ .smallestUnit = try unitFromString(self, options.asString().value.data, "smallestUnit") };
+        return .{ .smallestUnit = try unitFromString(self, options.asString().value.slice(), "smallestUnit") };
     }
     try surfaceOptions(self, options);
 
@@ -1727,7 +1727,7 @@ fn instToZonedDateTimeISO(ctx: *anyopaque, allocator: Allocator, this_value: JSV
     const inst = try instSelf(self, this_value);
     const tz_arg = arg(args, 0);
     if (tz_arg.tag() != .string) return self.throwError(.type_error, "timeZone must be a string", .{});
-    const zdt = inst.toZonedDateTimeISO(allocator, ioHandle(), tz_arg.asString().value.data) catch |e| return temporalErr(self, e);
+    const zdt = inst.toZonedDateTimeISO(allocator, ioHandle(), tz_arg.asString().value.slice()) catch |e| return temporalErr(self, e);
     return self.gcNewTemporal(.{ .zoned_date_time = zdt });
 }
 
@@ -1867,7 +1867,7 @@ fn readDurationCompareOptions(self: *Interpreter, options: JSValue) anyerror!?zt
         else => {},
     };
     if (v.tag() == .string) {
-        const text = v.asString().value.data;
+        const text = v.asString().value.slice();
         if (relativeToHasTimeZoneAnnotation(text))
             return .{ .zonedDateTime = try coerceZonedDateTime(self, self.gc_allocator, v, .constrain, .compatible, .reject) };
         if (std.mem.indexOfAny(u8, text, "Tt ") != null)
@@ -2016,7 +2016,7 @@ fn readRelativeTo(self: *Interpreter, options: JSValue) anyerror!?ztemporal.Dura
     if (v.tag() == .string) {
         // A bracket annotation without '=' is a time-zone annotation. A
         // calendar annotation remains a PlainDate relativeTo.
-        const text = v.asString().value.data;
+        const text = v.asString().value.slice();
         if (relativeToHasTimeZoneAnnotation(text))
             return .{ .zonedDateTime = try coerceZonedDateTime(self, self.gc_allocator, v, .constrain, .compatible, .reject) };
         if (std.mem.indexOfAny(u8, text, "Tt ") != null)
@@ -2127,7 +2127,7 @@ fn readDurationRoundOptions(self: *Interpreter, options: JSValue, allocator: All
         // The specification creates a null-prototype { smallestUnit } record.
         // Do not inspect Object.prototype-backed option fields on this path.
         return .{
-            .smallestUnit = try unitFromString(self, options.asString().value.data, "smallestUnit"),
+            .smallestUnit = try unitFromString(self, options.asString().value.slice(), "smallestUnit"),
             .allocator = allocator,
             .io = ioHandle(),
         };
@@ -2177,7 +2177,7 @@ fn readDurationTotalOptions(self: *Interpreter, options: JSValue, allocator: All
     if (options.tag() == .undefined) return self.throwError(.type_error, "total() requires an options object", .{});
     if (options.tag() == .string) {
         // The shorthand is a conceptual null-prototype { unit } object.
-        return .{ .unit = try unitFromString(self, options.asString().value.data, "unit"), .allocator = allocator, .io = ioHandle() };
+        return .{ .unit = try unitFromString(self, options.asString().value.slice(), "unit"), .allocator = allocator, .io = ioHandle() };
     }
     try surfaceOptions(self, options);
 
@@ -2284,7 +2284,7 @@ fn plainYearMonthFromObservedBag(self: *Interpreter, fields: JSValue, options: J
         const primitive = try self.toPrimitive(month_code_value, .string);
         defer primitive.deinit();
         if (primitive.tag() != .string) return self.throwError(.type_error, "monthCode must be a string", .{});
-        const code = try self.gc_allocator.dupe(u8, primitive.asString().value.data);
+        const code = try self.gc_allocator.dupe(u8, primitive.asString().value.slice());
         owned_month_code = code;
         // Syntax precedes year coercion; suitability remains native validation.
         if ((code.len != 3 and code.len != 4) or code[0] != 'M' or
@@ -2318,7 +2318,7 @@ fn plainYearMonthFrom(ctx: *anyopaque, allocator: Allocator, this_value: JSValue
     if (Interpreter.isPrimitiveTag(value) and value.tag() != .string)
         return self.throwError(.type_error, "Temporal.PlainYearMonth.from requires a string or an object", .{});
     if (value.tag() == .string)
-        _ = ztemporal.iso_string.parsePlainYearMonth(value.asString().value.data) catch |e| return temporalErr(self, e);
+        _ = ztemporal.iso_string.parsePlainYearMonth(value.asString().value.slice()) catch |e| return temporalErr(self, e);
     const pym = if (value.tag() == .object or value.tag() == .proxy)
         try plainYearMonthFromObservedBag(self, value, options, true)
     else blk: {
@@ -2697,7 +2697,7 @@ fn zonedDateTimeConstructor(ctx: *anyopaque, allocator: Allocator, this_value: J
     const tz_arg = arg(args, 1);
     if (tz_arg.tag() != .string) return self.throwError(.type_error, "timeZone must be a string", .{});
     const calendar = try optionalConstructorCalendar(self, arg(args, 2));
-    const zdt = ztemporal.ZonedDateTime.init(allocator, ioHandle(), ns, tz_arg.asString().value.data, calendar) catch |e| return temporalErr(self, e);
+    const zdt = ztemporal.ZonedDateTime.init(allocator, ioHandle(), ns, tz_arg.asString().value.slice(), calendar) catch |e| return temporalErr(self, e);
     return constructedTemporal(self, .{ .zoned_date_time = zdt });
 }
 
@@ -2786,7 +2786,7 @@ fn zonedDateTimeMonthCodeFromValue(self: *Interpreter, value: JSValue, strict_mo
         const primitive = try self.toPrimitive(value, .string);
         defer primitive.deinit();
         if (primitive.tag() != .string) return self.throwError(.type_error, "monthCode must be a string", .{});
-        break :blk try self.gc_allocator.dupe(u8, primitive.asString().value.data);
+        break :blk try self.gc_allocator.dupe(u8, primitive.asString().value.slice());
     } else try self.toDisplayStringJS(self.gc_allocator, value);
     errdefer self.gc_allocator.free(code);
     // Month-code syntax is checked before later field conversions. Its
@@ -2804,12 +2804,12 @@ fn zonedDateTimeMonthCodeFromValue(self: *Interpreter, value: JSValue, strict_mo
 /// for objects, but reject primitive values other than strings.
 fn zonedDateTimeOffsetFromValue(self: *Interpreter, value: JSValue, coerce_objects: bool) anyerror!?[]u8 {
     if (value.tag() == .undefined) return null;
-    if (value.tag() == .string) return try self.gc_allocator.dupe(u8, value.asString().value.data);
+    if (value.tag() == .string) return try self.gc_allocator.dupe(u8, value.asString().value.slice());
     if (coerce_objects and !Interpreter.isPrimitiveTag(value)) {
         const primitive = try self.toPrimitive(value, .string);
         defer primitive.deinit();
         if (primitive.tag() != .string) return self.throwError(.type_error, "Temporal offset must be a string", .{});
-        return try self.gc_allocator.dupe(u8, primitive.asString().value.data);
+        return try self.gc_allocator.dupe(u8, primitive.asString().value.slice());
     }
     return self.throwError(.type_error, "Temporal offset must be a string", .{});
 }
@@ -2886,7 +2886,7 @@ fn zonedDateTimeFromRawBag(self: *Interpreter, allocator: Allocator, raw: *const
 fn coerceZonedDateTime(self: *Interpreter, allocator: Allocator, v: JSValue, overflow: Overflow, disambiguation: ztemporal.Disambiguation, offset_option: ztemporal.OffsetOption) anyerror!ztemporal.ZonedDateTime {
     if (v.tag() == .temporal and v.asTemporal().value == .zoned_date_time) return v.asTemporal().value.zoned_date_time;
     if (v.tag() == .string) return ztemporal.ZonedDateTime.from(allocator, ioHandle(), .{
-        .string = v.asString().value.data,
+        .string = v.asString().value.slice(),
     }, .{
         .overflow = overflow,
         .offset = offset_option,
@@ -2912,7 +2912,7 @@ fn zonedDateTimeFrom(ctx: *anyopaque, allocator: Allocator, this_value: JSValue,
         // ISO parsing precedes option access. Use `ignore` only for this
         // syntax preflight: user-supplied offset policy still governs the
         // actual conversion below.
-        _ = ztemporal.ZonedDateTime.from(allocator, ioHandle(), .{ .string = item.asString().value.data }, .{
+        _ = ztemporal.ZonedDateTime.from(allocator, ioHandle(), .{ .string = item.asString().value.slice() }, .{
             .overflow = .constrain,
             .offset = .ignore,
             .disambiguation = .compatible,
@@ -3267,7 +3267,7 @@ fn nowInstant(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: 
 fn resolveTimeZoneArg(self: *Interpreter, allocator: Allocator, tz_arg: JSValue) anyerror![]u8 {
     if (tz_arg.tag() != .undefined) {
         if (tz_arg.tag() != .string) return self.throwError(.type_error, "timeZone must be a string", .{});
-        return try allocator.dupe(u8, tz_arg.asString().value.data);
+        return try allocator.dupe(u8, tz_arg.asString().value.slice());
     }
     if (comptime @import("builtin").os.tag == .windows) {
         return try allocator.dupe(u8, "UTC");
@@ -3654,7 +3654,7 @@ fn surfaceTime(self: *Interpreter, value: JSValue) anyerror!ztemporal.PlainTime 
         .zoned_date_time => |v| return v.toPlainTime(self.gc_allocator, ioHandle()) catch |e| temporalErr(self, e),
         else => {},
     };
-    if (value.tag() == .string) return ztemporal.PlainTime.from(.{ .string = value.asString().value.data }, .{}) catch |e| temporalErr(self, e);
+    if (value.tag() == .string) return ztemporal.PlainTime.from(.{ .string = value.asString().value.slice() }, .{}) catch |e| temporalErr(self, e);
     return ztemporal.PlainTime.from(.{ .fields = try surfaceFields(self, value, ztemporal.PlainTime.Fields) }, .{}) catch |e| temporalErr(self, e);
 }
 
@@ -3677,7 +3677,7 @@ fn surfaceDuration(self: *Interpreter, value: JSValue) anyerror!ztemporal.Durati
 fn surfaceZone(self: *Interpreter, value: JSValue) anyerror![]const u8 {
     if (value.tag() == .temporal and value.asTemporal().value == .zoned_date_time) return value.asTemporal().value.zoned_date_time.timeZoneId();
     if (value.tag() != .string) return self.throwError(.type_error, "Time zone must be a string or ZonedDateTime", .{});
-    return surfaceZoneText(self, value.asString().value.data);
+    return surfaceZoneText(self, value.asString().value.slice());
 }
 
 fn surfaceZoneText(self: *Interpreter, text: []const u8) anyerror![]const u8 {
@@ -3843,7 +3843,7 @@ fn surfaceZdtArithmetic(comptime subtract: bool) NativeFn {
 
 fn surfaceZoned(self: *Interpreter, allocator: Allocator, item: JSValue) anyerror!ztemporal.ZonedDateTime {
     if (item.tag() == .temporal and item.asTemporal().value == .zoned_date_time) return item.asTemporal().value.zoned_date_time;
-    if (item.tag() == .string) return ztemporal.ZonedDateTime.from(allocator, ioHandle(), .{ .string = item.asString().value.data }, .{}) catch |e| temporalErr(self, e);
+    if (item.tag() == .string) return ztemporal.ZonedDateTime.from(allocator, ioHandle(), .{ .string = item.asString().value.slice() }, .{}) catch |e| temporalErr(self, e);
     try surfaceObject(self, item);
     var fields: ztemporal.ZonedDateTime.Fields = .{};
     defer freeSurfaceFields(self, fields);
@@ -3860,12 +3860,12 @@ fn surfaceZoned(self: *Interpreter, allocator: Allocator, item: JSValue) anyerro
     defer offset_value.deinit();
     fields.offset = switch (offset_value.unpack()) {
         .undefined => null,
-        .string => try self.gc_allocator.dupe(u8, offset_value.asString().value.data),
+        .string => try self.gc_allocator.dupe(u8, offset_value.asString().value.slice()),
         .object, .proxy => blk: {
             const primitive = try self.toPrimitive(offset_value, .string);
             defer primitive.deinit();
             if (primitive.tag() != .string) return self.throwError(.type_error, "Temporal offset must be a string", .{});
-            break :blk try self.gc_allocator.dupe(u8, primitive.asString().value.data);
+            break :blk try self.gc_allocator.dupe(u8, primitive.asString().value.slice());
         },
         else => return self.throwError(.type_error, "Temporal offset must be a string", .{}),
     };
@@ -3923,7 +3923,7 @@ fn readZonedDateTimeDifferenceOptions(self: *Interpreter, options: JSValue) anye
 fn surfaceRounding(self: *Interpreter, options: JSValue, comptime T: type, default_mode: RoundingMode, shorthand: bool) anyerror!T {
     var result: T = .{ .roundingMode = default_mode };
     if (shorthand and options.tag() == .string) {
-        result.smallestUnit = try unitFromString(self, options.asString().value.data, "smallestUnit");
+        result.smallestUnit = try unitFromString(self, options.asString().value.slice(), "smallestUnit");
         return result;
     }
     try surfaceOptions(self, options);
@@ -3978,7 +3978,7 @@ fn readZonedDateTimeRoundOptions(self: *Interpreter, options: JSValue) anyerror!
     if (options.tag() == .undefined)
         return self.throwError(.type_error, "round requires options", .{});
     if (options.tag() == .string) {
-        return .{ .smallestUnit = try unitFromString(self, options.asString().value.data, "smallestUnit") };
+        return .{ .smallestUnit = try unitFromString(self, options.asString().value.slice(), "smallestUnit") };
     }
     try surfaceOptions(self, options);
 

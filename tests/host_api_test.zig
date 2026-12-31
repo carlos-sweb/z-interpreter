@@ -371,7 +371,7 @@ test "host_api new_fast_fn guards, bytecode VM dispatch, and exception restore" 
         const caught = try interp.run("let caughtVal; try { addScaled(1); } catch (e) { caughtVal = e; } caughtVal;");
         defer caught.deinit();
         try std.testing.expect(caught.isString());
-        try std.testing.expectEqualStrings("need 2 args", caught.asString().value.data);
+        try std.testing.expectEqualStrings("need 2 args", caught.asString().value.slice());
         try std.testing.expectEqual(@as(u32, 0), interp.no_gc_depth);
         try std.testing.expectEqual(@as(u32, 0), interp.no_reenter_js_depth);
     }
@@ -618,4 +618,102 @@ test "host_api new_promise resolved via post_loop_task from secondary thread" {
     const rv = try interp.run("globalThis.resolvedVal");
     defer rv.deinit();
     try std.testing.expectEqual(@as(f64, 777), rv.asNumber());
+}
+
+test "host_api new_external_string_utf8 zero-copy, JS ops, single finalizer, len 0, and OOM" {
+    const ExtStrCtx = struct {
+        fin_calls: usize = 0,
+        last_ptr: ?[*]const u8 = null,
+        last_len: usize = 0,
+
+        fn finalize(ptr: [*]const u8, len: usize, ctx: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.fin_calls += 1;
+            self.last_ptr = ptr;
+            self.last_len = len;
+        }
+    };
+
+    const ext_payload = "SQLite_row_zero_copy_payload_😀";
+    var st: ExtStrCtx = .{};
+    {
+        var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+        defer out.deinit();
+        var interp = try Interpreter.init(std.testing.allocator, &out.writer);
+        defer interp.deinit();
+        const rt: *abi_rt.RtHandle = @ptrCast(&interp);
+        const api = abi_rt.zrt_host_api();
+
+        // Verify SSO string_slice returns a stable inline address inside the LeafRc box.
+        const sso_res = api.new_string_utf8(rt, "sso_stable_key", 14);
+        try std.testing.expectEqual(@backingInt(abi_rt.ErrCode.ok), sso_res.err_code);
+        defer (JSValue{ .bits = sso_res.val }).deinit();
+        var sso_v1: abi_rt.SliceView = .{};
+        var sso_v2: abi_rt.SliceView = .{};
+        try std.testing.expect(api.string_slice(sso_res.val, &sso_v1));
+        try std.testing.expect(api.string_slice(sso_res.val, &sso_v2));
+        try std.testing.expectEqual(sso_v1.ptr, sso_v2.ptr);
+        try std.testing.expectEqualStrings("sso_stable_key", sso_v1.ptr.?[0..sso_v1.len]);
+
+        // Zero-copy external string: string_slice returns the exact external pointer.
+        const ext_res = api.new_external_string_utf8(rt, ext_payload.ptr, ext_payload.len, ExtStrCtx.finalize, @ptrCast(&st));
+        try std.testing.expectEqual(@backingInt(abi_rt.ErrCode.ok), ext_res.err_code);
+        var sv: abi_rt.SliceView = .{};
+        try std.testing.expect(api.string_slice(ext_res.val, &sv));
+        try std.testing.expectEqual(@as(?[*]const u8, ext_payload.ptr), sv.ptr);
+        try std.testing.expectEqual(ext_payload.len, sv.len);
+
+        const global_obj = try interp.run("globalThis");
+        defer global_obj.deinit();
+        try std.testing.expectEqual(@backingInt(abi_rt.ErrCode.ok), api.set_prop(rt, global_obj.bits, "extStr", 6, ext_res.val));
+        // Drop local +1 reference so globalThis.extStr is the sole owner before interpreter teardown.
+        (JSValue{ .bits = ext_res.val }).deinit();
+        try std.testing.expectEqual(@as(usize, 0), st.fin_calls);
+
+        const js_check = try interp.run(
+            "extStr.length === 31 && extStr.charCodeAt(0) === 83 && extStr.charCodeAt(29) === 0xD83D && ('[' + extStr + ']').length === 33",
+        );
+        defer js_check.deinit();
+        try std.testing.expect(js_check.isBool() and js_check.asBool());
+
+        // len == 0 external string (both non-null ptr and null ptr)
+        var empty_st1: ExtStrCtx = .{};
+        const e0 = api.new_external_string_utf8(rt, ext_payload.ptr, 0, ExtStrCtx.finalize, @ptrCast(&empty_st1));
+        try std.testing.expectEqual(@backingInt(abi_rt.ErrCode.ok), e0.err_code);
+        var e0_sv: abi_rt.SliceView = .{};
+        try std.testing.expect(api.string_slice(e0.val, &e0_sv));
+        try std.testing.expectEqual(@as(usize, 0), e0_sv.len);
+        (JSValue{ .bits = e0.val }).deinit();
+        try std.testing.expectEqual(@as(usize, 1), empty_st1.fin_calls);
+
+        var empty_st2: ExtStrCtx = .{};
+        const e_null = api.new_external_string_utf8(rt, null, 0, ExtStrCtx.finalize, @ptrCast(&empty_st2));
+        try std.testing.expectEqual(@backingInt(abi_rt.ErrCode.ok), e_null.err_code);
+        (JSValue{ .bits = e_null.val }).deinit();
+        try std.testing.expectEqual(@as(usize, 1), empty_st2.fin_calls);
+
+        // Invalid null ptr with non-zero length invokes finalizer once and returns invalid_argument
+        var bad_st: ExtStrCtx = .{};
+        const bad_res = api.new_external_string_utf8(rt, null, 5, ExtStrCtx.finalize, @ptrCast(&bad_st));
+        try std.testing.expectEqual(@backingInt(abi_rt.ErrCode.invalid_argument), bad_res.err_code);
+        try std.testing.expectEqual(@as(usize, 1), bad_st.fin_calls);
+
+        // OOM at every allocation point (ExternalMeta at fail_index=0, LeafRc at fail_index=1)
+        const prev_alloc = interp.gc_allocator;
+        defer interp.gc_allocator = prev_alloc;
+        var k: usize = 0;
+        while (k < 2) : (k += 1) {
+            var oom_st: ExtStrCtx = .{};
+            var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = k });
+            interp.gc_allocator = failing.allocator();
+            const oom_res = api.new_external_string_utf8(rt, ext_payload.ptr, ext_payload.len, ExtStrCtx.finalize, @ptrCast(&oom_st));
+            try std.testing.expectEqual(@backingInt(abi_rt.ErrCode.out_of_memory), oom_res.err_code);
+            try std.testing.expectEqual(@as(usize, 1), oom_st.fin_calls);
+            try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        }
+        interp.gc_allocator = prev_alloc;
+    }
+    try std.testing.expectEqual(@as(usize, 1), st.fin_calls);
+    try std.testing.expectEqual(@as(?[*]const u8, ext_payload.ptr), st.last_ptr);
+    try std.testing.expectEqual(ext_payload.len, st.last_len);
 }

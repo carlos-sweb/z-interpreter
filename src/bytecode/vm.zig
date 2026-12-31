@@ -735,7 +735,7 @@ fn constantKey(block: *const codeblock.CodeBlock, index: u8) ![]const u8 {
 fn keyToString(allocator: Allocator, key_val: JSValue, buf: *[32]u8) ![]const u8 {
     _ = allocator;
     if (key_val.isString()) {
-        return key_val.asString().value.data;
+        return key_val.asString().value.slice();
     } else if (key_val.isNumber()) {
         const n = key_val.asNumber();
         if (std.math.isNan(n) or std.math.isInf(n)) return error.UnsupportedOpcode;
@@ -829,8 +829,9 @@ fn getProp(frame: *CallFrame, allocator: Allocator, obj: JSValue, key: []const u
             return getPropRt(it, obj, key);
         }
         const idx = std.fmt.parseInt(usize, key, 10) catch return JSValue.UNDEFINED;
-        if (idx >= box.value.data.len) return JSValue.UNDEFINED;
-        return try JSValue.newString(allocator, box.value.data[idx .. idx + 1]);
+        const str_slice = box.value.slice();
+        if (idx >= str_slice.len) return JSValue.UNDEFINED;
+        return try JSValue.newString(allocator, str_slice[idx .. idx + 1]);
     } else if (frame.interp) |it| {
         return getPropRt(it, obj, key);
     }
@@ -959,8 +960,9 @@ noinline fn getElem(frame: *CallFrame, allocator: Allocator, obj: JSValue, key_v
             const idx: usize = @intFromFloat(n);
             if (@as(f64, @floatFromInt(idx)) == n) {
                 const clen = box.value.length();
-                if (idx < clen and clen == box.value.data.len and box.value.data[idx] < 0x80) {
-                    const s = try JSValue.newString(allocator, box.value.data[idx .. idx + 1]);
+                const str_slice = box.value.slice();
+                if (idx < clen and clen == str_slice.len and str_slice[idx] < 0x80) {
+                    const s = try JSValue.newString(allocator, str_slice[idx .. idx + 1]);
                     if (frame.interp) |it| {
                         const ec = abi_rt.zrt_gc_track(it, s.bits);
                         if (ec != @backingInt(abi_rt.ErrCode.ok)) return errFromRtCode(ec);
@@ -1483,8 +1485,9 @@ noinline fn iterNextOp(allocator: Allocator, frame: *CallFrame, frame_regs: []JS
             try setRegister(frame_regs, op.b, JSValue.fromBool(true));
         }
     } else if (target.isString()) {
-        if (idx < target.asString().value.data.len) {
-            const ch = try JSValue.newString(allocator, target.asString().value.data[idx .. idx + 1]);
+        const str_slice = target.asString().value.slice();
+        if (idx < str_slice.len) {
+            const ch = try JSValue.newString(allocator, str_slice[idx .. idx + 1]);
             it_val.asArray().value.toSliceMut()[1] = JSValue.fromNumber(@floatFromInt(idx + 1));
             try setRegTracked(frame, frame_regs, op.a, ch);
             try setRegister(frame_regs, op.b, JSValue.fromBool(false));
@@ -1636,7 +1639,7 @@ noinline fn throwValueOp(
                 const msg: []const u8 = switch (op.b) {
                     2 => blk: {
                         if (op.a < frame_regs.len and frame_regs[op.a].isString()) {
-                            const vname = frame_regs[op.a].asString().value.data;
+                            const vname = frame_regs[op.a].asString().value.slice();
                             break :blk std.fmt.bufPrint(&msg_buf, "Cannot access '{s}' before initialization", .{vname}) catch "Cannot access parameter before initialization";
                         }
                         break :blk "Cannot access parameter before initialization";
@@ -1644,14 +1647,14 @@ noinline fn throwValueOp(
                     3 => "Delete of an unqualified identifier in strict mode.",
                     4 => blk: {
                         if (op.a < frame_regs.len and frame_regs[op.a].isString()) {
-                            const pname = frame_regs[op.a].asString().value.data;
+                            const pname = frame_regs[op.a].asString().value.slice();
                             break :blk std.fmt.bufPrint(&msg_buf, "Private fields can not be deleted: {s}", .{pname}) catch "Private fields can not be deleted";
                         }
                         break :blk "Private fields can not be deleted";
                     },
                     5 => blk: {
                         if (op.a < frame_regs.len and frame_regs[op.a].isString()) {
-                            break :blk frame_regs[op.a].asString().value.data;
+                            break :blk frame_regs[op.a].asString().value.slice();
                         }
                         break :blk "SyntaxError";
                     },
@@ -1687,7 +1690,7 @@ noinline fn jcmpLocalConstSlow(allocator: Allocator, frame: *CallFrame, frame_re
             .ne => lnum != c.number,
         };
     } else if (left.isString() and c == .string) {
-        const eq = std.mem.eql(u8, left.asString().value.data, c.string);
+        const eq = std.mem.eql(u8, left.asString().value.slice(), c.string);
         return switch (kind) {
             .eq => eq,
             .ne => !eq,
@@ -2220,7 +2223,7 @@ pub noinline fn jitPrepareWholeFnString(
     const box = val.asString();
     const clen = box.value.length();
     if (clen > 0x3FFF_FFFF_FFFF_FFFF) return std.math.maxInt(u64);
-    const is_1byte: u64 = if (clen == box.value.data.len) (@as(u64, 1) << 62) else 0;
+    const is_1byte: u64 = if (clen == box.value.len()) (@as(u64, 1) << 62) else 0;
     return is_1byte | @as(u64, clen);
 }
 
@@ -2241,7 +2244,7 @@ pub noinline fn jitStringCharCodeAt(box_addr: usize, idx_bits: u64) callconv(.c)
     } else {
         if (clen == 0) return JSValue.CANONICAL_NAN;
     }
-    const data = box.value.data;
+    const data = box.value.slice();
     if (clen == data.len and data[u_pos] < 0x80) {
         return JSValue.fromNumberFast(@floatFromInt(data[u_pos])).bits;
     }
@@ -5804,7 +5807,7 @@ fn comparison(frame: *CallFrame, registers: []JSValue, op: codeblock.Op, kind: C
         };
         try setRegister(registers, op.a, JSValue.fromBool(result));
     } else if (left.isString() and right.isString()) {
-        const eq = std.mem.eql(u8, left.asString().value.data, right.asString().value.data);
+        const eq = std.mem.eql(u8, left.asString().value.slice(), right.asString().value.slice());
         const result = switch (kind) {
             .eq => eq,
             .ne => !eq,
@@ -5964,7 +5967,7 @@ fn comparisonLocalConst(allocator: Allocator, frame: *CallFrame, registers: []JS
         };
         try setRegister(registers, op.a, JSValue.fromBool(result));
     } else if (left.isString() and c == .string) {
-        const eq = std.mem.eql(u8, left.asString().value.data, c.string);
+        const eq = std.mem.eql(u8, left.asString().value.slice(), c.string);
         const result = switch (kind) {
             .eq => eq,
             .ne => !eq,
@@ -6083,7 +6086,7 @@ noinline fn addLocalConst(frame: *CallFrame, registers: []JSValue, allocator: Al
 }
 
 fn stringSlice(v: JSValue, buf: *[32]u8) ?[]const u8 {
-    if (v.isString()) return v.asString().value.data;
+    if (v.isString()) return v.asString().value.slice();
     if (v.isNumber()) {
         const n = v.asNumber();
         if (std.math.isNan(n)) return "NaN";

@@ -589,8 +589,7 @@ pub noinline fn emitFastIntAsciiTier(
     try m.branch(.ne, fast_bailout);
 
     try m.extractHeapPtr(.r0, .r7);
-    try m.load64(.r5, .r0, jit_common.str_data_ptr_off); // str_data_ptr
-    try m.load64(.r6, .r0, jit_common.str_data_len_off); // str_data_len
+    try jit_common.emitLoadStringPtrAndLen(m, .r0, .r5, .r6);
     try m.cmpImm64(.r6, 64);
     try m.branch(.u_gt, restore_args_and_general_entry);
 

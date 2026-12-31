@@ -62,7 +62,7 @@ pub fn iterableItems(self: *Interpreter, value: JSValue) anyerror![]const JSValu
                 for (cps.items) |cp| cp.deinit();
                 cps.deinit(arena);
             }
-            var it = std.unicode.Utf8Iterator{ .bytes = box.value.data, .i = 0 };
+            var it = std.unicode.Utf8Iterator{ .bytes = box.value.slice(), .i = 0 };
             while (it.nextCodepointSlice()) |cp| {
                 const s = try self.gcNewString(cp);
                 errdefer s.deinit();

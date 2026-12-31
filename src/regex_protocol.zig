@@ -68,12 +68,12 @@ fn isCallable(v: JSValue) bool {
 }
 
 fn hasFlag(flags: JSValue, c: u8) bool {
-    return std.mem.indexOfScalar(u8, flags.asString().value.data, c) != null;
+    return std.mem.indexOfScalar(u8, flags.asString().value.slice(), c) != null;
 }
 
 /// UTF-16 length of a string JSValue.
 fn len16(s: JSValue) usize {
-    return zstring.utf16.lengthUtf16(s.asString().value.data);
+    return zstring.utf16.lengthUtf16(s.asString().value.slice());
 }
 
 /// The subject position of UTF-16 index `i` (the end past the length).
@@ -83,7 +83,7 @@ fn posOf(data: []const u8, i: usize) usize {
 
 /// The substring [from, to) of `s`, in UTF-16 units.
 fn substring(self: *Interpreter, allocator: Allocator, s: JSValue, from: usize, to: usize) anyerror!JSValue {
-    const data = s.asString().value.data;
+    const data = s.asString().value.slice();
     return rb.sliceValue(self, allocator, data, posOf(data, from), posOf(data, to));
 }
 
@@ -183,7 +183,7 @@ pub fn regExpExec(self: *Interpreter, allocator: Allocator, r: JSValue, s: JSVal
 }
 
 fn builtinExecValue(self: *Interpreter, allocator: Allocator, r: JSValue, s: JSValue) anyerror!JSValue {
-    const m = try rb.builtinExec(self, allocator, r, s.asString().value.data) orelse return JSValue.NULL;
+    const m = try rb.builtinExec(self, allocator, r, s.asString().value.slice()) orelse return JSValue.NULL;
     defer m.deinit();
     return rb.makeMatchArray(self, allocator, m, s);
 }
@@ -235,7 +235,7 @@ fn getSubstitution(self: *Interpreter, allocator: Allocator, buf: *std.ArrayList
                 }
                 if (index >= 1 and index <= captures.len) {
                     const cap = captures[index - 1];
-                    if (cap.tag() == .string) try appendWtf8Merged(buf, allocator, cap.asString().value.data);
+                    if (cap.tag() == .string) try appendWtf8Merged(buf, allocator, cap.asString().value.slice());
                 } else {
                     try appendWtf8Merged(buf, allocator, template[i .. i + 1 + digits]);
                 }
@@ -253,7 +253,7 @@ fn getSubstitution(self: *Interpreter, allocator: Allocator, buf: *std.ArrayList
                 if (capture.tag() != .undefined) {
                     const cs = try toStringValue(self, allocator, capture);
                     defer cs.deinit();
-                    try appendWtf8Merged(buf, allocator, cs.asString().value.data);
+                    try appendWtf8Merged(buf, allocator, cs.asString().value.slice());
                 }
                 i = gt.? + 1;
             },
@@ -270,7 +270,7 @@ fn appendValue(self: *Interpreter, allocator: Allocator, buf: *std.ArrayList(u8)
     if (a >= b) return;
     const v = try rb.sliceValue(self, allocator, data, a, b);
     defer v.deinit();
-    try appendWtf8Merged(buf, allocator, v.asString().value.data);
+    try appendWtf8Merged(buf, allocator, v.asString().value.slice());
 }
 
 fn requireObject(self: *Interpreter, v: JSValue, comptime method: []const u8) anyerror!void {
@@ -296,7 +296,7 @@ fn deinitList(allocator: Allocator, list: *std.ArrayList(JSValue)) void {
 fn pristine(self: *Interpreter, rx: JSValue, flags: JSValue) bool {
     if (!pristineExec(self, rx)) return false;
     var buf: [8]u8 = undefined;
-    return std.mem.eql(u8, Interpreter.canonicalFlags(self.regexState(rx), &buf), flags.asString().value.data);
+    return std.mem.eql(u8, Interpreter.canonicalFlags(self.regexState(rx), &buf), flags.asString().value.slice());
 }
 
 /// A RegExp whose `exec` is the original builtin (inherited as a data
@@ -330,7 +330,7 @@ fn deinitMatches(allocator: Allocator, list: *std.ArrayList(rb.RegexMatch)) void
 }
 
 fn matchFast(self: *Interpreter, allocator: Allocator, rx: JSValue, s: JSValue) anyerror!JSValue {
-    const data = s.asString().value.data;
+    const data = s.asString().value.slice();
     var list: std.ArrayList(rb.RegexMatch) = .empty;
     defer deinitMatches(allocator, &list);
     try allMatches(self, allocator, rx, data, &list);
@@ -342,7 +342,7 @@ fn matchFast(self: *Interpreter, allocator: Allocator, rx: JSValue, s: JSValue) 
 }
 
 fn replaceFast(self: *Interpreter, allocator: Allocator, rx: JSValue, s: JSValue, repl: JSValue, functional: bool) anyerror!JSValue {
-    const data = s.asString().value.data;
+    const data = s.asString().value.slice();
     var list: std.ArrayList(rb.RegexMatch) = .empty;
     defer deinitMatches(allocator, &list);
     try allMatches(self, allocator, rx, data, &list);
@@ -383,9 +383,9 @@ fn replaceFast(self: *Interpreter, allocator: Allocator, rx: JSValue, s: JSValue
             defer r.deinit();
             const rs = try toStringValue(self, allocator, r);
             defer rs.deinit();
-            try appendWtf8Merged(&buf, allocator, rs.asString().value.data);
+            try appendWtf8Merged(&buf, allocator, rs.asString().value.slice());
         } else {
-            try getSubstitution(self, allocator, &buf, repl.asString().value.data, pr.captures[0].asString().value.data, data, m.start(), m.end(), pr.captures[1..], pr.named);
+            try getSubstitution(self, allocator, &buf, repl.asString().value.slice(), pr.captures[0].asString().value.slice(), data, m.start(), m.end(), pr.captures[1..], pr.named);
         }
         last = m.end();
     }
@@ -428,9 +428,9 @@ pub fn symbolMatch(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, a
         const match_str = try getString(self, allocator, m, "0");
         if (result == null) result = try self.gcNewArray();
         _ = try result.?.asArray().value.push(match_str);
-        if (match_str.asString().value.data.len == 0) {
+        if (match_str.asString().value.slice().len == 0) {
             const this_index = try getLength(self, rx, "lastIndex");
-            try setNumber(self, rx, "lastIndex", advanceStringIndex(s.asString().value.data, this_index, full_unicode));
+            try setNumber(self, rx, "lastIndex", advanceStringIndex(s.asString().value.slice(), this_index, full_unicode));
         }
     }
 }
@@ -462,7 +462,7 @@ pub fn symbolReplace(ctx: *anyopaque, allocator: Allocator, this_value: JSValue,
     try requireObject(self, rx, "[Symbol.replace]");
     const s = try toStringValue(self, allocator, arg(args, 0));
     defer s.deinit();
-    const data = s.asString().value.data;
+    const data = s.asString().value.slice();
     const length_s = len16(s);
     const functional = isCallable(arg(args, 1));
     const repl = if (functional) arg(args, 1).retain() else try toStringValue(self, allocator, arg(args, 1));
@@ -486,7 +486,7 @@ pub fn symbolReplace(ctx: *anyopaque, allocator: Allocator, this_value: JSValue,
         if (!global) break;
         const match_str = try getString(self, allocator, m, "0");
         defer match_str.deinit();
-        if (match_str.asString().value.data.len == 0) {
+        if (match_str.asString().value.slice().len == 0) {
             const this_index = try getLength(self, rx, "lastIndex");
             try setNumber(self, rx, "lastIndex", advanceStringIndex(data, this_index, full_unicode));
         }
@@ -534,14 +534,14 @@ pub fn symbolReplace(ctx: *anyopaque, allocator: Allocator, this_value: JSValue,
             defer r.deinit();
             const rs = try toStringValue(self, allocator, r);
             defer rs.deinit();
-            try replacement.appendSlice(allocator, rs.asString().value.data);
+            try replacement.appendSlice(allocator, rs.asString().value.slice());
         } else {
             if (named.tag() != .undefined and !isObjectLike(named)) {
                 // ToObject(namedCaptures): null throws, a primitive boxes
                 // (its properties are read through Get either way).
                 if (named.tag() == .null) return self.throwError(.type_error, "Cannot convert undefined or null to object", .{});
             }
-            try getSubstitution(self, allocator, &replacement, repl.asString().value.data, matched.asString().value.data, data, posOf(data, position), posOf(data, @min(position + match_length, length_s)), captures.items, named);
+            try getSubstitution(self, allocator, &replacement, repl.asString().value.slice(), matched.asString().value.slice(), data, posOf(data, position), posOf(data, @min(position + match_length, length_s)), captures.items, named);
         }
         if (position >= next_source) {
             try appendValue(self, allocator, &buf, data, posOf(data, next_source), posOf(data, position));
@@ -560,14 +560,14 @@ pub fn symbolSplit(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, a
     try requireObject(self, rx, "[Symbol.split]");
     const s = try toStringValue(self, allocator, arg(args, 0));
     defer s.deinit();
-    const data = s.asString().value.data;
+    const data = s.asString().value.slice();
     const c = try speciesConstructor(self, rx);
     defer c.deinit();
     const flags = try getString(self, allocator, rx, "flags");
     defer flags.deinit();
     const unicode_matching = hasFlag(flags, 'u') or hasFlag(flags, 'v');
     const new_flags = if (hasFlag(flags, 'y')) flags.retain() else blk: {
-        const f = try std.mem.concat(allocator, u8, &.{ flags.asString().value.data, "y" });
+        const f = try std.mem.concat(allocator, u8, &.{ flags.asString().value.slice(), "y" });
         defer allocator.free(f);
         break :blk try self.gcNewString(f);
     };
@@ -734,7 +734,7 @@ pub fn regExpStringIteratorNext(ctx: *anyopaque, allocator: Allocator, this_valu
     if (snap.done) return iterResult(self, JSValue.UNDEFINED, true);
     const r = snap.r;
     const s = snap.s;
-    const data = s.asString().value.data;
+    const data = s.asString().value.slice();
 
     if (snap.global and pristineExec(self, r)) {
         const st = self.regexp_string_iters.getPtr(key).?;
@@ -772,7 +772,7 @@ pub fn regExpStringIteratorNext(ctx: *anyopaque, allocator: Allocator, this_valu
     if (snap.global) {
         const match_str = try getString(self, allocator, match, "0");
         defer match_str.deinit();
-        if (match_str.asString().value.data.len == 0) {
+        if (match_str.asString().value.slice().len == 0) {
             const this_index = try getLength(self, r, "lastIndex");
             try setNumber(self, r, "lastIndex", advanceStringIndex(data, this_index, snap.unicode));
         }
@@ -893,8 +893,8 @@ pub const stringReplaceAll = replaceImpl(true);
 /// occurrence of `search` in `s`, by StringIndexOf, replaced through the
 /// replacer or GetSubstitution.
 fn stringReplaceSearch(self: *Interpreter, allocator: Allocator, s: JSValue, search: JSValue, repl: JSValue, functional: bool, all: bool) anyerror!JSValue {
-    const data = s.asString().value.data;
-    const needle = search.asString().value.data;
+    const data = s.asString().value.slice();
+    const needle = search.asString().value.slice();
     // Match positions (subject positions). An empty search matches at
     // every code-unit boundary, between a surrogate pair's halves too.
     var positions: std.ArrayList(usize) = .empty;
@@ -919,9 +919,9 @@ fn stringReplaceSearch(self: *Interpreter, allocator: Allocator, s: JSValue, sea
             defer r.deinit();
             const rs = try toStringValue(self, allocator, r);
             defer rs.deinit();
-            try appendWtf8Merged(&buf, allocator, rs.asString().value.data);
+            try appendWtf8Merged(&buf, allocator, rs.asString().value.slice());
         } else {
-            try getSubstitution(self, allocator, &buf, repl.asString().value.data, needle, data, p, p + needle.len, &.{}, JSValue.UNDEFINED);
+            try getSubstitution(self, allocator, &buf, repl.asString().value.slice(), needle, data, p, p + needle.len, &.{}, JSValue.UNDEFINED);
         }
         end_of_last = p + needle.len;
     }
@@ -943,7 +943,7 @@ pub fn stringSplit(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, a
     }
     const s = try thisString(self, allocator, this_value);
     defer s.deinit();
-    const data = s.asString().value.data;
+    const data = s.asString().value.slice();
     const lim: u32 = if (limit.tag() == .undefined) std.math.maxInt(u32) else try self.toUint32JS(limit);
     const r = try toStringValue(self, allocator, separator);
     defer r.deinit();
@@ -954,7 +954,7 @@ pub fn stringSplit(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, a
         _ = try a.asArray().value.push(s.retain());
         return a;
     }
-    const sep = r.asString().value.data;
+    const sep = r.asString().value.slice();
     if (sep.len == 0) {
         // Each code unit of the first `lim` (a lone surrogate for each
         // half of a pair).

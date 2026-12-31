@@ -248,7 +248,7 @@ fn serializeJsonProperty(st: *StringifyState, key: []const u8, holder: JSValue) 
         if (self.raw_json_objects.contains(@intFromPtr(value.asObject()))) {
             if (value.asObject().value.get("rawJSON")) |raw_val| {
                 if (raw_val.isString()) {
-                    try st.buf.appendSlice(st.allocator, raw_val.asString().value.data);
+                    try st.buf.appendSlice(st.allocator, raw_val.asString().value.slice());
                     return true;
                 }
             }
@@ -285,7 +285,7 @@ fn serializeJsonProperty(st: *StringifyState, key: []const u8, holder: JSValue) 
             return true;
         },
         .string => |box| {
-            try quoteJsonString(&st.buf, st.allocator, box.value.data);
+            try quoteJsonString(&st.buf, st.allocator, box.value.slice());
             return true;
         },
         .number => |n| {
@@ -371,7 +371,7 @@ fn jsonStringify(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, arg
                 defer item.deinit();
                 var item_str: ?[]const u8 = null;
                 if (item.isString()) {
-                    item_str = try allocator.dupe(u8, item.asString().value.data);
+                    item_str = try allocator.dupe(u8, item.asString().value.slice());
                 } else if (item.isNumber()) {
                     item_str = try coercion.toDisplayString(allocator, item);
                 } else if (item.isObject()) {
@@ -416,7 +416,7 @@ fn jsonStringify(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, arg
         const spaces = "          ";
         st.gap = spaces[0..clamped];
     } else if (space_val.isString()) {
-        const trunc = truncateUtf16Units(space_val.asString().value.data, 10);
+        const trunc = truncateUtf16Units(space_val.asString().value.slice(), 10);
         if (trunc.len > 0) {
             st.gap = try allocator.dupe(u8, trunc);
             st.gap_owned = true;

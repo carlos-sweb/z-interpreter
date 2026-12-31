@@ -253,7 +253,7 @@ fn observedOptions(entries: []const u8) ![]const u8 {
     const result = try interpreter.run(entries);
     defer result.deinit();
     try testing.expect(result.isString());
-    return try testing.allocator.dupe(u8, result.asString().value.data);
+    return try testing.allocator.dupe(u8, result.asString().value.slice());
 }
 
 test "PlainDate since reads all difference settings before validation" {

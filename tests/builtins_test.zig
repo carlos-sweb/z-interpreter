@@ -6,7 +6,7 @@ fn expectString(source: []const u8, expected: []const u8) !void {
     try helpers.runAndCheck(source, expected, struct {
         fn check(want: []const u8, r: helpers.Result) !void {
             try testing.expect(r.value.isString());
-            try testing.expectEqualStrings(want, r.value.asString().value.data);
+            try testing.expectEqualStrings(want, r.value.asString().value.slice());
         }
     }.check);
 }
@@ -66,7 +66,7 @@ test "reduce with and without an initial value" {
     try helpers.expectNumber("[1, 2, 3, 4].reduce((acc, x) => acc + x);", 10);
     try helpers.runAndCheck("var r; try { [].reduce((a, x) => a + x); } catch (e) { r = e.name; } r;", {}, struct {
         fn check(_: void, r: helpers.Result) !void {
-            try testing.expectEqualStrings("TypeError", r.value.asString().value.data);
+            try testing.expectEqualStrings("TypeError", r.value.asString().value.slice());
         }
     }.check);
 }
@@ -85,7 +85,7 @@ test "method identity: a.push === b.push" {
 test "a detached method call is a TypeError" {
     try helpers.runAndCheck("var f = [1].push; var r; try { f(2); } catch (e) { r = e.name; } r;", {}, struct {
         fn check(_: void, r: helpers.Result) !void {
-            try testing.expectEqualStrings("TypeError", r.value.asString().value.data);
+            try testing.expectEqualStrings("TypeError", r.value.asString().value.slice());
         }
     }.check);
 }
@@ -155,7 +155,7 @@ test "JSON.parse round-trip" {
 test "JSON.parse of invalid input is a catchable SyntaxError" {
     try helpers.runAndCheck("var r; try { JSON.parse('{oops'); } catch (e) { r = e.name; } r;", {}, struct {
         fn check(_: void, r: helpers.Result) !void {
-            try testing.expectEqualStrings("SyntaxError", r.value.asString().value.data);
+            try testing.expectEqualStrings("SyntaxError", r.value.asString().value.slice());
         }
     }.check);
 }

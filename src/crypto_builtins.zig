@@ -153,7 +153,7 @@ fn cryptoIo(self: *Interpreter) std.Io {
 /// guarding against detached ArrayBuffers and out-of-bounds RAB views.
 fn coerceBytes(self: *Interpreter, v: JSValue, what: []const u8) anyerror![]const u8 {
     return switch (v.unpack()) {
-        .string => |box| box.value.data,
+        .string => |box| box.value.slice(),
         .typed_array => |box| blk: {
             const ta = &box.value;
             const buf = &ta.owner.asArrayBuffer().value;

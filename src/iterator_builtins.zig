@@ -925,7 +925,7 @@ fn parseZipOptions(self: *Interpreter, options_val: JSValue) anyerror!struct { m
     const mode: ZipMode = if (mode_val.isUndefined())
         .shortest
     else if (mode_val.isString()) blk: {
-        const s = mode_val.asString().value.data;
+        const s = mode_val.asString().value.slice();
         if (std.mem.eql(u8, s, "shortest")) break :blk .shortest;
         if (std.mem.eql(u8, s, "longest")) break :blk .longest;
         if (std.mem.eql(u8, s, "strict")) break :blk .strict;

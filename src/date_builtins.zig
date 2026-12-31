@@ -216,7 +216,7 @@ fn dateConstructor(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, a
             const prim = if (Interpreter.isPrimitiveTag(first)) first.retain() else try self.toPrimitive(first, .default);
             defer prim.deinit();
             if (prim.isString()) {
-                break :blk parseDateStringMs(prim.asString().value.data);
+                break :blk parseDateStringMs(prim.asString().value.slice());
             }
             break :blk timeClip(try builtin_helpers.toNumberStrict(self, prim));
         }
@@ -280,7 +280,7 @@ pub fn dateToPrimitive(ctx: *anyopaque, allocator: Allocator, this_value: JSValu
     const h = arg(args, 0);
     const hint: Interpreter.OrdinaryHint = blk: {
         if (h.tag() == .string) {
-            const s = h.asString().value.data;
+            const s = h.asString().value.slice();
             if (std.mem.eql(u8, s, "string") or std.mem.eql(u8, s, "default")) break :blk .string;
             if (std.mem.eql(u8, s, "number")) break :blk .number;
         }

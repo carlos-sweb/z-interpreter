@@ -1840,20 +1840,37 @@ test "baseline JIT string layout offsets, charCodeAt bounds-check NaN, and OSR 8
     var layout: abi_jit.JitLayoutTable = .{};
     zrt_fill_jit_layout(&layout);
 
-    // 1. Runtime validation of str_data_ptr_off and str_data_len_off against a real StringBox
-    try std.testing.expect(layout.str_data_len_off != layout.str_data_ptr_off);
-    try std.testing.expectEqual(layout.str_data_ptr_off + @as(i32, @intCast(@sizeOf(usize))), layout.str_data_len_off);
+    // 1. Runtime validation of SSO inline and Heap StringBox layout fields against JitLayoutTable
+    try std.testing.expectEqual(@as(u8, 0x80), layout.str_sso_flag_mask);
+    try std.testing.expectEqual(@as(u8, 0x1F), layout.str_sso_len_mask);
+    try std.testing.expectEqual(layout.str_heap_ptr_off + @as(i32, @intCast(@sizeOf(usize))), layout.str_heap_len_off);
     {
-        const sample = "12345678";
-        var sval = try JSValue.newString(std.testing.allocator, sample);
-        defer sval.deinit();
-        const box = sval.asString();
-        const base_addr = @intFromPtr(box);
-        const ptr_field: *const [*]const u8 = @ptrFromInt(base_addr + @as(usize, @intCast(layout.str_data_ptr_off)));
-        const len_field: *const usize = @ptrFromInt(base_addr + @as(usize, @intCast(layout.str_data_len_off)));
-        try std.testing.expectEqual(box.value.data.ptr, ptr_field.*);
-        try std.testing.expectEqual(@as(usize, 8), len_field.*);
-        try std.testing.expectEqual(box.value.data.len, len_field.*);
+        // SSO string (8 bytes <= 23 bytes)
+        const sso_sample = "12345678";
+        const sso_val = try JSValue.newString(std.testing.allocator, sso_sample);
+        defer sso_val.deinit();
+        const sso_box = sso_val.asString();
+        const sso_base = @intFromPtr(sso_box);
+        const tag_ptr: *const u8 = @ptrFromInt(sso_base + @as(usize, @intCast(layout.str_tag_byte_off)));
+        try std.testing.expectEqual(@as(u8, 0), tag_ptr.* & layout.str_sso_flag_mask);
+        try std.testing.expectEqual(@as(u8, 8), tag_ptr.* & layout.str_sso_len_mask);
+        const inline_ptr: [*]const u8 = @ptrFromInt(sso_base + @as(usize, @intCast(layout.str_inline_off)));
+        try std.testing.expectEqual(sso_box.value.slice().ptr, inline_ptr);
+        try std.testing.expectEqualStrings(sso_sample, inline_ptr[0..8]);
+
+        // Heap string (27 bytes > 23 bytes)
+        const heap_sample = "0123456789_abcdefghijklmnop";
+        const heap_val = try JSValue.newString(std.testing.allocator, heap_sample);
+        defer heap_val.deinit();
+        const heap_box = heap_val.asString();
+        const heap_base = @intFromPtr(heap_box);
+        const heap_tag_ptr: *const u8 = @ptrFromInt(heap_base + @as(usize, @intCast(layout.str_tag_byte_off)));
+        try std.testing.expect((heap_tag_ptr.* & layout.str_sso_flag_mask) != 0);
+        const ptr_field: *const [*]const u8 = @ptrFromInt(heap_base + @as(usize, @intCast(layout.str_heap_ptr_off)));
+        const len_field: *const usize = @ptrFromInt(heap_base + @as(usize, @intCast(layout.str_heap_len_off)));
+        try std.testing.expectEqual(heap_box.value.slice().ptr, ptr_field.*);
+        try std.testing.expectEqual(@as(usize, 27), len_field.*);
+        try std.testing.expectEqual(heap_box.value.slice().len, len_field.*);
     }
 
     // 2. Whole-function JIT (FastIntAscii & general float tier) + OSR bounds checks and 8-byte fast paths

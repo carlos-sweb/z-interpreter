@@ -95,7 +95,7 @@ test "ShadowRealm.prototype.evaluate: primitives, symbols, scoping, sloppy vs st
     , @as([]const u8, ""), struct {
         fn check(want: []const u8, result: helpers.Result) !void {
             try testing.expect(result.value.isString());
-            try testing.expectEqualStrings(want, result.value.asString().value.data);
+            try testing.expectEqualStrings(want, result.value.asString().value.slice());
         }
     }.check);
 }
@@ -244,6 +244,6 @@ test "ShadowRealm.prototype.importValue: validation, specifier ToString, and mod
     try testing.expect(check.isString());
     try testing.expectEqualStrings(
         "x:42,mul:42,obj:true,missing:true,bad:true,nope:true",
-        check.asString().value.data,
+        check.asString().value.slice(),
     );
 }

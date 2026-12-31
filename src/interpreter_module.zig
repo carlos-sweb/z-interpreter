@@ -175,7 +175,7 @@ pub fn evalImportCallValues(self: *Interpreter, env: *Environment, spec_val: JSV
                     try self.rejectPromiseValue(promise, err_obj);
                     return promise;
                 }
-                const vs = v.asString().value.data;
+                const vs = v.asString().value.slice();
                 if (std.mem.eql(u8, k, "type")) {
                     if (std.mem.eql(u8, vs, "json")) {
                         attr_type = .json;

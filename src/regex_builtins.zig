@@ -411,7 +411,7 @@ fn regexExec(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: [
     const re = try requireRegex(ctx, this_value, "exec");
     const self = interp(ctx);
     const is_str = arg(args, 0).tag() == .string;
-    const input = if (is_str) arg(args, 0).asString().value.data else try self.toDisplayStringJS(allocator, arg(args, 0));
+    const input = if (is_str) arg(args, 0).asString().value.slice() else try self.toDisplayStringJS(allocator, arg(args, 0));
     defer if (!is_str) allocator.free(input);
     const m = try builtinExec(self, allocator, re, input) orelse return JSValue.NULL;
     defer m.deinit();
@@ -676,7 +676,7 @@ fn regexpEscape(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args
     const self = interp(ctx);
     const s = arg(args, 0);
     if (s.tag() != .string) return self.throwError(.type_error, "RegExp.escape requires a string", .{});
-    const data = s.asString().value.data;
+    const data = s.asString().value.slice();
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     var i: usize = 0;
