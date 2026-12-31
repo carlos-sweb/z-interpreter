@@ -263,17 +263,41 @@ test "host_api object template happy path and OOM ownership safety" {
     const bad_res = api.new_object_from_template_move(rt, tmpl, &bad_vals, bad_vals.len);
     try std.testing.expectEqual(@backingInt(abi_rt.ErrCode.invalid_argument), bad_res.err_code);
 
-    // Force OOM mid-insertion with FailingAllocator: 0 leaks, 0 double-free
-    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
-    const prev_alloc = interp.gc_allocator;
-    interp.gc_allocator = failing.allocator();
-    defer interp.gc_allocator = prev_alloc;
-    const oom_s1 = try JSValue.newString(std.testing.allocator, "a");
-    const oom_s2 = try JSValue.newString(std.testing.allocator, "b");
-    const oom_vals = [_]abi_rt.JsBits{ oom_s1.bits, oom_s2.bits };
-    const oom_res = api.new_object_from_template_move(rt, tmpl, &oom_vals, oom_vals.len);
-    if (oom_res.err_code == @backingInt(abi_rt.ErrCode.ok)) {
-        (JSValue{ .bits = oom_res.val }).deinit();
+    // Force OOM on 1-alloc inline template (fail_index = 0) and 2-alloc ext_slots template (fail_index = 1): 0 leaks, 0 double-free
+    for ([_]usize{ 0, 1 }) |fi| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fi });
+        const prev_alloc = interp.gc_allocator;
+        interp.gc_allocator = failing.allocator();
+        defer interp.gc_allocator = prev_alloc;
+        const oom_s1 = try JSValue.newString(std.testing.allocator, "a");
+        const oom_s2 = try JSValue.newString(std.testing.allocator, "b");
+        const oom_vals = [_]abi_rt.JsBits{ oom_s1.bits, oom_s2.bits };
+        const oom_res = api.new_object_from_template_move(rt, tmpl, &oom_vals, oom_vals.len);
+        if (oom_res.err_code == @backingInt(abi_rt.ErrCode.ok)) {
+            (JSValue{ .bits = oom_res.val }).deinit();
+        }
+    }
+
+    const keys6 = [_]abi_rt.SliceView{
+        .{ .ptr = "k0", .len = 2 },
+        .{ .ptr = "k1", .len = 2 },
+        .{ .ptr = "k2", .len = 2 },
+        .{ .ptr = "k3", .len = 2 },
+        .{ .ptr = "k4", .len = 2 },
+        .{ .ptr = "k5", .len = 2 },
+    };
+    const tmpl6 = api.new_object_template(rt, &keys6, keys6.len) orelse return error.OutOfMemory;
+    {
+        var failing6 = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
+        const prev_alloc = interp.gc_allocator;
+        interp.gc_allocator = failing6.allocator();
+        defer interp.gc_allocator = prev_alloc;
+        var vals6: [6]abi_rt.JsBits = undefined;
+        for (&vals6) |*slot| {
+            slot.* = (try JSValue.newString(std.testing.allocator, "payload_over_23_bytes_heap_allocated")).bits;
+        }
+        const oom6 = api.new_object_from_template_move(rt, tmpl6, &vals6, vals6.len);
+        try std.testing.expectEqual(@backingInt(abi_rt.ErrCode.out_of_memory), oom6.err_code);
     }
 }
 

@@ -5,6 +5,7 @@
 //! failure maps to `abi_rt.ErrCode` and (for JS throws) `it.pending_exception`.
 const std = @import("std");
 const abi_rt = @import("abi_rt");
+const zobject = @import("zobject");
 const zvalue = @import("zvalue");
 const JSValue = zvalue.JSValue;
 const interpreter_mod = @import("interpreter.zig");
@@ -228,8 +229,10 @@ fn newObjectTemplate(
         };
         duped += 1;
     }
-    tmpl.* = .{ .keys = keys };
+    const fast_shape = zobject.ZObject(JSValue).buildTemplateShape(it.gc_allocator, keys) catch null;
+    tmpl.* = .{ .keys = keys, .fast_shape = fast_shape };
     it.host_templates.append(it.gc_allocator, tmpl) catch {
+        if (fast_shape) |s| s.release();
         for (keys) |k| it.gc_allocator.free(k);
         it.gc_allocator.free(keys);
         it.gc_allocator.destroy(tmpl);
@@ -254,6 +257,38 @@ fn newObjectFromTemplateMove(
         }
         return .{ .err_code = @backingInt(abi_rt.ErrCode.invalid_argument) };
     }
+    if (tmpl.fast_shape) |shape| {
+        it.assertNotInNoGc();
+        const proto_ptr: ?*zobject.ZObject(JSValue) = if (it.protos.object.isObject())
+            &it.protos.object.asObject().value
+        else
+            null;
+        const js_vals: [*]const JSValue = @ptrCast(vals);
+        var zobj = zobject.ZObject(JSValue).initWithTemplateShape(
+            it.gc_allocator,
+            proto_ptr,
+            shape,
+            js_vals[0..count],
+        ) catch |err| {
+            for (vals[0..count]) |bits| {
+                (JSValue{ .bits = bits }).deinit();
+            }
+            return errResult(err);
+        };
+        const box = zvalue.Rc(zobject.ZObject(JSValue)).create(it.gc_allocator, zobj) catch |err| {
+            zobj.deinit();
+            for (vals[0..count]) |bits| {
+                (JSValue{ .bits = bits }).deinit();
+            }
+            return errResult(err);
+        };
+        const obj = JSValue.fromObject(box);
+        it.gcTrack(obj) catch |err| {
+            obj.deinit();
+            return errResult(err);
+        };
+        return okResult(obj);
+    }
     const obj = it.ordinaryObject() catch |err| {
         for (vals[0..count]) |bits| {
             (JSValue{ .bits = bits }).deinit();
@@ -263,14 +298,14 @@ fn newObjectFromTemplateMove(
     var moved: usize = 0;
     for (tmpl.keys, 0..) |key, i| {
         const v: JSValue = .{ .bits = vals[i] };
-        obj.asObject().value.setBorrowedKey(key, v) catch |err| {
+        moved += 1;
+        obj.objectSet(key, v) catch |err| {
             for (vals[moved..count]) |rem_bits| {
                 (JSValue{ .bits = rem_bits }).deinit();
             }
             obj.deinit();
             return errResult(err);
         };
-        moved += 1;
     }
     return okResult(obj);
 }
@@ -333,9 +368,7 @@ fn defineProp(
         .configurable = (flags & 4) != 0,
         .is_accessor = false,
     };
-    const retained = val.retain();
-    obj.asObject().value.defineProperty(key_ptr[0..key_len], retained, desc) catch |err| {
-        retained.deinit();
+    obj.objectDefine(key_ptr[0..key_len], val.retain(), desc) catch |err| {
         return errCode(err);
     };
     return @backingInt(abi_rt.ErrCode.ok);
@@ -354,16 +387,31 @@ fn defineAccessor(
 ) callconv(.c) u32 {
     const obj: JSValue = .{ .bits = obj_bits };
     if (!obj.isObject()) return @backingInt(abi_rt.ErrCode.type_error);
+    const key_slice = key_ptr[0..key_len];
+    const zobj = &obj.asObject().value;
+    const prev_rec = zobj.getOwnRecord(key_slice);
     const g: JSValue = .{ .bits = getter_bits };
     const s: JSValue = .{ .bits = setter_bits };
     const getter_opt: ?JSValue = if (!g.isUndefined() and !g.isNull()) g.retain() else null;
     const setter_opt: ?JSValue = if (!s.isUndefined() and !s.isNull()) s.retain() else null;
-    obj.asObject().value.defineAccessor(key_ptr[0..key_len], getter_opt, setter_opt, JSValue.UNDEFINED) catch |err| {
+    zobj.defineAccessor(key_slice, getter_opt, setter_opt, JSValue.UNDEFINED) catch |err| {
         if (getter_opt) |gv| gv.deinit();
         if (setter_opt) |sv| sv.deinit();
         return errCode(err);
     };
-    if (obj.asObject().value.properties.getPtr(key_ptr[0..key_len])) |prop| {
+    if (prev_rec) |old| {
+        if (!old.isAccessor()) {
+            old.value.deinit();
+        } else {
+            if (getter_opt != null) {
+                if (old.getter) |og| og.deinit();
+            }
+            if (setter_opt != null) {
+                if (old.setter) |os| os.deinit();
+            }
+        }
+    }
+    if (zobj.getOwnRecordMut(key_slice)) |prop| {
         prop.descriptor.enumerable = (flags & 2) != 0;
         prop.descriptor.configurable = (flags & 4) != 0;
     }

@@ -495,6 +495,14 @@ pub fn init(backing_allocator: Allocator, console_writer: *std.Io.Writer) !Inter
         .console_writer = console_writer,
         .console_error_writer = console_writer,
     };
+    const pin = try self.gc_allocator.create(zobject.ShapeCachePin);
+    pin.* = .{};
+    pin.activate(self.gc_allocator);
+    self.shape_pin = pin;
+    errdefer {
+        pin.deactivateAndRelease();
+        self.gc_allocator.destroy(pin);
+    }
     const global_env = try self.gc_allocator.create(Environment);
     global_env.* = .{ .parent = null };
     try self.gcTrackEnvironment(global_env);
@@ -550,6 +558,7 @@ pub fn deinit(self: *Interpreter) void {
     for (self.host_scope_values.items) |v| v.deinit();
     self.host_scope_values.deinit(self.gc_allocator);
     for (self.host_templates.items) |tmpl| {
+        if (tmpl.fast_shape) |shape| shape.release();
         for (tmpl.keys) |k| self.gc_allocator.free(k);
         self.gc_allocator.free(tmpl.keys);
         self.gc_allocator.destroy(tmpl);
@@ -563,6 +572,11 @@ pub fn deinit(self: *Interpreter) void {
 
     self.freeAllGcNodes();
     self.gc_worklist.deinit(self.gc_allocator);
+    if (self.shape_pin) |pin| {
+        pin.deactivateAndRelease();
+        self.gc_allocator.destroy(pin);
+        self.shape_pin = null;
+    }
 
     if (self.realms.items.len > 0) {
         for (self.realms.items) |r| {
@@ -810,7 +824,8 @@ pub fn gcAdoptTree(self: *Interpreter, v: JSValue) !void {
             if (box.value.getPrototype() == null and self.protos.object.isObject()) {
                 try box.value.setPrototype(&self.protos.object.asObject().value);
             }
-            for (box.value.properties.values()) |prop| try self.gcAdoptTree(prop.value);
+            var vit = box.value.ownValuesIterator();
+            while (vit.next()) |child| try self.gcAdoptTree(child);
         },
         .array => |box| {
             try self.gcTrack(v);
@@ -1204,10 +1219,9 @@ pub fn traceValueChildren(self: *Interpreter, v: JSValue, visitor: anytype) void
             if (self.proto_refs.get(@intFromPtr(box))) |p| visitor.value(p);
         },
         .object => |box| {
-            for (box.value.properties.values()) |prop| {
-                visitor.value(prop.value);
-                if (prop.getter) |g| visitor.value(g);
-                if (prop.setter) |s| visitor.value(s);
+            var vit = box.value.ownValuesIterator();
+            while (vit.next()) |child| {
+                visitor.value(child);
             }
             if (self.proto_refs.get(@intFromPtr(box))) |p| visitor.value(p);
             // A wrapper object's boxed primitive (`new String("x")`).
@@ -1404,10 +1418,9 @@ pub fn sweepGarbagePayload(self: *Interpreter, link: *zvalue.GcLink, sweeper: *S
         },
         .object => {
             const box: *zvalue.Rc(zobject.ZObject(JSValue)) = @fieldParentPtr("gc_link", link);
-            for (box.value.properties.values()) |prop| {
-                sweeper.value(prop.value);
-                if (prop.getter) |g| sweeper.value(g);
-                if (prop.setter) |s| sweeper.value(s);
+            var vit = box.value.ownValuesIterator();
+            while (vit.next()) |child| {
+                sweeper.value(child);
             }
             if (self.proto_refs.fetchRemove(@intFromPtr(box))) |kv| sweeper.value(kv.value);
             if (self.primitive_wrapper_data.fetchRemove(@intFromPtr(box))) |kv| sweeper.value(kv.value);

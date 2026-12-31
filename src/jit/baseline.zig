@@ -515,7 +515,7 @@ pub noinline fn compileOsrImpl(
                             pics[site_k] = .{
                                 .shape_id = entry.shape_id,
                                 .slot_idx = entry.slot_idx,
-                                .slot_byte_off = @as(u64, entry.slot_idx) * @as(u64, @intCast(jit_common.prop_size)),
+                                .slot_byte_off = @as(u64, entry.slot_idx) * @as(u64, @intCast(jit_common.slot_stride)),
                                 .next_shape = entry.next_shape,
                                 .cached_shape_id = entry.cached_shape_id,
                             };
@@ -538,7 +538,7 @@ pub noinline fn compileOsrImpl(
                                         pics[site_k] = .{
                                             .shape_id = entry.shape_id,
                                             .slot_idx = entry.slot_idx,
-                                            .slot_byte_off = @as(u64, entry.slot_idx) * @as(u64, @intCast(jit_common.prop_size)),
+                                            .slot_byte_off = @as(u64, entry.slot_idx) * @as(u64, @intCast(jit_common.slot_stride)),
                                             .next_shape = entry.next_shape,
                                             .cached_shape_id = entry.cached_shape_id,
                                         };

@@ -1261,6 +1261,9 @@ pub const Interpreter = struct {
     host_scope_values: std.ArrayListUnmanaged(JSValue) = .empty,
     /// Pre-interned object shape templates owned by `host_api.zig`.
     host_templates: std.ArrayListUnmanaged(*HostObjectTemplate) = .empty,
+    /// Per-Interpreter pin keeping Fast Shape transition nodes alive across GC sweeps
+    /// and releasing 100% of them on `Interpreter.deinit()`.
+    shape_pin: ?*zobject.ShapeCachePin = null,
     /// Thread-safe queue of tasks posted via `ZIntHostApi.post_loop_task`.
     host_loop_mutex: @import("agent_cluster.zig").FutexMutex = .{},
     host_loop_tasks: std.ArrayListUnmanaged(HostLoopTask) = .empty,
@@ -1717,6 +1720,7 @@ pub const Interpreter = struct {
 
     pub const HostObjectTemplate = struct {
         keys: [][]const u8,
+        fast_shape: ?*zobject.Shape = null,
     };
 
     pub const HostLoopTask = struct {

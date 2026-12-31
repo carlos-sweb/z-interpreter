@@ -332,9 +332,14 @@ const _test_stubs = if (builtin.is_test) struct {
     }
     export fn zrt_fast_fn_guard_enter(_: *abi_rt.RtHandle, _: abi_rt.NativeFastFlags) callconv(.c) void {}
     export fn zrt_fast_fn_guard_leave(_: *abi_rt.RtHandle, _: abi_rt.NativeFastFlags) callconv(.c) void {}
+    const zobject = @import("zobject");
     var g_shape_id: std.atomic.Value(u32) = std.atomic.Value(u32).init(2);
     export fn zobject_next_shape_id() callconv(.c) u32 {
         return 0x8000_0000 | (g_shape_id.fetchAdd(1, .monotonic) & 0x7FFF_FFFF);
+    }
+    threadlocal var tl_stub_shape_state: zobject.ShapeThreadState = .{};
+    export fn zobject_thread_shape_state() callconv(.c) *anyopaque {
+        return @ptrCast(&tl_stub_shape_state);
     }
     const abi_ir = @import("abi_ir");
     const abi_value = @import("abi_value");
