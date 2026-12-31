@@ -318,7 +318,9 @@ fn isConcatSpreadable(self: *Interpreter, allocator: Allocator, val: JSValue) an
 fn protoChainHasIndexProps(self: *Interpreter) bool {
     var cur: ?*const @TypeOf(self.protos.array.asObject().value) = &self.protos.array.asObject().value;
     while (cur) |o| : (cur = o.getPrototype()) {
-        for (o.properties.keys()) |k| {
+        var pit = o.ownPropertiesIterator();
+        while (pit.next()) |prop| {
+            const k = prop.key;
             if (k.len > 0 and k[0] >= '0' and k[0] <= '9') return true;
         }
     }

@@ -23,11 +23,12 @@ pub export fn jitCalleeFnPtr(bits: u64) callconv(.c) ?*const anyopaque {
 pub export fn jitCheckPromotedObj(obj_bits: u64, max_slot: u32, slots_ptr: [*]const u32, slot_count: u32) callconv(.c) u8 {
     const v: JSValue = .{ .bits = obj_bits };
     if (!v.isObject()) return 0;
-    const vals = v.asObject().value.properties.entries.items(.value);
-    if (max_slot >= vals.len) return 0;
+    const zobj = &v.asObject().value;
+    if (zobj.isDictionaryMode() or zobj.cached_len != 0 or max_slot >= zobj.prop_count) return 0;
+    const slots = zobj.fastSlotsConstSlice();
     for (0..slot_count) |p| {
         const s = slots_ptr[p];
-        if (s >= vals.len or vals[s].isAccessor() or !vals[s].value.isNumber()) return 0;
+        if (s >= slots.len or !slots[s].isNumber()) return 0;
     }
     return 1;
 }
@@ -73,32 +74,33 @@ pub export fn jitResolveInlinedMethod(
     const v: JSValue = .{ .bits = obj_bits };
     if (!v.isObject()) return 0;
     const box = v.asObject();
-    if (box.value.cached_len != 0 or box.value.shape_id == 0 or (box.value.shape_id & 0x8000_0000) != 0) return 0;
+    const ZObj = zvalue.ZObject(JSValue);
+    if (box.value.isDictionaryMode() or box.value.cached_len != 0 or box.value.shape_id == 0 or (box.value.shape_id & ZObj.DICT_SHAPE_BIT_CONST) != 0) return 0;
     const prop_name = prop_ptr[0..prop_len];
-    const Prop = @TypeOf(@as(zvalue.ZObject(JSValue), undefined).properties.entries.items(.value)[0]);
-    if (box.value.properties.getIndex(prop_name)) |slot_idx| {
-        const rec = &box.value.properties.entries.items(.value)[slot_idx];
-        if (!rec.isAccessor() and rec.value.bits == expected_callee_bits) {
+    if (box.value.findFastSlot(prop_name)) |slot_idx| {
+        const slot_val = box.value.getSlotValue(slot_idx);
+        if (slot_val.bits == expected_callee_bits) {
             out.* = .{
                 .receiver_shape_id = box.value.shape_id,
                 .is_proto = 0,
                 .own_slot_idx = @intCast(slot_idx),
-                .own_slot_byte_off = @as(u64, @intCast(slot_idx)) * @sizeOf(Prop),
+                .own_slot_byte_off = @as(u64, @intCast(slot_idx)) * ZObj.SLOT_STRIDE,
             };
             return 1;
         }
     } else if (box.value.getPrototype()) |proto| {
-        if (proto.cached_len == 0 and proto.shape_id != 0 and (proto.shape_id & 0x8000_0000) == 0) {
-            if (proto.properties.getIndex(prop_name)) |slot_idx| {
-                const rec = &proto.properties.entries.items(.value)[slot_idx];
-                if (!rec.isAccessor() and rec.value.bits == expected_callee_bits) {
+        if (!proto.isDictionaryMode() and proto.cached_len == 0 and proto.shape_id != 0 and (proto.shape_id & ZObj.DICT_SHAPE_BIT_CONST) == 0) {
+            if (proto.findFastSlot(prop_name)) |slot_idx| {
+                const slot_ptr = proto.getSlotConstPtr(slot_idx);
+                if (slot_ptr.bits == expected_callee_bits) {
                     out.* = .{
                         .receiver_shape_id = box.value.shape_id,
                         .is_proto = 1,
                         .proto_ptr = @intFromPtr(proto),
                         .proto_shape_id = proto.shape_id,
-                        .proto_bytes_ptr = @intFromPtr(proto.properties.entries.bytes),
-                        .proto_rec_addr = @intFromPtr(rec),
+                        .proto_slot_idx = @intCast(slot_idx),
+                        .proto_slot_byte_off = @as(u64, @intCast(slot_idx)) * ZObj.SLOT_STRIDE,
+                        .proto_slot_addr = @intFromPtr(slot_ptr),
                     };
                     return 1;
                 }
@@ -153,22 +155,28 @@ pub export fn jitGetPropInlinedOsr(
     ic: *codeblock.OsrPropIC,
     out_val: *u64,
 ) callconv(.c) u8 {
-    const Prop = @TypeOf(@as(zvalue.ZObject(JSValue), undefined).properties.entries.items(.value)[0]);
+    const ZObj = zvalue.ZObject(JSValue);
     const key = key_ptr[0..key_len];
     const obj: JSValue = .{ .bits = obj_bits };
     if (obj.isObject()) {
         const box = obj.asObject();
         if (@intFromPtr(box) != ctx.global_obj_box_ptr) {
             if (box.value.cached_len > 0) box.value.syncPartialRecycle();
-            if (box.value.properties.getIndex(key)) |slot_idx| {
-                const rec = &box.value.properties.entries.items(.value)[slot_idx];
-                if (rec.isAccessor()) return 1;
-                if (!rec.value.isNumber()) return 1;
-                ic.* = .{
-                    .shape_id = box.value.shape_id,
-                    .slot_idx = @intCast(slot_idx),
-                    .slot_byte_off = @as(u64, @intCast(slot_idx)) * @sizeOf(Prop),
-                };
+            if (box.value.findFastSlot(key)) |slot_idx| {
+                const v = box.value.getSlotValue(slot_idx);
+                if (!v.isNumber()) return 1;
+                if ((box.value.shape_id & ZObj.DICT_SHAPE_BIT_CONST) == 0) {
+                    ic.* = .{
+                        .shape_id = box.value.shape_id,
+                        .slot_idx = @intCast(slot_idx),
+                        .slot_byte_off = @as(u64, @intCast(slot_idx)) * ZObj.SLOT_STRIDE,
+                    };
+                }
+                out_val.* = v.bits;
+                return 0;
+            }
+            if (box.value.getOwnRecord(key)) |rec| {
+                if (rec.isAccessor() or !rec.value.isNumber()) return 1;
                 out_val.* = rec.value.bits;
                 return 0;
             }
@@ -628,34 +636,23 @@ noinline fn deinitSlotSlow(v: *JSValue) void {
     if (!v.needsDeinit()) return;
     if (v.isObject()) {
         const box = v.asObject();
-        if (!tl_has_host_destroy_hook and box._count == 1 and obj_pool_len < 32 and !box.value.is_frozen and box.value.is_extensible and box.value.properties.capacity() <= 16 and box.value.native_external == null and @as(?*const anyopaque, box.value.getPrototype()) == tl_object_proto_ptr) {
-            const props = box.value.properties.entries.items(.value);
-            var can_preserve = box.value.cached_len == 0 and props.len > 0 and props.len <= 8;
-            var has_accessor = false;
-            for (props) |*prop| {
-                if (prop.isAccessor()) {
-                    has_accessor = true;
-                    can_preserve = false;
-                    break;
-                }
-                const d = prop.descriptor;
-                if (!d.borrowed_key or !d.writable or !d.enumerable or !d.configurable) {
-                    can_preserve = false;
-                }
-                if (prop.value.needsDeinit()) prop.value.deinit();
-                prop.value = JSValue.UNDEFINED;
+        if (!tl_has_host_destroy_hook and box._count == 1 and obj_pool_len < 32 and box.value.canPoolReuse() and @as(?*const anyopaque, box.value.getPrototype()) == tl_object_proto_ptr) {
+            if (box.value.cached_len > 0) box.value.syncPartialRecycle();
+            const can_preserve = box.value.canPreserveShape();
+            const slots = box.value.fastSlotsSlice();
+            for (slots) |*slot_val| {
+                if (slot_val.needsDeinit()) slot_val.deinit();
+                slot_val.* = JSValue.UNDEFINED;
             }
-            if (!has_accessor) {
-                if (can_preserve) {
-                    box.value.recyclePreserveShape();
-                } else {
-                    box.value.clearRetainingCapacity();
-                }
-                obj_pool[obj_pool_len] = box;
-                obj_pool_len += 1;
-                v.* = JSValue.UNDEFINED;
-                return;
+            if (can_preserve) {
+                box.value.recyclePreserveShape();
+            } else {
+                box.value.clearRetainingCapacity();
             }
+            obj_pool[obj_pool_len] = box;
+            obj_pool_len += 1;
+            v.* = JSValue.UNDEFINED;
+            return;
         }
         v.deinit();
         v.* = JSValue.UNDEFINED;
@@ -942,7 +939,7 @@ noinline fn getElem(frame: *CallFrame, allocator: Allocator, obj: JSValue, key_v
                         if (idx < arr.items.items.len) return arr.items.items[idx].retain();
                         const has_proto_props = if (frame.interp) |it| blk: {
                             const aproto: JSValue = .{ .bits = abi_rt.zrt_array_proto_obj(it) };
-                            break :blk aproto.isObject() and aproto.asObject().value.properties.count() > 0;
+                            break :blk aproto.isObject() and aproto.asObject().value.size() > 0;
                         } else false;
                         if (!has_proto_props) return JSValue.UNDEFINED;
                     } else if (arr.holey) |h| {
@@ -1110,12 +1107,14 @@ noinline fn newArraySlow(allocator: Allocator, frame: *CallFrame, frame_regs: []
 
 noinline fn getPropSlow(allocator: Allocator, frame: *CallFrame, frame_regs: []JSValue, op: codeblock.Op, op_pc: u32, obj: JSValue, key: []const u8, ic: *PropIC) !void {
     @branchHint(.cold);
+    const ZObj = zvalue.ZObject(JSValue);
     const is_global = if (frame.interp) |it| abi_rt.zrt_is_any_global_object(it, obj.bits) != 0 else false;
     if (obj.isObject() and !is_global) {
         const box = obj.asObject();
-        if (box.value.properties.getIndex(key)) |slot_idx| {
-            const rec = &box.value.properties.entries.items(.value)[slot_idx];
-            if (!rec.isAccessor()) {
+        if (box.value.cached_len > 0) box.value.syncPartialRecycle();
+        if (box.value.findFastSlot(key)) |slot_idx| {
+            const val = box.value.getSlotValue(slot_idx);
+            if ((box.value.shape_id & ZObj.DICT_SHAPE_BIT_CONST) == 0) {
                 ic.* = .{
                     .block = frame.block,
                     .pc = op_pc,
@@ -1123,13 +1122,13 @@ noinline fn getPropSlow(allocator: Allocator, frame: *CallFrame, frame_regs: []J
                     .slot_idx = @intCast(slot_idx),
                     .key_ptr = key.ptr,
                 };
-                if (!needsDeinit(rec.value)) {
-                    try setRegPrimitive(frame_regs, op.a, rec.value);
-                } else {
-                    try setRegValue(frame, frame_regs, op.a, rec.value.retain());
-                }
-                return;
             }
+            if (!needsDeinit(val)) {
+                try setRegPrimitive(frame_regs, op.a, val);
+            } else {
+                try setRegValue(frame, frame_regs, op.a, val.retain());
+            }
+            return;
         }
     }
     const result = try getProp(frame, allocator, obj, key);
@@ -1142,6 +1141,7 @@ noinline fn getPropSlow(allocator: Allocator, frame: *CallFrame, frame_regs: []J
 
 noinline fn setPropSlow(allocator: Allocator, frame: *CallFrame, op: codeblock.Op, op_pc: u32, obj: JSValue, key: []const u8, val: JSValue, ic: *PropIC) !void {
     @branchHint(.cold);
+    const ZObj = zvalue.ZObject(JSValue);
     if (std.mem.eql(u8, key, "__proto__")) {
         if (frame.interp) |it| return setPropRt(it, obj, key, val);
     }
@@ -1152,7 +1152,7 @@ noinline fn setPropSlow(allocator: Allocator, frame: *CallFrame, op: codeblock.O
             if (ic.next_shape != 0) {
                 if (ic.interned_key_ptr) |ik_ptr| {
                     const prev_cached_shape = box.value.cached_shape_id;
-                    const was_recycled_hit = prev_cached_shape != 0 and ic.slot_idx == box.value.active_len and ic.slot_idx < box.value.cached_len;
+                    const was_recycled_hit = prev_cached_shape != 0 and ic.slot_idx == box.value.prop_count and ic.slot_idx < box.value.cached_len;
                     const interned = ik_ptr[0..key.len];
                     const val_to_store = if (needsDeinit(val)) val.retain() else val;
                     if (box.value.putBorrowedTransition(interned, val_to_store, ic.slot_idx, ic.next_shape) catch false) {
@@ -1176,7 +1176,7 @@ noinline fn setPropSlow(allocator: Allocator, frame: *CallFrame, op: codeblock.O
         if (frame.interp) |itp| {
             const oproto_val: JSValue = .{ .bits = abi_rt.zrt_object_proto_obj(itp) };
             const proto_is_obj_proto = if (box.value.prototype) |p| (oproto_val.isObject() and p == &oproto_val.asObject().value) else false;
-            if (box.value.properties.getIndex(key) == null) {
+            if (!box.value.hasOwnProperty(key)) {
                 if (box.value.prototype == null) {
                     return setPropRt(itp, obj, key, val);
                 }
@@ -1195,9 +1195,9 @@ noinline fn setPropSlow(allocator: Allocator, frame: *CallFrame, op: codeblock.O
                 if (has_proto_setter_or_non_writable or !box.value.is_extensible or box.value.is_frozen) {
                     return setPropRt(itp, obj, key, val);
                 }
-                if (proto_is_obj_proto) {
+                if (proto_is_obj_proto and box.value.isFastMode() and box.value.prop_count < ZObj.MAX_FAST_SLOTS) {
                     const prev_shape = box.value.shape_id;
-                    const prev_count = box.value.properties.count();
+                    const prev_count = box.value.prop_count;
                     const interned = if (ic.block == frame.block and ic.pc == op_pc and ic.key_ptr == key.ptr and ic.interned_key_ptr != null)
                         ic.interned_key_ptr.?[0..key.len]
                     else blk_ik: {
@@ -1217,24 +1217,25 @@ noinline fn setPropSlow(allocator: Allocator, frame: *CallFrame, op: codeblock.O
                             return err;
                         },
                     };
-                    ic.* = .{
-                        .block = frame.block,
-                        .pc = op_pc,
-                        .shape_id = prev_shape,
-                        .next_shape = box.value.shape_id,
-                        .cached_shape_id = 0,
-                        .slot_idx = @intCast(prev_count),
-                        .key_ptr = key.ptr,
-                        .interned_key_ptr = interned.ptr,
-                    };
+                    if ((box.value.shape_id & ZObj.DICT_SHAPE_BIT_CONST) == 0) {
+                        ic.* = .{
+                            .block = frame.block,
+                            .pc = op_pc,
+                            .shape_id = prev_shape,
+                            .next_shape = box.value.shape_id,
+                            .cached_shape_id = 0,
+                            .slot_idx = @intCast(prev_count),
+                            .key_ptr = key.ptr,
+                            .interned_key_ptr = interned.ptr,
+                        };
+                    }
                     return;
                 }
             }
         }
         try setProp(frame, allocator, obj, key, val);
-        if (box.value.properties.getIndex(key)) |slot_idx| {
-            const rec = &box.value.properties.entries.items(.value)[slot_idx];
-            if (!rec.isAccessor() and rec.descriptor.writable and !box.value.is_frozen) {
+        if (box.value.findFastSlot(key)) |slot_idx| {
+            if (box.value.isFastSlotWritable(slot_idx) and (box.value.shape_id & (ZObj.DICT_SHAPE_BIT_CONST | ZObj.NON_WRITABLE_SHAPE_BIT_CONST)) == 0) {
                 ic.* = .{
                     .block = frame.block,
                     .pc = op_pc,
@@ -2115,32 +2116,30 @@ pub noinline fn jitCheckStringCharCodeAtInterp(interp_ptr: ?*anyopaque) callconv
     const box = sproto_val.asObject();
     const sproto = &box.value;
     const cca_ptr = getBuiltinPtrs().str_char_code_at;
-    if (tl_sproto_box == box and sproto.shape_id == tl_sproto_shape_id and tl_sproto_charcodeat_slot < sproto.properties.entries.len) {
-        const rec = &sproto.properties.entries.items(.value)[tl_sproto_charcodeat_slot];
-        if (!rec.isAccessor() and rec.value.isFunction() and @as(?*const anyopaque, @ptrCast(rec.value.asFunction().value.call)) == cca_ptr) {
+    if (!sproto.isDictionaryMode() and tl_sproto_box == box and sproto.shape_id == tl_sproto_shape_id and tl_sproto_charcodeat_slot < sproto.prop_count) {
+        const val = sproto.getSlotValue(tl_sproto_charcodeat_slot);
+        if (val.isFunction() and @as(?*const anyopaque, @ptrCast(val.asFunction().value.call)) == cca_ptr) {
             return 0;
         }
     }
-    if (sproto.properties.getIndex("charCodeAt")) |slot_idx| {
-        const rec = &sproto.properties.entries.items(.value)[slot_idx];
-        if (!rec.isAccessor() and rec.value.isFunction() and @as(?*const anyopaque, @ptrCast(rec.value.asFunction().value.call)) == cca_ptr) {
+    if (sproto.findFastSlot("charCodeAt")) |slot_idx| {
+        const val = sproto.getSlotValue(slot_idx);
+        if (val.isFunction() and @as(?*const anyopaque, @ptrCast(val.asFunction().value.call)) == cca_ptr) {
             tl_sproto_box = box;
             tl_sproto_shape_id = sproto.shape_id;
             tl_sproto_charcodeat_slot = @intCast(slot_idx);
             return 0;
         }
     }
+    if (sproto.getOwnRecord("charCodeAt")) |rec| {
+        if (!rec.isAccessor() and rec.value.isFunction() and @as(?*const anyopaque, @ptrCast(rec.value.asFunction().value.call)) == cca_ptr) {
+            return 0;
+        }
+    }
     return 1;
 }
 
-pub const StringCharCodeAtGuard = extern struct {
-    sproto_box_addr: u64 = 0,
-    expected_shape_id: u32 = 0,
-    _pad: u32 = 0,
-    expected_bytes_addr: u64 = 0,
-    rec_addr: u64 = 0,
-    expected_val_bits: u64 = 0,
-};
+pub const StringCharCodeAtGuard = abi_jit.StringCharCodeAtGuard;
 
 pub noinline fn jitGetStringCharCodeAtGuard(
     block_ptr: *const codeblock.CodeBlock,
@@ -2167,18 +2166,20 @@ pub noinline fn jitGetStringCharCodeAtGuard(
     if (!sproto_val.isObject()) return 1;
     const box = sproto_val.asObject();
     const sproto = &box.value;
-    if (sproto.cached_len != 0) return 1;
-    const slot_idx = sproto.properties.getIndex("charCodeAt") orelse return 1;
-    const rec = &sproto.properties.entries.items(.value)[slot_idx];
-    if (rec.isAccessor() or !rec.value.isFunction() or @as(?*const anyopaque, @ptrCast(rec.value.asFunction().value.call)) != cca_ptr) {
+    if (sproto.isDictionaryMode() or sproto.cached_len != 0 or (sproto.shape_id & zvalue.ZObject(JSValue).DICT_SHAPE_BIT_CONST) != 0) return 1;
+    const slot_idx = sproto.findFastSlot("charCodeAt") orelse return 1;
+    const slot_ptr = sproto.getSlotConstPtr(slot_idx);
+    const val = slot_ptr.*;
+    if (!val.isFunction() or @as(?*const anyopaque, @ptrCast(val.asFunction().value.call)) != cca_ptr) {
         return 1;
     }
     out_guard.* = .{
         .sproto_box_addr = @intFromPtr(box),
         .expected_shape_id = sproto.shape_id,
-        .expected_bytes_addr = @intFromPtr(sproto.properties.entries.bytes),
-        .rec_addr = @intFromPtr(rec),
-        .expected_val_bits = rec.value.bits,
+        .slot_idx = @intCast(slot_idx),
+        .expected_ext_slots_addr = if (sproto.ext_slots) |ext| @intFromPtr(ext) else 0,
+        .slot_addr = @intFromPtr(slot_ptr),
+        .expected_val_bits = val.bits,
     };
     return 0;
 }
@@ -2321,42 +2322,30 @@ pub fn jitNewObject(ctx: *codeblock.OsrContext, regs: [*]JSValue, dst: u32) call
     const slot = &regs[dst];
     if (slot.isObject()) {
         const box = slot.asObject();
-        if (box._count == 1 and box.value.cached_len == 0 and !box.value.is_frozen and box.value.is_extensible and box.value.properties.capacity() <= 16) {
-            const props = box.value.properties.entries.items(.value);
-            var can_preserve = props.len > 0 and props.len <= 8;
-            var has_accessor = false;
-            for (props) |*prop| {
-                if (prop.isAccessor()) {
-                    has_accessor = true;
-                    can_preserve = false;
-                    break;
-                }
-                const d = prop.descriptor;
-                if (!d.borrowed_key or !d.writable or !d.enumerable or !d.configurable) {
-                    can_preserve = false;
-                }
-                if (prop.value.needsDeinit()) prop.value.deinit();
-                prop.value = JSValue.UNDEFINED;
+        if (!tl_has_host_destroy_hook and box._count == 1 and box.value.cached_len == 0 and box.value.canPoolReuse()) {
+            const can_preserve = box.value.canPreserveShape();
+            const slots = box.value.fastSlotsSlice();
+            for (slots) |*slot_val| {
+                if (slot_val.needsDeinit()) slot_val.deinit();
+                slot_val.* = JSValue.UNDEFINED;
             }
-            if (!has_accessor) {
-                if (can_preserve) {
-                    box.value.recyclePreserveShape();
-                } else {
-                    box.value.clearRetainingCapacity();
-                }
-                if (frame.interp) |itp| {
-                    const oproto_val: JSValue = .{ .bits = abi_rt.zrt_object_proto_obj(itp) };
-                    if (oproto_val.isObject()) {
-                        box.value.prototype = &oproto_val.asObject().value;
-                    } else {
-                        box.value.prototype = null;
-                    }
+            if (can_preserve) {
+                box.value.recyclePreserveShape();
+            } else {
+                box.value.clearRetainingCapacity();
+            }
+            if (frame.interp) |itp| {
+                const oproto_val: JSValue = .{ .bits = abi_rt.zrt_object_proto_obj(itp) };
+                if (oproto_val.isObject()) {
+                    box.value.prototype = &oproto_val.asObject().value;
                 } else {
                     box.value.prototype = null;
                 }
-                frame.has_rc = true;
-                return 0;
+            } else {
+                box.value.prototype = null;
             }
+            frame.has_rc = true;
+            return 0;
         }
     }
     if (needsDeinit(slot.*)) deinitSlot(slot);
@@ -2406,29 +2395,28 @@ pub noinline fn jitSetPropOsr(ctx: *codeblock.OsrContext, regs: [*]JSValue, pack
 
     const val = regs[val_reg];
     const ZObj = zvalue.ZObject(JSValue);
-    const PropEntry = @TypeOf(@as(ZObj, undefined).properties).Data;
-    const PropT = @TypeOf(@as(PropEntry, undefined).value);
 
     if (box.value.cached_len > 0) {
         if (ic.next_shape != 0 and
+            !box.value.isDictionaryMode() and
             box.value.shape_id == ic.shape_id and
-            box.value.active_len == ic.slot_idx and
+            box.value.prop_count == ic.slot_idx and
             ic.slot_idx < box.value.cached_len and
             box.value.is_extensible)
         {
             const prev_cached_shape = box.value.cached_shape_id;
-            const prop_keys = box.value.properties.keys();
-            if (std.mem.eql(u8, prop_keys[ic.slot_idx], key)) {
-                const slot_val = &box.value.properties.values()[ic.slot_idx].value;
+            const shape = box.value.fastShape().?;
+            const next_count: u16 = @intCast(ic.slot_idx + 1);
+            if (std.mem.eql(u8, shape.props[ic.slot_idx].key, key) and shape.ancestorAt(next_count).shape_id == ic.next_shape) {
+                const slot_val = box.value.getSlotPtr(ic.slot_idx);
                 const old = slot_val.*;
                 slot_val.* = if (needsDeinit(val)) val.retain() else val;
                 if (needsDeinit(old)) old.deinit();
-                box.value.active_len += 1;
+                box.value.prop_count = next_count;
                 box.value.shape_id = ic.next_shape;
-                if (box.value.active_len == box.value.cached_len) {
+                if (next_count == box.value.cached_len) {
                     box.value.cached_len = 0;
                     box.value.cached_shape_id = 0;
-                    box.value.active_len = 0;
                 }
                 if (is_transition and prev_cached_shape != 0) {
                     ic.cached_shape_id = prev_cached_shape;
@@ -2439,18 +2427,29 @@ pub noinline fn jitSetPropOsr(ctx: *codeblock.OsrContext, regs: [*]JSValue, pack
         box.value.syncPartialRecycle();
     }
 
-    if (box.value.properties.getIndex(key)) |slot_idx| {
-        const rec = &box.value.properties.entries.items(.value)[slot_idx];
-        if (rec.isAccessor() or !rec.descriptor.writable) return 1;
-        const old = rec.value;
-        rec.value = if (needsDeinit(val)) val.retain() else val;
+    if (box.value.findFastSlot(key)) |slot_idx| {
+        if (!box.value.isFastSlotWritable(slot_idx)) return 1;
+        const slot_val = box.value.getSlotPtr(slot_idx);
+        const old = slot_val.*;
+        slot_val.* = if (needsDeinit(val)) val.retain() else val;
         if (needsDeinit(old)) old.deinit();
-        ic.* = .{
-            .shape_id = box.value.shape_id,
-            .slot_idx = @intCast(slot_idx),
-            .slot_byte_off = @as(u64, @intCast(slot_idx)) * @sizeOf(PropT),
-        };
+        if ((box.value.shape_id & (ZObj.DICT_SHAPE_BIT_CONST | ZObj.NON_WRITABLE_SHAPE_BIT_CONST)) == 0) {
+            ic.* = .{
+                .shape_id = box.value.shape_id,
+                .slot_idx = @intCast(slot_idx),
+                .slot_byte_off = @as(u64, @intCast(slot_idx)) * ZObj.SLOT_STRIDE,
+            };
+        }
         return 0;
+    }
+
+    if (box.value.isDictionaryMode()) {
+        if (box.value.getOwnRecord(key)) |rec| {
+            if (rec.isAccessor() or !rec.descriptor.writable) return 1;
+            const val_to_store = if (needsDeinit(val)) val.retain() else val;
+            obj.objectSet(key, val_to_store) catch return 1;
+            return 0;
+        }
     }
 
     if (!box.value.is_extensible) return 1;
@@ -2469,9 +2468,9 @@ pub noinline fn jitSetPropOsr(ctx: *codeblock.OsrContext, regs: [*]JSValue, pack
         if (abi_rt.zrt_has_proto_refs(itp, @intFromPtr(last_box)) != 0) return 1;
         const oproto_val: JSValue = .{ .bits = abi_rt.zrt_object_proto_obj(itp) };
         const proto_is_obj_proto = if (box.value.prototype) |p| (oproto_val.isObject() and p == &oproto_val.asObject().value) else true;
-        if (proto_is_obj_proto) {
+        if (proto_is_obj_proto and box.value.isFastMode() and box.value.prop_count < ZObj.MAX_FAST_SLOTS) {
             const prev_shape = box.value.shape_id;
-            const prev_count = box.value.properties.count();
+            const prev_count = box.value.prop_count;
             var sv: abi_rt.SliceView = .{};
             if (abi_rt.zrt_intern_prop_key(itp, key.ptr, key.len, &sv) != @backingInt(abi_rt.ErrCode.ok)) return 1;
             const interned = sv.ptr.?[0..sv.len];
@@ -2480,20 +2479,22 @@ pub noinline fn jitSetPropOsr(ctx: *codeblock.OsrContext, regs: [*]JSValue, pack
                 if (needsDeinit(val)) val_to_store.deinit();
                 return 1;
             };
-            if (is_transition) {
-                ic.* = .{
-                    .shape_id = prev_shape,
-                    .slot_idx = @intCast(prev_count),
-                    .slot_byte_off = @as(u64, @intCast(prev_count)) * @sizeOf(PropT),
-                    .next_shape = box.value.shape_id,
-                    .cached_shape_id = 0,
-                };
-            } else {
-                ic.* = .{
-                    .shape_id = box.value.shape_id,
-                    .slot_idx = @intCast(prev_count),
-                    .slot_byte_off = @as(u64, @intCast(prev_count)) * @sizeOf(PropT),
-                };
+            if ((box.value.shape_id & (ZObj.DICT_SHAPE_BIT_CONST | ZObj.NON_WRITABLE_SHAPE_BIT_CONST)) == 0) {
+                if (is_transition and (prev_shape & (ZObj.DICT_SHAPE_BIT_CONST | ZObj.NON_WRITABLE_SHAPE_BIT_CONST)) == 0) {
+                    ic.* = .{
+                        .shape_id = prev_shape,
+                        .slot_idx = @intCast(prev_count),
+                        .slot_byte_off = @as(u64, @intCast(prev_count)) * ZObj.SLOT_STRIDE,
+                        .next_shape = box.value.shape_id,
+                        .cached_shape_id = 0,
+                    };
+                } else {
+                    ic.* = .{
+                        .shape_id = box.value.shape_id,
+                        .slot_idx = @intCast(prev_count),
+                        .slot_byte_off = @as(u64, @intCast(prev_count)) * ZObj.SLOT_STRIDE,
+                    };
+                }
             }
             return 0;
         }
@@ -2504,12 +2505,14 @@ pub noinline fn jitSetPropOsr(ctx: *codeblock.OsrContext, regs: [*]JSValue, pack
         if (needsDeinit(val)) val_to_store.deinit();
         return 1;
     };
-    if (box.value.properties.getIndex(key)) |slot_idx| {
-        ic.* = .{
-            .shape_id = box.value.shape_id,
-            .slot_idx = @intCast(slot_idx),
-            .slot_byte_off = @as(u64, @intCast(slot_idx)) * @sizeOf(PropT),
-        };
+    if (box.value.findFastSlot(key)) |slot_idx| {
+        if ((box.value.shape_id & (ZObj.DICT_SHAPE_BIT_CONST | ZObj.NON_WRITABLE_SHAPE_BIT_CONST)) == 0) {
+            ic.* = .{
+                .shape_id = box.value.shape_id,
+                .slot_idx = @intCast(slot_idx),
+                .slot_byte_off = @as(u64, @intCast(slot_idx)) * ZObj.SLOT_STRIDE,
+            };
+        }
     }
     return 0;
 }
@@ -2528,17 +2531,31 @@ pub noinline fn jitGetPropOsr(ctx: *codeblock.OsrContext, regs: [*]JSValue, pack
         const box = obj.asObject();
         if (@intFromPtr(box) != ctx.global_obj_box_ptr) {
             const ZObj = zvalue.ZObject(JSValue);
-            const PropEntry = @TypeOf(@as(ZObj, undefined).properties).Data;
-            const PropT = @TypeOf(@as(PropEntry, undefined).value);
             if (box.value.cached_len > 0) box.value.syncPartialRecycle();
-            if (box.value.properties.getIndex(key)) |slot_idx| {
-                const rec = &box.value.properties.entries.items(.value)[slot_idx];
+            if (box.value.findFastSlot(key)) |slot_idx| {
+                const v = box.value.getSlotValue(slot_idx);
+                if ((box.value.shape_id & ZObj.DICT_SHAPE_BIT_CONST) == 0) {
+                    ic.* = .{
+                        .shape_id = box.value.shape_id,
+                        .slot_idx = @intCast(slot_idx),
+                        .slot_byte_off = @as(u64, @intCast(slot_idx)) * ZObj.SLOT_STRIDE,
+                    };
+                }
+                if (!v.isNumber() and !allow_non_num) return 1;
+                const slot = &regs[dst_reg];
+                if (!needsDeinit(v)) {
+                    if (needsDeinit(slot.*)) deinitSlot(slot);
+                    slot.* = v;
+                } else {
+                    const retained = v.retain();
+                    if (needsDeinit(slot.*)) deinitSlot(slot);
+                    slot.* = retained;
+                    frame.has_rc = true;
+                }
+                return 0;
+            }
+            if (box.value.getOwnRecord(key)) |rec| {
                 if (rec.isAccessor()) return 1;
-                ic.* = .{
-                    .shape_id = box.value.shape_id,
-                    .slot_idx = @intCast(slot_idx),
-                    .slot_byte_off = @as(u64, @intCast(slot_idx)) * @sizeOf(PropT),
-                };
                 const v = rec.value;
                 if (!v.isNumber() and !allow_non_num) return 1;
                 const slot = &regs[dst_reg];
@@ -2607,40 +2624,43 @@ pub fn jitSetProp(ctx: *codeblock.OsrContext, regs: [*]JSValue, packed_info: u64
     const ic = &prop_ic[ic_idx];
     const slot = ic.slot_idx;
 
-    if (ic.block == frame.block and ic.pc == op_pc and box.value.shape_id == ic.shape_id) {
+    const ZObj = zvalue.ZObject(JSValue);
+    if (ic.block == frame.block and ic.pc == op_pc and box.value.shape_id == ic.shape_id and (box.value.shape_id & ZObj.DICT_SHAPE_BIT_CONST) == 0) {
         if (ic.next_shape != 0) {
-            if (box.value.cached_shape_id == ic.cached_shape_id and
-                box.value.active_len == slot and
+            if (!box.value.isDictionaryMode() and
+                box.value.cached_shape_id == ic.cached_shape_id and
+                box.value.prop_count == slot and
                 slot < box.value.cached_len and
                 !box.value.is_frozen and
-                box.value.is_extensible and
-                box.value.properties.entries.items(.key)[slot].ptr == ic.interned_key_ptr)
+                box.value.is_extensible)
             {
-                box.value.properties.entries.items(.value)[slot].value = if (needsDeinit(val)) val.retain() else val;
-                const next_active = box.value.active_len + 1;
+                const next_count: u16 = @intCast(slot + 1);
+                box.value.setAtSlot(slot, if (needsDeinit(val)) val.retain() else val);
+                box.value.prop_count = next_count;
                 box.value.shape_id = ic.next_shape;
-                if (next_active == box.value.cached_len) {
+                if (next_count == box.value.cached_len) {
                     box.value.cached_len = 0;
                     box.value.cached_shape_id = 0;
-                    box.value.active_len = 0;
-                } else {
-                    box.value.active_len = next_active;
                 }
                 return 0;
             }
         } else {
-            if (ic.key_ptr == key_ptr and slot < box.value.properties.count()) {
-                const rec = &box.value.properties.entries.items(.value)[slot];
-                if (!rec.isAccessor() and rec.descriptor.writable and !box.value.is_frozen) {
-                    if (!needsDeinit(rec.value) and !needsDeinit(val)) {
-                        rec.value = val;
-                    } else {
-                        const old = rec.value;
-                        rec.value = val.retain();
-                        old.deinit();
-                    }
-                    return 0;
+            if ((box.value.shape_id & ZObj.NON_WRITABLE_SHAPE_BIT_CONST) == 0 and
+                !box.value.isDictionaryMode() and
+                box.value.cached_len == 0 and
+                !box.value.is_frozen and
+                ic.key_ptr == key_ptr and
+                slot < box.value.prop_count)
+            {
+                const slot_ptr = box.value.getSlotPtr(slot);
+                if (!needsDeinit(slot_ptr.*) and !needsDeinit(val)) {
+                    slot_ptr.* = val;
+                } else {
+                    const old = slot_ptr.*;
+                    slot_ptr.* = val.retain();
+                    old.deinit();
                 }
+                return 0;
             }
         }
     }
@@ -2661,30 +2681,36 @@ pub fn jitGetProp(ctx: *codeblock.OsrContext, regs: [*]JSValue, packed_info: u64
     if (frame.interp) |it| {
         if (abi_rt.zrt_is_any_global_object(it, obj.bits) != 0) return 1;
     }
+    const ZObj = zvalue.ZObject(JSValue);
     const ic = &prop_ic[ic_idx];
-    if (ic.block == frame.block and ic.pc == op_pc and ic.shape_id == box.value.shape_id and ic.key_ptr == key_ptr and ic.slot_idx < box.value.properties.count()) {
-        const rec = &box.value.properties.entries.items(.value)[ic.slot_idx];
-        if (!rec.isAccessor()) {
-            const v = rec.value;
-            if (!v.isNumber()) {
-                if (!allow_non_num) return 1;
-                const slot = &regs[dst_reg];
-                if (!needsDeinit(v)) {
-                    if (needsDeinit(slot.*)) deinitSlot(slot);
-                    slot.* = v;
-                } else {
-                    const retained = v.retain();
-                    if (needsDeinit(slot.*)) deinitSlot(slot);
-                    slot.* = retained;
-                    frame.has_rc = true;
-                }
-                return 0;
-            }
+    if (ic.block == frame.block and
+        ic.pc == op_pc and
+        ic.shape_id == box.value.shape_id and
+        (box.value.shape_id & ZObj.DICT_SHAPE_BIT_CONST) == 0 and
+        !box.value.isDictionaryMode() and
+        box.value.cached_len == 0 and
+        ic.key_ptr == key_ptr and
+        ic.slot_idx < box.value.prop_count)
+    {
+        const v = box.value.getSlotValue(ic.slot_idx);
+        if (!v.isNumber()) {
+            if (!allow_non_num) return 1;
             const slot = &regs[dst_reg];
-            if (needsDeinit(slot.*)) deinitSlot(slot);
-            slot.* = v;
+            if (!needsDeinit(v)) {
+                if (needsDeinit(slot.*)) deinitSlot(slot);
+                slot.* = v;
+            } else {
+                const retained = v.retain();
+                if (needsDeinit(slot.*)) deinitSlot(slot);
+                slot.* = retained;
+                frame.has_rc = true;
+            }
             return 0;
         }
+        const slot = &regs[dst_reg];
+        if (needsDeinit(slot.*)) deinitSlot(slot);
+        slot.* = v;
+        return 0;
     }
     return 1;
 }
@@ -3583,20 +3609,28 @@ noinline fn vmExecLoop(
             const ic_idx = ((@intFromPtr(frame.block) >> 4) +% op_pc) & 255;
             const ic = &prop_ic[ic_idx];
             if (obj.isObject()) {
+                const ZObj = zvalue.ZObject(JSValue);
                 const box = obj.asObject();
                 const is_global = if (frame.interp) |it| abi_rt.zrt_is_any_global_object(it, obj.bits) != 0 else false;
-                if (!is_global and ic.block == frame.block and ic.pc == op_pc and ic.shape_id == box.value.shape_id and ic.key_ptr == key.ptr and ic.slot_idx < box.value.properties.count()) {
-                    const rec = &box.value.properties.entries.items(.value)[ic.slot_idx];
-                    if (!rec.isAccessor()) {
-                        if (!needsDeinit(rec.value)) {
-                            try setRegPrimitive(frame_regs, op.a, rec.value);
-                        } else {
-                            try setRegValue(frame, frame_regs, op.a, rec.value.retain());
-                        }
-                        ip += 1;
-                        if (ip >= code.len) return error.MissingReturn;
-                        continue :dispatch code[ip].opcode;
+                if (!is_global and
+                    ic.block == frame.block and
+                    ic.pc == op_pc and
+                    ic.shape_id == box.value.shape_id and
+                    (box.value.shape_id & ZObj.DICT_SHAPE_BIT_CONST) == 0 and
+                    !box.value.isDictionaryMode() and
+                    box.value.cached_len == 0 and
+                    ic.key_ptr == key.ptr and
+                    ic.slot_idx < box.value.prop_count)
+                {
+                    const v = box.value.getSlotValue(ic.slot_idx);
+                    if (!needsDeinit(v)) {
+                        try setRegPrimitive(frame_regs, op.a, v);
+                    } else {
+                        try setRegValue(frame, frame_regs, op.a, v.retain());
                     }
+                    ip += 1;
+                    if (ip >= code.len) return error.MissingReturn;
+                    continue :dispatch code[ip].opcode;
                 }
             }
             try getPropSlow(allocator, frame, frame_regs, op, op_pc, obj, key, ic);
@@ -3613,22 +3647,32 @@ noinline fn vmExecLoop(
             const ic_idx = ((@intFromPtr(frame.block) >> 4) +% op_pc) & 255;
             const ic = &prop_ic[ic_idx];
             if (obj.isObject()) {
+                const ZObj = zvalue.ZObject(JSValue);
                 const box = obj.asObject();
                 const is_global = if (frame.interp) |it| abi_rt.zrt_is_any_global_object(it, obj.bits) != 0 else false;
-                if (!is_global and ic.block == frame.block and ic.pc == op_pc and ic.shape_id == box.value.shape_id and ic.key_ptr == key.ptr and ic.next_shape == 0 and ic.slot_idx < box.value.properties.count()) {
-                    const rec = &box.value.properties.entries.items(.value)[ic.slot_idx];
-                    if (!rec.isAccessor() and rec.descriptor.writable and !box.value.is_frozen) {
-                        if (!needsDeinit(rec.value) and !needsDeinit(val)) {
-                            rec.value = val;
-                        } else {
-                            const old = rec.value;
-                            rec.value = val.retain();
-                            old.deinit();
-                        }
-                        ip += 1;
-                        if (ip >= code.len) return error.MissingReturn;
-                        continue :dispatch code[ip].opcode;
+                if (!is_global and
+                    ic.block == frame.block and
+                    ic.pc == op_pc and
+                    ic.shape_id == box.value.shape_id and
+                    (box.value.shape_id & (ZObj.DICT_SHAPE_BIT_CONST | ZObj.NON_WRITABLE_SHAPE_BIT_CONST)) == 0 and
+                    !box.value.isDictionaryMode() and
+                    box.value.cached_len == 0 and
+                    !box.value.is_frozen and
+                    ic.key_ptr == key.ptr and
+                    ic.next_shape == 0 and
+                    ic.slot_idx < box.value.prop_count)
+                {
+                    const slot_ptr = box.value.getSlotPtr(ic.slot_idx);
+                    if (!needsDeinit(slot_ptr.*) and !needsDeinit(val)) {
+                        slot_ptr.* = val;
+                    } else {
+                        const old = slot_ptr.*;
+                        slot_ptr.* = val.retain();
+                        old.deinit();
                     }
+                    ip += 1;
+                    if (ip >= code.len) return error.MissingReturn;
+                    continue :dispatch code[ip].opcode;
                 }
             }
             try setPropSlow(allocator, frame, op, op_pc, obj, key, val, ic);
@@ -3644,29 +3688,29 @@ noinline fn vmExecLoop(
             const ic_idx = ((@intFromPtr(frame.block) >> 4) +% op_pc) & 255;
             const ic = &prop_ic[ic_idx];
             if (obj.isObject()) {
+                const ZObj = zvalue.ZObject(JSValue);
                 const box = obj.asObject();
                 const is_global = if (frame.interp) |it| abi_rt.zrt_is_any_global_object(it, obj.bits) != 0 else false;
                 const slot = ic.slot_idx;
                 if (!is_global and
                     ic.block == frame.block and
                     ic.pc == op_pc and
+                    !box.value.isDictionaryMode() and
                     box.value.shape_id == ic.shape_id and
+                    (box.value.shape_id & ZObj.DICT_SHAPE_BIT_CONST) == 0 and
                     box.value.cached_shape_id == ic.cached_shape_id and
-                    box.value.active_len == slot and
+                    box.value.prop_count == slot and
                     slot < box.value.cached_len and
                     !box.value.is_frozen and
-                    box.value.is_extensible and
-                    box.value.properties.entries.items(.key)[slot].ptr == ic.interned_key_ptr)
+                    box.value.is_extensible)
                 {
-                    box.value.properties.entries.items(.value)[slot].value = if (needsDeinit(val)) val.retain() else val;
-                    const next_active = box.value.active_len + 1;
+                    const next_count: u16 = @intCast(slot + 1);
+                    box.value.setAtSlot(slot, if (needsDeinit(val)) val.retain() else val);
+                    box.value.prop_count = next_count;
                     box.value.shape_id = ic.next_shape;
-                    if (next_active == box.value.cached_len) {
+                    if (next_count == box.value.cached_len) {
                         box.value.cached_len = 0;
                         box.value.cached_shape_id = 0;
-                        box.value.active_len = 0;
-                    } else {
-                        box.value.active_len = next_active;
                     }
                     ip += 1;
                     if (ip >= code.len) return error.MissingReturn;

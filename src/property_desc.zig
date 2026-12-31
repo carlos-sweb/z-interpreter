@@ -658,8 +658,9 @@ pub fn arraySetLengthRaw(self: *Interpreter, obj: JSValue, new_len: u32) anyerro
     const bag_opt = self.array_props.get(@intFromPtr(obj.asArray()));
     if (bag_opt) |bag| {
         const zo = &bag.asObject().value;
-        for (zo.properties.keys(), zo.properties.values()) |k, p| {
-            const i = zarray.CanonicalNumericIndexString(k) orelse continue;
+        var pit1 = zo.ownPropertiesIterator();
+        while (pit1.next()) |p| {
+            const i = zarray.CanonicalNumericIndexString(p.key) orelse continue;
             if (i >= new_len and i < cur and !p.descriptor.configurable and i + 1 > stop) {
                 stop = i + 1;
                 ok = false;
@@ -681,9 +682,10 @@ pub fn arraySetLengthRaw(self: *Interpreter, obj: JSValue, new_len: u32) anyerro
             for (doomed.items) |k| self.gc_allocator.free(k);
             doomed.deinit(self.gc_allocator);
         }
-        for (zo.properties.keys()) |k| {
-            const i = zarray.CanonicalNumericIndexString(k) orelse continue;
-            if (i >= stop) try doomed.append(self.gc_allocator, try self.gc_allocator.dupe(u8, k));
+        var pit2 = zo.ownPropertiesIterator();
+        while (pit2.next()) |p| {
+            const i = zarray.CanonicalNumericIndexString(p.key) orelse continue;
+            if (i >= stop) try doomed.append(self.gc_allocator, try self.gc_allocator.dupe(u8, p.key));
         }
         for (doomed.items) |k| _ = try self.deleteObjectProperty(bag, k);
     }

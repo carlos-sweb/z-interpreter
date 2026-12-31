@@ -1871,6 +1871,22 @@ test "baseline JIT string layout offsets, charCodeAt bounds-check NaN, and OSR 8
         try std.testing.expectEqual(heap_box.value.slice().ptr, ptr_field.*);
         try std.testing.expectEqual(@as(usize, 27), len_field.*);
         try std.testing.expectEqual(heap_box.value.slice().len, len_field.*);
+
+        // ZObject 8-byte Fast Shape inline_slots (<= 4) and ext_slots (>= 5) layout offsets
+        try std.testing.expectEqual(@as(i32, 4), layout.obj_inline_cap);
+        try std.testing.expectEqual(@as(i32, 8), layout.slot_stride);
+        const fast_obj = try JSValue.newObject(std.testing.allocator);
+        defer fast_obj.deinit();
+        try fast_obj.objectSet("a", JSValue.fromNumber(11));
+        try fast_obj.objectSet("b", JSValue.fromNumber(22));
+        const obj_base = @intFromPtr(fast_obj.asObject());
+        const ext_ptr_field: *const ?[*]const JSValue = @ptrFromInt(obj_base + @as(usize, @intCast(layout.obj_ext_slots_ptr_off)));
+        try std.testing.expect(ext_ptr_field.* == null);
+        const inline_slots_ptr: [*]const JSValue = @ptrFromInt(obj_base + @as(usize, @intCast(layout.obj_inline_slots_off)));
+        try std.testing.expectEqual(@as(f64, 11), inline_slots_ptr[0].asNumber());
+        try std.testing.expectEqual(@as(f64, 22), inline_slots_ptr[1].asNumber());
+        const count_field: *const u16 = @ptrFromInt(obj_base + @as(usize, @intCast(layout.obj_prop_count_off)));
+        try std.testing.expectEqual(@as(u16, 2), count_field.*);
     }
 
     // 2. Whole-function JIT (FastIntAscii & general float tier) + OSR bounds checks and 8-byte fast paths

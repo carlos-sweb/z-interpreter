@@ -200,25 +200,8 @@ pub fn parseToJSValue(
 }
 
 fn insertFreshGCProp(obj_box: anytype, key: []const u8, val: JSValue) !void {
-    const o = &obj_box.value;
-    const gop = try o.properties.getOrPut(o.allocator, key);
-    if (gop.found_existing) {
-        gop.value_ptr.value.deinit();
-        gop.value_ptr.value = val;
-        return;
-    }
-    const key_copy = o.allocator.dupe(u8, key) catch |err| {
-        o.properties.swapRemoveAt(gop.index);
-        return err;
-    };
-    gop.key_ptr.* = key_copy;
-    gop.value_ptr.* = .{ .value = val };
-    if ((o.shape_id & 0x8000_0000) == 0) {
-        const seed = @as(u64, o.shape_id) ^ ((@as(u64, gop.index) << 8) | 0b111);
-        const h = std.hash.Wyhash.hash(seed, key);
-        const folded: u32 = @truncate(h ^ (h >> 32));
-        const clean = folded & 0x7FFF_FFFF;
-        o.shape_id = if (clean <= 1) clean | 2 else clean;
+    if (try obj_box.value.putOrReplaceData(key, val)) |old| {
+        old.deinit();
     }
 }
 
@@ -355,7 +338,7 @@ fn parseDirectZig(
 
     const root_entries_len = doc.tables[0].entries.items.len;
     if (root_entries_len > 0) {
-        root_obj.asObject().value.properties.ensureTotalCapacity(self.gc_allocator, root_entries_len) catch return error.OutOfMemory;
+        root_obj.asObject().value.reserveCapacity(root_entries_len) catch return error.OutOfMemory;
     }
 
     var stack: std.ArrayList(Frame) = .empty;
@@ -380,7 +363,7 @@ fn parseDirectZig(
                     const child = self.ordinaryObject() catch return error.OutOfMemory;
                     const clen = doc.tables[ctid].entries.items.len;
                     if (clen > 0) {
-                        child.asObject().value.properties.ensureTotalCapacity(self.gc_allocator, clen) catch {
+                        child.asObject().value.reserveCapacity(clen) catch {
                             child.deinit();
                             return error.OutOfMemory;
                         };
@@ -422,7 +405,7 @@ fn parseDirectZig(
                     const child = self.ordinaryObject() catch return error.OutOfMemory;
                     const clen = doc.tables[ctid].entries.items.len;
                     if (clen > 0) {
-                        child.asObject().value.properties.ensureTotalCapacity(self.gc_allocator, clen) catch {
+                        child.asObject().value.reserveCapacity(clen) catch {
                             child.deinit();
                             return error.OutOfMemory;
                         };
@@ -522,7 +505,7 @@ fn parseExternalCAbi(
     const root_obj = self.ordinaryObject() catch return error.OutOfMemory;
     errdefer root_obj.deinit();
     if (root_len > 0) {
-        root_obj.asObject().value.properties.ensureTotalCapacity(self.gc_allocator, root_len) catch return error.OutOfMemory;
+        root_obj.asObject().value.reserveCapacity(root_len) catch return error.OutOfMemory;
     }
 
     var stack: std.ArrayList(Frame) = .empty;
@@ -552,7 +535,7 @@ fn parseExternalCAbi(
                     const clen = ztoml_node_len(doc, child_idx);
                     const child = self.ordinaryObject() catch return error.OutOfMemory;
                     if (clen > 0) {
-                        child.asObject().value.properties.ensureTotalCapacity(self.gc_allocator, clen) catch {
+                        child.asObject().value.reserveCapacity(clen) catch {
                             child.deinit();
                             return error.OutOfMemory;
                         };
@@ -591,7 +574,7 @@ fn parseExternalCAbi(
                     const clen = ztoml_node_len(doc, child_idx);
                     const child = self.ordinaryObject() catch return error.OutOfMemory;
                     if (clen > 0) {
-                        child.asObject().value.properties.ensureTotalCapacity(self.gc_allocator, clen) catch {
+                        child.asObject().value.reserveCapacity(clen) catch {
                             child.deinit();
                             return error.OutOfMemory;
                         };

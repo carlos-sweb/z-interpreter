@@ -209,6 +209,7 @@ pub const ZrtEnvLookupResult = extern struct {
 // Link-time runtime symbols exported by `runtime.o` for `bytecode.o` / `bridges.o`.
 pub extern fn zrt_host_api() callconv(.c) *const ZIntHostApi;
 pub extern fn zobject_next_shape_id() callconv(.c) u32;
+pub extern fn zobject_thread_shape_state() callconv(.c) *anyopaque;
 pub extern fn zrt_retain(val: JsBits) callconv(.c) void;
 pub extern fn zrt_release(rt: *RtHandle, val: JsBits) callconv(.c) void;
 pub extern fn zrt_env_struct_version_ptr(rt: *const RtHandle) callconv(.c) *const u64;

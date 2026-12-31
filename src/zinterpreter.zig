@@ -21,6 +21,7 @@ pub const toml_bridge = @import("toml_bridge.zig");
 comptime {
     const rt = @import("interpreter_runtime.zig");
     _ = rt.zobject_next_shape_id;
+    _ = rt.zobject_thread_shape_state;
     _ = rt.zrt_fill_builtin_ptrs;
     _ = rt.zrt_math_pow;
     _ = rt.zrt_eval_binary_op;

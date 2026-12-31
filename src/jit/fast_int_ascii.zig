@@ -521,16 +521,13 @@ pub noinline fn emitInlineCharCodeAtGuard(
     try m.test64(.r7, .r7);
     try m.branch(.ne, slow_lbl);
 
-    try m.load64(.r7, .r0, jit_common.zobj_entries_bytes_offset);
-    try m.movImm64(.r8, guard.expected_bytes_addr);
+    try m.load64(.r7, .r0, jit_common.zobj_ext_slots_ptr_offset);
+    try m.movImm64(.r8, guard.expected_ext_slots_addr);
     try m.cmp64(.r7, .r8);
     try m.branch(.ne, slow_lbl);
 
-    try m.movImm64(.r0, guard.rec_addr);
-    try m.testMem32Imm32(.r0, jit_common.prop_desc_offset, 8);
-    try m.branch(.ne, slow_lbl);
-
-    try m.load64(.r7, .r0, jit_common.prop_val_offset);
+    try m.movImm64(.r0, guard.slot_addr);
+    try m.load64(.r7, .r0, 0);
     try m.movImm64(.r8, guard.expected_val_bits);
     try m.cmp64(.r7, .r8);
     try m.branch(.ne, slow_lbl);

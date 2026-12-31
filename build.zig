@@ -152,6 +152,7 @@ pub fn build(b: *std.Build) void {
 
     const zvalue_dep = b.dependency("zvalue", .{ .target = target, .optimize = optimize });
     const zvalue_module = zvalue_dep.module("zvalue");
+    b.modules.put(b.allocator, b.dupe("zvalue"), zvalue_module) catch @panic("OOM");
 
     const znumber_dep = b.dependency("znumber", .{ .target = target, .optimize = optimize });
     const znumber_module = znumber_dep.module("znumber");

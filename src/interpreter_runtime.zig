@@ -23,6 +23,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const zobject = @import("zobject");
 const zvalue = @import("zvalue");
 const JSValue = zvalue.JSValue;
 const coercion = @import("coercion.zig");
@@ -39,13 +40,18 @@ const native_helpers = @import("native_helpers.zig");
 const interp = native_helpers.interp;
 const abi_jit = @import("abi_jit");
 
-/// Single authoritative global shape ID counter for multi-`.o` builds.
-/// Matches `z-object/src/zobject.zig::nextGlobalShapeId` (initial value 2, bit 31 = 1).
+/// Single authoritative global shape ID counter and per-thread `Shape` root table
+/// for multi-`.o` builds (`runtime.o` + `bytecode.o`).
 var g_shape_id_counter = std.atomic.Value(u32).init(2);
+threadlocal var tl_shape_thread_state: zobject.ShapeThreadState = .{};
 
 pub export fn zobject_next_shape_id() callconv(.c) u32 {
     const id = g_shape_id_counter.fetchAdd(1, .monotonic);
     return 0x8000_0000 | (id & 0x7FFF_FFFF);
+}
+
+pub export fn zobject_thread_shape_state() callconv(.c) *anyopaque {
+    return @ptrCast(&tl_shape_thread_state);
 }
 
 fn zrtErrCode(err: anyerror) abi_rt.ErrCode {
@@ -1462,13 +1468,13 @@ fn forInKeysInner(it: *Interpreter, target: JSValue) !JSValue {
             try seen.put(arena, owned.asString().value.slice(), {});
         }
         if (it.array_props.get(@intFromPtr(target.asArray()))) |bag| {
-            var iter = bag.asObject().value.properties.iterator();
-            while (iter.next()) |entry| {
-                const k = entry.key_ptr.*;
+            var iter = bag.asObject().value.ownPropertiesIterator();
+            while (iter.next()) |prop| {
+                const k = prop.key;
                 if (@import("builtin_helpers.zig").isSymbolKey(k)) continue;
                 if (seen.contains(k)) continue;
                 try seen.put(arena, k, {});
-                if (!entry.value_ptr.descriptor.enumerable) continue;
+                if (!prop.descriptor.enumerable) continue;
                 const ks = try it.gcNewString(k);
                 _ = out.asArray().value.push(ks) catch |err| {
                     ks.deinit();
@@ -1492,13 +1498,13 @@ fn forInKeysInner(it: *Interpreter, target: JSValue) !JSValue {
             try seen.put(arena, ks.asString().value.slice(), {});
         }
         if (it.extraProps(target)) |bag| {
-            var iter = bag.asObject().value.properties.iterator();
-            while (iter.next()) |entry| {
-                const k = entry.key_ptr.*;
+            var iter = bag.asObject().value.ownPropertiesIterator();
+            while (iter.next()) |prop| {
+                const k = prop.key;
                 if (@import("builtin_helpers.zig").isSymbolKey(k)) continue;
                 if (seen.contains(k)) continue;
                 try seen.put(arena, k, {});
-                if (!entry.value_ptr.descriptor.enumerable) continue;
+                if (!prop.descriptor.enumerable) continue;
                 const ks = try it.gcNewString(k);
                 _ = out.asArray().value.push(ks) catch |err| {
                     ks.deinit();
@@ -1511,13 +1517,13 @@ fn forInKeysInner(it: *Interpreter, target: JSValue) !JSValue {
 
     if (target.isFunction()) {
         if (target.asFunction().value.statics) |bag| {
-            var iter = bag.asObject().value.properties.iterator();
-            while (iter.next()) |entry| {
-                const k = entry.key_ptr.*;
+            var iter = bag.asObject().value.ownPropertiesIterator();
+            while (iter.next()) |prop| {
+                const k = prop.key;
                 if (@import("builtin_helpers.zig").isSymbolKey(k)) continue;
                 if (seen.contains(k)) continue;
                 try seen.put(arena, k, {});
-                if (!entry.value_ptr.descriptor.enumerable) continue;
+                if (!prop.descriptor.enumerable) continue;
                 const ks = try it.gcNewString(k);
                 _ = out.asArray().value.push(ks) catch |err| {
                     ks.deinit();
@@ -1531,13 +1537,13 @@ fn forInKeysInner(it: *Interpreter, target: JSValue) !JSValue {
         if (proto.isObject()) {
             var cur: ?*zvalue.ZObject(JSValue) = &proto.asObject().value;
             while (cur) |obj| : (cur = obj.getPrototype()) {
-                var iter = obj.properties.iterator();
-                while (iter.next()) |entry| {
-                    const k = entry.key_ptr.*;
+                var iter = obj.ownPropertiesIterator();
+                while (iter.next()) |prop| {
+                    const k = prop.key;
                     if (@import("builtin_helpers.zig").isSymbolKey(k)) continue;
                     if (seen.contains(k)) continue;
                     try seen.put(arena, k, {});
-                    if (!entry.value_ptr.descriptor.enumerable) continue;
+                    if (!prop.descriptor.enumerable) continue;
                     const ks = try it.gcNewString(k);
                     _ = out.asArray().value.push(ks) catch |err| {
                         ks.deinit();
@@ -1599,13 +1605,13 @@ fn forInKeysInner(it: *Interpreter, target: JSValue) !JSValue {
             defer idx_keys.deinit(arena);
             var str_keys: std.ArrayListUnmanaged([]const u8) = .empty;
             defer str_keys.deinit(arena);
-            var iter = obj.properties.iterator();
-            while (iter.next()) |entry| {
-                const k = entry.key_ptr.*;
+            var iter = obj.ownPropertiesIterator();
+            while (iter.next()) |prop| {
+                const k = prop.key;
                 if (@import("builtin_helpers.zig").isSymbolKey(k)) continue;
                 if (seen.contains(k)) continue;
                 try seen.put(arena, k, {});
-                if (!entry.value_ptr.descriptor.enumerable) continue;
+                if (!prop.descriptor.enumerable) continue;
                 if (k.len > 0 and (k.len == 1 or k[0] != '0') and k[0] >= '0' and k[0] <= '9') {
                     if (std.fmt.parseInt(u32, k, 10)) |idx| {
                         if (idx < std.math.maxInt(u32)) {
@@ -1690,13 +1696,13 @@ fn forInKeysInner(it: *Interpreter, target: JSValue) !JSValue {
     } else {
         // Walk prototype chain for RegExp, Date, Error, Map, Set, Promise, etc.
         if (it.extraProps(target)) |bag| {
-            var iter = bag.asObject().value.properties.iterator();
-            while (iter.next()) |entry| {
-                const k = entry.key_ptr.*;
+            var iter = bag.asObject().value.ownPropertiesIterator();
+            while (iter.next()) |prop| {
+                const k = prop.key;
                 if (@import("builtin_helpers.zig").isSymbolKey(k)) continue;
                 if (seen.contains(k)) continue;
                 try seen.put(arena, k, {});
-                if (!entry.value_ptr.descriptor.enumerable) continue;
+                if (!prop.descriptor.enumerable) continue;
                 const ks = try it.gcNewString(k);
                 _ = out.asArray().value.push(ks) catch |err| {
                     ks.deinit();
@@ -1710,13 +1716,13 @@ fn forInKeysInner(it: *Interpreter, target: JSValue) !JSValue {
         if (proto.isObject()) {
             var cur: ?*zvalue.ZObject(JSValue) = &proto.asObject().value;
             while (cur) |obj| : (cur = obj.getPrototype()) {
-                var iter = obj.properties.iterator();
-                while (iter.next()) |entry| {
-                    const k = entry.key_ptr.*;
+                var iter = obj.ownPropertiesIterator();
+                while (iter.next()) |prop| {
+                    const k = prop.key;
                     if (@import("builtin_helpers.zig").isSymbolKey(k)) continue;
                     if (seen.contains(k)) continue;
                     try seen.put(arena, k, {});
-                    if (!entry.value_ptr.descriptor.enumerable) continue;
+                    if (!prop.descriptor.enumerable) continue;
                     const ks = try it.gcNewString(k);
                     _ = out.asArray().value.push(ks) catch |err| {
                         ks.deinit();
@@ -2841,11 +2847,6 @@ pub export fn zrt_fill_jit_layout(out: *abi_jit.JitLayoutTable) callconv(.c) voi
     const ZStr = zstring.ZString;
     const ObjectBox = zvalue.Rc(zvalue.ZObject(JSValue));
     const ZObj = zvalue.ZObject(JSValue);
-    const PropMap = @TypeOf(@as(ZObj, undefined).properties);
-    const PropDataList = PropMap.DataList;
-    const PropEntry = PropMap.Data;
-    const Prop = @TypeOf(@as(PropEntry, undefined).value);
-    const KeySlice = @TypeOf(@as(PropEntry, undefined).key);
     const ArrayBox = zvalue.Rc(zvalue.ZArray(JSValue));
     const ZArr = zvalue.ZArray(JSValue);
     const ArrList = @FieldType(ZArr, "items");
@@ -2855,31 +2856,11 @@ pub export fn zrt_fill_jit_layout(out: *abi_jit.JitLayoutTable) callconv(.c) voi
 
     const str_val_off: i32 = @intCast(@offsetOf(StringBox, "value"));
     const box_val_off: i32 = @intCast(@offsetOf(ObjectBox, "value"));
-    const zobj_entries_off: i32 = box_val_off + @as(i32, @intCast(@offsetOf(ZObj, "properties") + @offsetOf(PropMap, "entries")));
     const arr_val_off: i32 = @intCast(@offsetOf(ArrayBox, "value"));
     const arr_list_off: i32 = arr_val_off + @as(i32, @intCast(@offsetOf(ZArr, "items")));
     const arr_items_ptr_off: i32 = arr_list_off + @as(i32, @intCast(@offsetOf(ArrList, "items")));
     const h_mask_off: i32 = @intCast(@offsetOf(HoleyState, "hole_mask"));
     const h_mask_ptr_off: i32 = h_mask_off + @as(i32, @intCast(@offsetOf(HoleMaskList, "items")));
-
-    const key_byte_mul: usize = blk: {
-        var dummy: PropDataList = .empty;
-        dummy.capacity = 1;
-        dummy.len = 1;
-        dummy.bytes = @ptrFromInt(0x1000);
-        break :blk @intFromPtr(dummy.items(.key).ptr) - 0x1000;
-    };
-    const val_byte_mul: usize = blk: {
-        var dummy: PropDataList = .empty;
-        dummy.capacity = 1;
-        dummy.len = 1;
-        dummy.bytes = @ptrFromInt(0x1000);
-        break :blk @intFromPtr(dummy.items(.value).ptr) - 0x1000;
-    };
-    const key_ptr_off: i32 = blk: {
-        const dummy_key: *KeySlice = @ptrFromInt(0x1000);
-        break :blk @intCast(@intFromPtr(&dummy_key.ptr) - 0x1000);
-    };
 
     var vm_off: abi_rt.ZvmJitOffsets = .{};
     abi_rt.zvm_jit_offsets(&vm_off);
@@ -2894,30 +2875,27 @@ pub export fn zrt_fill_jit_layout(out: *abi_jit.JitLayoutTable) callconv(.c) voi
         .str_sso_len_mask = ZStr.SSO_LEN_MASK,
         .obj_rc_off = @intCast(@offsetOf(ObjectBox, "_count")),
         .obj_val_off = box_val_off,
-        .obj_shape_id_off = box_val_off + @as(i32, @intCast(@offsetOf(ZObj, "shape_id"))),
-        .obj_cached_shape_id_off = box_val_off + @as(i32, @intCast(@offsetOf(ZObj, "cached_shape_id"))),
-        .obj_cached_len_off = box_val_off + @as(i32, @intCast(@offsetOf(ZObj, "cached_len"))),
-        .obj_active_len_off = box_val_off + @as(i32, @intCast(@offsetOf(ZObj, "active_len"))),
-        .obj_is_frozen_off = box_val_off + @as(i32, @intCast(@offsetOf(ZObj, "is_frozen"))),
+        .obj_inline_slots_off = box_val_off + @as(i32, @intCast(ZObj.INLINE_SLOTS_OFFSET)),
+        .obj_ext_slots_ptr_off = box_val_off + @as(i32, @intCast(ZObj.EXT_SLOTS_PTR_OFFSET)),
+        .obj_inline_cap = @intCast(ZObj.INLINE_SLOTS_CAP),
+        .slot_stride = @intCast(ZObj.SLOT_STRIDE),
+        .obj_shape_id_off = box_val_off + @as(i32, @intCast(ZObj.SHAPE_ID_OFFSET)),
+        .obj_cached_shape_id_off = box_val_off + @as(i32, @intCast(ZObj.CACHED_SHAPE_ID_OFFSET)),
+        .obj_prop_count_off = box_val_off + @as(i32, @intCast(ZObj.PROP_COUNT_OFFSET)),
+        .obj_cached_len_off = box_val_off + @as(i32, @intCast(ZObj.CACHED_LEN_OFFSET)),
+        .obj_ext_cap_off = box_val_off + @as(i32, @intCast(@offsetOf(ZObj, "ext_cap"))),
+        .obj_is_frozen_off = box_val_off + @as(i32, @intCast(ZObj.IS_FROZEN_OFFSET)),
         .obj_is_sealed_off = box_val_off + @as(i32, @intCast(@offsetOf(ZObj, "is_sealed"))),
-        .obj_is_error_data_off = box_val_off + @as(i32, @intCast(@offsetOf(ZObj, "is_error_data"))),
-        .obj_is_extensible_off = box_val_off + @as(i32, @intCast(@offsetOf(ZObj, "is_extensible"))),
-        .obj_proto_off = box_val_off + @as(i32, @intCast(@offsetOf(ZObj, "prototype"))),
+        .obj_is_error_data_off = box_val_off + @as(i32, @intCast(ZObj.IS_ERROR_DATA_OFFSET)),
+        .obj_is_extensible_off = box_val_off + @as(i32, @intCast(ZObj.IS_EXTENSIBLE_OFFSET)),
+        .obj_is_dict_off = box_val_off + @as(i32, @intCast(@offsetOf(ZObj, "is_dict"))),
+        .obj_proto_off = box_val_off + @as(i32, @intCast(ZObj.PROTOTYPE_OFFSET)),
         .obj_native_external_off = box_val_off + @as(i32, @intCast(@offsetOf(ZObj, "native_external"))),
-        .obj_entries_bytes_off = zobj_entries_off + @as(i32, @intCast(@offsetOf(PropDataList, "bytes"))),
-        .obj_entries_len_off = zobj_entries_off + @as(i32, @intCast(@offsetOf(PropDataList, "len"))),
-        .obj_entries_cap_off = zobj_entries_off + @as(i32, @intCast(@offsetOf(PropDataList, "capacity"))),
-        .raw_obj_shape_id_off = @intCast(@offsetOf(ZObj, "shape_id")),
-        .raw_obj_cached_len_off = @intCast(@offsetOf(ZObj, "cached_len")),
-        .raw_obj_entries_bytes_off = @intCast(@offsetOf(ZObj, "properties") + @offsetOf(PropMap, "entries") + @offsetOf(PropDataList, "bytes")),
-        .prop_entry_stride = @intCast(@sizeOf(Prop)),
-        .prop_value_off = @intCast(@offsetOf(Prop, "value")),
-        .prop_desc_off = @intCast(@offsetOf(Prop, "descriptor")),
-        .key_stride = @intCast(@sizeOf(KeySlice)),
-        .key_ptr_off = key_ptr_off,
-        .key_len_off = key_ptr_off + @as(i32, @intCast(@sizeOf(usize))),
-        .key_byte_offset_mul = key_byte_mul,
-        .value_byte_offset_mul = val_byte_mul,
+        .raw_obj_inline_slots_off = @intCast(ZObj.INLINE_SLOTS_OFFSET),
+        .raw_obj_ext_slots_ptr_off = @intCast(ZObj.EXT_SLOTS_PTR_OFFSET),
+        .raw_obj_shape_id_off = @intCast(ZObj.SHAPE_ID_OFFSET),
+        .raw_obj_prop_count_off = @intCast(ZObj.PROP_COUNT_OFFSET),
+        .raw_obj_cached_len_off = @intCast(ZObj.CACHED_LEN_OFFSET),
         .arr_rc_off = @intCast(@offsetOf(ArrayBox, "_count")),
         .arr_val_off = arr_val_off,
         .arr_holey_off = arr_val_off + @as(i32, @intCast(@offsetOf(ZArr, "holey"))),

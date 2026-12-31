@@ -36,18 +36,18 @@ const OsrCachedAnalysis = @import("osr_analysis.zig").OsrCachedAnalysis;
 pub noinline fn emitFlushPromoted(m: *Masm, promoted: *const PromotedPropsAnalysis) !void {
     for (0..promoted.count) |p| {
         if (!promoted.written[p]) continue;
-        const slot_byte_off: i32 = @intCast(@as(usize, promoted.slots[p]) * @as(usize, @intCast(jit_common.prop_size)));
+        const slot_byte_off: i32 = @intCast(@as(usize, promoted.slots[p]) * @as(usize, @intCast(jit_common.slot_stride)));
         const fp_p = promoted.fp_regs[p];
         try m.canonicalizeF64ToGpr(.r1, fp_p, .r2);
-        try m.store64(.s0, slot_byte_off + jit_common.prop_val_offset, .r1);
+        try m.store64(.s0, slot_byte_off, .r1);
     }
 }
 
 pub noinline fn emitReloadPromoted(m: *Masm, promoted: *const PromotedPropsAnalysis) !void {
     for (0..promoted.count) |p| {
-        const slot_byte_off: i32 = @intCast(@as(usize, promoted.slots[p]) * @as(usize, @intCast(jit_common.prop_size)));
+        const slot_byte_off: i32 = @intCast(@as(usize, promoted.slots[p]) * @as(usize, @intCast(jit_common.slot_stride)));
         const fp_p = promoted.fp_regs[p];
-        try m.loadF64(fp_p, .s0, slot_byte_off + jit_common.prop_val_offset);
+        try m.loadF64(fp_p, .s0, slot_byte_off);
     }
 }
 
@@ -528,7 +528,8 @@ pub const OsrCompiler = struct {
         slot_idx: u32,
         need_unfrozen: bool,
     ) ?Gpr {
-        if (shape_id == 0 or (shape_id & 0x8000_0000) != 0) return null;
+        if (shape_id == 0 or (shape_id & jit_common.SHAPE_DICT_BIT) != 0) return null;
+        if (need_unfrozen and (shape_id & jit_common.SHAPE_NON_WRITABLE_BIT) != 0) return null;
         for (self.cached_obj_ptrs, 0..) |maybe_c, s_idx| {
             if (maybe_c) |c| {
                 if (c.obj_reg == eff_obj and c.shape_id == shape_id and slot_idx <= c.max_slot and (!need_unfrozen or c.unfrozen)) {
@@ -547,7 +548,8 @@ pub const OsrCompiler = struct {
         slot_idx: u32,
         is_write: bool,
     ) ?struct { reg: Gpr, max_slot: u32, any_written: bool } {
-        if (shape_id == 0 or (shape_id & 0x8000_0000) != 0) return null;
+        if (shape_id == 0 or (shape_id & jit_common.SHAPE_DICT_BIT) != 0) return null;
+        if (is_write and (shape_id & jit_common.SHAPE_NON_WRITABLE_BIT) != 0) return null;
         for (self.cached_obj_ptrs) |maybe_c| {
             if (maybe_c) |c| {
                 if (c.obj_reg == eff_obj) return null;
@@ -593,7 +595,7 @@ pub const OsrCompiler = struct {
                 .set_prop => {
                     const k_obj = self.prepass.compound_arr_override[k] orelse (if (ck.a < 64) (scan_copy_src[ck.a] orelse ck.a) else ck.a);
                     const k_ic = self.prop_ics_init[k];
-                    if (k_ic.shape_id == 0 or (k_ic.shape_id & 0x8000_0000) != 0 or k_ic.next_shape != 0) break;
+                    if (k_ic.shape_id == 0 or (k_ic.shape_id & jit_common.SHAPE_NON_FAST_WRITE_MASK) != 0 or k_ic.next_shape != 0) break;
                     if (k_obj == eff_obj) {
                         if (k_ic.shape_id == shape_id) {
                             same_hits += 1;
@@ -789,32 +791,15 @@ pub const OsrCompiler = struct {
             try m.cmpImm32(.r1, @bitCast(promoted.shape_id));
             try m.branch(.ne, preheader_bailout);
 
-            try m.load64(.r1, .r0, jit_common.zobj_entries_len_offset);
+            try m.loadZeroExt16(.r1, .r0, jit_common.zobj_prop_count_offset);
             try m.cmpImm64(.r1, @intCast(promoted.max_slot));
             try m.branch(.u_le, preheader_bailout);
 
-            try m.load64(.s0, .r0, jit_common.zobj_entries_bytes_offset);
-            try m.load64(.r3, .r0, jit_common.zobj_entries_cap_offset);
-            if (jit_common.value_byte_offset_multiplier == 16) {
-                try m.shlImm64(.r3, 4);
-            } else {
-                try m.imulImm64(.r3, .r3, @intCast(jit_common.value_byte_offset_multiplier));
-            }
-            try m.add64(.s0, .r3); // s0 = prop_array
+            try jit_common.emitLoadObjSlotsPtr(m, .r0, .s0); // s0 = contiguous 8-byte slotsPtr
 
             for (0..promoted.count) |p| {
-                const slot_byte_off: i32 = @intCast(@as(usize, promoted.slots[p]) * @as(usize, @intCast(jit_common.prop_size)));
-                try m.load32(.r1, .s0, slot_byte_off + jit_common.prop_desc_offset);
-                if (promoted.written[p]) {
-                    try m.andImm8(.r1, 9);
-                    try m.cmpImm64(.r1, 1);
-                    try m.branch(.ne, preheader_bailout);
-                } else {
-                    try m.andImm8(.r1, 8);
-                    try m.test32(.r1, .r1);
-                    try m.branch(.ne, preheader_bailout);
-                }
-                try m.load64(.r0, .s0, slot_byte_off + jit_common.prop_val_offset);
+                const slot_byte_off: i32 = @intCast(@as(usize, promoted.slots[p]) * @as(usize, @intCast(jit_common.slot_stride)));
+                try m.load64(.r0, .s0, slot_byte_off);
                 try m.branchIfNotNumber(.r0, preheader_bailout);
                 try m.bitcastGprToFpr(promoted.fp_regs[p], .r0);
             }

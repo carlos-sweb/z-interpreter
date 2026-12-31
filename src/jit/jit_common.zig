@@ -151,30 +151,31 @@ pub var str_heap_len_off: i32 = 0;
 pub var str_sso_flag_mask: u8 = 0x80;
 pub var str_sso_len_mask: u8 = 0x1F;
 
-pub var key_byte_offset_multiplier: usize = 0;
-pub var key_size: i32 = 0;
-pub var key_ptr_offset: i32 = 0;
-pub var value_byte_offset_multiplier: usize = 0;
+pub const SHAPE_DICT_BIT: u32 = 0x8000_0000;
+pub const SHAPE_NON_WRITABLE_BIT: u32 = 0x4000_0000;
+pub const SHAPE_NON_DEFAULT_BIT: u32 = 0x2000_0000;
+pub const SHAPE_NON_FAST_WRITE_MASK: u32 = SHAPE_DICT_BIT | SHAPE_NON_WRITABLE_BIT;
 
 pub var box_val_offset: i32 = 0;
+pub var zobj_inline_slots_offset: i32 = 0;
+pub var zobj_ext_slots_ptr_offset: i32 = 0;
+pub var zobj_inline_cap: i32 = 4;
+pub var slot_stride: i32 = 8;
 pub var zobj_shape_id_offset: i32 = 0;
 pub var zobj_cached_shape_id_offset: i32 = 0;
+pub var zobj_prop_count_offset: i32 = 0;
 pub var zobj_cached_len_offset: i32 = 0;
-pub var zobj_active_len_offset: i32 = 0;
+pub var zobj_ext_cap_offset: i32 = 0;
 pub var zobj_is_frozen_offset: i32 = 0;
 pub var zobj_is_extensible_offset: i32 = 0;
+pub var zobj_is_dict_offset: i32 = 0;
 pub var zobj_prototype_offset: i32 = 0;
 pub var zobj_native_external_offset: i32 = 0;
+pub var raw_zobj_inline_slots_offset: i32 = 0;
+pub var raw_zobj_ext_slots_ptr_offset: i32 = 0;
 pub var raw_zobj_shape_id_offset: i32 = 0;
+pub var raw_zobj_prop_count_offset: i32 = 0;
 pub var raw_zobj_cached_len_offset: i32 = 0;
-pub var raw_zobj_entries_bytes_offset: i32 = 0;
-pub var zobj_entries_bytes_offset: i32 = 0;
-pub var zobj_entries_len_offset: i32 = 0;
-pub var zobj_entries_cap_offset: i32 = 0;
-
-pub var prop_val_offset: i32 = 0;
-pub var prop_desc_offset: i32 = 0;
-pub var prop_size: i32 = 0;
 
 pub var obj_rc_off: i32 = 0;
 pub var zobj_is_sealed_offset: i32 = 0;
@@ -231,30 +232,26 @@ pub export fn zjit_init(layout: *const abi_jit.JitLayoutTable, helpers: *const a
     str_sso_flag_mask = layout.str_sso_flag_mask;
     str_sso_len_mask = layout.str_sso_len_mask;
 
-    key_byte_offset_multiplier = layout.key_byte_offset_mul;
-    key_size = layout.key_stride;
-    key_ptr_offset = layout.key_ptr_off;
-    value_byte_offset_multiplier = layout.value_byte_offset_mul;
-
     box_val_offset = layout.obj_val_off;
+    zobj_inline_slots_offset = layout.obj_inline_slots_off;
+    zobj_ext_slots_ptr_offset = layout.obj_ext_slots_ptr_off;
+    zobj_inline_cap = layout.obj_inline_cap;
+    slot_stride = layout.slot_stride;
     zobj_shape_id_offset = layout.obj_shape_id_off;
     zobj_cached_shape_id_offset = layout.obj_cached_shape_id_off;
+    zobj_prop_count_offset = layout.obj_prop_count_off;
     zobj_cached_len_offset = layout.obj_cached_len_off;
-    zobj_active_len_offset = layout.obj_active_len_off;
+    zobj_ext_cap_offset = layout.obj_ext_cap_off;
     zobj_is_frozen_offset = layout.obj_is_frozen_off;
     zobj_is_extensible_offset = layout.obj_is_extensible_off;
+    zobj_is_dict_offset = layout.obj_is_dict_off;
     zobj_prototype_offset = layout.obj_proto_off;
     zobj_native_external_offset = layout.obj_native_external_off;
+    raw_zobj_inline_slots_offset = layout.raw_obj_inline_slots_off;
+    raw_zobj_ext_slots_ptr_offset = layout.raw_obj_ext_slots_ptr_off;
     raw_zobj_shape_id_offset = layout.raw_obj_shape_id_off;
+    raw_zobj_prop_count_offset = layout.raw_obj_prop_count_off;
     raw_zobj_cached_len_offset = layout.raw_obj_cached_len_off;
-    raw_zobj_entries_bytes_offset = layout.raw_obj_entries_bytes_off;
-    zobj_entries_bytes_offset = layout.obj_entries_bytes_off;
-    zobj_entries_len_offset = layout.obj_entries_len_off;
-    zobj_entries_cap_offset = layout.obj_entries_cap_off;
-
-    prop_val_offset = layout.prop_value_off;
-    prop_desc_offset = layout.prop_desc_off;
-    prop_size = layout.prop_entry_stride;
 
     obj_rc_off = layout.obj_rc_off;
     zobj_is_sealed_offset = layout.obj_is_sealed_off;
@@ -772,6 +769,33 @@ pub fn emitLoadStringPtrAndLen(
     try m.load64(out_len_gpr, box_gpr, str_heap_len_off);
 
     m.bindLabel(done_lbl);
+}
+
+/// Resolves the contiguous 8-byte `JSValue` slot array base pointer (`[*]JSValue`)
+/// from an `Rc(ZObject)` box pointer in `box_gpr` (`ext_slots` if non-null, else `&inline_slots`).
+pub inline fn emitLoadObjSlotsPtr(m: *Masm, box_gpr: Gpr, out_ptr_gpr: Gpr) !void {
+    std.debug.assert(box_gpr != out_ptr_gpr);
+    const have_ext = try m.createLabel();
+    try m.load64(out_ptr_gpr, box_gpr, zobj_ext_slots_ptr_offset);
+    try m.test64(out_ptr_gpr, out_ptr_gpr);
+    try m.branch(.ne, have_ext);
+    try m.lea(out_ptr_gpr, box_gpr, zobj_inline_slots_offset);
+    m.bindLabel(have_ext);
+}
+
+/// Resolves the contiguous 8-byte `JSValue` slot array base pointer from a raw `*ZObject` pointer.
+pub inline fn emitLoadRawObjSlotsPtr(m: *Masm, raw_obj_gpr: Gpr, out_ptr_gpr: Gpr) !void {
+    std.debug.assert(raw_obj_gpr != out_ptr_gpr);
+    const have_ext = try m.createLabel();
+    try m.load64(out_ptr_gpr, raw_obj_gpr, raw_zobj_ext_slots_ptr_offset);
+    try m.test64(out_ptr_gpr, out_ptr_gpr);
+    try m.branch(.ne, have_ext);
+    if (raw_zobj_inline_slots_offset == 0) {
+        try m.mov64(out_ptr_gpr, raw_obj_gpr);
+    } else {
+        try m.lea(out_ptr_gpr, raw_obj_gpr, raw_zobj_inline_slots_offset);
+    }
+    m.bindLabel(have_ext);
 }
 
 pub noinline fn emitStringCharCodeAtFromXmm0(

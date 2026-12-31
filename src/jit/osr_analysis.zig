@@ -24,8 +24,9 @@ pub const InlinedMethodElision = struct {
     own_slot_byte_off: u64 = 0,
     proto_ptr: u64 = 0,
     proto_shape_id: u32 = 0,
-    proto_bytes_ptr: u64 = 0,
-    proto_rec_addr: u64 = 0,
+    proto_slot_idx: u32 = 0,
+    proto_slot_byte_off: u64 = 0,
+    proto_slot_addr: u64 = 0,
     expected_callee_bits: u64 = 0,
 };
 
@@ -308,7 +309,10 @@ pub noinline fn analyzePromotedProps(
                 const block_id: ?*const anyopaque = block.raw_block orelse @ptrCast(block);
                 const ic_idx: u8 = @intCast(((@intFromPtr(block_id) >> 4) +% ip) & 255);
                 const entry = table[ic_idx];
-                if (entry.block != block_id or entry.pc != ip or @intFromPtr(entry.key_ptr) != @intFromPtr(key.ptr) or entry.shape_id == 0 or entry.next_shape != 0) {
+                if (entry.block != block_id or entry.pc != ip or @intFromPtr(entry.key_ptr) != @intFromPtr(key.ptr) or entry.shape_id == 0 or (entry.shape_id & jit_common.SHAPE_DICT_BIT) != 0 or entry.next_shape != 0) {
+                    return .{};
+                }
+                if (is_set and (entry.shape_id & jit_common.SHAPE_NON_WRITABLE_BIT) != 0) {
                     return .{};
                 }
                 if (res.count == 0 and res.shape_id == 0) {
@@ -1551,8 +1555,9 @@ pub const OsrPrePass = struct {
                         .is_proto = true,
                         .proto_ptr = info.proto_ptr,
                         .proto_shape_id = info.proto_shape_id,
-                        .proto_bytes_ptr = info.proto_bytes_ptr,
-                        .proto_rec_addr = info.proto_rec_addr,
+                        .proto_slot_idx = info.proto_slot_idx,
+                        .proto_slot_byte_off = info.proto_slot_byte_off,
+                        .proto_slot_addr = info.proto_slot_addr,
                         .expected_callee_bits = expected_bits,
                     } else .{
                         .eff_this_reg = eff_this_reg,

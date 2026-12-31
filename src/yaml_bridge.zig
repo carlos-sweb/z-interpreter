@@ -194,25 +194,8 @@ pub fn parseAllToJSValue(
 }
 
 fn insertFreshGCProp(obj_box: anytype, key: []const u8, val: JSValue) !void {
-    const o = &obj_box.value;
-    const gop = try o.properties.getOrPut(o.allocator, key);
-    if (gop.found_existing) {
-        gop.value_ptr.value.deinit();
-        gop.value_ptr.value = val;
-        return;
-    }
-    const key_copy = o.allocator.dupe(u8, key) catch |err| {
-        o.properties.swapRemoveAt(gop.index);
-        return err;
-    };
-    gop.key_ptr.* = key_copy;
-    gop.value_ptr.* = .{ .value = val };
-    if ((o.shape_id & 0x8000_0000) == 0) {
-        const seed = @as(u64, o.shape_id) ^ ((@as(u64, gop.index) << 8) | 0b111);
-        const h = std.hash.Wyhash.hash(seed, key);
-        const folded: u32 = @truncate(h ^ (h >> 32));
-        const clean = folded & 0x7FFF_FFFF;
-        o.shape_id = if (clean <= 1) clean | 2 else clean;
+    if (try obj_box.value.putOrReplaceData(key, val)) |old| {
+        old.deinit();
     }
 }
 
@@ -259,7 +242,7 @@ fn nodeToGCValueDirect(self: *Interpreter, allocator: Allocator, doc: anytype, r
             errdefer root_val.deinit();
             const len = doc.maps[mid].entries.items.len;
             if (len > 0) {
-                root_val.asObject().value.properties.ensureTotalCapacity(self.gc_allocator, len) catch return error.OutOfMemory;
+                root_val.asObject().value.reserveCapacity(len) catch return error.OutOfMemory;
             }
             stack.append(allocator, .{ .is_map = true, .src_id = mid, .cursor = 0, .dst = root_val }) catch return error.OutOfMemory;
         },
@@ -290,7 +273,7 @@ fn nodeToGCValueDirect(self: *Interpreter, allocator: Allocator, doc: anytype, r
                     const child = self.ordinaryObject() catch return error.OutOfMemory;
                     const clen = doc.maps[cmid].entries.items.len;
                     if (clen > 0) {
-                        child.asObject().value.properties.ensureTotalCapacity(self.gc_allocator, clen) catch {
+                        child.asObject().value.reserveCapacity(clen) catch {
                             child.deinit();
                             return error.OutOfMemory;
                         };
@@ -332,7 +315,7 @@ fn nodeToGCValueDirect(self: *Interpreter, allocator: Allocator, doc: anytype, r
                     const child = self.ordinaryObject() catch return error.OutOfMemory;
                     const clen = doc.maps[cmid].entries.items.len;
                     if (clen > 0) {
-                        child.asObject().value.properties.ensureTotalCapacity(self.gc_allocator, clen) catch {
+                        child.asObject().value.reserveCapacity(clen) catch {
                             child.deinit();
                             return error.OutOfMemory;
                         };
@@ -463,7 +446,7 @@ fn nodeToGCValueExternal(self: *Interpreter, allocator: Allocator, doc: *const Z
             root_val = self.ordinaryObject() catch return error.OutOfMemory;
             errdefer root_val.deinit();
             if (len > 0) {
-                root_val.asObject().value.properties.ensureTotalCapacity(self.gc_allocator, len) catch return error.OutOfMemory;
+                root_val.asObject().value.reserveCapacity(len) catch return error.OutOfMemory;
             }
             stack.append(allocator, .{ .is_map = true, .node_idx = root_idx, .cursor = 0, .len = len, .dst = root_val }) catch return error.OutOfMemory;
         },
@@ -499,7 +482,7 @@ fn nodeToGCValueExternal(self: *Interpreter, allocator: Allocator, doc: *const Z
                     const clen = zyaml_node_len(doc, child_idx);
                     const child = self.ordinaryObject() catch return error.OutOfMemory;
                     if (clen > 0) {
-                        child.asObject().value.properties.ensureTotalCapacity(self.gc_allocator, clen) catch {
+                        child.asObject().value.reserveCapacity(clen) catch {
                             child.deinit();
                             return error.OutOfMemory;
                         };
@@ -538,7 +521,7 @@ fn nodeToGCValueExternal(self: *Interpreter, allocator: Allocator, doc: *const Z
                     const clen = zyaml_node_len(doc, child_idx);
                     const child = self.ordinaryObject() catch return error.OutOfMemory;
                     if (clen > 0) {
-                        child.asObject().value.properties.ensureTotalCapacity(self.gc_allocator, clen) catch {
+                        child.asObject().value.reserveCapacity(clen) catch {
                             child.deinit();
                             return error.OutOfMemory;
                         };
