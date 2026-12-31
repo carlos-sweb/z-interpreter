@@ -873,7 +873,7 @@ fn copyDataPropsInner(it: *Interpreter, target: JSValue, source: JSValue, exclud
         }
         for (exc_slice) |ev| {
             if (ev.isString()) {
-                try excluded.append(it.gc_allocator, ev.asString().value.data);
+                try excluded.append(it.gc_allocator, ev.asString().value.slice());
             } else {
                 const enc = try it.encodeKey(ev);
                 owned_keys.append(it.gc_allocator, enc) catch |err| {
@@ -1459,7 +1459,7 @@ fn forInKeysInner(it: *Interpreter, target: JSValue) !JSValue {
                 owned.deinit();
                 return err;
             };
-            try seen.put(arena, owned.asString().value.data, {});
+            try seen.put(arena, owned.asString().value.slice(), {});
         }
         if (it.array_props.get(@intFromPtr(target.asArray()))) |bag| {
             var iter = bag.asObject().value.properties.iterator();
@@ -1489,7 +1489,7 @@ fn forInKeysInner(it: *Interpreter, target: JSValue) !JSValue {
                 ks.deinit();
                 return err;
             };
-            try seen.put(arena, ks.asString().value.data, {});
+            try seen.put(arena, ks.asString().value.slice(), {});
         }
         if (it.extraProps(target)) |bag| {
             var iter = bag.asObject().value.properties.iterator();
@@ -1550,7 +1550,7 @@ fn forInKeysInner(it: *Interpreter, target: JSValue) !JSValue {
     }
 
     if (target.isString()) {
-        const s = target.asString().value.data;
+        const s = target.asString().value.slice();
         var buf: [32]u8 = undefined;
         for (0..s.len) |i| {
             const k = try std.fmt.bufPrint(&buf, "{d}", .{i});
@@ -1830,7 +1830,7 @@ fn directEvalInner(it: *Interpreter, env_h: ?*abi_rt.EnvHandle, callee: JSValue,
                 if (args_len == 0 or args_ptr == null) return JSValue.UNDEFINED;
                 const arg0: JSValue = .{ .bits = args_ptr.?[0] };
                 if (!arg0.isString()) return arg0.retain();
-                return it.evalSource(env, arg0.asString().value.data);
+                return it.evalSource(env, arg0.asString().value.slice());
             }
         }
     }
@@ -2854,7 +2854,6 @@ pub export fn zrt_fill_jit_layout(out: *abi_jit.JitLayoutTable) callconv(.c) voi
     const CallableBox = zvalue.Rc(zvalue.Callable);
 
     const str_val_off: i32 = @intCast(@offsetOf(StringBox, "value"));
-    const str_data_ptr_off: i32 = str_val_off + @as(i32, @intCast(@offsetOf(ZStr, "data")));
     const box_val_off: i32 = @intCast(@offsetOf(ObjectBox, "value"));
     const zobj_entries_off: i32 = box_val_off + @as(i32, @intCast(@offsetOf(ZObj, "properties") + @offsetOf(PropMap, "entries")));
     const arr_val_off: i32 = @intCast(@offsetOf(ArrayBox, "value"));
@@ -2887,8 +2886,12 @@ pub export fn zrt_fill_jit_layout(out: *abi_jit.JitLayoutTable) callconv(.c) voi
     out.* = .{
         .rc_value_off = str_val_off,
         .rc_count_off = @intCast(@offsetOf(StringBox, "_count")),
-        .str_data_ptr_off = str_data_ptr_off,
-        .str_data_len_off = str_data_ptr_off + @as(i32, @intCast(@sizeOf(usize))),
+        .str_inline_off = str_val_off + @as(i32, @intCast(ZStr.SSO_INLINE_OFFSET)),
+        .str_tag_byte_off = str_val_off + @as(i32, @intCast(ZStr.SSO_TAG_BYTE_OFFSET)),
+        .str_heap_ptr_off = str_val_off + @as(i32, @intCast(ZStr.HEAP_PTR_OFFSET)),
+        .str_heap_len_off = str_val_off + @as(i32, @intCast(ZStr.HEAP_LEN_OFFSET)),
+        .str_sso_flag_mask = ZStr.SSO_FLAG_MASK,
+        .str_sso_len_mask = ZStr.SSO_LEN_MASK,
         .obj_rc_off = @intCast(@offsetOf(ObjectBox, "_count")),
         .obj_val_off = box_val_off,
         .obj_shape_id_off = box_val_off + @as(i32, @intCast(@offsetOf(ZObj, "shape_id"))),

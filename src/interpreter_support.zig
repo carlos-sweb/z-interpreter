@@ -275,7 +275,7 @@ pub fn boxPrimitiveIfConstructed(self: *Interpreter, ctx: *anyopaque, this_value
 
 pub fn initStringWrapperProperties(self: *Interpreter, obj: JSValue, str_prim: JSValue) anyerror!void {
     if (!obj.isObject() or !str_prim.isString()) return;
-    const raw = str_prim.asString().value.data;
+    const raw = str_prim.asString().value.slice();
     const len = zstring.utf16.lengthUtf16(raw);
     var buf: [32]u8 = undefined;
     var i: usize = 0;
@@ -392,8 +392,8 @@ pub fn argsToArray(self: *Interpreter, args: []const JSValue) anyerror!JSValue {
 /// `coercion.binaryOp`'s plain numeric `+`.
 pub fn stringConcat(self: *Interpreter, left: JSValue, right: JSValue) anyerror!?JSValue {
     if (left.isString() and right.isString()) {
-        const ls = left.asString().value.data;
-        const rs = right.asString().value.data;
+        const ls = left.asString().value.slice();
+        const rs = right.asString().value.slice();
         if (ls.len + rs.len <= 128 and zstring.utf16.mergeSurrogateBoundary(ls, rs) == null) {
             var sbuf: [128]u8 = undefined;
             @memcpy(sbuf[0..ls.len], ls);

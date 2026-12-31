@@ -214,11 +214,11 @@ fn inspectInner(
         },
         .string => |box| {
             if (depth == 0 and !opts.quote_top_strings) {
-                const sanitized = try zstring.utf16.sanitizeWtf8ToUtf8(allocator, box.value.data);
+                const sanitized = try zstring.utf16.sanitizeWtf8ToUtf8(allocator, box.value.slice());
                 defer allocator.free(sanitized);
                 try buf.appendSlice(allocator, sanitized);
             } else {
-                try appendQuotedString(allocator, buf, opts, box.value.data);
+                try appendQuotedString(allocator, buf, opts, box.value.slice());
             }
         },
         .array => |box| {
@@ -733,7 +733,7 @@ fn coerceNumberForFormat(v: JSValue) f64 {
         .boolean => |b| if (b) 1.0 else 0.0,
         .null => 0.0,
         .undefined => std.math.nan(f64),
-        .string => |box| znumber.ParsingMethods.parseFloat(box.value.data),
+        .string => |box| znumber.ParsingMethods.parseFloat(box.value.slice()),
         else => std.math.nan(f64),
     };
 }
@@ -753,7 +753,7 @@ fn appendJsonFormat(allocator: Allocator, buf: *std.ArrayList(u8), v: JSValue, v
                 try buf.appendSlice(allocator, s);
             }
         },
-        .string => |box| try appendQuotedString(allocator, buf, .{ .colors = false }, box.value.data),
+        .string => |box| try appendQuotedString(allocator, buf, .{ .colors = false }, box.value.slice()),
         .array => |box| {
             const addr = @intFromPtr(box);
             if (isVisited(visited, addr)) {
@@ -809,7 +809,7 @@ pub fn formatConsoleArgs(allocator: Allocator, buf: *std.ArrayList(u8), args: []
 
     var arg_idx: usize = 0;
     if (args.len >= 2 and args[0].isString()) {
-        const fmt_raw = args[0].asString().value.data;
+        const fmt_raw = args[0].asString().value.slice();
         if (std.mem.indexOfScalar(u8, fmt_raw, '%') != null) {
             const sanitized = try zstring.utf16.sanitizeWtf8ToUtf8(allocator, fmt_raw);
             defer allocator.free(sanitized);
@@ -1051,7 +1051,7 @@ pub fn writeConsoleTable(
             has_filter = true;
             for (ca.asArray().value.toSlice()) |item| {
                 if (item.isString()) {
-                    try filter_cols.append(allocator, item.asString().value.data);
+                    try filter_cols.append(allocator, item.asString().value.slice());
                 }
             }
         }

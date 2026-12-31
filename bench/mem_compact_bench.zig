@@ -158,6 +158,11 @@ fn benchShortStrings(io: std.Io, ca: *CountingAllocator) !void {
     var interp = try zinterpreter.Interpreter.init(ca.allocator(), &output.writer);
     defer interp.deinit();
 
+    const sso_probe = try interp.run("\"k_199999_val\"");
+    defer sso_probe.deinit();
+    if (!sso_probe.isString() or !sso_probe.asString().value.isInline()) return error.UnexpectedResult;
+
+    ca.reset();
     const start = std.Io.Clock.awake.now(io);
     const res = try interp.run(
         \\let totalLen = 0;
@@ -171,6 +176,41 @@ fn benchShortStrings(io: std.Io, ca: *CountingAllocator) !void {
     defer res.deinit();
     if (!res.isNumber() or res.asNumber() <= 0) return error.UnexpectedResult;
     printRow("short_strings_200k_sso", ca, elapsed_ns);
+}
+
+fn benchExternalStrings(io: std.Io, ca: *CountingAllocator) !void {
+    const ExtCounter = struct {
+        finalized: usize = 0,
+        fn fin(_: [*]const u8, _: usize, ctx: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.finalized += 1;
+        }
+    };
+
+    var output = std.Io.Writer.Allocating.init(std.heap.page_allocator);
+    defer output.deinit();
+    var interp = try zinterpreter.Interpreter.init(ca.allocator(), &output.writer);
+    defer interp.deinit();
+
+    const rt: *abi_rt.RtHandle = @ptrCast(&interp);
+    const api = abi_rt.zrt_host_api();
+    const sample = "EXT_ROW_PAYLOAD_ZERO_COPY_36_BYTES!!";
+    var counter: ExtCounter = .{};
+
+    ca.reset();
+    const start = std.Io.Clock.awake.now(io);
+    var total_bytes: usize = 0;
+    for (0..200_000) |_| {
+        const res = api.new_external_string_utf8(rt, sample.ptr, sample.len, ExtCounter.fin, @ptrCast(&counter));
+        if (res.err_code != @backingInt(abi_rt.ErrCode.ok)) return error.OutOfMemory;
+        var sv: abi_rt.SliceView = .{};
+        if (!api.string_slice(res.val, &sv) or sv.ptr != sample.ptr) return error.UnexpectedResult;
+        total_bytes += sv.len;
+        (zvalue.JSValue{ .bits = res.val }).deinit();
+    }
+    const elapsed_ns: u64 = @intCast(start.untilNow(io, .awake).nanoseconds);
+    if (total_bytes != 200_000 * sample.len or counter.finalized != 200_000) return error.UnexpectedResult;
+    printRow("external_strings_200k", ca, elapsed_ns);
 }
 
 fn benchGcSweep(io: std.Io, ca: *CountingAllocator) !void {
@@ -219,5 +259,6 @@ pub fn main() !void {
     try benchRowsJs(io, &ca);
     try benchRowsTemplateHostApi(io, &ca);
     try benchShortStrings(io, &ca);
+    try benchExternalStrings(io, &ca);
     try benchGcSweep(io, &ca);
 }

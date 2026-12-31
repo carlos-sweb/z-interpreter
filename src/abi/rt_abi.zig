@@ -61,6 +61,7 @@ pub const NativeFastFn = *const fn (
 ) callconv(.c) CallResult;
 
 pub const ExternalFinalizer = *const fn (ctx: ?*anyopaque, ptr: ?*anyopaque) callconv(.c) void;
+pub const ExternalStringFinalizer = *const fn (ptr: [*]const u8, len: usize, ctx: ?*anyopaque) callconv(.c) void;
 pub const LoopTaskFn = *const fn (rt: *RtHandle, user_ctx: ?*anyopaque) callconv(.c) void;
 
 pub const BufferView = extern struct {
@@ -128,6 +129,16 @@ pub const ZIntHostApi = extern struct {
 
     // Synthetic native modules (implemented in Fase 3D)
     register_native_module: *const fn (rt: *RtHandle, specifier: [*]const u8, specifier_len: usize, ns_obj: JsBits) callconv(.c) u32,
+
+    // Zero-copy immutable UTF-8/WTF-8 external string (appended in Fase 5C; abi_version = 1).
+    // Takes ownership of `ptr[0..len]`: `fin` (if non-null) runs once on teardown or immediately on OOM.
+    new_external_string_utf8: *const fn (
+        rt: *RtHandle,
+        ptr: ?[*]const u8,
+        len: usize,
+        fin: ?ExternalStringFinalizer,
+        fin_ctx: ?*anyopaque,
+    ) callconv(.c) CallResult,
 };
 
 pub const ZrtBuiltinPtrs = extern struct {

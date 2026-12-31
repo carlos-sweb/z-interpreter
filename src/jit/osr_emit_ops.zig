@@ -814,10 +814,9 @@ pub noinline fn emitGetPropOrGlobal(
         try m.branch(.ne, not_str_lbl);
         try m.extractHeapPtr(.r0, .r1);
 
-        try m.load64(.r2, .r0, jit_common.str_data_len_off);
+        try jit_common.emitLoadStringPtrAndLen(m, .r0, .r1, .r2);
         try m.cmpImm64(.r2, 8);
         try m.branch(.ne, str_slow_lbl);
-        try m.load64(.r1, .r0, jit_common.str_data_ptr_off);
         try m.load64(.r1, .r1, 0);
         try m.movImm64(.r3, 0x8080_8080_8080_8080);
         try m.test64(.r1, .r3);
@@ -1076,13 +1075,12 @@ pub noinline fn emitOsrStringCharCodeAt(
         try m.branch(.ne, slow_lbl);
     }
 
-    try m.load64(.r1, .r0, jit_common.str_data_len_off);
-    try m.cmpImm64(.r1, 8);
+    try jit_common.emitLoadStringPtrAndLen(m, .r0, .r1, .r3);
+    try m.cmpImm64(.r3, 8);
     try m.branch(.ne, slow_lbl);
-    try m.cmp64(.r2, .r1);
+    try m.cmp64(.r2, .r3);
     try m.branch(.u_ge, slow_lbl);
 
-    try m.load64(.r1, .r0, jit_common.str_data_ptr_off);
     try m.load64(.r3, .r1, 0);
     try m.movImm64(.r4, 0x8080_8080_8080_8080);
     try m.test64(.r3, .r4);

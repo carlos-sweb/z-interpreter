@@ -6,7 +6,7 @@ fn expectString(source: []const u8, expected: []const u8) !void {
     try helpers.runAndCheck(source, expected, struct {
         fn check(want: []const u8, r: helpers.Result) !void {
             try testing.expect(r.value.isString());
-            try testing.expectEqualStrings(want, r.value.asString().value.data);
+            try testing.expectEqualStrings(want, r.value.asString().value.slice());
         }
     }.check);
 }
@@ -59,7 +59,7 @@ test "console.log renders a Date as ISO" {
 test "Date methods on a non-date receiver are a TypeError" {
     try helpers.runAndCheck("var f = new Date(0).getTime; var r; try { f(); } catch (e) { r = e.name; } r;", {}, struct {
         fn check(_: void, r: helpers.Result) !void {
-            try testing.expectEqualStrings("TypeError", r.value.asString().value.data);
+            try testing.expectEqualStrings("TypeError", r.value.asString().value.slice());
         }
     }.check);
 }

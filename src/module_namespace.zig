@@ -230,7 +230,7 @@ pub fn defineOwnProperty(self: *Interpreter, ns: NsInfo, key: []const u8, desc: 
         if (desc.has_enumerable and desc.enumerable) return false;
         if (desc.has_writable and desc.writable) return false;
         if (desc.has_value) {
-            if (!desc.value.isString() or !std.mem.eql(u8, desc.value.asString().value.data, toStringTagValue(ns))) {
+            if (!desc.value.isString() or !std.mem.eql(u8, desc.value.asString().value.slice(), toStringTagValue(ns))) {
                 return false;
             }
         }

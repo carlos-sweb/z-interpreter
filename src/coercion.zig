@@ -131,7 +131,7 @@ pub fn toNumber(v: JSValue) !f64 {
         // special case belongs only to ToNumber, not to znumber's shared
         // parser.
         .string => |box| blk: {
-            const trimmed = trimJsWhitespace(box.value.data);
+            const trimmed = trimJsWhitespace(box.value.slice());
             if (trimmed.len == 0) break :blk 0;
             if (std.mem.eql(u8, trimmed, "Infinity") or std.mem.eql(u8, trimmed, "+Infinity")) break :blk std.math.inf(f64);
             if (std.mem.eql(u8, trimmed, "-Infinity")) break :blk -std.math.inf(f64);
@@ -199,7 +199,7 @@ pub fn joinElementToString(_: void, item: JSValue, allocator: Allocator) anyerro
 pub fn toDisplayString(allocator: Allocator, v: JSValue) ![]u8 {
     return switch (v.unpack()) {
         .number => |n| try znumber.FormattingMethods.toString(n, allocator, null),
-        .string => |box| try allocator.dupe(u8, box.value.data),
+        .string => |box| try allocator.dupe(u8, box.value.slice()),
         .boolean => |b| try allocator.dupe(u8, if (b) "true" else "false"),
         .undefined => try allocator.dupe(u8, "undefined"),
         .null => try allocator.dupe(u8, "null"),
@@ -247,8 +247,8 @@ pub fn looseEquals(allocator: Allocator, a: JSValue, b: JSValue) !bool {
     // parse failure meaning "not equal", not an error.
     if (a.isBigInt() and b.isNumber()) return try bigintEqualsNumber(allocator, a.asBigInt().value, b.asNumber());
     if (a.isNumber() and b.isBigInt()) return try bigintEqualsNumber(allocator, b.asBigInt().value, a.asNumber());
-    if (a.isBigInt() and b.isString()) return try bigintEqualsString(allocator, a.asBigInt().value, b.asString().value.data);
-    if (a.isString() and b.isBigInt()) return try bigintEqualsString(allocator, b.asBigInt().value, a.asString().value.data);
+    if (a.isBigInt() and b.isString()) return try bigintEqualsString(allocator, a.asBigInt().value, b.asString().value.slice());
+    if (a.isString() and b.isBigInt()) return try bigintEqualsString(allocator, b.asBigInt().value, a.asString().value.slice());
     return error.NotImplemented;
 }
 
@@ -320,10 +320,10 @@ fn compareRelational(allocator: Allocator, left: JSValue, right: JSValue) !?std.
         return left.asBigInt().value.cmp(right.asBigInt().value);
     }
     if (left.isString() and right.isString()) {
-        return compareStringsUtf16(left.asString().value.data, right.asString().value.data);
+        return compareStringsUtf16(left.asString().value.slice(), right.asString().value.slice());
     }
     if (left.isBigInt() and right.isString()) {
-        var parsed = zbigint.ZBigInt.fromEcmaString(allocator, right.asString().value.data) catch |err| {
+        var parsed = zbigint.ZBigInt.fromEcmaString(allocator, right.asString().value.slice()) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             return null;
         };
@@ -331,7 +331,7 @@ fn compareRelational(allocator: Allocator, left: JSValue, right: JSValue) !?std.
         return left.asBigInt().value.cmp(parsed);
     }
     if (left.isString() and right.isBigInt()) {
-        var parsed = zbigint.ZBigInt.fromEcmaString(allocator, left.asString().value.data) catch |err| {
+        var parsed = zbigint.ZBigInt.fromEcmaString(allocator, left.asString().value.slice()) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             return null;
         };

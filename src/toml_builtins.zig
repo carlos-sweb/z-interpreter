@@ -413,7 +413,7 @@ fn writeInlineResolved(st: *TomlStringifyState, value: JSValue) anyerror!void {
             const num_s = std.fmt.bufPrint(&num_buf, "{d}", .{iv}) catch unreachable;
             try st.buf.appendSlice(st.allocator, num_s);
         },
-        .string => |box| try st.writeQuotedString(box.value.data),
+        .string => |box| try st.writeQuotedString(box.value.slice()),
         .date => |box| {
             const iso = box.value.toISOString(st.allocator) catch |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,

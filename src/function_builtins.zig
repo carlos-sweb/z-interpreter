@@ -199,7 +199,7 @@ fn fnBind(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: []co
     }
     const target_name = try self.getProperty(target, "name");
     defer target_name.deinit();
-    const target_name_str = if (target_name.isString()) target_name.asString().value.data else "";
+    const target_name_str = if (target_name.isString()) target_name.asString().value.slice() else "";
     const name = try std.fmt.allocPrint(allocator, "bound {s}", .{target_name_str});
     bc.* = .{
         .interp = self,

@@ -42,9 +42,28 @@ fn newStringUtf8(rt: *abi_rt.RtHandle, ptr: [*]const u8, len: usize) callconv(.c
 fn stringSlice(val_bits: abi_rt.JsBits, out_view: *abi_rt.SliceView) callconv(.c) bool {
     const val: JSValue = .{ .bits = val_bits };
     if (!val.isString()) return false;
-    const data = val.asString().value.data;
+    const box = val.asString();
+    const data = box.value.slice();
     out_view.* = .{ .ptr = data.ptr, .len = data.len };
     return true;
+}
+
+fn newExternalStringUtf8(
+    rt: *abi_rt.RtHandle,
+    ptr: ?[*]const u8,
+    len: usize,
+    fin: ?abi_rt.ExternalStringFinalizer,
+    fin_ctx: ?*anyopaque,
+) callconv(.c) abi_rt.CallResult {
+    const it = interpFromRt(rt);
+    it.assertNotInNoGc();
+    if (ptr == null and len != 0) {
+        if (fin) |f| f("".ptr, len, fin_ctx);
+        return .{ .err_code = @backingInt(abi_rt.ErrCode.invalid_argument) };
+    }
+    const non_null_ptr: [*]const u8 = ptr orelse "".ptr;
+    const s = JSValue.newExternalString(it.gc_allocator, non_null_ptr, len, fin, fin_ctx) catch |err| return errResult(err);
+    return okResult(s);
 }
 
 fn getBufferView(_: *abi_rt.RtHandle, val_bits: abi_rt.JsBits, out_view: *abi_rt.BufferView) callconv(.c) bool {
@@ -698,6 +717,7 @@ const g_host_api: abi_rt.ZIntHostApi = .{
     .enqueue_microtask = enqueueMicrotask,
     .post_loop_task = postLoopTask,
     .register_native_module = registerNativeModule,
+    .new_external_string_utf8 = newExternalStringUtf8,
 };
 
 pub export fn zrt_host_api() callconv(.c) *const abi_rt.ZIntHostApi {

@@ -211,13 +211,13 @@ fn isArrayValue(self: *Interpreter, v: JSValue) anyerror!bool {
 /// anything else -> ToString allocated in scratch arena.
 fn toVocaStr(self: *Interpreter, aa: Allocator, v: JSValue) anyerror![]const u8 {
     if (v.isUndefined() or v.isNull()) return "";
-    if (v.isString()) return v.asString().value.data;
+    if (v.isString()) return v.asString().value.slice();
     return try self.toDisplayStringJS(aa, v);
 }
 
 fn toOptVocaStr(self: *Interpreter, aa: Allocator, v: JSValue) anyerror!?[]const u8 {
     if (v.isUndefined() or v.isNull()) return null;
-    if (v.isString()) return v.asString().value.data;
+    if (v.isString()) return v.asString().value.slice();
     return try self.toDisplayStringJS(aa, v);
 }
 
@@ -657,7 +657,7 @@ fn jsToFormatArg(self: *Interpreter, aa: Allocator, v: JSValue) anyerror!zvoca.F
         }
         return .{ .float = n };
     }
-    if (v.isString()) return .{ .string = v.asString().value.data };
+    if (v.isString()) return .{ .string = v.asString().value.slice() };
     if (v.isUndefined() or v.isNull()) return .{ .string = "" };
     return .{ .string = try self.toDisplayStringJS(aa, v) };
 }

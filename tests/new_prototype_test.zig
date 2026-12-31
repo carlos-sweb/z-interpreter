@@ -66,7 +66,7 @@ test "new Foo without parens equals new Foo()" {
 test "new on an arrow function is a TypeError" {
     try helpers.runAndCheck("var A = () => {}; var r; try { new A(); } catch (e) { r = e.name; } r;", {}, struct {
         fn check(_: void, r: helpers.Result) !void {
-            try testing.expectEqualStrings("TypeError", r.value.asString().value.data);
+            try testing.expectEqualStrings("TypeError", r.value.asString().value.slice());
         }
     }.check);
 }
@@ -74,12 +74,12 @@ test "new on an arrow function is a TypeError" {
 test "new on a non-function and on a native are TypeErrors" {
     try helpers.runAndCheck("var x = 5; var r; try { new x(); } catch (e) { r = e.message; } r;", {}, struct {
         fn check(_: void, r: helpers.Result) !void {
-            try testing.expectEqualStrings("expression is not a constructor", r.value.asString().value.data);
+            try testing.expectEqualStrings("expression is not a constructor", r.value.asString().value.slice());
         }
     }.check);
     try helpers.runAndCheck("var r; try { new console.log(); } catch (e) { r = e.name; } r;", {}, struct {
         fn check(_: void, r: helpers.Result) !void {
-            try testing.expectEqualStrings("TypeError", r.value.asString().value.data);
+            try testing.expectEqualStrings("TypeError", r.value.asString().value.slice());
         }
     }.check);
 }
@@ -110,7 +110,7 @@ test "instanceof against a function whose prototype was never touched" {
 test "instanceof with a non-callable RHS is a catchable TypeError" {
     try helpers.runAndCheck("var r; try { ({}) instanceof 5; } catch (e) { r = e.name; } r;", {}, struct {
         fn check(_: void, r: helpers.Result) !void {
-            try testing.expectEqualStrings("TypeError", r.value.asString().value.data);
+            try testing.expectEqualStrings("TypeError", r.value.asString().value.slice());
         }
     }.check);
 }
@@ -148,7 +148,7 @@ test "in on arrays: indices and length" {
 test "in on null is a catchable TypeError" {
     try helpers.runAndCheck("var r; try { 'a' in null; } catch (e) { r = e.name; } r;", {}, struct {
         fn check(_: void, r: helpers.Result) !void {
-            try testing.expectEqualStrings("TypeError", r.value.asString().value.data);
+            try testing.expectEqualStrings("TypeError", r.value.asString().value.slice());
         }
     }.check);
 }
@@ -156,7 +156,7 @@ test "in on null is a catchable TypeError" {
 test "F.name and F.length" {
     try helpers.runAndCheck("function foo(a, b) {} foo.name + ':' + foo.length;", {}, struct {
         fn check(_: void, r: helpers.Result) !void {
-            try testing.expectEqualStrings("foo:2", r.value.asString().value.data);
+            try testing.expectEqualStrings("foo:2", r.value.asString().value.slice());
         }
     }.check);
 }

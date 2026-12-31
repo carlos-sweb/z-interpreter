@@ -229,7 +229,7 @@ fn shadowRealmEvaluate(ctx: *anyopaque, allocator: Allocator, this_value: JSValu
     if (!source_val.isString()) {
         return self.throwError(.type_error, "ShadowRealm.prototype.evaluate requires a string argument", .{});
     }
-    const src = source_val.asString().value.data;
+    const src = source_val.asString().value.slice();
     const raw_result = try self.evalShadowRealmSource(target_realm, caller_realm, src);
     defer raw_result.deinit();
     return getWrappedValue(self, caller_realm, raw_result);
@@ -259,7 +259,7 @@ fn shadowRealmImportValue(ctx: *anyopaque, allocator: Allocator, this_value: JSV
     if (!export_name_val.isString()) {
         return self.throwError(.type_error, "ShadowRealm.prototype.importValue exportName must be a string", .{});
     }
-    const export_name = export_name_val.asString().value.data;
+    const export_name = export_name_val.asString().value.slice();
 
     const p = try self.gcNewPromise();
     errdefer p.deinit();

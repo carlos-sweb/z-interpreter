@@ -2356,7 +2356,7 @@ test "a dying function drops its deleted_fn_props entry" {
     // A function made afterwards has its own name/length.
     const v = try interp.run("var g = function (a, b) {}; g.name + g.length;");
     defer v.deinit();
-    try testing.expectEqualStrings("g2", v.asString().value.data);
+    try testing.expectEqualStrings("g2", v.asString().value.slice());
 }
 
 test "collectGarbage drops the per-address entries of the boxes it frees" {
@@ -2867,7 +2867,7 @@ test "bytecode try catch catches exception thrown from callee" {
     );
     defer result.deinit();
     try testing.expect(result.isString());
-    try testing.expectEqualStrings("caught_err", result.asString().value.data);
+    try testing.expectEqualStrings("caught_err", result.asString().value.slice());
 }
 
 test "bytecode typeof unresolvable identifier returns undefined" {

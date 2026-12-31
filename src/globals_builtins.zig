@@ -374,7 +374,7 @@ pub fn globalEncodeURI(ctx: *anyopaque, allocator: Allocator, this_value: JSValu
     const a0 = arg(args, 0);
     var owned: ?[]u8 = null;
     defer if (owned) |o| allocator.free(o);
-    const s = if (a0.isString()) a0.asString().value.data else blk: {
+    const s = if (a0.isString()) a0.asString().value.slice() else blk: {
         const str = try argString(interp(ctx), allocator, args, 0);
         owned = str;
         break :blk str;
@@ -394,7 +394,7 @@ pub fn globalEncodeURIComponent(ctx: *anyopaque, allocator: Allocator, this_valu
     const a0 = arg(args, 0);
     var owned: ?[]u8 = null;
     defer if (owned) |o| allocator.free(o);
-    const s = if (a0.isString()) a0.asString().value.data else blk: {
+    const s = if (a0.isString()) a0.asString().value.slice() else blk: {
         const str = try argString(interp(ctx), allocator, args, 0);
         owned = str;
         break :blk str;
@@ -486,13 +486,13 @@ pub fn globalDecodeURI(ctx: *anyopaque, allocator: Allocator, this_value: JSValu
     const a0 = arg(args, 0);
     if (a0.isString()) {
         var sbuf: [64]u8 = undefined;
-        if (decodeShortFast(a0.asString().value.data, true, &sbuf)) |fast| {
+        if (decodeShortFast(a0.asString().value.slice(), true, &sbuf)) |fast| {
             return interp(ctx).gcNewString(fast);
         }
     }
     var owned: ?[]u8 = null;
     defer if (owned) |o| allocator.free(o);
-    const s = if (a0.isString()) a0.asString().value.data else blk: {
+    const s = if (a0.isString()) a0.asString().value.slice() else blk: {
         const str = try argString(interp(ctx), allocator, args, 0);
         owned = str;
         break :blk str;
@@ -511,13 +511,13 @@ pub fn globalDecodeURIComponent(ctx: *anyopaque, allocator: Allocator, this_valu
     const a0 = arg(args, 0);
     if (a0.isString()) {
         var sbuf: [64]u8 = undefined;
-        if (decodeShortFast(a0.asString().value.data, false, &sbuf)) |fast| {
+        if (decodeShortFast(a0.asString().value.slice(), false, &sbuf)) |fast| {
             return interp(ctx).gcNewString(fast);
         }
     }
     var owned: ?[]u8 = null;
     defer if (owned) |o| allocator.free(o);
-    const s = if (a0.isString()) a0.asString().value.data else blk: {
+    const s = if (a0.isString()) a0.asString().value.slice() else blk: {
         const str = try argString(interp(ctx), allocator, args, 0);
         owned = str;
         break :blk str;
@@ -540,7 +540,7 @@ fn globalEval(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args: 
     const a = arg(args, 0);
     if (a.tag() != .string) return a.retain();
     const global_scope = self.global_var_env orelse self.script_env orelse self.global_env;
-    return self.evalSourceIndirect(global_scope, a.asString().value.data);
+    return self.evalSourceIndirect(global_scope, a.asString().value.slice());
 }
 
 /// Installs `console`/`print`, `parseInt`/`parseFloat`/`isNaN`/

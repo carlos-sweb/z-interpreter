@@ -144,8 +144,12 @@ pub const HEADER_TYPED_ARRAY_BITS: u64 = abi_value.HEADER_TYPED_ARRAY;
 
 // Populated once by `zjit_init` from `JitLayoutTable` (zero zvalue/zobject/zarray imports).
 pub var str_val_off: i32 = 0;
-pub var str_data_ptr_off: i32 = 0;
-pub var str_data_len_off: i32 = 0;
+pub var str_inline_off: i32 = 0;
+pub var str_tag_byte_off: i32 = 0;
+pub var str_heap_ptr_off: i32 = 0;
+pub var str_heap_len_off: i32 = 0;
+pub var str_sso_flag_mask: u8 = 0x80;
+pub var str_sso_len_mask: u8 = 0x1F;
 
 pub var key_byte_offset_multiplier: usize = 0;
 pub var key_size: i32 = 0;
@@ -220,8 +224,12 @@ pub export fn zjit_init(layout: *const abi_jit.JitLayoutTable, helpers: *const a
     g_helpers = helpers.*;
 
     str_val_off = layout.rc_value_off;
-    str_data_ptr_off = layout.str_data_ptr_off;
-    str_data_len_off = layout.str_data_len_off;
+    str_inline_off = layout.str_inline_off;
+    str_tag_byte_off = layout.str_tag_byte_off;
+    str_heap_ptr_off = layout.str_heap_ptr_off;
+    str_heap_len_off = layout.str_heap_len_off;
+    str_sso_flag_mask = layout.str_sso_flag_mask;
+    str_sso_len_mask = layout.str_sso_len_mask;
 
     key_byte_offset_multiplier = layout.key_byte_offset_mul;
     key_size = layout.key_stride;
@@ -735,6 +743,37 @@ pub noinline fn emitStringLengthToXmm0(
     try m.int64ToF64(.fp0, .r0);
 }
 
+/// Loads `(ptr, byte_len)` from a `LeafRc(ZString)` box in `box_gpr` without clobbering `box_gpr`.
+/// Branches on `tag_and_len` bit `0x80` (`0` = 23-byte SSO inline, `!= 0` = Heap/Borrowed/External).
+pub fn emitLoadStringPtrAndLen(
+    m: *Masm,
+    box_gpr: Gpr,
+    out_ptr_gpr: Gpr,
+    out_len_gpr: Gpr,
+) !void {
+    std.debug.assert(out_ptr_gpr != box_gpr);
+    std.debug.assert(out_len_gpr != box_gpr);
+    std.debug.assert(out_ptr_gpr != out_len_gpr);
+    std.debug.assert(str_sso_flag_mask == 0x80);
+
+    const heap_lbl = try m.createLabel();
+    const done_lbl = try m.createLabel();
+
+    try m.loadZeroExt8(out_len_gpr, box_gpr, str_tag_byte_off);
+    try m.cmpImm32(out_len_gpr, @intCast(str_sso_flag_mask));
+    try m.branch(.u_ge, heap_lbl);
+
+    try m.andImm32(out_len_gpr, @intCast(str_sso_len_mask));
+    try m.lea(out_ptr_gpr, box_gpr, str_inline_off);
+    try m.jmp(done_lbl);
+
+    m.bindLabel(heap_lbl);
+    try m.load64(out_ptr_gpr, box_gpr, str_heap_ptr_off);
+    try m.load64(out_len_gpr, box_gpr, str_heap_len_off);
+
+    m.bindLabel(done_lbl);
+}
+
 pub noinline fn emitStringCharCodeAtFromXmm0(
     m: *Masm,
     str_reg: u8,
@@ -769,10 +808,10 @@ pub noinline fn emitStringCharCodeAtFromXmm0(
             try m.branch(.ne, slow_lbl);
         }
 
-        try m.cmpMem64(.r2, .r0, str_data_len_off);
+        try emitLoadStringPtrAndLen(m, .r0, .r1, .r3);
+        try m.cmp64(.r2, .r3);
         try m.branch(.u_ge, slow_lbl);
 
-        try m.load64(.r1, .r0, str_data_ptr_off);
         try m.add64(.r1, .r2);
         try m.loadZeroExt8(.r1, .r1, 0);
         try m.cmpImm64(.r1, 0x80);

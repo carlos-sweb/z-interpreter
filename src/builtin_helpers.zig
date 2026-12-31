@@ -195,9 +195,9 @@ pub fn toBigIntValue(self: *Interpreter, allocator: Allocator, a_in: JSValue) an
         .bigint => a.retain(),
         .boolean => |b| self.gcNewBigIntValue(try zbigint.ZBigInt.fromInt(self.gc_allocator, if (b) 1 else 0)),
         .string => |box| {
-            const v = zbigint.ZBigInt.fromEcmaString(self.gc_allocator, box.value.data) catch |err| switch (err) {
+            const v = zbigint.ZBigInt.fromEcmaString(self.gc_allocator, box.value.slice()) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => return self.throwError(.syntax_error, "Cannot convert {s} to a BigInt", .{box.value.data}),
+                else => return self.throwError(.syntax_error, "Cannot convert {s} to a BigInt", .{box.value.slice()}),
             };
             return self.gcNewBigIntValue(v);
         },
@@ -587,7 +587,7 @@ fn iterStepFromCtx(ic: *ArrayIterCtx) anyerror!JSValue {
     }
     switch (ic.source.unpack()) {
         .string => |box| {
-            const data = box.value.data;
+            const data = box.value.slice();
             if (ic.index >= data.len) {
                 ic.exhausted = true;
                 try result.asObject().value.set("value", JSValue.UNDEFINED);

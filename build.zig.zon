@@ -45,8 +45,7 @@
             .hash = "zjson-1.0.1-HTnR77sHBAA96C_tBhssOzmRKuwh0AFrJ6p_zu79f17j",
         },
         .zstring = .{
-            .url = "https://github.com/carlos-sweb/z-string/archive/refs/tags/v0.4.8.tar.gz",
-            .hash = "z_string-0.4.8-_tPTB2KvcgABUiXLa6d1-Bd3zMoXhPAzsRR2VdiITsCW",
+            .path = "../z-string",
         },
         .zdate = .{
             .url = "https://github.com/carlos-sweb/z-date/archive/refs/tags/v0.1.0.tar.gz",

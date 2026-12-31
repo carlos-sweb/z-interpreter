@@ -99,7 +99,7 @@ pub fn ownEnumerableKeys(ctx: *anyopaque, allocator: Allocator, v: JSValue) anye
     }
     for (names.asArray().value.toSlice()) |item| {
         if (!item.isString()) continue;
-        const k = item.asString().value.data;
+        const k = item.asString().value.slice();
         if (isSymbolKey(k)) continue;
         if ((try ownPropertyEnumerable(self, v, k)) orelse false) {
             try owned.append(allocator, try allocator.dupe(u8, k));
@@ -138,7 +138,7 @@ fn objectValues(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, args
     errdefer result.deinit();
     for (names.asArray().value.toSlice()) |item| {
         if (!item.isString()) continue;
-        const k = item.asString().value.data;
+        const k = item.asString().value.slice();
         if (isSymbolKey(k)) continue;
         if (!((try ownPropertyEnumerable(self, o, k)) orelse false)) continue;
         _ = try result.asArray().value.push(try self.getProperty(o, k));
@@ -156,7 +156,7 @@ fn objectEntries(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, arg
     errdefer result.deinit();
     for (names.asArray().value.toSlice()) |item| {
         if (!item.isString()) continue;
-        const k = item.asString().value.data;
+        const k = item.asString().value.slice();
         if (isSymbolKey(k)) continue;
         if (!((try ownPropertyEnumerable(self, o, k)) orelse false)) continue;
         const val = try self.getProperty(o, k);
@@ -249,7 +249,7 @@ pub fn objHasOwnProperty(ctx: *anyopaque, allocator: Allocator, this_value: JSVa
         .string => |box| blk: {
             if (std.mem.eql(u8, key, "length")) break :blk JSValue.fromBool(true);
             const idx = std.fmt.parseInt(usize, key, 10) catch break :blk JSValue.fromBool(false);
-            break :blk JSValue.fromBool(idx < zstring.utf16.lengthUtf16(box.value.data));
+            break :blk JSValue.fromBool(idx < zstring.utf16.lengthUtf16(box.value.slice()));
         },
         .regex => JSValue.fromBool(std.mem.eql(u8, key, "lastIndex") or
             (if (self.regexProps(this_value)) |bag| bag.asObject().value.hasOwnProperty(key) else false)),
@@ -387,7 +387,7 @@ pub fn objToString(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, a
         const tag_key = try self.encodeKey(tag_sym);
         defer self.gc_allocator.free(tag_key);
         owned_tag = try self.getProperty(obj, tag_key);
-        if (owned_tag.isString()) tag = owned_tag.asString().value.data;
+        if (owned_tag.isString()) tag = owned_tag.asString().value.slice();
     }
 
     const msg = try std.fmt.allocPrint(self.gc_allocator, "[object {s}]", .{tag});
@@ -798,7 +798,7 @@ pub fn objectGetOwnPropertyDescriptor(ctx: *anyopaque, allocator: Allocator, thi
             return objectGetOwnPropertyDescriptor(ctx, allocator, this_value, &.{ box.value.target, key_val });
         },
         .string => |box| {
-            const raw = box.value.data;
+            const raw = box.value.slice();
             const len = zstring.utf16.lengthUtf16(raw);
             if (std.mem.eql(u8, key, "length")) {
                 return dataDescObj(self, JSValue.fromNumber(@floatFromInt(len)), false, false, false);
@@ -1024,7 +1024,7 @@ pub fn objectGetOwnPropertyNames(ctx: *anyopaque, allocator: Allocator, this_val
             }
         },
         .string => |box| {
-            const len = zstring.utf16.lengthUtf16(box.value.data);
+            const len = zstring.utf16.lengthUtf16(box.value.slice());
             var i: usize = 0;
             while (i < len) : (i += 1) {
                 const idx_str = try std.fmt.allocPrint(allocator, "{d}", .{i});
@@ -1637,7 +1637,7 @@ fn objectGroupBy(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, arg
         return result;
     }
     if (items.isString()) {
-        var it = std.unicode.Utf8Iterator{ .bytes = items.asString().value.data, .i = 0 };
+        var it = std.unicode.Utf8Iterator{ .bytes = items.asString().value.slice(), .i = 0 };
         var k_idx: usize = 0;
         while (it.nextCodepointSlice()) |cp| : (k_idx += 1) {
             const s = try self.gcNewString(cp);

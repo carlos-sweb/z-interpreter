@@ -212,7 +212,7 @@ pub fn getPropertyWithReceiver(self: *Interpreter, obj: JSValue, key: []const u8
         .string => |box| blk: {
             if (std.mem.eql(u8, key, "length")) break :blk JSValue.fromNumber(@floatFromInt(box.value.length()));
             if (std.fmt.parseInt(usize, key, 10)) |idx| {
-                const ch = zstring.access.charAt(self.gc_allocator, box.value.data, @intCast(idx)) catch break :blk JSValue.UNDEFINED;
+                const ch = zstring.access.charAt(self.gc_allocator, box.value.slice(), @intCast(idx)) catch break :blk JSValue.UNDEFINED;
                 defer self.gc_allocator.free(ch);
                 if (ch.len == 0) break :blk JSValue.UNDEFINED;
                 break :blk try self.gcNewString(ch);

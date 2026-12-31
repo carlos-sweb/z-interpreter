@@ -66,11 +66,11 @@ pub fn expectUncaught(source: []const u8, kind: zvalue.ErrorKind, message: []con
         const name_v = try interp.getProperty(ex, "name");
         defer name_v.deinit();
         try testing.expect(name_v.isString());
-        try testing.expectEqualStrings(kind.name(), name_v.asString().value.data);
+        try testing.expectEqualStrings(kind.name(), name_v.asString().value.slice());
         const msg_v = try interp.getProperty(ex, "message");
         defer msg_v.deinit();
         try testing.expect(msg_v.isString());
-        try testing.expectEqualStrings(message, msg_v.asString().value.data);
+        try testing.expectEqualStrings(message, msg_v.asString().value.slice());
     } else {
         return error.TestUnexpectedResult;
     }

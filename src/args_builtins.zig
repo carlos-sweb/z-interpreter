@@ -148,7 +148,7 @@ fn coerceArgv(self: *Interpreter, arena: Allocator, argv_val: JSValue) anyerror!
         if (!item.isString()) {
             return self.throwError(.type_error, "argv must contain only strings", .{});
         }
-        out[i] = try arena.dupe(u8, item.asString().value.data);
+        out[i] = try arena.dupe(u8, item.asString().value.slice());
     }
     return out;
 }
@@ -158,7 +158,7 @@ fn getOptStringProp(self: *Interpreter, arena: Allocator, obj: JSValue, key: []c
     defer v.deinit();
     if (v.isUndefined() or v.isNull()) return null;
     if (!v.isString()) return self.throwError(.type_error, "{s} must be a string", .{prop_label});
-    return try arena.dupe(u8, v.asString().value.data);
+    return try arena.dupe(u8, v.asString().value.slice());
 }
 
 fn getOptCharProp(self: *Interpreter, obj: JSValue, key: []const u8, prop_label: []const u8) anyerror!?u8 {
@@ -166,7 +166,7 @@ fn getOptCharProp(self: *Interpreter, obj: JSValue, key: []const u8, prop_label:
     defer v.deinit();
     if (v.isUndefined() or v.isNull()) return null;
     if (!v.isString()) return self.throwError(.type_error, "{s} must be a single-character string", .{prop_label});
-    const s = v.asString().value.data;
+    const s = v.asString().value.slice();
     if (s.len != 1) return self.throwError(.range_error, "{s} must be a single ASCII character", .{prop_label});
     return s[0];
 }
@@ -322,7 +322,7 @@ fn parseArgsConstructor(ctx: *anyopaque, allocator: Allocator, this_value: JSVal
 
     const first = arg(args, 0);
     if (first.isString()) {
-        banner_slice = first.asString().value.data;
+        banner_slice = first.asString().value.slice();
     } else if (builtin_helpers.isObjectLike(first)) {
         const b_v = try self.getProperty(first, "banner");
         defer b_v.deinit();
@@ -368,10 +368,10 @@ fn builderAddSpec(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, ar
     const recv = try requireBuilderThis(self, this_value);
 
     const name_v = arg(args, 0);
-    if (!name_v.isString() or name_v.asString().value.data.len == 0) {
+    if (!name_v.isString() or name_v.asString().value.slice().len == 0) {
         return self.throwError(.type_error, "option/flag name must be a non-empty string", .{});
     }
-    const name_str = name_v.asString().value.data;
+    const name_str = name_v.asString().value.slice();
     const opts_v = arg(args, 1);
 
     var entry = try self.ordinaryObject();
@@ -391,7 +391,7 @@ fn builderAddSpec(ctx: *anyopaque, allocator: Allocator, this_value: JSValue, ar
         defer long_v.deinit();
         if (!long_v.isUndefined() and !long_v.isNull()) {
             if (!long_v.isString()) return self.throwError(.type_error, "opts.long must be a string", .{});
-            try entry.asObject().value.set("long", try self.gcNewString(long_v.asString().value.data));
+            try entry.asObject().value.set("long", try self.gcNewString(long_v.asString().value.slice()));
             has_long = true;
         }
         const help_v = try self.getProperty(opts_v, "help");
@@ -444,8 +444,8 @@ fn builderAddRule(ctx: *anyopaque, this_value: JSValue, args: []const JSValue, s
     }
     var pair = try self.gcNewArray();
     errdefer pair.deinit();
-    _ = try pair.asArray().value.push(try self.gcNewString(a_v.asString().value.data));
-    _ = try pair.asArray().value.push(try self.gcNewString(b_v.asString().value.data));
+    _ = try pair.asArray().value.push(try self.gcNewString(a_v.asString().value.slice()));
+    _ = try pair.asArray().value.push(try self.gcNewString(b_v.asString().value.slice()));
     const list_arr = recv.asObject().value.get(slot_key).?;
     _ = try list_arr.asArray().value.push(pair);
     return recv.retain();
@@ -466,7 +466,7 @@ fn buildZigBuilder(aa: Allocator, recv: JSValue) !zargs.Builder.Parser {
     const obj = &recv.asObject().value;
 
     if (obj.get(KEY_BANNER)) |bv| {
-        if (bv.isString()) parser.setBanner(try aa.dupe(u8, bv.asString().value.data));
+        if (bv.isString()) parser.setBanner(try aa.dupe(u8, bv.asString().value.slice()));
     }
     if (obj.get(KEY_STOP)) |sv| {
         parser.setStopAtPositional(sv.toBoolean());
@@ -474,12 +474,12 @@ fn buildZigBuilder(aa: Allocator, recv: JSValue) !zargs.Builder.Parser {
     if (obj.get(KEY_SPECS)) |specs_v| {
         for (specs_v.asArray().value.toSlice()) |item| {
             const so = &item.asObject().value;
-            const name = try aa.dupe(u8, so.get("name").?.asString().value.data);
-            const is_val = std.mem.eql(u8, so.get("kind").?.asString().value.data, "value");
-            const short: ?u8 = if (so.get("short")) |sv| sv.asString().value.data[0] else null;
-            const long: ?[]const u8 = if (so.get("long")) |lv| try aa.dupe(u8, lv.asString().value.data) else null;
-            const help: []const u8 = if (so.get("help")) |hv| try aa.dupe(u8, hv.asString().value.data) else "";
-            const value_name: []const u8 = if (so.get("valueName")) |vv| try aa.dupe(u8, vv.asString().value.data) else "VALUE";
+            const name = try aa.dupe(u8, so.get("name").?.asString().value.slice());
+            const is_val = std.mem.eql(u8, so.get("kind").?.asString().value.slice(), "value");
+            const short: ?u8 = if (so.get("short")) |sv| sv.asString().value.slice()[0] else null;
+            const long: ?[]const u8 = if (so.get("long")) |lv| try aa.dupe(u8, lv.asString().value.slice()) else null;
+            const help: []const u8 = if (so.get("help")) |hv| try aa.dupe(u8, hv.asString().value.slice()) else "";
+            const value_name: []const u8 = if (so.get("valueName")) |vv| try aa.dupe(u8, vv.asString().value.slice()) else "VALUE";
             const spec = zargs.Builder.Spec{
                 .name = name,
                 .short = short,
@@ -497,13 +497,13 @@ fn buildZigBuilder(aa: Allocator, recv: JSValue) !zargs.Builder.Parser {
     if (obj.get(KEY_REQUIRES)) |req_v| {
         for (req_v.asArray().value.toSlice()) |pair| {
             const sl = pair.asArray().value.toSlice();
-            try parser.requires(try aa.dupe(u8, sl[0].asString().value.data), try aa.dupe(u8, sl[1].asString().value.data));
+            try parser.requires(try aa.dupe(u8, sl[0].asString().value.slice()), try aa.dupe(u8, sl[1].asString().value.slice()));
         }
     }
     if (obj.get(KEY_CONFLICTS)) |conf_v| {
         for (conf_v.asArray().value.toSlice()) |pair| {
             const sl = pair.asArray().value.toSlice();
-            try parser.conflicts(try aa.dupe(u8, sl[0].asString().value.data), try aa.dupe(u8, sl[1].asString().value.data));
+            try parser.conflicts(try aa.dupe(u8, sl[0].asString().value.slice()), try aa.dupe(u8, sl[1].asString().value.slice()));
         }
     }
     return parser;
@@ -616,7 +616,7 @@ fn coerceDefaultValue(self: *Interpreter, aa: Allocator, vt: zargs.Schema.ValueT
         },
         .string, .@"enum" => {
             if (!v.isString()) return self.throwError(.type_error, "default for '{s}' must be a string", .{label});
-            return .{ .string = try aa.dupe(u8, v.asString().value.data) };
+            return .{ .string = try aa.dupe(u8, v.asString().value.slice()) };
         },
         .int => {
             if (!v.isNumber()) return self.throwError(.type_error, "default for '{s}' must be an integer", .{label});
@@ -649,7 +649,7 @@ fn coerceChoices(self: *Interpreter, aa: Allocator, obj: JSValue) anyerror![]con
         const el = try self.getProperty(cv, k);
         defer el.deinit();
         if (!el.isString()) return self.throwError(.type_error, "choices must contain only strings", .{});
-        out[i] = try aa.dupe(u8, el.asString().value.data);
+        out[i] = try aa.dupe(u8, el.asString().value.slice());
     }
     return out;
 }
@@ -676,8 +676,8 @@ fn coerceRules(self: *Interpreter, aa: Allocator, obj: JSValue, prop_name: []con
         defer b_v.deinit();
         if (!a_v.isString() or !b_v.isString()) return self.throwError(.type_error, "each rule must be a [a, b] string pair", .{});
         out[i] = .{
-            .a = try aa.dupe(u8, a_v.asString().value.data),
-            .b = try aa.dupe(u8, b_v.asString().value.data),
+            .a = try aa.dupe(u8, a_v.asString().value.slice()),
+            .b = try aa.dupe(u8, b_v.asString().value.slice()),
         };
     }
     return out;

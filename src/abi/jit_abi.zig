@@ -323,11 +323,16 @@ pub const OsrPropIC = extern struct {
 pub const JitLayoutTable = extern struct {
     abi_version: u32 = 1,
     struct_size: u32 = @sizeOf(JitLayoutTable),
-    // ZString / StringBox
+    // ZString / StringBox (32 B SSO + Heap/External)
     rc_value_off: i32 = 0,
     rc_count_off: i32 = 0,
-    str_data_ptr_off: i32 = 0,
-    str_data_len_off: i32 = 0,
+    str_inline_off: i32 = 0,
+    str_tag_byte_off: i32 = 0,
+    str_heap_ptr_off: i32 = 0,
+    str_heap_len_off: i32 = 0,
+    str_sso_flag_mask: u8 = 0x80,
+    str_sso_len_mask: u8 = 0x1F,
+    _pad_str: [2]u8 = .{ 0, 0 },
     // ZObject / ObjectBox / Property
     obj_rc_off: i32 = 0,
     obj_val_off: i32 = 0,

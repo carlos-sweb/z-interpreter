@@ -95,7 +95,7 @@ test "bytecode VM top-level arithmetic, unaries, comparisons, and strings" {
         const res = try interpreter.run("\"hello\" + \" \" + \"world\"");
         defer res.deinit();
         try testing.expect(res.isString());
-        try testing.expectEqualStrings("hello world", res.asString().value.data);
+        try testing.expectEqualStrings("hello world", res.asString().value.slice());
     }
     // 1 < 2 -> true
     {
@@ -184,7 +184,7 @@ test "bytecode VM try catch throw" {
     const res = try interpreter.run("let r; try { throw 'err'; } catch(e) { r = e; } r;");
     defer res.deinit();
     try testing.expect(res.isString());
-    try testing.expectEqualStrings("err", res.asString().value.data);
+    try testing.expectEqualStrings("err", res.asString().value.slice());
 }
 
 test "bytecode opt-in falls back for generator functions" {
@@ -472,7 +472,7 @@ test "static ExceptionRange: try/catch, try/finally, nested, break/continue/retu
     try testing.expectError(error.UncaughtException, err_res);
     const exc = interp.pending_exception orelse return error.TestUnexpectedResult;
     try testing.expect(exc.isString());
-    try testing.expectEqualStrings("boom", exc.asString().value.data);
+    try testing.expectEqualStrings("boom", exc.asString().value.slice());
 }
 
 test "trivial syntax parity: switch, labelled, break/continue label, debugger, +x, logical assign, member ++/--, numeric obj keys, bool cmp" {

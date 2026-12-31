@@ -166,6 +166,8 @@ pub fn build(b: *std.Build) void {
 
     const zstring_dep = b.dependency("zstring", .{ .target = target, .optimize = optimize });
     const zstring_module = zstring_dep.module("zstring");
+    // Unify `zstring` across `zvalue` and `zinterpreter`/`bytecode.o` so both see the exact same `ZString` type.
+    zvalue_module.addImport("zstring", zstring_module);
 
     const zdate_dep = b.dependency("zdate", .{ .target = target, .optimize = optimize });
     const zdate_module = zdate_dep.module("zdate");

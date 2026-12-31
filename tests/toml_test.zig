@@ -11,7 +11,7 @@ fn expectString(source: []const u8, expected: []const u8) !void {
     try helpers.runAndCheck(source, expected, struct {
         fn check(want: []const u8, r: helpers.Result) !void {
             try testing.expect(r.value.isString());
-            try testing.expectEqualStrings(want, r.value.asString().value.data);
+            try testing.expectEqualStrings(want, r.value.asString().value.slice());
         }
     }.check);
 }

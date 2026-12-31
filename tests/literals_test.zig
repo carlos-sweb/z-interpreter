@@ -21,7 +21,7 @@ test "string literal" {
     try helpers.runAndCheck("'hello';", {}, struct {
         fn check(_: void, r: helpers.Result) !void {
             try testing.expect(r.value.isString());
-            try testing.expectEqualStrings("hello", r.value.asString().value.data);
+            try testing.expectEqualStrings("hello", r.value.asString().value.slice());
         }
     }.check);
 }
@@ -30,7 +30,7 @@ test "template literal with substitutions" {
     try helpers.runAndCheck("const x = 2; `a${x + 1}b`;", {}, struct {
         fn check(_: void, r: helpers.Result) !void {
             try testing.expect(r.value.isString());
-            try testing.expectEqualStrings("a3b", r.value.asString().value.data);
+            try testing.expectEqualStrings("a3b", r.value.asString().value.slice());
         }
     }.check);
 }
